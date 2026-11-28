@@ -287,7 +287,7 @@ def _read_toml(path: str) -> str:
 
     try:
         try:
-            with open(path, encoding='utf-8') as handle:
+            with open(path, encoding='utf-8', newline='') as handle:
                 text = handle.read()
         except FileNotFoundError:
             text = ''
@@ -652,15 +652,28 @@ def mcp_args() -> list[str]:
 
 
 def _ours(args) -> bool:
-    return isinstance(args, list) and any(str(a).replace("\\", "/").endswith("pbz/cli.py") for a in args) and "mcp" in args
+    if (not isinstance(args, list) or len(args) != 3 or args[0] != "-I"
+            or args[2] != "mcp" or not isinstance(args[1], str)):
+        return False
+    paths = {os.path.join(base, "pbz", "cli.py").replace("\\", "/")
+             for base in [CANON, *LINKS]}
+    return args[1].replace("\\", "/") in paths
 
 
 def merge_claude_mcp(data: dict, uninstall: bool) -> tuple[dict, str]:
     """mcpServers.pbz in ~/.claude.json (user scope, like `claude mcp add --scope user`)."""
-    servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        return data, "SKIP conflict mcpServers (not an object)"
     cur = servers.get(MCP_NAME)
-    if cur is not None and not _ours(cur.get("args") if isinstance(cur, dict) else None):
-        return data, f"SKIP mcpServers.{MCP_NAME} exists and is not ours"
+    if MCP_NAME in servers:
+        entry_name = f"mcpServers.{MCP_NAME}"
+        if not isinstance(cur, dict):
+            return data, f"SKIP conflict {entry_name} (not an object)"
+        if set(cur) - {"type", "command", "args", "env"} or cur.get("env", {}) != {}:
+            return data, f"SKIP conflict {entry_name} (host-owned configuration)"
+        if not _ours(cur.get("args")):
+            return data, f"SKIP {entry_name} exists and is not ours"
     if uninstall:
         if cur is None:
             return data, "absent"
@@ -681,58 +694,164 @@ def _toml_str(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)  # a JSON string is a valid TOML basic string
 
 
+# Keep strings and comments whole so their brackets and newlines never
+# affect statement boundaries. The document is parsed before scanning.
+_TOML_TOKENS = re.compile(
+    r'"{3}(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}'
+    r"|'{3}(?:'(?!'')|[^'])*'{3,5}"
+    r'|"(?:\\.|[^"\\\r\n])*"'
+    r"|'[^'\r\n]*'"
+    r'|#[^\r\n]*|\r?\n|[^\t ]'
+)
+
+
+def _toml_statements(text):
+    start = None
+    depth = 0
+    for match in _TOML_TOKENS.finditer(text):
+        token = match[0]
+        if token.startswith("#"):
+            continue
+        if token in ("\n", "\r\n"):
+            if start is not None and depth == 0:
+                yield start, match.end()
+                start = None
+            continue
+        if start is None:
+            start = text.rfind("\n", 0, match.start()) + 1
+        if token == "[":
+            depth += 1
+        elif token == "]":
+            depth -= 1
+    if start is not None:
+        yield start, len(text)
+
+
+def _toml_registration_spans(text, loads):
+    """Return each registration table's path and statement spans."""
+    target = ("mcp_servers", MCP_NAME)
+    regions = []
+    region = None
+    for start, end in _toml_statements(text):
+        statement = text[start:end]
+        if statement.lstrip(" \t").startswith("["):
+            # Parsing just the header decodes quoted and escaped keys.
+            node = loads(statement)
+            path = []
+            while node:
+                key, node = next(iter(node.items()))
+                path.append(key)
+                if isinstance(node, list):
+                    node = node[0]
+            region = None
+            if tuple(path[:2]) == target:
+                region = [(start, end)]
+                regions.append((tuple(path), region))
+        elif region is not None:
+            region.append((start, end))
+    return regions
+
+
 def merge_codex_toml(text: str, uninstall: bool) -> tuple[str, str]:
     """[mcp_servers.pbz] in ~/.codex/config.toml, edited as text (stdlib has no TOML writer)."""
     import tomllib
+
+    entry_name = f"mcp_servers.{MCP_NAME}"
+    unlocated = f"SKIP conflict {entry_name} (cannot be located)"
+    # Reuse one NaN value so unchanged NaNs compare equal in parsed containers.
+    nan = float("nan")
+
+    def parse_float(value):
+        return nan if value.lstrip("+-") == "nan" else float(value)
+
+    def loads(source):
+        return tomllib.loads(source, parse_float=parse_float)
+
     try:
-        parsed = tomllib.loads(text)
+        parsed = loads(text)
     except tomllib.TOMLDecodeError as error:
-        return text, f'SKIP config.toml parse conflict: {error}'
-    servers = parsed.get('mcp_servers', {})
+        return text, f"SKIP config.toml parse conflict: {error}"
+    servers = parsed.get("mcp_servers", {})
     if not isinstance(servers, dict):
-        return text, 'SKIP conflict mcp_servers (not a table)'
+        return text, f"SKIP conflict {entry_name} (mcp_servers is not a table)"
     current = servers.get(MCP_NAME)
-    if current is not None:
-        if not isinstance(current, dict):
-            return text, 'SKIP conflict mcp_servers.pbz (not a table)'
-        if not _ours(current.get('args')):
-            return text, 'SKIP [mcp_servers.pbz] exists and is not ours'
-        extras = sorted(set(current) - {'command', 'args'})
-        if extras:
-            return text, 'SKIP conflict mcp_servers.pbz.' + extras[0] + ' (host-owned key/table)'
-    import re
-    header = re.compile(r'^\s*\[\s*mcp_servers\s*\.\s*(?:pbz|"pbz"|\'pbz\')\s*(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"[^"\n]*"|\'[^\'\n]*\'))*\]\s*(?:#.*)?$')
-    lines = text.splitlines(keepends=True)
-    keep, section = [], []
-    in_ours = False
-    for ln in lines:
-        if ln.lstrip().startswith("["):
-            in_ours = bool(header.match(ln.rstrip("\r\n")))
-        (section if in_ours else keep).append(ln)
-    if section:
-        body = "".join(section).replace("\\\\", "/").replace("\\", "/")
-        if not ("pbz/cli.py" in body and '"mcp"' in body):
-            return text, f"SKIP [mcp_servers.{MCP_NAME}] exists and is not ours"
-    if uninstall:
-        if not section:
+    desired = {"command": python_exe(), "args": mcp_args()}
+    fields = {
+        "command": f'command = {_toml_str(desired["command"])}',
+        "args": f'args = [{", ".join(_toml_str(arg) for arg in desired["args"])}]',
+    }
+    if MCP_NAME not in servers:
+        if uninstall:
             return text, "absent"
-        rest = "".join(keep).rstrip("\n")
-        return (rest + "\n" if rest else ""), "removed"
-    block = (f"[mcp_servers.{MCP_NAME}]\n"
-             f"command = {_toml_str(python_exe())}\n"
-             f"args = [{', '.join(_toml_str(a) for a in mcp_args())}]\n")
-    base = "".join(keep).rstrip("\n")
-    new = (base + "\n\n" if base else "") + block
-    if section and "".join(section).strip() == block.strip():
-        return text, "ok"
+        separator = "" if not text or text.endswith("\n") else "\n"
+        new = text + separator + f"[{entry_name}]\n" + "\n".join(fields.values()) + "\n"
+        action = "registered"
+    else:
+        if not isinstance(current, dict):
+            return text, f"SKIP conflict {entry_name} (not a table)"
+        try:
+            regions = _toml_registration_spans(text, loads)
+        except tomllib.TOMLDecodeError:
+            return text, unlocated
+        if not regions:
+            return text, unlocated
+        for path, _ in regions:
+            if len(path) > 2:
+                return text, f"SKIP conflict {entry_name}.{path[2]} (host-owned table)"
+        if len(regions) != 1:
+            return text, unlocated
+        extras = sorted(current.keys() - desired.keys())
+        if extras:
+            return text, f"SKIP conflict {entry_name}.{extras[0]} (host-owned key/table)"
+        if any(isinstance(value, dict) for value in current.values()):
+            return text, f"SKIP conflict {entry_name} (host-owned table)"
+        if not _ours(current.get("args")):
+            return text, f"SKIP [{entry_name}] exists and is not ours"
+        if not uninstall and current == desired:
+            return text, "ok"
+
+        _, (header, *assignments) = regions[0]
+        keys = []
+        try:
+            for start, end in assignments:
+                keys.extend(loads(text[start:end]))
+        except tomllib.TOMLDecodeError:
+            return text, unlocated
+        if len(assignments) != len(keys) or sorted(keys) != sorted(current):
+            return text, unlocated
+
+        # Splice only statements belonging to the registration.
+        parts = []
+        offset = 0
+        for (start, end), key in zip([header, *assignments], [None, *keys]):
+            parts.append(text[offset:start])
+            if not uninstall:
+                statement = text[start:end]
+                if key is not None and current[key] != desired[key]:
+                    newline = "\r\n" if statement.endswith("\r\n") else "\n"
+                    statement = fields[key] + newline
+                parts.append(statement)
+                if key is None and "command" not in current:
+                    newline = "\r\n" if statement.endswith("\r\n") else "\n"
+                    parts.append(fields["command"] + newline)
+            offset = end
+        parts.append(text[offset:])
+        new = "".join(parts)
+        action = "removed" if uninstall else "updated"
+
     try:
-        import tomllib
-        tomllib.loads(new)
-    except ImportError:
-        pass
-    except Exception:
-        return text, "SKIP the result would not parse as TOML; add the block by hand"
-    return new, "registered" if not section else "updated"
+        result = loads(new)
+    except tomllib.TOMLDecodeError:
+        return text, unlocated
+    if uninstall:
+        servers.pop(MCP_NAME)
+        if not servers and "mcp_servers" not in result:
+            parsed.pop("mcp_servers")
+    else:
+        parsed.setdefault("mcp_servers", {})[MCP_NAME] = desired
+    if result != parsed:
+        return text, unlocated
+    return new, action
 
 
 def mcp_step(what_if: bool, uninstall: bool) -> list[str]:
