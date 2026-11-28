@@ -476,6 +476,23 @@ def _merge_settings(path, before, previous, agent, uninstall, denies):
     return new, owned
 
 
+def _validate_settings_bytes(path, before, previous, agent, uninstall, denies, settings_absent):
+    """Preflight form of the apply step's after-image computation: merge, then
+    encode exactly the images apply would write, so unencodable content (for
+    example a lone surrogate from an escaped JSON string) refuses here."""
+    new, owned = _merge_settings(path, before, previous, agent, uninstall, denies)
+    created_file = previous.get("created_file", False)
+    if uninstall:
+        owned.pop("created_file", None)
+    elif settings_absent and new != before:
+        owned["created_file"] = True
+    remove_settings = uninstall and created_file and not new
+    if new != before and not remove_settings:
+        _json_text(new).encode("utf-8")
+    if owned != previous and owned:
+        _json_text(owned).encode("utf-8")
+
+
 def _read_image(path: str) -> bytes | None:
     try:
         with open(path, 'rb') as handle:
@@ -926,15 +943,18 @@ def _preflight(uninstall, with_mcp):
         journal_path = path + ".pbz-txn.json"
         pending = check(step, journal_path, lambda: _pending_settings(path, ownership_path, journal_path))
         if pending is None:
+            settings_absent = not os.path.exists(path)
             before = check(step, path, lambda: _load_object(path))
             previous = check(step, ownership_path, lambda: _load_object(ownership_path))
         else:
             pending_journals[path] = journal_path
             settings_image, record_image = pending[1]
+            settings_absent = settings_image is None
             before = check(step, path, lambda: _settings_object(path, settings_image))
             previous = check(step, ownership_path, lambda: _settings_object(ownership_path, record_image))
         if before is not None and previous is not None and (uninstall or path_refusal is None):
-            check(step, path, lambda: _merge_settings(path, before, previous, agent, uninstall, denies))
+            check(step, path, lambda: _validate_settings_bytes(
+                path, before, previous, agent, uninstall, denies, settings_absent))
 
     for path in RULE_FILES:
         try:
@@ -950,7 +970,13 @@ def _preflight(uninstall, with_mcp):
     if with_mcp or uninstall:
         data = check("Claude MCP registration", CLAUDE_JSON, lambda: _load_object(CLAUDE_JSON))
         if data is not None:
-            result = check("Claude MCP registration", CLAUDE_JSON, lambda: merge_claude_mcp(data, uninstall))
+            def merged_claude_mcp():
+                merged = merge_claude_mcp(json.loads(json.dumps(data)), uninstall)
+                if merged[0] != data:
+                    _json_text(merged[0]).encode("utf-8")
+                return merged
+
+            result = check("Claude MCP registration", CLAUDE_JSON, merged_claude_mcp)
             if result is not None and (how := result[1]).startswith("SKIP "):
                 mcp_conflicts[CLAUDE_JSON] = how
                 problems.append(("Claude MCP registration", f"{CLAUDE_JSON}: {how}", False))
