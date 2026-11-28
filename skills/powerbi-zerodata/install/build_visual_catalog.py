@@ -159,6 +159,13 @@ def _publish(path: str, rendered: bytes) -> None:
             os.unlink(temporary_path)
 
 
+def _display_name(path: str) -> str:
+    try:
+        return os.path.relpath(path, SKILL).replace("\\", "/")
+    except ValueError:
+        return os.path.abspath(path).replace("\\", "/")
+
+
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     check = args == ["--check"]
@@ -174,7 +181,7 @@ def main(argv=None) -> int:
 
     report = {"checked": [], "stale": []} if check else {"written": [], "unchanged": [], **summary}
     for path, rendered in outputs:
-        name = os.path.relpath(path, SKILL).replace("\\", "/")
+        name = _display_name(path)
         try:
             matches = _matches(path, rendered)
             if check:
