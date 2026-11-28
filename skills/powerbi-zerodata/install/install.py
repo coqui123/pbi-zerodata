@@ -16,6 +16,7 @@ Every settings file it edits is backed up first.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
 import time
 import datetime as dt
 import tempfile
@@ -241,7 +242,7 @@ def _write_content(handle, text):
     os.fsync(handle.fileno())
 
 
-def atomic_text(path: str, text: str, what_if: bool = False):
+def atomic_text(path: str, text: str | bytes, what_if: bool = False):
     if what_if:
         return
     path = os.path.realpath(path)
@@ -249,7 +250,9 @@ def atomic_text(path: str, text: str, what_if: bool = False):
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.tmp-pbz-', dir=directory)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
+        handle = (os.fdopen(fd, 'wb') if isinstance(text, bytes)
+                  else os.fdopen(fd, 'w', encoding='utf-8', newline='\n'))
+        with handle:
             _write_content(handle, text)
         if os.path.exists(path):
             os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
@@ -259,8 +262,12 @@ def atomic_text(path: str, text: str, what_if: bool = False):
             os.remove(tmp)
 
 
+def _json_text(data: dict) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=False) + '\n'
+
+
 def save_json(path: str, data: dict, what_if: bool) -> None:
-    atomic_text(path, json.dumps(data, indent=2, ensure_ascii=False) + '\n', what_if)
+    atomic_text(path, _json_text(data), what_if)
 
 
 def update_json(path, merge, what_if=False, expected=None):
@@ -448,32 +455,131 @@ def _merge_settings(path, before, previous, agent, uninstall, denies):
     return new, owned
 
 
+def _read_image(path: str) -> bytes | None:
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _settings_object(path, image):
+    try:
+        data = {} if image is None else json.loads(image.decode('utf-8'))
+    except ValueError as error:
+        raise InstallConflict(f"{path}: {error}") from error
+    if not isinstance(data, dict):
+        raise InstallConflict(f"{path}: expected a JSON object")
+    return data
+
+
+def _pending_settings(path, record_path, journal_path):
+    journal = _read_image(journal_path)
+    if journal is None:
+        return None
+    try:
+        data = json.loads(journal.decode('utf-8'))
+        if type(data["version"]) is not int or data["version"] != 1:
+            raise ValueError("unsupported version")
+
+        def decode(image):
+            if image is None:
+                return None
+            if not isinstance(image, str):
+                raise ValueError("expected a base64 string or null")
+            return base64.b64decode(image, validate=True)
+
+        before, after = (
+            tuple(decode(data[key][state]) for key in ("settings", "record"))
+            for state in ("before", "after")
+        )
+    except (ValueError, KeyError, TypeError, RecursionError) as error:
+        raise InstallConflict(
+            f"{journal_path}: malformed settings journal ({error}). "
+            f"Preserve copies of {path}, {record_path}, and the journal aside. "
+            "Then move the journal aside. Ownership of rules from an interrupted install is unknown."
+        ) from error
+
+    files = (path, record_path)
+    observed = tuple(_read_image(file) for file in files)
+    if observed not in {before, (after[0], before[1]), after}:
+        edited = [file for file, current, old, new in zip(files, observed, before, after)
+                  if current not in (old, new)]
+        raise InstallConflict(
+            f"{journal_path}: divergent settings transaction at {', '.join(edited or files)}. "
+            f"Preserve copies of {path}, {record_path}, and the journal. "
+            "Restore both files from the before images or both from the after images, "
+            "removing any file whose chosen image is null. Verify both files match the "
+            "chosen pair, then delete the journal and re-apply intended edits from the copies."
+        )
+    return observed, after
+
+
 def _settings_step(path: str, agent: str, what_if: bool, uninstall: bool, denies: bool = False) -> bool:
     """Ownership covers hook children and deny rules only; absent records remove nothing."""
     record_path = path + ".pbz-owned.json"
-    existed = os.path.exists(path)
-    before = _load_object(path)
-    previous = _load_object(record_path)
+    journal_path = path + ".pbz-txn.json"
+    pending = _pending_settings(path, record_path, journal_path)
+    settings_reconciled = False
+    record_reconciled = False
+    if pending is None:
+        settings_image, record_image = _read_image(path), _read_image(record_path)
+    else:
+        observed, after = pending
+        settings_image, record_image = after
+        if not what_if:
+            settings_reconciled = observed[0] != settings_image
+            record_reconciled = observed[1] != record_image
+            for file, current, image in zip((path, record_path), observed, after):
+                if current != image:
+                    if image is None:
+                        os.remove(file)
+                    else:
+                        atomic_text(file, image)
+            os.remove(journal_path)
+    before = _settings_object(path, settings_image)
+    previous = _settings_object(record_path, record_image)
     new, owned = _merge_settings(path, before, previous, agent, uninstall, denies)
     created_file = previous.get("created_file", False)
     if uninstall:
         owned.pop("created_file", None)
-    elif not existed and new != before:
+    elif settings_image is None and new != before:
         owned["created_file"] = True
-    if new != before:
-        backup(path, what_if)
-        if uninstall and created_file and not new:
-            if not what_if:
+    settings_changed = new != before
+    ownership_changed = owned != previous
+    remove_settings = uninstall and created_file and not new
+    if not what_if and (settings_changed or ownership_changed):
+        after_settings = settings_image
+        if settings_changed:
+            after_settings = None if remove_settings else _json_text(new).encode('utf-8')
+        after_record = record_image
+        if ownership_changed:
+            after_record = _json_text(owned).encode('utf-8') if owned else None
+
+        def images(before, after):
+            return {state: None if image is None else base64.b64encode(image).decode('ascii')
+                    for state, image in (("before", before), ("after", after))}
+
+        save_json(journal_path, {
+            "version": 1,
+            "settings": images(settings_image, after_settings),
+            "record": images(record_image, after_record),
+        }, False)
+        if settings_changed:
+            backup(path, False)
+            if remove_settings:
                 os.remove(path)
-        else:
-            save_json(path, new, what_if)
-    if owned != previous and not what_if:
-        if owned:
-            save_json(record_path, owned, False)
-        elif os.path.exists(record_path):
-            os.remove(record_path)
-    _settings_log[path] = (new != before, owned != previous)
-    return new != before
+            else:
+                save_json(path, new, False)
+        if ownership_changed:
+            if owned:
+                save_json(record_path, owned, False)
+            elif record_image is not None:
+                os.remove(record_path)
+        os.remove(journal_path)
+    changed = settings_changed or settings_reconciled
+    _settings_log[path] = (changed, ownership_changed or record_reconciled)
+    return changed
 
 
 def settings_step(path: str, agent: str, what_if: bool, uninstall: bool, denies: bool = False) -> bool:
@@ -650,6 +756,7 @@ def _preflight(uninstall, with_mcp):
     path_refusal = None
     rule_conflicts = {}
     mcp_conflicts = {}
+    pending_journals = {}
 
     def check(step, path, validate):
         try:
@@ -676,8 +783,16 @@ def _preflight(uninstall, with_mcp):
     for path, agent, denies in _settings_targets():
         step = f"{agent} hook settings ({path})"
         ownership_path = path + ".pbz-owned.json"
-        before = check(step, path, lambda: _load_object(path))
-        previous = check(step, ownership_path, lambda: _load_object(ownership_path))
+        journal_path = path + ".pbz-txn.json"
+        pending = check(step, journal_path, lambda: _pending_settings(path, ownership_path, journal_path))
+        if pending is None:
+            before = check(step, path, lambda: _load_object(path))
+            previous = check(step, ownership_path, lambda: _load_object(ownership_path))
+        else:
+            pending_journals[path] = journal_path
+            settings_image, record_image = pending[1]
+            before = check(step, path, lambda: _settings_object(path, settings_image))
+            previous = check(step, ownership_path, lambda: _settings_object(ownership_path, record_image))
         if before is not None and previous is not None and (uninstall or path_refusal is None):
             check(step, path, lambda: _merge_settings(path, before, previous, agent, uninstall, denies))
 
@@ -706,7 +821,7 @@ def _preflight(uninstall, with_mcp):
                 mcp_conflicts[CODEX_CONFIG] = how
                 problems.append(("Codex MCP registration", f"{CODEX_CONFIG}: {how}", False))
 
-    return problems, path_refusal, rule_conflicts, mcp_conflicts
+    return problems, path_refusal, rule_conflicts, mcp_conflicts, pending_journals
 
 
 def _line_state(line):
@@ -742,7 +857,7 @@ def _main(operations, errors, report_json) -> None:
         if not report_json:
             print(" ", detail if line is None else line)
 
-    problems, path_refusal, rule_conflicts, mcp_conflicts = _preflight(uninstall, with_mcp)
+    problems, path_refusal, rule_conflicts, mcp_conflicts, pending_journals = _preflight(uninstall, with_mcp)
     if any(fatal for _, _, fatal in problems):
         for step, detail, _ in problems:
             errors.append(detail)
@@ -765,10 +880,19 @@ def _main(operations, errors, report_json) -> None:
         return
 
     for path, agent, denies in _settings_targets():
-        if denies:
-            changed = settings_step(path, agent, what_if, uninstall, denies=True)
-        else:
-            changed = settings_step(path, agent, what_if, uninstall)
+        step = f"{agent} hook settings ({path})"
+        if what_if and path in pending_journals:
+            record(step, "planned", f"would reconcile settings journal {pending_journals[path]}")
+        try:
+            if denies:
+                changed = settings_step(path, agent, what_if, uninstall, denies=True)
+            else:
+                changed = settings_step(path, agent, what_if, uninstall)
+        except OSError as error:
+            detail = f"{path}: {type(error).__name__}: {error}"
+            errors.append(detail)
+            record(step, "failed", detail, f"FAILED {detail}")
+            return
         changed, ownership_changed = _settings_log.pop(path, (changed, False))
         if changed:
             line = f"hooks + deny rules -> {path}" if denies else f"hooks -> {path} (trust them once in Codex with /hooks)"
@@ -779,7 +903,7 @@ def _main(operations, errors, report_json) -> None:
             detail = "ownership record only"
         else:
             detail = line = f"ok {path}"
-        record(f"{agent} hook settings ({path})", "changed" if changed or ownership_changed else "unchanged",
+        record(step, "changed" if changed or ownership_changed else "unchanged",
                detail, line)
 
     for path in RULE_FILES:
