@@ -75,25 +75,42 @@ def stamp() -> str:
     return dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
 
+# A path of SAFE characters stays literal inside double quotes under POSIX sh
+# and Windows cmd, given the backslash rules in _hook_path. BARE paths need no quotes.
+_SAFE = r"[A-Za-z0-9 ._\-/:\\()+@~]"
+_BARE = r"[A-Za-z0-9._\-/:]"
+
+
+def _platform_path(path: str) -> str:
+    """The one normalization rule: forward slashes on Windows, POSIX paths as derived."""
+    return path.replace("\\", "/") if os.name == "nt" else path
+
+
 def python_exe() -> str:
-    return sys.executable.replace("\\", "/")
+    return _platform_path(sys.executable)
+
+
+def _hook_path(path: str) -> str:
+    """Return a derived path as a hook command token, or refuse it."""
+    emitted = _platform_path(path)
+    # Check backslashes on the raw path, before Windows normalization erases UNC,
+    # doubled, or trailing ones; a lone inner backslash is literal in quotes.
+    if "\\\\" in path or path.endswith("\\") or not re.fullmatch(f"{_SAFE}*", emitted):
+        raise SystemExit(f"unsafe path character or backslash, hook command would need quoting: {path}")
+    return emitted if re.fullmatch(f"{_BARE}*", emitted) else f'"{emitted}"'
 
 
 def hook_cmd(agent: str) -> str:
-    guard = os.path.join(CANON, "pbz", "guard.py").replace("\\", "/")
-    for p in (python_exe(), guard):
-        if " " in p:
-            raise SystemExit(f"path contains a space, hook command would need quoting: {p}")
-    return f"{python_exe()} -I -S {guard} --agent {agent}"
+    python = _hook_path(python_exe())
+    guard = _hook_path(os.path.join(CANON, "pbz", "guard.py"))
+    return f"{python} -I -S {guard} --agent {agent}"
 
 
 def _refuse_spaced_paths() -> None:
-    """A space in Python or the skill path would make the hook command unquoted. Check before any junction."""
-    guard = os.path.join(CANON, "pbz", "guard.py").replace("\\", "/")
-    skill = SKILL.replace("\\", "/")
-    for p in (python_exe(), skill, guard):
-        if " " in p:
-            raise SystemExit(f"path contains a space, hook command would need quoting: {p}")
+    """Refuse an unrepresentable Python, skill, or guard path before any junction."""
+    # sys.executable is the raw path that python_exe() normalizes on Windows.
+    for path in (sys.executable, python_exe(), SKILL, os.path.join(CANON, "pbz", "guard.py")):
+        _hook_path(path)
 
 
 def backup(path: str, what_if: bool) -> None:
@@ -308,8 +325,9 @@ def update_toml(path, uninstall, what_if=False):
 
 
 def is_ours(entry: dict) -> bool:
-    guards = {os.path.join(base, "pbz", "guard.py").replace("\\", "/")
+    guards = {_platform_path(os.path.join(base, "pbz", "guard.py"))
               for base in [CANON, *LINKS]}
+    token = rf'(?:"({_SAFE}+)"|([^\s;&|<>]+))'
     for hook in entry.get("hooks", []):
         command = hook.get("command", "")
         if not isinstance(command, str):
@@ -320,12 +338,15 @@ def is_ours(entry: dict) -> bool:
                     return True
             except SystemExit:
                 pass
-        # The installer emits unquoted paths and isolated Python invocations.
-        # Retain recognition of the old trailing --old migration marker.
-        match = re.fullmatch(r"([^\s;&|<>]+) -I -S ([^\s;&|<>]+) --agent (claude|codex)(?: --old)?", command)
-        if (match and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?",
-                                   match[1].replace("\\", "/").rsplit("/", 1)[-1], re.IGNORECASE)
-                and match[2].replace("\\", "/") in guards):
+        # The installer emits bare or double-quoted paths and isolated Python
+        # invocations. Retain recognition of the old trailing --old migration marker.
+        match = re.fullmatch(rf"{token} -I -S {token} --agent (claude|codex)(?: --old)?", command)
+        if not match:
+            continue
+        python, guard = match[1] or match[2], match[3] or match[4]
+        if (re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?",
+                         _platform_path(python).rsplit("/", 1)[-1], re.IGNORECASE)
+                and _platform_path(guard) in guards):
             return True
     return False
 
@@ -648,16 +669,16 @@ def rule_block(path: str, what_if: bool, uninstall: bool) -> str:
 
 
 def mcp_args() -> list[str]:
-    return ["-I", os.path.join(CANON, "pbz", "cli.py").replace("\\", "/"), "mcp"]
+    return ["-I", _platform_path(os.path.join(CANON, "pbz", "cli.py")), "mcp"]
 
 
 def _ours(args) -> bool:
     if (not isinstance(args, list) or len(args) != 3 or args[0] != "-I"
             or args[2] != "mcp" or not isinstance(args[1], str)):
         return False
-    paths = {os.path.join(base, "pbz", "cli.py").replace("\\", "/")
+    paths = {_platform_path(os.path.join(base, "pbz", "cli.py"))
              for base in [CANON, *LINKS]}
-    return args[1].replace("\\", "/") in paths
+    return _platform_path(args[1]) in paths
 
 
 def merge_claude_mcp(data: dict, uninstall: bool) -> tuple[dict, str]:
