@@ -4,6 +4,7 @@
   python install/install.py --what-if  show what would change, change nothing
   python install/install.py --mcp      also register the pbz MCP server for Claude Code and Codex
   python install/install.py --uninstall  (also removes the MCP registrations)
+  python install/install.py --report-json  emit a machine-readable operation report
 
 Skill folders become Windows directory junctions to this skill directory, so `git pull`
 updates the files those agents load. Cursor reads the Claude and Codex skill folders, so
@@ -45,6 +46,10 @@ RULE_FILES = [os.path.join(HOME, ".claude", "CLAUDE.md"), os.path.join(HOME, ".c
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 CODEX_CONFIG = os.path.join(HOME, ".codex", "config.toml")
 MCP_NAME = "pbz"
+FLAGS = ("--what-if", "--uninstall", "--mcp", "--report-json")
+_settings_log: dict[str, tuple[bool, bool]] = {}
+_mcp_log: list[str] = []
+_mcp_preflight_skips: dict[str, str] = {}
 BEGIN, END = "<!-- powerbi-zerodata:begin -->", "<!-- powerbi-zerodata:end -->"
 DENY_RULES = [
     "Read(//**/.pbi/**)", "Read(//**/*.abf)", "Read(//**/*.abf.stale)",
@@ -107,6 +112,16 @@ def load_json(path: str) -> dict:
 
 class InstallConflict(ValueError):
     """A named conflict leaves the affected file unchanged."""
+
+
+def _load_object(path: str) -> dict:
+    try:
+        data = load_json(path)
+    except (ValueError, OSError) as error:
+        raise InstallConflict(f"{path}: {error}") from error
+    if not isinstance(data, dict):
+        raise InstallConflict(f"{path}: expected a JSON object")
+    return data
 
 
 def _remove_created_sidecar(lock, identity, still_absent):
@@ -250,7 +265,7 @@ def save_json(path: str, data: dict, what_if: bool) -> None:
 
 def update_json(path, merge, what_if=False, expected=None):
     with file_lock(path, what_if):
-        before = load_json(path)
+        before = _load_object(path)
         if expected is not None and before != expected:
             raise InstallConflict(f'{path}: JSON changed since read')
         new, how = merge(json.loads(json.dumps(before)))
@@ -260,13 +275,24 @@ def update_json(path, merge, what_if=False, expected=None):
         return how
 
 
-def update_toml(path, uninstall, what_if=False):
-    with file_lock(path, what_if):
+def _read_toml(path: str) -> str:
+    import tomllib
+
+    try:
         try:
             with open(path, encoding='utf-8') as handle:
                 text = handle.read()
         except FileNotFoundError:
             text = ''
+        tomllib.loads(text)
+    except (ValueError, OSError) as error:
+        raise InstallConflict(f"{path}: {error}") from error
+    return text
+
+
+def update_toml(path, uninstall, what_if=False):
+    with file_lock(path, what_if):
+        text = _read_toml(path)
         new, how = merge_codex_toml(text, uninstall)
         if new != text:
             backup(path, what_if)
@@ -411,16 +437,24 @@ def merge_denies(data: dict, uninstall: bool, owned: dict | None = None) -> dict
     return data
 
 
+def _merge_settings(path, before, previous, agent, uninstall, denies):
+    try:
+        owned = json.loads(json.dumps(previous))
+        new = merge_hooks(json.loads(json.dumps(before)), agent, uninstall, owned)
+        if denies:
+            new = merge_denies(new, uninstall, owned)
+    except (AttributeError, IndexError, KeyError, TypeError) as error:
+        raise InstallConflict(f"{path}: settings or ownership merge conflict: {error}") from error
+    return new, owned
+
+
 def _settings_step(path: str, agent: str, what_if: bool, uninstall: bool, denies: bool = False) -> bool:
     """Ownership covers hook children and deny rules only; absent records remove nothing."""
     record_path = path + ".pbz-owned.json"
     existed = os.path.exists(path)
-    before = load_json(path)
-    previous = load_json(record_path)
-    owned = json.loads(json.dumps(previous))
-    new = merge_hooks(json.loads(json.dumps(before)), agent, uninstall, owned)
-    if denies:
-        new = merge_denies(new, uninstall, owned)
+    before = _load_object(path)
+    previous = _load_object(record_path)
+    new, owned = _merge_settings(path, before, previous, agent, uninstall, denies)
     created_file = previous.get("created_file", False)
     if uninstall:
         owned.pop("created_file", None)
@@ -438,6 +472,7 @@ def _settings_step(path: str, agent: str, what_if: bool, uninstall: bool, denies
             save_json(record_path, owned, False)
         elif os.path.exists(record_path):
             os.remove(record_path)
+    _settings_log[path] = (new != before, owned != previous)
     return new != before
 
 
@@ -450,7 +485,9 @@ def junction(link: str, what_if: bool, uninstall: bool) -> str:
     target = os.path.realpath(SKILL)
     if os.path.lexists(link):
         if os.path.realpath(link) == target:
-            if uninstall and not what_if:
+            if uninstall:
+                if what_if:
+                    return f"would remove {link}"
                 os.rmdir(link)  # removes the junction only
                 return f"removed {link}"
             return f"ok {link}"
@@ -459,9 +496,18 @@ def junction(link: str, what_if: bool, uninstall: bool) -> str:
         return f"left {link} (not ours)"
     if uninstall:
         return f"absent {link}"
-    if not what_if:
-        os.makedirs(os.path.dirname(link), exist_ok=True)
+    if what_if:
+        return f"would create junction {link} -> {target}"
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    try:
         subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True)
+    except FileNotFoundError:
+        return f"FAILED junction {link} -> {target}: cmd executable missing"
+    except subprocess.CalledProcessError as error:
+        diagnostic = error.stderr or error.stdout or ""
+        if isinstance(diagnostic, bytes):
+            diagnostic = diagnostic.decode(errors="replace")
+        return f"FAILED junction {link} -> {target}: exit {error.returncode}: {diagnostic.strip()}"
     return f"junction {link} -> {target}"
 
 
@@ -483,6 +529,8 @@ def _rule_block(path: str, what_if: bool, uninstall: bool) -> str:
         new = text.rstrip("\n") + "\n\n" + RULE_BLOCK
     if new == text:
         return f"ok {path}"
+    if what_if:
+        return f"{'would remove block from' if uninstall else 'would update rule block ->'} {path}"
     backup(path, what_if)
     atomic_text(path, new, what_if)
     return f"{'removed block from' if uninstall else 'rule block ->'} {path}"
@@ -582,56 +630,227 @@ def merge_codex_toml(text: str, uninstall: bool) -> tuple[str, str]:
 
 
 def mcp_step(what_if: bool, uninstall: bool) -> list[str]:
-    how = update_json(CLAUDE_JSON, lambda data: merge_claude_mcp(data, uninstall), what_if)
-    codex_how = update_toml(CODEX_CONFIG, uninstall, what_if)
-    return [f"{how} mcpServers.{MCP_NAME} -> {CLAUDE_JSON}",
-            f"{codex_how} [mcp_servers.{MCP_NAME}] -> {CODEX_CONFIG}"]
+    how = _mcp_preflight_skips.get(CLAUDE_JSON)
+    if how is None:
+        how = update_json(CLAUDE_JSON, lambda data: merge_claude_mcp(data, uninstall), what_if)
+    claude_line = f"{how} mcpServers.{MCP_NAME} -> {CLAUDE_JSON}"
+    _mcp_log[:] = [claude_line]
+    codex_how = _mcp_preflight_skips.get(CODEX_CONFIG)
+    if codex_how is None:
+        codex_how = update_toml(CODEX_CONFIG, uninstall, what_if)
+    return [claude_line, f"{codex_how} [mcp_servers.{MCP_NAME}] -> {CODEX_CONFIG}"]
 
 
-def _main() -> int:
-    what_if = "--what-if" in sys.argv
-    uninstall = "--uninstall" in sys.argv
-    with_mcp = "--mcp" in sys.argv
+def _settings_targets():
+    return ((CLAUDE_SETTINGS, "claude", True), (CODEX_HOOKS, "codex", False))
+
+
+def _preflight(uninstall, with_mcp):
+    problems = []
+    path_refusal = None
+    rule_conflicts = {}
+    mcp_conflicts = {}
+
+    def check(step, path, validate):
+        try:
+            return validate()
+        except Exception as error:
+            problems.append((step, f"{path}: {type(error).__name__}: {error}", True))
+            return None
+
     if not uninstall:
-        _refuse_spaced_paths()
-    print(("WHAT-IF: " if what_if else "") + ("uninstall" if uninstall else "install") + f" {NAME} from {SKILL}")
-    skipped = False
-    for link in LINKS:
-        line = junction(link, what_if, uninstall)
-        print(" ", line)
-        if line.startswith("SKIP "):
-            skipped = True
-    if skipped and not uninstall:
-        return 1
+        for relative in ("SKILL.md", "pbz/guard.py", "pbz/cli.py"):
+            path = os.path.join(SKILL, relative)
+            if not os.path.isfile(path):
+                problems.append(("skill files", f"{path}: required skill file missing", True))
+        try:
+            _refuse_spaced_paths()
+        except SystemExit as error:
+            path_refusal = error
+            problems.append(("hook paths", str(error), True))
+        target = os.path.realpath(SKILL)
+        for link in LINKS:
+            if os.path.lexists(link) and os.path.realpath(link) != target:
+                problems.append(("junction", f"{link} exists and points elsewhere; remove it manually", True))
 
-    changed = settings_step(CLAUDE_SETTINGS, "claude", what_if, uninstall, denies=True)
-    print(" ", f"hooks + deny rules -> {CLAUDE_SETTINGS}" if changed else f"ok {CLAUDE_SETTINGS}")
-    changed = settings_step(CODEX_HOOKS, "codex", what_if, uninstall)
-    print(" ", f"hooks -> {CODEX_HOOKS} (trust them once in Codex with /hooks)" if changed else f"ok {CODEX_HOOKS}")
+    for path, agent, denies in _settings_targets():
+        step = f"{agent} hook settings ({path})"
+        ownership_path = path + ".pbz-owned.json"
+        before = check(step, path, lambda: _load_object(path))
+        previous = check(step, ownership_path, lambda: _load_object(ownership_path))
+        if before is not None and previous is not None and (uninstall or path_refusal is None):
+            check(step, path, lambda: _merge_settings(path, before, previous, agent, uninstall, denies))
 
     for path in RULE_FILES:
-        print(" ", rule_block(path, what_if, uninstall))
+        try:
+            _rule_block(path, True, uninstall)
+        except Exception as error:
+            detail = f"{path}: {type(error).__name__}: {error}"
+            marker_conflict = (isinstance(error, InstallConflict)
+                               and str(error) == f"{path}: conflicting rule block markers")
+            if marker_conflict:
+                rule_conflicts[path] = detail
+            problems.append(("rule block", detail, not marker_conflict))
+
     if with_mcp or uninstall:
-        for line in mcp_step(what_if, uninstall):
-            print(" ", line)
-            if line.startswith("SKIP "):
-                skipped = True
-    if skipped:
-        return 1
-    if not uninstall:
+        data = check("Claude MCP registration", CLAUDE_JSON, lambda: _load_object(CLAUDE_JSON))
+        if data is not None:
+            result = check("Claude MCP registration", CLAUDE_JSON, lambda: merge_claude_mcp(data, uninstall))
+            if result is not None and (how := result[1]).startswith("SKIP "):
+                mcp_conflicts[CLAUDE_JSON] = how
+                problems.append(("Claude MCP registration", f"{CLAUDE_JSON}: {how}", False))
+        text = check("Codex MCP registration", CODEX_CONFIG, lambda: _read_toml(CODEX_CONFIG))
+        if text is not None:
+            result = check("Codex MCP registration", CODEX_CONFIG, lambda: merge_codex_toml(text, uninstall))
+            if result is not None and (how := result[1]).startswith("SKIP "):
+                mcp_conflicts[CODEX_CONFIG] = how
+                problems.append(("Codex MCP registration", f"{CODEX_CONFIG}: {how}", False))
+
+    return problems, path_refusal, rule_conflicts, mcp_conflicts
+
+
+def _line_state(line):
+    return {
+        "SKIP": "conflict",
+        "FAILED": "failed",
+        "ok": "unchanged",
+        "left": "unchanged",
+        "absent": "absent",
+        "removed": "removed",
+        "would": "planned",
+    }.get(line.split(" ", 1)[0], "changed")
+
+
+def _main(operations, errors, report_json) -> None:
+    args = sys.argv[1:]
+    for token in args:
+        if token not in FLAGS:
+            errors.append(f"unknown argument {token!r}; documented flags: {', '.join(FLAGS)}")
+            if not report_json:
+                print(f"REFUSE {errors[-1]}")
+            return
+
+    what_if = "--what-if" in args
+    uninstall = "--uninstall" in args
+    with_mcp = "--mcp" in args
+    _settings_log.clear()
+
+    def record(step, state, detail, line=None):
+        if what_if and state in ("changed", "removed"):
+            state = "planned"
+        operations.append({"step": step, "state": state, "detail": detail})
+        if not report_json:
+            print(" ", detail if line is None else line)
+
+    problems, path_refusal, rule_conflicts, mcp_conflicts = _preflight(uninstall, with_mcp)
+    if any(fatal for _, _, fatal in problems):
+        for step, detail, _ in problems:
+            errors.append(detail)
+            if report_json:
+                record(step, "conflict", detail)
+            elif path_refusal is None or step != "hook paths":
+                print(f"REFUSE {detail}")
+        if path_refusal is not None and not report_json:
+            raise path_refusal
+        return
+
+    if not report_json:
+        print(("WHAT-IF: " if what_if else "") + ("uninstall" if uninstall else "install") + f" {NAME} from {SKILL}")
+    for link in LINKS:
+        line = junction(link, what_if, uninstall)
+        record("junction", _line_state(line), line)
+    if any(operation["state"] in ("conflict", "failed") for operation in operations):
+        for step, detail, _ in problems:
+            record(step, "conflict", detail, f"REFUSE {detail}")
+        return
+
+    for path, agent, denies in _settings_targets():
+        if denies:
+            changed = settings_step(path, agent, what_if, uninstall, denies=True)
+        else:
+            changed = settings_step(path, agent, what_if, uninstall)
+        changed, ownership_changed = _settings_log.pop(path, (changed, False))
+        if changed:
+            line = f"hooks + deny rules -> {path}" if denies else f"hooks -> {path} (trust them once in Codex with /hooks)"
+            detail = line
+        elif ownership_changed:
+            action = "would update ownership record" if what_if else "ownership record"
+            line = f"{action} -> {path}"
+            detail = "ownership record only"
+        else:
+            detail = line = f"ok {path}"
+        record(f"{agent} hook settings ({path})", "changed" if changed or ownership_changed else "unchanged",
+               detail, line)
+
+    for path in RULE_FILES:
+        if path in rule_conflicts:
+            detail = rule_conflicts[path]
+            record("rule block", "conflict", detail, f"REFUSE {detail}")
+            continue
+        line = rule_block(path, what_if, uninstall)
+        record("rule block", _line_state(line), line)
+    if with_mcp or uninstall:
+        def record_registration(step, line):
+            state = _line_state(line)
+            if what_if and state in ("changed", "removed"):
+                how, _, rest = line.partition(" ")
+                verb = {"registered": "register", "updated": "update", "removed": "remove"}.get(how, how)
+                line = f"would {verb} {rest}"
+            record(step, state, line)
+
+        _mcp_log.clear()
+        _mcp_preflight_skips.update(mcp_conflicts)
+        try:
+            lines = mcp_step(what_if, uninstall)
+        except (Exception, SystemExit):
+            for line in _mcp_log:
+                record_registration("Claude MCP registration", line)
+            raise
+        finally:
+            _mcp_preflight_skips.clear()
+        for step, line in zip(("Claude MCP registration", "Codex MCP registration"), lines):
+            record_registration(step, line)
+
+    if not report_json and not uninstall and not any(
+        operation["state"] in ("failed", "conflict") for operation in operations
+    ):
         print(f"  hook command: {hook_cmd('claude')}")
         if with_mcp:
             print(f"  mcp server: {python_exe()} {' '.join(mcp_args())}  (Claude Code alternative: "
                   f"claude mcp add --scope user {MCP_NAME} -- {python_exe()} {' '.join(mcp_args())})")
-    return 0
 
 
 def main() -> int:
+    report_json = "--report-json" in sys.argv[1:]
+    operations = []
+    errors = []
+    failed = False
     try:
-        return _main()
+        _main(operations, errors, report_json)
     except InstallConflict as error:
-        print(f'REFUSE {error}')
-        return 1
+        errors.append(str(error))
+        if not report_json:
+            print(f"REFUSE {error}")
+    except SystemExit as error:
+        if not report_json:
+            raise
+        errors.append(str(error))
+    except Exception as error:
+        if not report_json:
+            raise
+        failed = True
+        errors.append(f"{type(error).__name__}: {error}")
+
+    states = {operation["state"] for operation in operations}
+    if failed or "failed" in states:
+        result = "failed"
+    elif errors or "conflict" in states:
+        result = "conflict"
+    else:
+        result = "ok"
+    if report_json:
+        print(json.dumps({"operations": operations, "result": result, "errors": errors}))
+    return int(result != "ok")
 
 
 if __name__ == "__main__":
