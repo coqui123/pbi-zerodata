@@ -74,7 +74,7 @@ def _canvas(vis: list[dict], width: float, height: float) -> list[str]:
         lab = LABELS[i] if i < len(LABELS) else "#"
         if x0 + 1 <= x1 and y0 + 1 <= y1:
             grid[min(y0 + 1, y1)][min(x0 + 1, x1)] = lab
-        else:
+        elif x0 < COLS and y0 < ROWS:  # a visual wholly beyond the right or bottom edge has no cell
             grid[y0][x0] = lab
     border = "+" + "-" * COLS + "+"
     return [border] + ["|" + "".join(r) + "|" for r in grid] + [border]

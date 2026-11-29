@@ -637,15 +637,23 @@ def run_canvas(ws, project, page: str | None = None, sets: list[str] | None = No
 def _show(t: dict, body: dict) -> dict:
     rows = []
     for section, prefix in (("objects", ""), ("visualContainerObjects", "container.")):
-        for obj, entries in sorted((body.get(section) or {}).items()):
+        objects = body.get(section)  # an opaque mirror token instead of an object reads as empty
+        for obj, entries in sorted((objects if isinstance(objects, dict) else {}).items()):
             for e in entries if isinstance(entries, list) else []:
-                sel = e.get("selector") if isinstance(e, dict) else None
+                if not isinstance(e, dict):
+                    continue
+                sel = e.get("selector")
                 tag = ""
                 if isinstance(sel, dict):
                     tag = " [" + ", ".join(f"{k}={v}" for k, v in sel.items() if k in ("metadata", "id")) + \
                           (" data" if "data" in sel else "") + "]"
-                for prop, val in sorted(((e or {}).get("properties") or {}).items()):
-                    rows.append(f"{prefix}{obj}.{prop}{tag} = {decode(val)}")
+                props = e.get("properties")
+                for prop, val in sorted((props if isinstance(props, dict) else {}).items()):
+                    try:
+                        shown = decode(val)
+                    except (AttributeError, OverflowError):  # a malformed expr member, or a float overflow
+                        shown = "(complex)"
+                    rows.append(f"{prefix}{obj}.{prop}{tag} = {shown}")
     return {"page": t["page"], "visual": t["id"], "label": t["label"], "type": t["type"], "properties": rows[:200]}
 
 
