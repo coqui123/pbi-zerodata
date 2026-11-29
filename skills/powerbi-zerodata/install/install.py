@@ -710,7 +710,8 @@ def merge_claude_mcp(data: dict, uninstall: bool) -> tuple[dict, str]:
         entry_name = f"mcpServers.{MCP_NAME}"
         if not isinstance(cur, dict):
             return data, f"SKIP conflict {entry_name} (not an object)"
-        if set(cur) - {"type", "command", "args", "env"} or cur.get("env", {}) != {}:
+        if (set(cur) - {"type", "command", "args", "env"} or cur.get("env", {}) != {}
+                or cur.get("type", "stdio") != "stdio"):
             return data, f"SKIP conflict {entry_name} (host-owned configuration)"
         if not _ours(cur.get("args")):
             return data, f"SKIP {entry_name} exists and is not ours"
