@@ -145,6 +145,39 @@ def parse_json(text: str, max_depth: int = 128):
     return node
 
 
+def changed_paths(a, a_text: str, b, b_text: str, path: tuple = ()) -> list[tuple]:
+    """Every path where two parsed documents differ. Keys are str components, array indexes int.
+
+    Total and type-aware: a type change emits the path; objects match members by decoded name and emit a
+    member present on one side, a member whose raw key spelling differs, and their own path when the
+    shared members are in another order; arrays of another length emit their own path; scalars are
+    unchanged only when their raw source slices are identical.
+    """
+    if type(a) is not type(b):
+        return [path]
+    if isinstance(a, JObj):
+        theirs = {k.value: (k, v) for k, v in b.pairs}
+        ours = {k.value for k, _v in a.pairs}
+        out = []
+        if [k.value for k, _v in a.pairs if k.value in theirs] != [k.value for k, _v in b.pairs if k.value in ours]:
+            out.append(path)
+        for k, v in a.pairs:
+            hit = theirs.get(k.value)
+            if hit is None:
+                out.append(path + (k.value,))
+            else:
+                if a_text[k.start:k.end] != b_text[hit[0].start:hit[0].end]:
+                    out.append(path + (k.value,))
+                out += changed_paths(v, a_text, hit[1], b_text, path + (k.value,))
+        return out + [path + (k.value,) for k, _v in b.pairs if k.value not in ours]
+    if isinstance(a, JArr):
+        if len(a.items) != len(b.items):
+            return [path]
+        return [p for i, (x, y) in enumerate(zip(a.items, b.items))
+                for p in changed_paths(x, a_text, y, b_text, path + (i,))]
+    return [] if a_text[a.start:a.end] == b_text[b.start:b.end] else [path]
+
+
 def to_py(node):
     if isinstance(node, JObj):
         return {k.value: to_py(v) for k, v in node.pairs}
