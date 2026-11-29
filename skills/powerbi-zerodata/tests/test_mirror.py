@@ -5,16 +5,19 @@ Run: python tests/test_mirror.py
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack, contextmanager
 import json
 import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, mirror, rename, tokens, validate  # noqa: E402
+from pbz import common, dpapi, layout, mirror, rename, style, tokens, validate  # noqa: E402
 
 SECRETS = ["Jane Doe", "jane.doe@example.invalid", "Zed Quill", "918273", "CANARY-BLOB", "$1,234,567",
            "Ana Ruiz", "ana.ruiz@example.invalid"]
@@ -275,10 +278,952 @@ def main() -> int:
     check(mirror.push(ws, project)["result"] == "CONFLICT", "conflict not detected")
 
     shutil.rmtree(tmp, ignore_errors=True)
+    scoped_visual_scenarios(check)
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
+
+
+SCOPED_SCHEMA = CARD["$schema"].replace("/2.10.0/", "/2.13.0/")
+LEDGER_CANARY = "private-account-canary"
+LEDGER_URI = "data:image/png;base64," + BLOB
+MEMBER_CANARIES = ("privateRootKey", "privateVisualKey", "privateObjectKey", "privatePropertyKey")
+ANNOTATION_CANARY = "ledger-canary@example.invalid"
+VISUAL_DIR = Path("Mini.Report/definition/pages/p1/visuals")
+BOM = "\ufeff"
+
+
+def ledger_field(column, source=None, kind="Column"):
+    ref = {"Source": source} if source else {"Entity": "Ledger"}
+    return {kind: {"Expression": {"SourceRef": ref}, "Property": column}}
+
+
+def ledger_literal(value):
+    return {"Literal": {"Value": value}}
+
+
+def ledger_filter(column, *values):
+    return {
+        "name": "accountFilter", "type": "Categorical", "field": ledger_field(column),
+        "filter": {"Version": 2, "From": [{"Name": "l", "Entity": "Ledger", "Type": 0}],
+                   "Where": [{"Condition": {"In": {
+                       "Expressions": [ledger_field(column, "l")],
+                       "Values": [[ledger_literal(value)] for value in values],
+                   }}}]},
+    }
+
+
+def ledger_visual(name="k_tbl", width=920.75):
+    measure = ledger_field("Variance", kind="Measure")
+    rule = {
+        "Conditional": {"Cases": [{
+            "Condition": {"Comparison": {"ComparisonKind": 3, "Left": measure,
+                                          "Right": ledger_literal("0D")}},
+            "Value": ledger_literal("'#8B0000'"),
+        }], "DefaultValue": ledger_literal("'#FFFFFF'")},
+    }
+    return {
+        "$schema": SCOPED_SCHEMA,
+        "name": name,
+        "position": {"x": 40.5, "y": 24.25, "width": width, "height": 300.5, "z": 0},
+        "visual": {
+            "visualType": "tableEx",
+            "query": {
+                "queryState": {
+                    "Rows": {"projections": [
+                        {"field": ledger_field(column), "queryRef": f"Ledger.{column}"}
+                        for column in ("Account", "Planned", "Actual")
+                    ]},
+                    "Values": {"projections": [{"field": measure, "queryRef": "Ledger.Variance"}]},
+                },
+                "sortDefinition": {"sort": [{"field": measure, "direction": "Descending"}]},
+            },
+            "objects": {
+                "values": [{"selector": {"metadata": "Ledger.Variance"}, "properties": {
+                    "backColor": {"solid": {"color": {"expr": rule}}},
+                    "fontColor": {"solid": {"color": {"expr": ledger_literal("'#FFFFFF'")}}},
+                    MEMBER_CANARIES[3]: "private-property-value",
+                }}],
+                "columnFormatting": [{"properties": {
+                    "fontColorPrimary": {"expr": ledger_literal("'#EEEEEE'")},
+                }}],
+                MEMBER_CANARIES[2]: {"text": "private-object-value"},
+            },
+            "visualContainerObjects": {"title": [{"properties": {
+                "text": {"expr": ledger_literal("'private-title-value'")},
+            }}]},
+            "expansionStates": ["private-expansion-value"],
+            "syncGroup": {"groupName": "private-sync-value"},
+            MEMBER_CANARIES[1]: "private-visual-value",
+        },
+        "filterConfig": {"filters": [
+            ledger_filter("Account", f"'{LEDGER_CANARY}'"),
+            ledger_filter("Status", f"'preview before {LEDGER_URI} after'"),
+        ]},
+        "isHidden": False,
+        "annotations": [{"name": "privateAnnotationMember", "value": ANNOTATION_CANARY},
+                        {"name": "inlineBlob", "value": BLOB}],
+        MEMBER_CANARIES[0]: "private-root-value",
+    }
+
+
+def visual_text(body):
+    return json.dumps(body, indent=2, ensure_ascii=False)
+
+
+def scoped_rel(name="k_tbl"):
+    return VISUAL_DIR / name / "visual.json"
+
+
+@contextmanager
+def ledger_workspace(visuals, sensitive=("Account",)):
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        root = Path(tmp) / "ws"
+        build(root)
+        # Keep the existing workspace scaffolding and add Ledger to its model.
+        definition = root / "Mini.SemanticModel/definition"
+        with (definition / "model.tmdl").open("a", encoding="utf-8") as model:
+            model.write("ref table Ledger\n")
+        columns = {"Account": "string", "Status": "string", "Planned": "double", "Actual": "double"}
+        write(str(definition / "tables/Ledger.tmdl"),
+              "table Ledger\n\tmeasure Variance = SUM(Ledger[Actual]) - SUM(Ledger[Planned])\n"
+              + "".join(f"\tcolumn {column}\n\t\tdataType: {kind}\n"
+                        for column, kind in columns.items()))
+        policy = {"sensitive_columns": [f"Ledger[{column}]" for column in sensitive],
+                  "category_columns": ["Ledger[Status]"]}
+        write(str(root / ".pbz/policy.json"), json.dumps(policy))
+        for name, authored in visuals.items():
+            write(str(root / scoped_rel(name)), authored)
+        ws = common.Workspace(str(root))
+        ws.private = str(Path(tmp) / "private")
+        if os.name != "nt":
+            stack.enter_context(patch.object(dpapi, "protect", side_effect=lambda data: data))
+            stack.enter_context(patch.object(dpapi, "unprotect", side_effect=lambda data: data))
+        yield root, ws, ws.project()
+
+
+def published_visual(ws, name="k_tbl"):
+    return (Path(ws.mirror) / scoped_rel(name)).read_bytes().decode("utf-8")
+
+
+def visual_rows(ws, project):
+    page = layout.run(ws, project, page="p1")["pages"][0]
+    return {row["id"]: row for row in page["visuals"]}
+
+
+def scoped_style(ws, project):
+    try:
+        return style.run(ws, project, page="p1", visual="k_tbl", show=True)["formatting"]
+    except common.PbzError as err:
+        if err.code != "NOT_FOUND":
+            raise
+        return []
+
+
+def push_visual(ws, project, **kwargs):
+    with patch("pbz.mirror.desktop.processes", return_value=[]), \
+            patch("pbz.mirror.validate.run_stage", return_value=[]):
+        return mirror.push(ws, project, **kwargs)
+
+
+def replace_once(text, before, after):
+    assert text.count(before) == 1, (before, text.count(before))
+    return text.replace(before, after, 1)
+
+
+def scoped_round_trip(ws, text, authored):
+    return tokens.detokenize_pbir(text.removeprefix(BOM), tokens.TokenMap(ws.private)) == (
+        authored.removeprefix(BOM), []
+    ) and text.startswith(BOM) == authored.startswith(BOM)
+
+
+def scoped_read_and_width(check):
+    fixture = ledger_visual()
+    admin = ledger_visual("pb_tbl_admin", 1140.5)
+    authored = {"k_tbl": visual_text(fixture), "pb_tbl_admin": visual_text(admin)}
+    with ledger_workspace(authored) as (root, ws, project):
+        result = mirror.pull(ws, project)
+        check(not result["lossy_files"], "2.13.0 fixtures publish without loss")
+        text = published_visual(ws)
+        doc = json.loads(text)
+        check(doc["$schema"] == SCOPED_SCHEMA, "2.13.0 retains its schema")
+        check(doc.get("position") == fixture["position"], "2.13.0 exposes fractional position")
+        check(scoped_round_trip(ws, text, authored["k_tbl"]), "2.13.0 detokenizes byte-identically")
+        layout_result = layout.run(ws, project, page="p1")
+        rows = {row["id"]: row for row in layout_result["pages"][0]["visuals"]}
+        row = rows["k_tbl"]
+        check(row["type"] == "tableEx" and row["box"] == [40, 24, 920, 300],
+              "2.13.0 layout exposes the type and box")
+        check(set(row.get("fields", [])) == {
+            "Rows: Ledger[Account]", "Rows: Ledger[Planned]", "Rows: Ledger[Actual]", "Values: [Variance]",
+        }, "2.13.0 layout exposes the field bindings")
+        canaries = (*MEMBER_CANARIES, ANNOTATION_CANARY, LEDGER_CANARY, BLOB, "private-title-value",
+                    "private-root-value", "private-visual-value", "private-object-value",
+                    "private-property-value", "private-expansion-value", "private-sync-value",
+                    "privateAnnotationMember")
+        mirror_blob = b"\n".join(read_tree(ws.mirror).values()).decode("utf-8", errors="replace")
+        for canary in canaries:
+            check(canary not in text and canary not in json.dumps(layout_result)
+                  and canary not in mirror_blob, f"2.13.0 masks {canary}")
+        shown = scoped_style(ws, project)
+        properties = shown[0]["properties"] if shown else []
+        check("values.backColor [metadata=Ledger.Variance] = (complex)" in properties,
+              "2.13.0 style shows conditional background despite opaque container objects")
+        check("values.fontColor [metadata=Ledger.Variance] = #FFFFFF" in properties,
+              "2.13.0 style shows literal font color")
+        check("columnFormatting.fontColorPrimary = #EEEEEE" in properties,
+              "2.13.0 style shows column formatting")
+        before = (read_tree(project.report_dir), read_tree(project.model_dir))
+        check(push_visual(ws, project)["result"] == "NOTHING_TO_PUSH", "2.13.0 no-op push")
+        check((read_tree(project.report_dir), read_tree(project.model_dir)) == before,
+              "2.13.0 no-op push preserves the real report and model bytes")
+        for name, old, new in (("k_tbl", "920.75", "880.25"), ("pb_tbl_admin", "1140.5", "860.25")):
+            before = f'"width": {old}'
+            after = f'"width": {new}'
+            text = published_visual(ws, name)
+            check(text.count(before) == 1, f"{name} exposes the editable width")
+            if before not in text:
+                continue
+            write(str(Path(ws.mirror) / scoped_rel(name)), replace_once(text, before, after))
+            result = push_visual(ws, project)
+            check(result["result"] == "PUSHED", f"{name} width-only push succeeds: {result}")
+            expected = replace_once(authored[name], before, after).encode()
+            check((root / scoped_rel(name)).read_bytes() == expected, f"{name} preserves all bytes outside width")
+
+
+def scoped_guard_refusals(check):
+    def scan_result(result, label, extra=()):
+        for canary in (*MEMBER_CANARIES, ANNOTATION_CANARY, "privateAnnotationMember",
+                       "diagnostic-secret-canary", LEDGER_CANARY, LEDGER_URI, BLOB,
+                       "private-root-value", "private-visual-value", "private-object-value",
+                       "private-property-value", "private-title-value", "private-expansion-value",
+                       "private-sync-value", *extra):
+            check(canary not in json.dumps(result), f"{label}: refusal leaked a canary")
+
+    def run(label, change, *, body=None, prepare=None, paths=(), exact=(), malformed=False, redacted=False,
+            scan=()):
+        body = ledger_visual() if body is None else body
+        authored = visual_text(body)
+        if prepare:
+            authored = prepare(authored)
+        with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+            mirror.pull(ws, project)
+            published = published_visual(ws)
+            # Use authored text for mutations of opaque regions and on the RED base,
+            # where replacing a complete candidate is necessary to reach push.
+            candidate = change(published, authored)
+            write(str(Path(ws.mirror) / scoped_rel()), candidate)
+            page = VISUAL_DIR.parent / "page.json"
+            original_page = (root / page).read_bytes()
+            mirrored_page = (Path(ws.mirror) / page).read_text(encoding="utf-8")
+            write(str(Path(ws.mirror) / page), replace_once(mirrored_page, '"Overview"', '"Edited"'))
+            with patch("pbz.mirror.shutil.copytree", wraps=shutil.copytree) as staging:
+                result = push_visual(ws, project)
+            check(result.get("result") == "UNSUPPORTED", f"{label}: expected UNSUPPORTED, got {result}")
+            returned = result.get("paths", [])
+            if result.get("result") == "UNSUPPORTED":
+                check(result.get("file") == scoped_rel().as_posix(), f"{label}: refusal names the file")
+                if malformed:
+                    check(result.get("reason") == "unparseable_candidate" and "paths" not in result,
+                          f"{label}: malformed refusal has a reason and no paths: {result}")
+                else:
+                    check(isinstance(returned, list) and bool(returned), f"{label}: refusal has paths")
+                    for path in paths:
+                        check(any(p == path or p.startswith(path + ".") for p in returned),
+                              f"{label}: expected path {path}, got {returned}")
+                    for path in exact:
+                        check(returned == [path],
+                              f"{label}: expected the complete path list [{path}], got {returned}")
+                scan_result(result, label, scan)
+            check(not staging.called, f"{label}: refusal precedes stage preparation")
+            check((root / scoped_rel()).read_bytes() == authored.encode() and (root / page).read_bytes() == original_page,
+                  f"{label}: neither file is written")
+            if redacted:
+                check(bool(returned) and all("width" not in p and "annotations" not in p for p in returned),
+                      f"{label}: opaque paths are redacted: {returned}")
+            return returned
+
+    def edit(before, after):
+        return lambda published, authored: replace_once(
+            published if published.count(before) == 1 else authored, before, after
+        )
+
+    def structural(change):
+        def mutate(_published, authored):
+            doc = json.loads(authored)
+            change(doc)
+            return visual_text(doc)
+        return mutate
+
+    width = '"width": 920.75'
+    mutations = (
+        ("x edit", '"x": 40.5', '"x": 41.5', "position.x", True),
+        ("number respelling", '"height": 300.5', '"height": 300.50', "position.height", True),
+        ("key respelling", '"height":', r'"\u0068eight":', "position.height", True),
+        ("boolean-to-number", '"isHidden": false', '"isHidden": 0', "isHidden", True),
+        ("sort direction", '"Descending"', '"Ascending"', "visual.query", False),
+        ("conditional background change", "#8B0000", "#8B0001", "visual.objects.values.0.properties.backColor", False),
+        ("font color change", "#EEEEEE", "#EEEEEF",
+         "visual.objects.columnFormatting.0.properties.fontColorPrimary", False),
+        ("schema relabel", "/2.13.0/", "/2.10.0/", "$schema", True),
+        ("infinite width", width, '"width": 1e500', "position.width", True),
+        ("over-bound finite width", width, '"width": 1e308', "position.width", True),
+    )
+    deep_paths = {}
+    for label, before, after, path, is_exact in mutations:
+        if is_exact:
+            run(label, edit(before, after), exact=(path,))
+        else:
+            deep_paths[label] = run(label, edit(before, after), paths=(path,))
+
+    font = ledger_visual()
+    font["visual"]["objects"]["values"][0]["properties"]["fontColor"]["solid"]["color"]["expr"] = (
+        ledger_literal("'#ABCDEF'")
+    )
+    deep_paths["values font color change"] = run(
+        "values font color change", edit("#ABCDEF", "#FEDCBA"), body=font,
+        paths=("visual.objects.values.0.properties.fontColor",))
+
+    for before, after in (("9007199254740992", "9007199254740993"),
+                          ("9007199254740992.0", "9007199254740993.0")):
+        run("precise numeric spelling " + before, edit(f'"height": {before}', f'"height": {after}'),
+            prepare=lambda text: replace_once(text, "300.5", before), exact=("position.height",))
+    run("distinct overflow spellings", edit('"height": 1e400', '"height": 2e400'),
+        prepare=lambda text: replace_once(text, "300.5", "1e400"), exact=("position.height",))
+
+    unknown_key_paths = []
+    for kind, value in (("object", {}), ("array", [])):
+        unknown_key_paths.append(run(
+            f"add empty {kind} key", structural(lambda doc: doc.update({"diagnostic-secret-canary": value}))))
+        body = ledger_visual()
+        body["diagnostic-secret-canary"] = value
+        unknown_key_paths.append(run(
+            f"remove empty {kind} key", structural(lambda doc: doc.pop("diagnostic-secret-canary")), body=body))
+    annotation_removal_paths = [run(
+        "remove opaque subtree", structural(lambda doc: doc.pop("annotations")), redacted=True)]
+
+    def remove_token(published, authored):
+        annotations = json.loads(published).get("annotations")
+        if annotations is None:
+            return structural(lambda doc: doc.pop("annotations"))(published, authored)
+        return replace_once(published, f'"annotations": "{annotations}"', '"annotations": null')
+
+    annotation_removal_paths.append(run("remove opaque payload token", remove_token, redacted=True))
+    reorder_paths = run("reorder array",
+                        structural(lambda doc: doc["filterConfig"]["filters"].reverse()))
+    # An equal-length reorder recurses at each index (5.3): the refusal must
+    # name a rendered descendant under BOTH swapped indices (with the
+    # placeholder for the intervening filters member), not the bare
+    # container and not only one side.
+    reorder_indices = set()
+    for rendered in reorder_paths or []:
+        parts = rendered.split(".")
+        if (len(parts) >= 4 and parts[0] == "filterConfig" and parts[1] != "filters"
+                and parts[2] in ("0", "1")):
+            reorder_indices.add(parts[2])
+    check(reorder_indices == {"0", "1"},
+          f"array-reorder refusal names descendants under both indices: {reorder_paths}")
+
+    def reorder(doc):
+        pos = doc["position"]
+        pos["x"] = pos.pop("x")
+
+    run("reorder position members", structural(reorder), exact=("position",))
+    body = ledger_visual()
+    body["privateNumericPayload"] = 7777
+
+    def copy_token(published, authored):
+        for token in tokens.FULL_JSON_TOKEN_RE.findall(published):
+            if tokens.detokenize_pbir(f'"{token}"', token_map)[0] == "7777":
+                basis = published if width in published else authored
+                return replace_once(basis, width, f'"width": "{token}"')
+        raise AssertionError("opaque numeric payload token was not minted")
+
+    # The token expands to a valid number, isolating the mirror-scalar check.
+    authored = visual_text(body)
+    with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+        mirror.pull(ws, project)
+        token_map = tokens.TokenMap(ws.private)
+        write(str(Path(ws.mirror) / scoped_rel()), copy_token(published_visual(ws), authored))
+        page = VISUAL_DIR.parent / "page.json"
+        original_page = (root / page).read_bytes()
+        mirrored_page = (Path(ws.mirror) / page).read_text(encoding="utf-8")
+        write(str(Path(ws.mirror) / page), replace_once(mirrored_page, '"Overview"', '"Edited"'))
+        with patch("pbz.mirror.shutil.copytree", wraps=shutil.copytree) as staging:
+            result = push_visual(ws, project)
+        check(result.get("result") == "UNSUPPORTED" and result.get("file") == scoped_rel().as_posix()
+              and result.get("paths") == ["position.width"], f"opaque token copied into width: {result}")
+        scan_result(result, "copied token", ("7777", "privateNumericPayload"))
+        check(not staging.called, "copied token refusal precedes stage preparation")
+        check((root / scoped_rel()).read_bytes() == authored.encode()
+              and (root / page).read_bytes() == original_page,
+              "copied token never reaches the real file")
+
+    body = ledger_visual()
+    del body["position"]["width"]
+    run("add missing width", structural(lambda doc: doc["position"].update(width=880.25)),
+        body=body, exact=("position.width",))
+    run("remove width", structural(lambda doc: doc["position"].pop("width")), exact=("position.width",))
+    for wrong in ("920.75", True, {}, []):
+        run(f"replace nonnumeric width {wrong!r}", structural(lambda doc: doc["position"].update(width=880.25)),
+            body=ledger_visual(width=wrong), exact=("position.width",))
+    run("replace number with string", edit(width, '"width": "880.25"'), exact=("position.width",))
+    run("x changes with width absent", edit('"x": 40.5', '"x": 41.5'), body=body, exact=("position.x",))
+
+    body = ledger_visual()
+    body["visual"]["visualType"] = "card"
+    run("non-tableEx width", edit(width, '"width": 880.25'), body=body, exact=("position.width",))
+    body = ledger_visual()
+    del body["visual"]
+    body["visualGroup"] = {"displayName": "private-group"}
+    run("visualGroup width", edit(width, '"width": 880.25'), body=body, exact=("position.width",))
+    run("Unicode digit width", edit(width, '"width": 8٢0.25'), malformed=True)
+    run("Unicode digit outside width", edit('"x": 40.5', '"x": 4٢.5'), malformed=True)
+    run("malformed candidate", lambda published, _: published[:-1], malformed=True)
+    run("non-object candidate", lambda *_: "[]", malformed=True)
+    run("duplicate keys", lambda published, _: published[:-1] + ', "$schema": "duplicate"}', malformed=True)
+
+    placeholder_paths = run("BOM addition", lambda published, _: BOM + published, redacted=True)
+    if placeholder_paths:
+        check(len(placeholder_paths) == 1 and "." not in placeholder_paths[0],
+              f"BOM refusal uses one root placeholder component: {placeholder_paths}")
+        check(placeholder_paths[0] not in (*MEMBER_CANARIES, ANNOTATION_CANARY, LEDGER_CANARY, BLOB,
+                                           "privateAnnotationMember", "diagnostic-secret-canary",
+                                           "private-root-value", "private-visual-value",
+                                           "private-object-value", "private-property-value"),
+              f"BOM placeholder is not a planted name or value: {placeholder_paths}")
+        for returned in unknown_key_paths:
+            check(returned == placeholder_paths,
+                  f"unknown root key renders as the root placeholder alone: {returned}")
+        for returned in annotation_removal_paths:
+            check(returned == placeholder_paths,
+                  f"annotations removal renders as the placeholder alone: {returned}")
+        ph = placeholder_paths[0]
+        expected_deep = {
+            "sort direction": f"visual.query.{ph}.{ph}.0.{ph}",
+            "conditional background change":
+                f"visual.objects.values.0.properties.backColor.{ph}.{ph}.{ph}.{ph}.{ph}.0.{ph}.{ph}.{ph}",
+            "font color change":
+                f"visual.objects.columnFormatting.0.properties.fontColorPrimary.{ph}.{ph}.{ph}",
+            "values font color change":
+                f"visual.objects.values.0.properties.fontColor.{ph}.{ph}.{ph}.{ph}.{ph}",
+        }
+        for label, expected in expected_deep.items():
+            check(deep_paths.get(label) == [expected],
+                  f"{label}: complete rendered path is [{expected}], got {deep_paths.get(label)}")
+        # Reversing the two filters changes exactly three leaves under each
+        # index (the field Property, the expression Property, the literal
+        # Value); every member below filterConfig renders as the placeholder
+        # at that position (5.3), so the refusal path SET is exact.
+        expected_reorder = set()
+        for i in (0, 1):
+            stem = f"filterConfig.{ph}.{i}"
+            expected_reorder.add(f"{stem}.{ph}.{ph}.{ph}")
+            expected_reorder.add(f"{stem}.{ph}.{ph}.0.{ph}.{ph}.{ph}.0.{ph}.{ph}")
+            expected_reorder.add(f"{stem}.{ph}.{ph}.0.{ph}.{ph}.{ph}.0.0.{ph}.{ph}")
+        check(set(reorder_paths or []) == expected_reorder,
+              f"array-reorder refusal names exactly the six rendered leaf paths: {reorder_paths}")
+    else:
+        # Never skip silently: without the BOM refusal there is no
+        # placeholder, so every placeholder-dependent check above is a
+        # failure in its own right, not an absence of evidence.
+        check(False, "BOM refusal establishes the placeholder for the path-rendering checks")
+    for label, candidate, prepare in (
+        ("BOM removal", lambda published, _: published.removeprefix(BOM), lambda text: BOM + text),
+        ("BOM plus width", lambda published, real: BOM + edit(width, '"width": 880.25')(published, real), None),
+        ("BOM removal plus width",
+         lambda published, real: edit(width, '"width": 880.25')(published, real).removeprefix(BOM),
+         lambda text: BOM + text),
+        ("leading whitespace", lambda published, _: " " + published, None),
+    ):
+        paths = run(label, candidate, prepare=prepare, redacted=True)
+        check(paths == placeholder_paths, f"{label}: expected the same root placeholder")
+    paths = run("width plus whitespace in visual", lambda published, real:
+                edit('"visualType": "tableEx"', '"visualType":  "tableEx"')(
+                    edit(width, '"width": 880.25')(published, real),
+                    replace_once(real, width, '"width": 880.25')),
+                exact=("visual.visualType",))
+    check("position.width" not in paths, "width plus whitespace identifies the other region")
+    for wrong in (None, "unchanged-string"):
+        body = ledger_visual(width=wrong)
+        if wrong is None:
+            del body["position"]["width"]
+        run(f"whitespace with width {wrong!r}", edit('"y": 24.25', '"y":  24.25'),
+            body=body, exact=("position.y",))
+
+    body = ledger_visual()
+    body["name"] = "k_tbl_éééééééééé"
+    run("multibyte before whitespace", edit('"height": 300.5', '"height":  300.5'),
+        body=body, exact=("position.height",))
+
+    # Diagnostic privacy for the four nested-member fixtures (5.5): changing
+    # the planted scalar inside the contaminated subtree must refuse, and the
+    # returned result must not disclose the planted name or either scalar.
+    for index, path in enumerate((("visual", "query"), ("filterConfig",),
+                                  ("visual", "objects", "values", 0, "selector"),
+                                  ("visual", "objects", "values", 0, "properties", "fontColor"))):
+        nested = ledger_visual()
+        parent = nested
+        for part in path[:-1]:
+            parent = parent[part]
+        canary = f"privateNestedMember{index}"
+        parent[path[-1]][canary] = "private-nested-value"
+        run(f"nested member change {'/'.join(map(str, path))}",
+            edit("private-nested-value", "changed-nested-value"), body=nested, redacted=True,
+            scan=(canary, "private-nested-value", "changed-nested-value"))
+    opaque_body = ledger_visual()
+    opaque_body["annotations"][0]["privateAnnotationMember"] = "old-annotation-value"
+    paths = run("changed member inside annotations", edit("old-annotation-value", "diagnostic-secret-canary"),
+                body=opaque_body, redacted=True, scan=("old-annotation-value",))
+    if paths and placeholder_paths:
+        placeholder = placeholder_paths[0]
+        check(paths == [f"{placeholder}.{placeholder}.{placeholder}"],
+              f"annotations redacts the opaque member, the array index below it, and the member below that: {paths}")
+    body = ledger_visual()
+    body["width"] = 19
+    paths = run("root-level width is opaque", edit('"width": 19', '"width": 20'), body=body, redacted=True)
+    check(paths == placeholder_paths, "root-level width uses the placeholder")
+
+
+def scoped_guard_precedence(check):
+    for case in ("invalid UTF-8", "unknown token", "conflict", "Desktop open", "Desktop dirty", "pending PQ"):
+        authored = visual_text(ledger_visual())
+        with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+            mirror.pull(ws, project)
+            published = published_visual(ws)
+            path = Path(ws.mirror) / scoped_rel()
+            real = root / scoped_rel()
+            candidate = authored.replace('"x": 40.5', '"x": 41.5')
+            kwargs = {}
+            instance = None
+            if case == "unknown token":
+                candidate = candidate.replace('"isHidden": false', '"isHidden": "«unknown#999»"')
+            if case == "conflict":
+                real.write_bytes(real.read_bytes() + b"\n")
+            if case in ("Desktop open", "Desktop dirty"):
+                instance = {"unsaved": case == "Desktop dirty"}
+                kwargs["reload"] = case == "Desktop dirty"
+            if case == "pending PQ":
+                write(str(Path(project.model_dir) / ".pbi/unappliedChanges.json"), "{}")
+                model = Path(project.mirror_model) / "definition/tables/Ledger.tmdl"
+                model.write_bytes(model.read_bytes() + b"\n")
+            path.write_bytes(candidate.encode())
+
+            def desktop_instance(_project):
+                if case == "invalid UTF-8":
+                    # Corrupt the bytes after mirror preflight has read the valid edit,
+                    # so this exercises the strict decode of the captured candidate.
+                    path.write_bytes(b"\xff")
+                return instance
+
+            before = real.read_bytes()
+            real_model = Path(project.model_dir) / "definition/tables/Ledger.tmdl"
+            before_model = real_model.read_bytes() if real_model.exists() else None
+            with patch("pbz.mirror.desktop.find_instance", side_effect=desktop_instance), \
+                    patch("pbz.mirror.shutil.copytree", wraps=shutil.copytree) as staging:
+                if case == "invalid UTF-8":
+                    try:
+                        push_visual(ws, project)
+                    except UnicodeDecodeError:
+                        pass
+                    else:
+                        check(False, "invalid UTF-8 raises before staging")
+                else:
+                    expected = {"unknown token": "UNKNOWN_TOKEN", "conflict": "CONFLICT",
+                                "Desktop open": "DESKTOP_OPEN", "Desktop dirty": "DESKTOP_DIRTY",
+                                "pending PQ": "PENDING_PQ_CHANGES"}[case]
+                    result = push_visual(ws, project, **kwargs)
+                    check(result["result"] == expected, f"{case} precedes the scoped guard: {result}")
+                    if case == "conflict":
+                        check(scoped_rel().as_posix() in result.get("files", []), "conflict names the visual")
+                    if case == "unknown token":
+                        check(result.get("tokens") == ["«unknown#999»"], "unknown token is reported first")
+            check(not staging.called and real.read_bytes() == before, f"{case}: nothing staged or written")
+            if case == "pending PQ":
+                check(before_model is not None and real_model.read_bytes() == before_model,
+                      "pending PQ: the real model file is not written either")
+            check(json.loads(published).get("position", {}).get("x") == 40.5,
+                  f"{case}: pulled 2.13.0 visual was readable")
+
+
+def scoped_completeness(check):
+    expression = ledger_field("Account", "l")
+    canary = ledger_literal(f"'{LEDGER_CANARY}'")
+    conditions = {
+        "decomposedIdentities sibling": {"decomposedIdentities": {
+            "columns": [{"value": expression}], "values": [[ledger_literal("'other'")]],
+            "Condition": {"Comparison": {"ComparisonKind": 0, "Left": expression, "Right": canary}},
+        }},
+        "Comparison extra operand": {"Comparison": {
+            "ComparisonKind": 0, "Left": expression, "Right": ledger_literal("'other'"),
+            "Expression": canary,
+        }},
+        "non-array In.Values": {"In": {"Expressions": [expression], "Values": canary}},
+    }
+    for name, condition in conditions.items():
+        body = ledger_visual()
+        entry = ledger_filter("Account", "'other'")
+        entry["filter"]["Where"][0]["Condition"] = condition
+        body["filterConfig"] = {"filters": [entry]}
+        authored = visual_text(body)
+        with ledger_workspace({"k_tbl": authored}) as (_, ws, project):
+            mirror.pull(ws, project)
+            text = published_visual(ws)
+            doc = json.loads(text)
+            opaque = doc.get("filterConfig")
+            check(isinstance(opaque, str) and tokens.FULL_JSON_TOKEN_RE.fullmatch(f'"{opaque}"'),
+                  f"{name}: filterConfig becomes one opaque token")
+            check("tableEx" in text and doc.get("position", {}).get("width") == 920.75,
+                  f"{name}: the rest of the visual stays readable")
+            check(LEDGER_CANARY not in text, f"{name}: skipped bound canary is masked")
+            check(scoped_round_trip(ws, text, authored), f"{name}: bytes round-trip")
+
+
+def scoped_layout_and_style_edges(check):
+    right = ledger_visual("right_edge", 0.5)
+    right["position"]["x"] = 1280
+    bottom = ledger_visual("bottom_edge", 0.5)
+    bottom["position"].update(y=720, height=0.5)
+    wide = visual_text(ledger_visual("bounded")).replace('"x": 40.5', '"x": 1e308').replace(
+        '"width": 920.75', '"width": 1e305').replace('"height": 300.5', '"height": -1e305')
+    # Keep one ordinary bound member on the bounded visual and use an empty
+    # box at the edges to exercise the layout map fallback independently.
+    malformed = ledger_visual()
+    values = malformed["visual"]["objects"]["values"]
+    values[0]["properties"]["fontColor"] = {"expr": {"Literal": "x"}}
+    values.extend(["private-opaque-entry", {"properties": ["private-opaque-properties"]}])
+    authored = {"k_tbl": visual_text(malformed), "right_edge": visual_text(right),
+                "bottom_edge": visual_text(bottom), "bounded": wide}
+    with ledger_workspace(authored) as (_, ws, project):
+        mirror.pull(ws, project)
+        text = published_visual(ws, "bounded")
+        pos = json.loads(text).get("position", {})
+        check("x" not in pos and "1e308" not in text and pos.get("width") == 1e305
+              and pos.get("height") == -1e305, "finite over-bound position is masked while the limits stay readable")
+        page = layout.run(ws, project, page="p1", show_map=True)["pages"][0]
+        rows = {row["id"]: row for row in page["visuals"]}
+        check(bool(page["map"]), "2.13.0 layout produces a map")
+        check(rows["bounded"]["box"] == [0, 24, int(1e305), int(-1e305)],
+              "layout defaults the rejected position member")
+        check(rows["right_edge"]["box"] == [1280, 24, 0, 300] and rows["right_edge"]["type"] == "tableEx",
+              "layout lists the visual wholly beyond the right edge")
+        check(rows["bottom_edge"]["box"] == [40, 720, 0, 0] and rows["bottom_edge"]["type"] == "tableEx",
+              "layout lists the visual wholly beyond the bottom edge")
+        text = published_visual(ws)
+        for canary in ("private-opaque-entry", "private-opaque-properties", MEMBER_CANARIES[3]):
+            check(canary not in text, f"style fixture masks {canary}")
+        edge_doc = json.loads(text)
+        edge_values = edge_doc.get("visual", {}).get("objects", {}).get("values")
+        edge_font = None
+        if isinstance(edge_values, list) and edge_values and isinstance(edge_values[0], dict):
+            edge_properties = edge_values[0].get("properties")
+            if isinstance(edge_properties, dict):
+                edge_font = edge_properties.get("fontColor")
+        check(isinstance(edge_font, dict) and isinstance(edge_font.get("expr"), dict)
+              and edge_font["expr"].get("Literal") == "x",
+              "style edge fixture keeps the malformed fontColor object readable")
+        edge_properties = edge_values[0].get("properties") if isinstance(edge_values, list) and edge_values else None
+        token_keys = [k for k in edge_properties if tokens.TOKEN_RE.fullmatch(k)] \
+            if isinstance(edge_properties, dict) else []
+        check(len(token_keys) == 1,
+              f"opaque property pair publishes exactly one tokenized key: {token_keys}")
+        if token_keys:
+            # Key span and value span are separate raw tokens (5.1): the key
+            # token restores the name alone, the value token the value alone.
+            tm = tokens.TokenMap(ws.private)
+            key_token = token_keys[0]
+            value_token = edge_properties[key_token]
+            check(isinstance(value_token, str) and bool(tokens.TOKEN_RE.fullmatch(value_token)),
+                  "opaque property value is a bare token string")
+            check(tokens.detokenize_pbir(f'"{key_token}"', tm)[0] == '"privatePropertyKey"',
+                  "key token restores the planted name alone")
+            if isinstance(value_token, str) and tokens.TOKEN_RE.fullmatch(value_token):
+                check(tokens.detokenize_pbir(f'"{value_token}"', tm)[0] == '"private-property-value"',
+                      "value token restores the planted value alone")
+        # The two malformed entries (a non-object entry and an entry whose
+        # properties is not an object) are each one bare raw token whose
+        # record restores the authored entry (5.2, whole-entry opacity).
+        edge_tm = tokens.TokenMap(ws.private)
+        edge_entries = edge_values if isinstance(edge_values, list) else []
+        for idx, expected in ((1, '"private-opaque-entry"'), (2, None)):
+            entry_token = edge_entries[idx] if len(edge_entries) > idx else None
+            check(isinstance(entry_token, str) and bool(tokens.TOKEN_RE.fullmatch(entry_token)),
+                  f"malformed entry {idx} publishes as one bare raw token: {entry_token!r}")
+            if isinstance(entry_token, str) and tokens.TOKEN_RE.fullmatch(entry_token):
+                record = edge_tm.get(entry_token) or {}
+                check(record.get("kind") == "raw" and "pbir_full" in record.get("raws", {}),
+                      f"malformed entry {idx} token is a raw pbir_full record")
+                restored = tokens.detokenize_pbir(f'"{entry_token}"', edge_tm)[0]
+                if expected is not None:
+                    check(restored == expected, f"malformed entry {idx} restores the authored entry")
+                else:
+                    check(json.loads(restored) == {"properties": ["private-opaque-properties"]},
+                          f"malformed entry {idx} restores the authored entry")
+        check(scoped_round_trip(ws, text, authored["k_tbl"]),
+              "malformed visual round-trips byte-identically, malformed entries included")
+        shown = scoped_style(ws, project)
+        properties = shown[0]["properties"] if shown else []
+        check("values.fontColor [metadata=Ledger.Variance] = (complex)" in properties,
+              "style renders malformed in-vocabulary color and tolerates opaque entries")
+        check(bool(token_keys) and any(row.startswith(f"values.{token_keys[0]}")
+                                       and row.endswith(" = (complex)") for row in properties),
+              "style renders the tokenized property pair as (complex)")
+
+
+def scoped_text_runs(check):
+    for location, masked in (("opaque", False), ("role", True), ("value", True),
+                             ("escaped-role", False), ("quoted-ending", True)):
+        body = ledger_visual()
+        query = body["visual"]["query"]
+        query["value"] = "Budget 12,345 units"
+        if location == "opaque":
+            body["annotations"].append({"name": "textRuns", "value": "ordinary"})
+        elif location in ("role", "escaped-role"):
+            query["queryState"]["textRuns"] = {"projections": []}
+        else:
+            query["description"] = 'prefix"textRuns' if location == "quoted-ending" else "textRuns"
+        authored = visual_text(body)
+        if location == "escaped-role":
+            authored = authored.replace('"textRuns":', r'"\u0074extRuns":')
+        if location == "opaque":
+            assert '"textRuns"' in authored
+        with ledger_workspace({"k_tbl": authored}) as (_, ws, project):
+            mirror.pull(ws, project)
+            text = published_visual(ws)
+            query_out = json.loads(text).get("visual", {}).get("query", {})
+            check("Budget" in query_out.get("value", ""), f"{location}: textRuns test exposes the surrounding string")
+            check(("12,345" not in text) == masked, f"{location}: textRuns raw-slice screening")
+            check(scoped_round_trip(ws, text, authored), f"{location}: textRuns spelling round-trips")
+            if location == "opaque":
+                # Both halves of the 5.4 control: the trigger inside the
+                # opaque subtree stays hidden, and the unrelated number at
+                # the exposed query value site stays readable.
+                annotations = json.loads(text).get("annotations")
+                check(isinstance(annotations, str) and bool(tokens.TOKEN_RE.fullmatch(annotations)),
+                      f"opaque: published annotations are one full raw token: {annotations!r}")
+                record = (tokens.TokenMap(ws.private).get(annotations)
+                          if isinstance(annotations, str) else None)
+                check(bool(record) and record.get("kind") == "raw"
+                      and "pbir_full" in record.get("raws", {}),
+                      "opaque: annotations token is a raw pbir_full record, not a literal record")
+                check('"textRuns"' not in text, "opaque: the activating spelling stays hidden")
+                check(query_out.get("value") == "Budget 12,345 units",
+                      "opaque: the unrelated number stays readable at the query value site")
+            if location == "value":
+                check(query_out.get("description") == "textRuns",
+                      "value: the activating description itself stays exposed")
+                check(': "textRuns"' in text, "value: published description keeps its spelling")
+            if location == "quoted-ending":
+                check(query_out.get("description") == 'prefix"textRuns',
+                      "quoted-ending: the activating description itself stays exposed")
+                check(r'prefix\"textRuns' in text,
+                      "quoted-ending: published description keeps its raw spelling")
+            if location in ("role", "escaped-role"):
+                # The role itself is exposed under its decoded name with its
+                # projections object; only its raw spelling differs.
+                state = query_out.get("queryState", {})
+                role = state.get("textRuns") if isinstance(state, dict) else None
+                check(isinstance(role, dict) and isinstance(role.get("projections"), list),
+                      f"{location}: textRuns role is exposed with its projections")
+                spelling = r'"\u0074extRuns":' if location == "escaped-role" else '"textRuns":'
+                check(spelling in text, f"{location}: published role keeps its raw spelling")
+
+
+def scoped_binding_labels(check):
+    uri = "data:image/png;base64,c2NvcGVkLWJpbmRpbmctY2FuYXJ5"
+    mixed = uri.replace(";base64,", ";BASE64,")
+    plain = "data:text/plain,scoped-non-base64-binding"
+    boundary = "q" * (298 - len("Ledger[]"))
+    cases = (
+        ("URI and alternate spelling", ("before " + uri + " after", plain),
+         (uri, plain, "c2NvcGVkLWJpbmRpbmctY2FuYXJ5", "scoped-non-base64-binding")),
+        ("uppercase marker", ("before " + mixed + " after",),
+         (";BASE64,", "c2NvcGVkLWJpbmRpbmctY2FuYXJ5")),
+        ("forbidden label characters", ("column»name", 'column"name'), ()),
+        ("JSON escape in label", ("column\\name",), ()),
+        ("matcher length boundary", (boundary,), ()),
+    )
+    for label, columns, masked in cases:
+        body = ledger_visual()
+        body["filterConfig"] = {"filters": [
+            ledger_filter(column, f"'binding-sentinel-{index}'") for index, column in enumerate(columns)
+        ]}
+        authored = visual_text(body).replace("binding-sentinel-0", LEDGER_CANARY).replace(
+            "binding-sentinel-1", r"\u0070" + LEDGER_CANARY[1:])
+        with ledger_workspace({"k_tbl": authored}, sensitive=columns) as (_, ws, project):
+            result = mirror.pull(ws, project)
+            check(not result["lossy_files"], f"{label}: file publishes without loss")
+            path = Path(ws.mirror) / scoped_rel()
+            if not path.is_file():
+                check(False, f"{label}: visual published to the mirror")
+                continue
+            text = published_visual(ws)
+            doc = json.loads(text)
+            check(doc.get("visual", {}).get("visualType") == "tableEx", f"{label}: visual stays readable")
+            blob = b"\n".join(read_tree(ws.mirror).values()).decode("utf-8", errors="replace")
+            for canary in masked:
+                check(canary not in blob, f"{label}: no binding payload in the mirror")
+            check(LEDGER_CANARY not in text, f"{label}: bound canary is masked")
+            tm = tokens.TokenMap(ws.private)
+            config = doc.get("filterConfig")
+            filters = config.get("filters", []) if isinstance(config, dict) else []
+            check(len(filters) == len(columns), f"{label}: filter remains readable")
+            for index, entry in enumerate(filters):
+                site = entry["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
+                rec = tm.get(site) or {}
+                spelling = LEDGER_CANARY if index == 0 else r"\u0070" + LEDGER_CANARY[1:]
+                check(site.startswith("«lit#") and rec.get("kind") == "raw"
+                      and rec.get("raws", {}).get("pbir_full") == f"\"'{spelling}'\"",
+                      f"{label}: bound site uses an exact-span raw token with the fixed label")
+            check(scoped_round_trip(ws, text, authored), f"{label}: reopens and round-trips byte-identically")
+
+
+def scoped_legacy_and_spelling_isolation(check):
+    authored = visual_text(ledger_visual())
+    legacy = authored.replace("/2.13.0/", "/2.10.0/")
+    escaped = authored.replace(LEDGER_CANARY, r"\u0070" + LEDGER_CANARY[1:])
+    escaped_legacy = escaped.replace("/2.13.0/", "/2.10.0/")
+    with ledger_workspace({"legacy": legacy}) as (_, ws, project):
+        mirror.pull(ws, project)
+        legacy_control = published_visual(ws, "legacy")
+        expected = replace_once(legacy, f"'{LEDGER_CANARY}'", "«Ledger[Account]#1»")
+        expected = replace_once(expected, LEDGER_URI, "«payload:image#1»")
+        expected = replace_once(expected, ANNOTATION_CANARY, "«pii#3»")
+        check(legacy_control == expected, "2.10.0 twin-only mirror matches the base bytes")
+        check(scoped_round_trip(ws, legacy_control, legacy), "2.10.0 twin-only file round-trips")
+        mirror.pull(ws, project)
+        check(published_visual(ws, "legacy") == legacy_control, "2.10.0 twin-only mirror stays byte-identical")
+
+    def account_site(doc):
+        node = doc
+        for part in ("filterConfig", "filters", 0, "filter", "Where", 0, "Condition", "In",
+                     "Values", 0, 0, "Literal", "Value"):
+            if isinstance(part, int):
+                if not isinstance(node, list) or len(node) <= part:
+                    return None
+            elif not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        return node
+
+    def site_of(text):
+        try:
+            return account_site(json.loads(text))
+        except Exception:
+            return None
+
+    def check_files(ws, project, files, *, first, second, scoped=None):
+        result = mirror.pull(ws, project)
+        check(not result["lossy_files"], f"{first} then {second}: both spellings publish")
+        for name, original in files.items():
+            path = Path(ws.mirror) / scoped_rel(name)
+            if not path.is_file():
+                check(False, f"{name}: missing visual")
+                continue
+            text = published_visual(ws, name)
+            check("tableEx" in text and "Ledger.Variance" in text and LEDGER_CANARY not in text,
+                  f"{name}: bindings readable and literal masked")
+            if name == scoped:
+                # The escaped spelling passes a plain canary substring scan
+                # even when published verbatim; the site itself must hold
+                # the scoped bound token.
+                site = account_site(json.loads(text))
+                check(isinstance(site, str) and site.startswith("«Ledger[Account]@2130#"),
+                      f"{name}: Account literal is the scoped bound token, got {site!r}")
+                record = tokens.TokenMap(ws.private).get(site) if isinstance(site, str) else None
+                check(isinstance(site, str) and bool(tokens.TOKEN_RE.fullmatch(site))
+                      and bool(record) and record.get("kind") == "lit",
+                      f"{name}: Account site is a full bound literal token, not a raw record: {site!r}")
+            check(scoped_round_trip(ws, text, original), f"{name}: spelling restored byte-identically")
+        return {name: published_visual(ws, name) for name in files if (Path(ws.mirror) / scoped_rel(name)).is_file()}
+
+    def normalize(text):
+        return tokens.TOKEN_RE.sub(lambda m: m.group().rsplit("#", 1)[0] + "#»", text)
+
+    for scoped_name, legacy_name, scoped_source, legacy_source in (
+        ("a_scoped", "z_legacy", authored, legacy),
+        ("a_scoped", "z_legacy", authored, escaped_legacy),
+        ("z_scoped", "a_legacy", escaped, legacy),
+    ):
+        files = {scoped_name: scoped_source, legacy_name: legacy_source}
+        with ledger_workspace(files) as (_, ws, project):
+            published = check_files(ws, project, files, first=min(files), second=max(files),
+                                    scoped=scoped_name)
+            if legacy_name in published:
+                check(normalize(published[legacy_name]) == normalize(legacy_control),
+                      "2.10.0 twin content stays identical in a mixed pull")
+
+    for first, second in ((authored, escaped), (escaped, authored)):
+        files = {"a_scoped": first, "z_scoped": second}
+        with ledger_workspace(files) as (_, ws, project):
+            published = check_files(ws, project, files, first="a_scoped", second="z_scoped")
+            check("«Ledger[Account]@2130#" in published.get("a_scoped", ""),
+                  "first scoped spelling claims the suffix-isolated literal record")
+            check("«lit#" in published.get("z_scoped", ""),
+                  "second scoped spelling uses an exact-span raw token")
+            first_site = site_of(published.get("a_scoped", ""))
+            check(isinstance(first_site, str) and first_site.startswith("«Ledger[Account]@2130#"),
+                  f"first Account site holds the scoped bound token: {first_site!r}")
+            first_record = (tokens.TokenMap(ws.private).get(first_site)
+                            if isinstance(first_site, str) else None)
+            check(isinstance(first_site, str) and bool(tokens.TOKEN_RE.fullmatch(first_site))
+                  and bool(first_record) and first_record.get("kind") == "lit",
+                  f"first Account site is a full bound literal token, not a raw record: {first_site!r}")
+            second_site = site_of(published.get("z_scoped", ""))
+            check(isinstance(second_site, str) and second_site.startswith("«lit#"),
+                  f"second Account site holds a fixed-label raw token: {second_site!r}")
+            record = tokens.TokenMap(ws.private).get(second_site) if isinstance(second_site, str) else None
+            spelling = LEDGER_CANARY if second == authored else r"\u0070" + LEDGER_CANARY[1:]
+            check(bool(record) and record.get("kind") == "raw"
+                  and record.get("raws", {}).get("pbir_full") == f"\"'{spelling}'\"",
+                  "second Account site raw record holds the exact source span")
+
+    with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+        mirror.pull(ws, project)
+        first = published_visual(ws)
+        check("«Ledger[Account]@2130#" in first, "first pull persisted the original spelling")
+        first_site = site_of(first)
+        check(isinstance(first_site, str) and first_site.startswith("«Ledger[Account]@2130#"),
+              f"first pull Account site holds the scoped bound token: {first_site!r}")
+        first_record = (tokens.TokenMap(ws.private).get(first_site)
+                        if isinstance(first_site, str) else None)
+        check(isinstance(first_site, str) and bool(tokens.TOKEN_RE.fullmatch(first_site))
+              and bool(first_record) and first_record.get("kind") == "lit",
+              f"first pull Account site is a full bound literal token, not a raw record: {first_site!r}")
+        check(scoped_round_trip(ws, first, authored), "first pull round-trips through the reopened map")
+        write(str(root / scoped_rel()), escaped)
+        result = mirror.pull(ws, project)
+        check(not result["lossy_files"], "second pull publishes the changed spelling")
+        text = published_visual(ws)
+        check("tableEx" in text and "«lit#" in text, "second pull uses a raw token for the different spelling")
+        second_site = site_of(text)
+        check(isinstance(second_site, str) and second_site.startswith("«lit#"),
+              f"second pull Account site holds a fixed-label raw token: {second_site!r}")
+        record = tokens.TokenMap(ws.private).get(second_site) if isinstance(second_site, str) else None
+        check(bool(record) and record.get("kind") == "raw"
+              and record.get("raws", {}).get("pbir_full") == "\"'\\u0070" + LEDGER_CANARY[1:] + "'\"",
+              "second pull raw record holds the exact escaped source span")
+        check(scoped_round_trip(ws, text, escaped), "second pull restores the changed spelling exactly")
+
+
+def scoped_visual_scenarios(check):
+    for scenario in (scoped_read_and_width, scoped_guard_refusals, scoped_guard_precedence, scoped_completeness,
+                     scoped_layout_and_style_edges, scoped_text_runs, scoped_binding_labels,
+                     scoped_legacy_and_spelling_isolation):
+        scenario(check)
+
+
+def test_visual_container_2130_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    scoped_visual_scenarios(check)
+    assert not failures, "\n".join(failures)
 
 
 if __name__ == "__main__":
