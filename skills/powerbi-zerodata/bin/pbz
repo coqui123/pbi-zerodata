@@ -1,7 +1,46 @@
 #!/usr/bin/env bash
 if command -v python3 >/dev/null 2>&1; then
   PY=python3
-else
+elif command -v python >/dev/null 2>&1; then
   PY=python
+else
+  printf 'pbz launcher: neither python3 nor python found on PATH\n' >&2
+  exit 127
 fi
-exec "$PY" -I -B "$(dirname "$(readlink -f "$0")")/../pbz/cli.py" "$@"
+
+unresolvable() {
+  printf 'pbz launcher: unresolvable launcher path: %s\n' "$0" >&2
+  exit 1
+}
+
+path=$0
+case "$path" in
+  */*) ;;
+  *) path=$(command -v "$path" 2>/dev/null) || unresolvable ;;
+esac
+case "$path" in
+  /*) ;;
+  *) path=./$path ;;
+esac
+
+hops=0
+while [ -L "$path" ]; do
+  [ "$hops" -lt 40 ] || unresolvable
+  target=$(readlink "$path" 2>/dev/null) || unresolvable
+  case "$target" in
+    /*) path=$target ;;
+    *) path=${path%/*}/$target ;;
+  esac
+  hops=$((hops + 1))
+done
+[ -e "$path" ] || unresolvable
+
+dir=$(dirname "$path" 2>/dev/null) || unresolvable
+dir=$(cd -P "$dir" 2>/dev/null && pwd -P) || unresolvable
+cli=$dir/../pbz/cli.py
+if [ ! -f "$cli" ]; then
+  printf 'pbz launcher: missing CLI entry point: %s\n' "$cli" >&2
+  exit 1
+fi
+
+exec "$PY" -I -B "$cli" "$@"
