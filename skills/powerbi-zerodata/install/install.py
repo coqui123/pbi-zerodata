@@ -570,6 +570,8 @@ def _settings_step(path: str, agent: str, what_if: bool, uninstall: bool, denies
             record_reconciled = observed[1] != record_image
             for file, current, image in zip((path, record_path), observed, after):
                 if current != image:
+                    if file == path and current is not None:
+                        backup(file, False)
                     if image is None:
                         os.remove(file)
                     else:
