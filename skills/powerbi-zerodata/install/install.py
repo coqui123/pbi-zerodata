@@ -711,7 +711,8 @@ def merge_claude_mcp(data: dict, uninstall: bool) -> tuple[dict, str]:
         if not isinstance(cur, dict):
             return data, f"SKIP conflict {entry_name} (not an object)"
         if (set(cur) - {"type", "command", "args", "env"} or cur.get("env", {}) != {}
-                or cur.get("type", "stdio") != "stdio"):
+                or cur.get("type", "stdio") != "stdio"
+                or ("command" in cur and not isinstance(cur["command"], str))):
             return data, f"SKIP conflict {entry_name} (host-owned configuration)"
         if not _ours(cur.get("args")):
             return data, f"SKIP {entry_name} exists and is not ours"
@@ -846,6 +847,8 @@ def merge_codex_toml(text: str, uninstall: bool) -> tuple[str, str]:
             return text, f"SKIP conflict {entry_name}.{extras[0]} (host-owned key/table)"
         if any(isinstance(value, dict) for value in current.values()):
             return text, f"SKIP conflict {entry_name} (host-owned table)"
+        if "command" in current and not isinstance(current["command"], str):
+            return text, f"SKIP conflict {entry_name}.command (host-owned key/table)"
         if not _ours(current.get("args")):
             return text, f"SKIP [{entry_name}] exists and is not ours"
         if not uninstall and current == desired:
