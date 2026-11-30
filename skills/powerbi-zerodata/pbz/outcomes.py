@@ -19,7 +19,7 @@ def _exec_error(value) -> bool:
 
 
 def _row_failed(row: dict) -> bool:
-    return (row.get("status") in {"FAIL", "ERROR", "PROTOCOL_ERROR"} or row.get("result") in {"FAIL", "DIFF", "ERROR"}
+    return (row.get("status") in {"FAIL", "ERROR", "PROTOCOL_ERROR", "INVALID"} or row.get("result") in {"FAIL", "DIFF", "ERROR"}
             or _exec_error(row.get("result")) or _exec_error(row.get("status")))
 
 
