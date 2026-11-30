@@ -99,16 +99,99 @@ public static class SnapshotCore
 
     public static Result FromJson(JsonObject o)
     {
+        const string columnsMsg = "snapshot baseline columns are malformed";
+        const string keyColumnsMsg = "snapshot baseline key columns are malformed";
+        const string payloadMsg = "snapshot baseline payload is malformed";
+        const string rowsMsg = "snapshot baseline rows are malformed";
+        const string multisetMsg = "snapshot baseline multiset is malformed";
+        if (o["columns"] is not JsonArray colsArr) throw new BadRequestException(columnsMsg);
         var r = new Result();
-        foreach (var c in o["columns"]!.AsArray()) r.Columns.Add(c!.GetValue<string>());
-        foreach (var k in o["key_columns"]!.AsArray()) r.KeyIdx.Add(k!.GetValue<int>());
-        if (o["rows"] is JsonObject rows)
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in colsArr)
+        {
+            if (c is not JsonValue jv || !jv.TryGetValue<string>(out var s)) throw new BadRequestException(columnsMsg);
+            if (!seenNames.Add(s)) throw new BadRequestException("snapshot baseline column names are ambiguous");
+            r.Columns.Add(s);
+        }
+        if (o["key_columns"] is not JsonArray keysArr) throw new BadRequestException(keyColumnsMsg);
+        foreach (var k in keysArr)
+        {
+            if (k is not JsonValue jv || !jv.TryGetValue<int>(out var idx)) throw new BadRequestException(keyColumnsMsg);
+            if (idx < 0 || idx >= r.Columns.Count || r.KeyIdx.Contains(idx)) throw new BadRequestException(keyColumnsMsg);
+            r.KeyIdx.Add(idx);
+        }
+        bool hasRows = o.ContainsKey("rows");
+        bool hasMs = o.ContainsKey("multiset");
+        if (hasRows == hasMs) throw new BadRequestException(payloadMsg);
+        if (hasRows != r.Keyed) throw new BadRequestException(payloadMsg);
+        int width = r.Columns.Count - r.KeyIdx.Count;
+        if (hasRows)
+        {
+            if (o["rows"] is not JsonObject rows) throw new BadRequestException(rowsMsg);
             foreach (var kv in rows)
-                r.Rows[kv.Key] = kv.Value!.AsArray().Select(cells => cells!.AsArray().Select(c => c!.GetValue<string>()).ToList()).ToList();
-        if (o["multiset"] is JsonObject ms)
-            foreach (var kv in ms) r.Multiset[kv.Key] = kv.Value!.GetValue<int>();
+            {
+                if (kv.Value is not JsonArray arr) throw new BadRequestException(rowsMsg);
+                var list = new List<List<string>>();
+                foreach (var cellsNode in arr)
+                {
+                    if (cellsNode is not JsonArray cells) throw new BadRequestException(rowsMsg);
+                    if (cells.Count != width) throw new BadRequestException(rowsMsg);
+                    var row = new List<string>();
+                    foreach (var cell in cells)
+                    {
+                        if (cell is not JsonValue jv || !jv.TryGetValue<string>(out var s)) throw new BadRequestException(rowsMsg);
+                        row.Add(s);
+                    }
+                    list.Add(row);
+                }
+                r.Rows[kv.Key] = list;
+            }
+        }
+        else
+        {
+            if (o["multiset"] is not JsonObject ms) throw new BadRequestException(multisetMsg);
+            foreach (var kv in ms)
+            {
+                if (kv.Value is not JsonValue jv || !jv.TryGetValue<int>(out var n) || n < 0) throw new BadRequestException(multisetMsg);
+                r.Multiset[kv.Key] = n;
+            }
+        }
         return r;
     }
+
+    /// <summary>Document-level baseline checks: version, the queries object, and the refreshed stamp.</summary>
+    public static void ValidateDocument(JsonObject doc)
+    {
+        if (doc["version"] is not JsonValue jv || !jv.TryGetValue<int>(out var v) || v != 1)
+            throw new BadRequestException("snapshot baseline version is unsupported");
+        if (doc["queries"] is not JsonObject)
+            throw new BadRequestException("snapshot baseline queries are malformed");
+        if (doc["refreshed"] is not JsonValue rv || !rv.TryGetValue<string>(out _))
+            throw new BadRequestException("snapshot baseline refreshed stamp is malformed");
+    }
+
+    /// <summary>Decodes every stored query entry eagerly, so a malformed entry fails before any verdict.</summary>
+    public static Dictionary<string, Result> LoadQueries(JsonObject doc)
+    {
+        var queries = (JsonObject)doc["queries"]!;
+        var decoded = new Dictionary<string, Result>(StringComparer.Ordinal);
+        foreach (var kv in queries)
+        {
+            if (kv.Value is not JsonObject entry) throw new BadRequestException("snapshot baseline query entry is malformed");
+            decoded[kv.Key] = FromJson(entry);
+        }
+        return decoded;
+    }
+
+    /// <summary>True when the model's latest-refresh stamp changed between the two samples.</summary>
+    public static bool RefreshMoved(string? before, string? after) => !string.Equals(before, after, StringComparison.Ordinal);
+
+    /// <summary>A verdict computed from data spanning a refresh movement is reported as STALE_DATA.</summary>
+    public static string GuardedResult(string result, bool refreshMoved)
+        => refreshMoved && (result == "SAME" || result == "DIFF") ? "STALE_DATA" : result;
+
+    /// <summary>Publication requires at least one stored query and a stable refresh stamp.</summary>
+    public static bool ShouldPublish(int storedCount, bool refreshMoved) => storedCount > 0 && !refreshMoved;
 
     static Dictionary<string, int> FirstPos(List<string> names)
     {

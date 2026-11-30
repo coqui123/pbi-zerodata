@@ -65,6 +65,7 @@ public static class Snapshots
         string pd = ctx.RequirePrivateDir();
         var vault = Vault.Open(pd);
         using var conn = Conn.Open(ctx, port);
+        string stampBefore = conn.LatestRefresh();
         var stored = new JsonObject();
         var outArr = new JsonArray();
         foreach (var (id, dax, keys) in queries)
@@ -93,12 +94,29 @@ public static class Snapshots
             // and create nothing on a first-ever all-failed save.
             return Ctx.Ok("snapshot-save", new JsonObject { ["name"] = name, ["project_id"] = projectId, ["snapshot_layout"] = "project-v1", ["queries"] = outArr });
         }
+        string stampAfter = conn.LatestRefresh();
+        if (!SnapshotCore.ShouldPublish(stored.Count, SnapshotCore.RefreshMoved(stampBefore, stampAfter)))
+        {
+            // The model refreshed during the batch: publish nothing, and report the queries that
+            // would have been saved as failed, in the existing per-query failure shape.
+            var movedError = new InvalidOperationException("snapshot refresh stamp changed during save");
+            foreach (var node in outArr)
+            {
+                var entry = (JsonObject)node!;
+                if (entry["result"]?.GetValue<string>() != "SAVED") continue;
+                entry["result"] = "ERROR";
+                entry["class"] = ErrorClass.OTHER.ToString();
+                var logId = ctx.Log(movedError, entry["id"]!.GetValue<string>());
+                if (logId != null) entry["log_id"] = logId;
+            }
+            return Ctx.Ok("snapshot-save", new JsonObject { ["name"] = name, ["project_id"] = projectId, ["snapshot_layout"] = "project-v1", ["queries"] = outArr });
+        }
         var doc = new JsonObject
         {
             ["version"] = 1,
             ["name"] = name,
             ["project_id"] = projectId,
-            ["refreshed"] = conn.LatestRefresh(),
+            ["refreshed"] = stampAfter,
             ["queries"] = stored,
         };
         string projectsDir = Path.Combine(pd, "snapshots", "projects");
@@ -134,20 +152,31 @@ public static class Snapshots
         LinkGuard.Refuse(path);
         if (File.Exists(path))
         {
-            saved = JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) as JsonObject;
-            string? stamp = saved?["project_id"] is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : null;
+            try { saved = JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) as JsonObject; }
+            catch (JsonException) { throw new BadRequestException("snapshot baseline is malformed"); }
+            if (saved == null) throw new BadRequestException("snapshot baseline is malformed");
+            string? stamp = saved["project_id"] is JsonValue jv && jv.TryGetValue<string>(out var s) ? s : null;
             if (!string.Equals(stamp, projectId, StringComparison.Ordinal))
                 throw new BadRequestException("snapshot baseline project_id does not match the request");
         }
-        var savedQueries = saved?["queries"] as JsonObject;
-        bool stale = saved != null && !string.Equals(saved["refreshed"]?.GetValue<string>(), conn.LatestRefresh(), StringComparison.Ordinal);
+        Dictionary<string, SnapshotCore.Result>? storedQueries = null;
+        bool stale = false;
+        string? stampBefore = null;
+        if (saved != null)
+        {
+            SnapshotCore.ValidateDocument(saved);
+            storedQueries = SnapshotCore.LoadQueries(saved);
+            stampBefore = conn.LatestRefresh();
+            stale = !string.Equals(saved["refreshed"]!.GetValue<string>(), stampBefore, StringComparison.Ordinal);
+        }
         var outArr = new JsonArray();
         var requested = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new List<(JsonObject Obj, string Outcome, List<string> Columns, long Groups)>();
         foreach (var (id, dax, keys) in queries)
         {
             requested.Add(id);
             var o = new JsonObject { ["id"] = id };
-            if (savedQueries == null || savedQueries[id] is not JsonObject sq)
+            if (storedQueries == null || !storedQueries.TryGetValue(id, out var before))
             {
                 o["result"] = "NEW";
                 outArr.Add(o);
@@ -155,17 +184,9 @@ public static class Snapshots
             }
             try
             {
-                var before = SnapshotCore.FromJson(sq);
                 var now = RunQuery(conn, vault, dax, keys);
                 var (same, columns, groups) = SnapshotCore.Diff(before, now);
-                if (same) o["result"] = "SAME";
-                else if (stale) o["result"] = "STALE_DATA";
-                else
-                {
-                    o["result"] = "DIFF";
-                    o["columns"] = new JsonArray(columns.Select(c => (JsonNode)c).ToArray());
-                    o["mismatch"] = Buckets.Mismatch(groups);
-                }
+                pending.Add((o, same ? "SAME" : "DIFF", columns, groups));
             }
             catch (Exception ex)
             {
@@ -180,8 +201,22 @@ public static class Snapshots
             }
             outArr.Add(o);
         }
-        if (savedQueries != null)
-            foreach (var kv in savedQueries.OrderBy(k => k.Key, StringComparer.Ordinal))
+        bool moved = saved != null && SnapshotCore.RefreshMoved(stampBefore, conn.LatestRefresh());
+        foreach (var (o, outcome, columns, groups) in pending)
+        {
+            string final = outcome == "DIFF" && stale ? "STALE_DATA" : outcome;
+            final = SnapshotCore.GuardedResult(final, moved);
+            if (final == "SAME") o["result"] = "SAME";
+            else if (final == "STALE_DATA") o["result"] = "STALE_DATA";
+            else
+            {
+                o["result"] = "DIFF";
+                o["columns"] = new JsonArray(columns.Select(c => (JsonNode)c).ToArray());
+                o["mismatch"] = Buckets.Mismatch(groups);
+            }
+        }
+        if (storedQueries != null)
+            foreach (var kv in storedQueries.OrderBy(k => k.Key, StringComparer.Ordinal))
                 if (!requested.Contains(kv.Key) && J.IsSafeId(kv.Key))
                     outArr.Add(new JsonObject { ["id"] = kv.Key, ["result"] = "MISSING" });
         return Ctx.Ok("snapshot-compare", new JsonObject { ["name"] = name, ["project_id"] = projectId, ["snapshot_layout"] = "project-v1", ["queries"] = outArr });
