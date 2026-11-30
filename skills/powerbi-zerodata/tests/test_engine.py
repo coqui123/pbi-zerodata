@@ -488,6 +488,74 @@ if (write4 != null)
 T103(!Checks.ValuesEqual(2.5, double.NegativeInfinity, 0.75), "class: 2.5 vs -Infinity tol 0.75 inequality");
 T103(!Checks.ValuesEqual(0.1m, 0.1, 0.0), "class: 0.1m vs 0.1 double inequality");
 Assert(t103Failures.Count == 0, "PKG-T1-03 failures: " + string.Join("; ", t103Failures));
+// PKG-T1-24: RLS filter handling (E02-2, E02-6). Collecting checks: one hosted run
+// reports every failing label before the single Assert at the end of the block.
+// Everything new is probed by reflection so this block compiles on the base and
+// fails by assertion: the five-argument Checks.Rls overload and the
+// Checks.RlsNeedsBaseline predicate do not exist on the base.
+var t124Failures = new List<string>();
+void T124(bool ok, string label) { if (!ok) t124Failures.Add(label); }
+var rls5 = typeof(Checks).GetMethod("Rls", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(JsonObject), typeof(List<string>), typeof(JsonObject), typeof(Conn), typeof(Ctx) }, null);
+var rls4 = typeof(Checks).GetMethod("Rls", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(JsonObject), typeof(JsonObject), typeof(Conn), typeof(Ctx) }, null);
+T124(rls5 != null, "E02-2: five-argument Checks.Rls overload exists");
+// Classifies one Rls invocation run with a null connection. Filtered
+// invocations require the five-argument method; unfiltered invocations use it
+// when present and otherwise fall back to the base four-argument method. A
+// production run that passes validation and the where guard reaches the null
+// connection and fails with NullReferenceException (NULL_CONNECTION); probe
+// infrastructure failures are classified separately and never count as passes.
+string RlsOutcome(JsonObject chk, List<string> where)
+{
+    MethodInfo? method;
+    object?[] args;
+    if (where.Count > 0 || rls5 != null)
+    {
+        method = rls5;
+        args = new object?[] { chk, where, new JsonObject(), null, null };
+    }
+    else
+    {
+        method = rls4;
+        args = new object?[] { chk, new JsonObject(), null, null };
+    }
+    if (method == null) return "NOT_RESOLVED";
+    try { method.Invoke(null, args); return "RETURNED"; }
+    catch (TargetInvocationException ex)
+    {
+        if (ex.InnerException is BadRequestException) return "BAD_REQUEST";
+        if (ex.InnerException is NullReferenceException) return "NULL_CONNECTION";
+        return "OTHER";
+    }
+    catch (Exception) { return "PROBE_ERROR"; }
+}
+var filtered = new List<string> { "'T'[C] = 1" };
+var unfiltered = new List<string>();
+JsonObject RlsChk(string expect, bool query) => query
+    ? new JsonObject { ["expect"] = expect, ["role"] = "R", ["query"] = "VALUES('T'[C])" }
+    : new JsonObject { ["expect"] = expect, ["role"] = "R", ["table"] = "T" };
+// E02-2: a filtered rls request is rejected, never silently evaluated unfiltered.
+T124(RlsOutcome(RlsChk("EMPTY", false), filtered) == "BAD_REQUEST", "E02-2: EMPTY table target with where is rejected");
+T124(RlsOutcome(RlsChk("LESS", true), filtered) == "BAD_REQUEST", "E02-2: LESS query target with where is rejected");
+// E02-2 controls: the same requests without a filter pass validation and the
+// guard, proven by the invocation reaching the null connection.
+T124(RlsOutcome(RlsChk("EMPTY", false), unfiltered) == "NULL_CONNECTION", "E02-2 control: EMPTY table target without where passes the guard");
+T124(RlsOutcome(RlsChk("LESS", true), unfiltered) == "NULL_CONNECTION", "E02-2 control: LESS query target without where passes the guard");
+// E02-6: the unrestricted baseline count is skipped for EMPTY and NON_EMPTY and
+// kept for LESS and EQUAL.
+var needsBaselineMethod = typeof(Checks).GetMethod("RlsNeedsBaseline", BindingFlags.NonPublic | BindingFlags.Static);
+bool? NeedsBaseline(string expect) =>
+    needsBaselineMethod == null ? null : (bool)needsBaselineMethod.Invoke(null, new object?[] { expect })!;
+T124(NeedsBaseline("EMPTY") == false, "E02-6: baseline skipped for EMPTY");
+T124(NeedsBaseline("NON_EMPTY") == false, "E02-6: baseline skipped for NON_EMPTY");
+T124(NeedsBaseline("LESS") == true, "E02-6: baseline kept for LESS");
+T124(NeedsBaseline("EQUAL") == true, "E02-6: baseline kept for EQUAL");
+// Class level: every expectation in the closed rls vocabulary rejects a
+// filtered request, including the OLS branch with its own control flow.
+foreach (var expect in new[] { "EMPTY", "NON_EMPTY", "LESS", "EQUAL", "OLS_INACCESSIBLE" })
+    T124(RlsOutcome(RlsChk(expect, false), filtered) == "BAD_REQUEST", "class: " + expect + " with where is rejected");
+Assert(t124Failures.Count == 0, "PKG-T1-24 failures: " + string.Join("; ", t124Failures));
 // PR 4a: exact int64 and tol == 0 assertions on Checks.ValuesEqual
 Assert(!Checks.ValuesEqual(9007199254740993L, 9007199254740992L, 0.0), "exact int64 tol=0 inequality");
 Assert(Checks.ValuesEqual(9007199254740993L, 9007199254740993L, 0.0), "exact int64 tol=0 identity");
