@@ -1232,10 +1232,620 @@ Console.WriteLine("numeric precision acceptance passed");
                not source_changes, {"paths": source_changes})
 
 
+def test_tmdl_cleanup(tmp: Path) -> None:
+    """Offline .NET acceptance: exercise TMDL snapshot cleanup on Windows.
+
+    Requires the Windows .NET SDK; no Desktop connection or engine process.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "tmdl-cleanup"
+    helper.mkdir()
+    artifacts = tmp / "tmdl-cleanup-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "TmdlCleanup.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Collections;
+using System.Diagnostics;
+using System.Reflection;
+using PbzEngine;
+
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) { failures.Add(label); Console.WriteLine("FAIL: " + label); } }
+
+Type tv = typeof(TmdlValidate);
+MethodInfo sweepM = tv.GetMethod("SweepSnapshots", BindingFlags.NonPublic | BindingFlags.Static)!;
+MethodInfo cleanupM = tv.GetMethod("CleanupSnapshot", BindingFlags.NonPublic | BindingFlags.Static)!;
+FieldInfo activeF = tv.GetField("ActiveSnapshots", BindingFlags.NonPublic | BindingFlags.Static)!;
+FieldInfo? hookF = tv.GetField("DuringSnapshotCleanupForTests",
+    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+var activeDict = (IDictionary)activeF.GetValue(null)!;
+var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+var folder = Path.Combine(root, "candidate");
+
+static string Marker(string tree) => tree + ".pbz-owner";
+static FileStream OpenMarker(string tree) =>
+    new(Marker(tree), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+static bool CanOpenMarker(string tree)
+{
+    try { using var stream = OpenMarker(tree); return true; }
+    catch (IOException) { return false; }
+    catch (UnauthorizedAccessException) { return false; }
+}
+static bool IsReadOnly(string path) => (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+static void SetReadOnly(string path) => File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+
+static string MakeTree(string parent, string name, int fileCount)
+{
+    var tree = Directory.CreateDirectory(Path.Combine(parent, name)).FullName;
+    var dirs = Enumerable.Range(0, 4)
+        .Select(i => Directory.CreateDirectory(Path.Combine(tree, "files-" + i)).FullName).ToArray();
+    for (int i = 0; i < fileCount; i++)
+        File.WriteAllText(Path.Combine(dirs[i % dirs.Length], i + ".txt"), "snapshot");
+    return tree;
+}
+static string MkStale(string privateDir, string name, int fileCount)
+{
+    var tree = MakeTree(privateDir, name, fileCount);
+    File.WriteAllText(Marker(tree), "owner");
+    return tree;
+}
+static (bool ok, string output) RunCommand(ProcessStartInfo start)
+{
+    start.UseShellExecute = false;
+    start.RedirectStandardOutput = true;
+    start.RedirectStandardError = true;
+    try
+    {
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(60000))
+        {
+            try { process.Kill(true); } catch { }
+            return (false, "command timed out after 60s: " + start.FileName);
+        }
+        return (process.ExitCode == 0, stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult());
+    }
+    catch (Exception ex) { return (false, ex.ToString()); }
+}
+static (bool ok, string output) MakeJunction(string link, string target) =>
+    RunCommand(new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{link}\" \"{target}\""));
+static (bool ok, string output) Icacls(params string[] args)
+{
+    var start = new ProcessStartInfo("icacls.exe");
+    foreach (var arg in args) start.ArgumentList.Add(arg);
+    return RunCommand(start);
+}
+static bool IsLinkEntry(string path)
+{
+    try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+    catch { return false; }
+}
+static string AttrTag(string path)
+{
+    try { return ((int)File.GetAttributes(path)).ToString(); }
+    catch { return "err"; }
+}
+static List<string> SnapshotState(string root)
+{
+    var entries = new List<string>();
+    void Visit(string dir)
+    {
+        foreach (var path in Directory.EnumerateFileSystemEntries(dir))
+        {
+            var relative = Path.GetRelativePath(root, path);
+            if (IsLinkEntry(path)) entries.Add(relative + "|link|" + AttrTag(path));
+            else if (Directory.Exists(path))
+            {
+                entries.Add(relative + "|dir|" + AttrTag(path));
+                Visit(path);
+            }
+            else entries.Add(relative + "|file|" + AttrTag(path) + "|" + File.ReadAllText(path));
+        }
+    }
+    entries.Add(".|root|" + AttrTag(root));
+    Visit(root);
+    entries.Sort(StringComparer.Ordinal);
+    return entries;
+}
+static void ForceDelete(string root)
+{
+    // Delete reparse points by name, before clearing attributes on real entries.
+    void Prepare(string path)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            bool directory = (attrs & FileAttributes.Directory) != 0;
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                if (directory) Directory.Delete(path, false);
+                else File.Delete(path);
+                return;
+            }
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            if (directory)
+                foreach (var child in Directory.EnumerateFileSystemEntries(path)) Prepare(child);
+            else File.Delete(path);
+        }
+        catch { }
+    }
+    Prepare(root);
+    try { if (!IsLinkEntry(root) && Directory.Exists(root)) Directory.Delete(root, true); }
+    catch { }
+}
+static void DeleteMarker(string tree)
+{
+    try { File.Delete(Marker(tree)); }
+    catch { }
+}
+static Exception Unwrap(Exception ex)
+{
+    if (ex is AggregateException aggregate && aggregate.InnerExceptions.Count == 1)
+        return Unwrap(aggregate.InnerExceptions[0]);
+    if (ex is TargetInvocationException invocation && invocation.InnerException is Exception inner)
+        return Unwrap(inner);
+    return ex;
+}
+void Case(string name, Action body)
+{
+    try { body(); }
+    catch (Exception ex)
+    {
+        var failure = Unwrap(ex);
+        T(false, name + " harness exception: " + failure.GetType().Name);
+        Console.WriteLine(failure);
+    }
+}
+void Sweep(string privateDir) => sweepM.Invoke(null, new object[] { privateDir, folder });
+Task StartSweep(string privateDir) => Task.Run(() => Sweep(privateDir));
+bool JoinSweep(Task task)
+{
+    bool done;
+    try { done = task.Wait(TimeSpan.FromSeconds(30)); }
+    catch (Exception ex)
+    {
+        T(false, "E05-1 harness: sweep threw " + Unwrap(ex));
+        done = task.IsCompleted;
+    }
+    if (done) return true;
+    T(false, "E05-1 harness: sweep did not finish in 30s");
+    // Never let a live sweep run into later cases or teardown: if it is
+    // still running after a further bounded wait, end the helper process.
+    try { done = task.Wait(TimeSpan.FromSeconds(120)); }
+    catch (Exception ex)
+    {
+        T(false, "E05-1 harness: sweep threw " + Unwrap(ex));
+        done = task.IsCompleted;
+    }
+    if (done) return true;
+    T(false, "E05-1 harness: sweep still running after 150s; aborting helper");
+    Environment.Exit(1);
+    return false;
+}
+bool Cleanup(string tree, FileStream? lease, string label)
+{
+    try { cleanupM.Invoke(null, new object?[] { tree, lease }); return true; }
+    catch (Exception ex)
+    {
+        Console.WriteLine(label + " :: " + Unwrap(ex));
+        return false;
+    }
+}
+
+void LeaseReproduction()
+{
+    var pd = Path.Combine(root, "lease-repro");
+    if (hookF != null)
+    {
+        var tree = MkStale(pd, "tmdl-validate-e05-1", 20);
+        using var entered = new ManualResetEventSlim();
+        using var releaseEv = new ManualResetEventSlim();
+        bool timedOut = false;
+        Exception? hookFailure = null;
+        Action<string> del = _ =>
+        {
+            try
+            {
+                entered.Set();
+                timedOut = !releaseEv.Wait(TimeSpan.FromSeconds(30));
+            }
+            catch (Exception ex) { hookFailure = ex; }
+        };
+        string probeOutcome = "no signal";
+        hookF.SetValue(null, del);
+        Task? task = null;
+        bool signaled = false;
+        bool joined = false;
+        try
+        {
+            task = StartSweep(pd);
+            signaled = entered.Wait(TimeSpan.FromSeconds(30));
+            if (!signaled)
+                T(false, "E05-1 harness: cleanup entered signal not observed");
+            else
+            {
+                try { using var stream = OpenMarker(tree); probeOutcome = "success"; }
+                catch (IOException ex) when ((uint)ex.HResult == 0x80070020) { probeOutcome = "sharing"; }
+                catch (Exception ex) { probeOutcome = "inconclusive:" + ex.GetType().Name; }
+            }
+        }
+        catch (Exception) when (task is null)
+        {
+            // Report the failed start after resetting the hook.
+        }
+        finally
+        {
+            releaseEv.Set();
+            hookF.SetValue(null, null);
+            if (task != null) joined = JoinSweep(task);
+        }
+        if (task is null)
+        {
+            T(false, "E05-1 harness: sweep did not start");
+            return;
+        }
+        if (!joined || !signaled) return;
+        if (hookFailure != null) T(false, "E05-1 harness: hook threw " + hookFailure);
+        if (timedOut) T(false, "E05-1 harness: hook window timed out");
+        else if (probeOutcome == "success")
+            T(false, Directory.Exists(tree) ? "E05-1: cleanup did not complete"
+                : "E05-1: marker exclusively openable during cleanup (lease not held)");
+        else if (probeOutcome == "sharing")
+            T(!Directory.Exists(tree), "E05-1: conclusive sharing denial observed but tree not deleted");
+        else T(false, "E05-1 harness: probe inconclusive (" + probeOutcome + ")");
+    }
+    else
+    {
+        var tree = MkStale(pd, "tmdl-validate-e05-1", 5000);
+        var deadline = Stopwatch.StartNew();
+        var task = StartSweep(pd);
+        bool conclusiveViolation = false;
+        bool joined = false;
+        try
+        {
+            while (!task.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(180))
+            {
+                bool claimBefore = activeDict.Contains(tree);
+                if (claimBefore)
+                {
+                    bool success = false;
+                    bool existsWhileHolding = false;
+                    try
+                    {
+                        using (var stream = OpenMarker(tree))
+                        {
+                            existsWhileHolding = Directory.Exists(tree);
+                        }
+                        success = true;
+                    }
+                    catch (Exception) { }
+                    bool claimAfter = activeDict.Contains(tree);
+                    conclusiveViolation = success && existsWhileHolding && claimAfter;
+                    if (conclusiveViolation) break;
+                }
+                Thread.Sleep(1);
+            }
+        }
+        finally { joined = JoinSweep(task); }
+        if (!joined) return;
+        if (Directory.Exists(tree))
+            T(false, "E05-1: cleanup did not complete");
+        else if (conclusiveViolation)
+            T(false, "E05-1: marker exclusively openable during cleanup (lease not held)");
+        else T(false, "E05-1 harness: observation inconclusive");
+    }
+}
+
+void LinkedTree(string name, string outsideName, string subdir, string prefix)
+{
+    var snap = Path.Combine(root, name);
+    var outside = Path.Combine(root, outsideName);
+    var link = Path.Combine(snap, subdir, "link");
+    var victim = Path.Combine(outside, "victim.txt");
+    var realSub = Path.Combine(outside, "realsub");
+    var own = Path.Combine(snap, "own.txt");
+    try
+    {
+        Directory.CreateDirectory(Path.Combine(snap, subdir));
+        Directory.CreateDirectory(realSub);
+        File.WriteAllText(victim, "victim");
+        SetReadOnly(victim);
+        SetReadOnly(realSub);
+        var (ok, output) = MakeJunction(link, outside);
+        if (!ok)
+        {
+            foreach (var dependent in new[]
+            {
+                "cleanup of linked tree returns without throwing",
+                "victim attributes cleared through descendant link",
+                "outside subdirectory attributes cleared through descendant link",
+                "refused cleanup modified in-tree file",
+                "refused cleanup changed tree entries",
+                "refused cleanup removed tree or marker"
+            })
+                T(false, prefix + dependent + " :: junction creation failed: " + output);
+            return;
+        }
+        File.WriteAllText(own, "own");
+        SetReadOnly(own);
+        File.WriteAllText(Marker(snap), "owner");
+
+        var before = SnapshotState(snap);
+        var markerContent = File.ReadAllText(Marker(snap));
+        var markerAttrs = AttrTag(Marker(snap));
+        var victimAttrs = File.GetAttributes(victim) & FileAttributes.ReadOnly;
+        var realSubAttrs = File.GetAttributes(realSub) & FileAttributes.ReadOnly;
+        var victimContent = File.ReadAllText(victim);
+        var ownContent = File.ReadAllText(own);
+        var label = prefix + "cleanup of linked tree returns without throwing";
+        T(Cleanup(snap, null, label), label);
+        T(File.Exists(victim) && File.ReadAllText(victim) == victimContent && victimAttrs != 0 && IsReadOnly(victim),
+            prefix + "victim attributes cleared through descendant link");
+        T(Directory.Exists(realSub) && realSubAttrs != 0 && IsReadOnly(realSub),
+            prefix + "outside subdirectory attributes cleared through descendant link");
+        T(File.Exists(own) && File.ReadAllText(own) == ownContent && IsReadOnly(own),
+            prefix + "refused cleanup modified in-tree file");
+        T(IsLinkEntry(link) && before.SequenceEqual(SnapshotState(snap)),
+            prefix + "refused cleanup changed tree entries");
+        T(File.Exists(Marker(snap)) && File.ReadAllText(Marker(snap)) == markerContent && AttrTag(Marker(snap)) == markerAttrs && Directory.Exists(snap),
+            prefix + "refused cleanup removed tree or marker");
+    }
+    finally
+    {
+        ForceDelete(snap);
+        ForceDelete(outside);
+        DeleteMarker(snap);
+    }
+}
+
+try
+{
+    Directory.CreateDirectory(folder);
+    Case("E05-1", LeaseReproduction);
+    Case("E05-1 completion control", () =>
+    {
+        var pd = Path.Combine(root, "done");
+        var tree = MkStale(pd, "tmdl-validate-done", 50);
+        Sweep(pd);
+        T(!Directory.Exists(tree) && !File.Exists(Marker(tree)) && !activeDict.Contains(tree),
+            "E05-1 control: plain stale tree fully cleaned");
+    });
+    Case("E05-1 live-owner control", () =>
+    {
+        var pd = Path.Combine(root, "owned");
+        var tree = MkStale(pd, "tmdl-validate-owned", 10);
+        var held = OpenMarker(tree);
+        try
+        {
+            Sweep(pd);
+            T(Directory.Exists(tree) && File.Exists(Marker(tree)), "E05-1 control: live-owned tree skipped");
+            bool heldUsable;
+            try { heldUsable = held.CanRead && held.Length >= 0; } catch { heldUsable = false; }
+            T(heldUsable, "E05-1 control: live-owner handle unaffected by sweep");
+        }
+        finally { held.Dispose(); }
+    });
+    Case("E05-1 missing-marker control", () =>
+    {
+        var pd = Path.Combine(root, "unowned");
+        var tree = MakeTree(pd, "tmdl-validate-unowned", 10);
+        Sweep(pd);
+        T(Directory.Exists(tree), "E05-1 control: unowned tree without marker left alone");
+    });
+    Case("E05-1 in-process-claim control", () =>
+    {
+        var pd = Path.Combine(root, "claimed");
+        var tree = MkStale(pd, "tmdl-validate-claimed", 10);
+        activeDict[tree] = (byte)0;
+        try
+        {
+            Sweep(pd);
+            T(Directory.Exists(tree), "E05-1 control: in-process claimed tree left alone");
+            T(activeDict.Contains(tree), "E05-1 control: pre-existing claim preserved");
+        }
+        finally { activeDict.Remove(tree); }
+        T(CanOpenMarker(tree), "E05-1 control: failed claim released its stream");
+    });
+    Case("E05-2", () => LinkedTree("snap-repro", "outside-repro", "sub", "E05-2: "));
+    Case("E05-2 depth", () => LinkedTree("snap-depth", "outside-depth", Path.Combine("a", "b"), "E05-2 depth: "));
+    Case("E05-2 plain-tree control", () =>
+    {
+        var snap = MkStale(root, "snap-plain", 4);
+        foreach (var file in Directory.EnumerateFiles(snap, "*.txt", SearchOption.AllDirectories))
+            SetReadOnly(file);
+        using var lease = OpenMarker(snap);
+        const string label = "E05-2 control: plain tree cleaned with lease";
+        T(Cleanup(snap, lease, label) && !Directory.Exists(snap) && !File.Exists(Marker(snap)), label);
+        T(!lease.CanRead, "E05-2 control: cleanup disposed the passed lease");
+    });
+    Case("E05-2 scan failure", () =>
+    {
+        var snap = Path.Combine(root, "snap-scanfail");
+        var denied = Path.Combine(snap, "denied");
+        const string attrLabel = "E05-2 scan failure: root attribute cleared before scan error";
+        bool denyApplied = false;
+        try
+        {
+            Directory.CreateDirectory(denied);
+            SetReadOnly(snap);
+            File.WriteAllText(Path.Combine(snap, "keep.txt"), "keep");
+            File.WriteAllText(Marker(snap), "owner");
+            var (ok, output) = Icacls(denied, "/deny", "*S-1-1-0:(RD)");
+            if (!ok)
+            {
+                T(false, attrLabel + " :: icacls failed: " + output);
+                return;
+            }
+            denyApplied = true;
+            bool denialArmed = false;
+            try { Directory.EnumerateFileSystemEntries(denied).ToList(); }
+            catch (UnauthorizedAccessException) { denialArmed = true; }
+            T(denialArmed, "E05-2 scan failure: denial armed (enumeration throws)");
+            if (!denialArmed) return;
+
+            activeDict[snap] = (byte)0;
+            using var lease = OpenMarker(snap);
+            const string label = "E05-2 scan failure: cleanup returns without throwing";
+            T(Cleanup(snap, lease, label), label);
+            T(Directory.Exists(snap) && IsReadOnly(snap), attrLabel);
+            T(File.Exists(Marker(snap)) && !lease.CanRead && CanOpenMarker(snap),
+                "E05-2 scan failure: tree and marker retained, lease released");
+            T(!activeDict.Contains(snap), "E05-2 scan failure: claim removed after scan error");
+        }
+        finally
+        {
+            activeDict.Remove(snap);
+            if (denyApplied)
+            {
+                var (rmOk, rmOutput) = Icacls(denied, "/remove:d", "*S-1-1-0");
+                if (!rmOk) T(false, "E05-2 scan failure: deny ACE removal failed: " + rmOutput);
+            }
+            ForceDelete(snap);
+            DeleteMarker(snap);
+        }
+    });
+    Case("E05-2 refusal outcome control", () =>
+    {
+        var snap = Path.Combine(root, "snap-dangling");
+        var sub = Path.Combine(snap, "sub");
+        var link = Path.Combine(sub, "link");
+        var outside = Path.Combine(root, "outside-dangling");
+        const string label = "E05-2 control: dangling-junction tree retained without throwing";
+        try
+        {
+            Directory.CreateDirectory(sub);
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(Marker(snap), "owner");
+            var (ok, output) = MakeJunction(link, outside);
+            if (!ok)
+            {
+                T(false, label + " :: junction creation failed: " + output);
+                return;
+            }
+            ForceDelete(outside);
+            if (Directory.Exists(outside))
+            {
+                T(false, label + " :: setup: junction target was not removed");
+                return;
+            }
+            T(Cleanup(snap, null, label) && Directory.Exists(snap) && File.Exists(Marker(snap)), label);
+        }
+        finally
+        {
+            try { Directory.Delete(link, false); }
+            catch { }
+            ForceDelete(snap);
+            ForceDelete(outside);
+            DeleteMarker(snap);
+        }
+    });
+    Case("class mixed sweep", () =>
+    {
+        var pd = Path.Combine(root, "mixed");
+        var clean = MkStale(pd, "tmdl-validate-mix-clean", 50);
+        var owned = MkStale(pd, "tmdl-validate-mix-owned", 10);
+        var linked = MkStale(pd, "tmdl-validate-mix-linked", 10);
+        var outside = Path.Combine(root, "outside-mix");
+        var victim = Path.Combine(outside, "victim.txt");
+        const string linkedLabel = "class: linked stale tree refused whole in mixed sweep";
+        try
+        {
+            Directory.CreateDirectory(outside);
+            File.WriteAllText(victim, "mixed victim");
+            SetReadOnly(victim);
+            var sub = Directory.CreateDirectory(Path.Combine(linked, "sub")).FullName;
+            var linkedOwn = Directory.EnumerateFiles(linked, "*.txt", SearchOption.AllDirectories).First();
+            SetReadOnly(linkedOwn);
+            var (ok, output) = MakeJunction(Path.Combine(sub, "link"), outside);
+            if (!ok)
+            {
+                T(false, linkedLabel + " :: junction creation failed: " + output);
+                T(false, "class: outside victim modified in mixed sweep :: junction creation failed: " + output);
+            }
+            var ownedMarkerContent = File.ReadAllText(Marker(owned));
+            var ownedMarkerAttrs = AttrTag(Marker(owned));
+            var held = OpenMarker(owned);
+            try
+            {
+                var ownedBefore = SnapshotState(owned);
+                var linkedBefore = SnapshotState(linked);
+                var linkedMarkerContent = File.ReadAllText(Marker(linked));
+                var linkedMarkerAttrs = AttrTag(Marker(linked));
+                var victimAttrs = File.GetAttributes(victim) & FileAttributes.ReadOnly;
+                var victimContent = File.ReadAllText(victim);
+                Sweep(pd);
+                T(!Directory.Exists(clean) && !File.Exists(Marker(clean)),
+                    "class: clean stale tree cleaned in mixed sweep");
+                T(Directory.Exists(owned) && ownedBefore.SequenceEqual(SnapshotState(owned)) && File.Exists(Marker(owned)),
+                    "class: live-owned tree untouched in mixed sweep");
+                bool heldUsable;
+                try { heldUsable = held.CanRead && held.Length >= 0; } catch { heldUsable = false; }
+                T(heldUsable, "class: live-owner handle unaffected in mixed sweep");
+                if (ok)
+                {
+                    T(Directory.Exists(linked) && linkedBefore.SequenceEqual(SnapshotState(linked)) && File.Exists(Marker(linked))
+                        && File.ReadAllText(Marker(linked)) == linkedMarkerContent && AttrTag(Marker(linked)) == linkedMarkerAttrs,
+                        linkedLabel);
+                    T(File.Exists(victim) && File.ReadAllText(victim) == victimContent && victimAttrs != 0 && IsReadOnly(victim),
+                        "class: outside victim modified in mixed sweep");
+                }
+                T(!activeDict.Contains(clean) && !activeDict.Contains(owned) && !activeDict.Contains(linked),
+                    "class: claims removed after mixed sweep");
+            }
+            finally { held.Dispose(); }
+            T(File.Exists(Marker(owned)) && File.ReadAllText(Marker(owned)) == ownedMarkerContent && AttrTag(Marker(owned)) == ownedMarkerAttrs,
+                "class: live-owned marker unchanged in mixed sweep");
+        }
+        finally
+        {
+            foreach (var tree in new[] { clean, owned, linked })
+            {
+                ForceDelete(tree);
+                DeleteMarker(tree);
+            }
+            ForceDelete(outside);
+        }
+    });
+}
+finally { ForceDelete(root); }
+
+Console.WriteLine(failures.Count == 0 ? "tmdl cleanup acceptance passed" : $"tmdl cleanup acceptance FAILED ({failures.Count})");
+return failures.Count == 0 ? 0 : 1;
+''', "utf-8")
+    label = "offline tmdl cleanup: lease retention, descendant-link refusal and scan failure"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "TmdlCleanup.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"tmdl cleanup acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"tmdl cleanup build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
+    test_tmdl_cleanup(tmp)
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")
