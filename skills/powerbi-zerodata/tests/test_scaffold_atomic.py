@@ -62,6 +62,30 @@ class ScaffoldAtomicTests(unittest.TestCase):
             _write(os.path.join(mdef, "tables", f"{name}.tmdl"), _table(name, cols))
         return ws, project
 
+    def test_measure_table_model_write_failure_leaves_no_table_file(self):
+        # PKG-T1-02 (A-scaffold-1): _write_table must commit the table file and the
+        # model.tmdl reference as one edit. The fault seam is pbz.common.replace_bytes,
+        # the funnel of both the per-file write_text loop (base) and commit_bytes (fixed):
+        # the table-file write passes through, the model.tmdl write is attempted and fails.
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        seen = []
+        real_replace = common.replace_bytes
+
+        def flaky_replace(path, data, *, root=None):
+            seen.append(os.path.basename(path))
+            if os.path.basename(path) == "model.tmdl":
+                raise OSError("injected model.tmdl write failure")
+            return real_replace(path, data, root=root)
+
+        with patch.object(common, "replace_bytes", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                scaffold.measure_table(ws, project, "Ghost")
+        self.assertIn("Ghost.tmdl", seen, "the table-file write never happened")
+        self.assertIn("model.tmdl", seen, "the model.tmdl write was never attempted")
+        self.assertEqual(_bytes(ws.mirror), before,
+                         "a failed model.tmdl write left the new table file (or other bytes) behind")
+
     def test_second_relate_invalid_writes_nothing(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)

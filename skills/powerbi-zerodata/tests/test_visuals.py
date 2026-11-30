@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import zipfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -196,6 +197,252 @@ def main() -> int:
     res = keep(mirror.push(ws, project))
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
     check(res["result"] == "PUSHED" and not errs, f"second push: {res.get('result')} {errs}")
+
+    # ---------------------------------------------------------------- PKG-T1-02: registration commit protocol (A-visuals-1)
+    # A private import is one logical operation across the pending package, the report.json
+    # registration and the contract: any failure leaves all three exactly as they were, or
+    # raises RECOVERY_REQUIRED naming what could not be restored. Registration writes go
+    # through visuals.commit_bytes, the seam the base code also funnels through.
+    G2 = "pbzProtoVisual9876543210ZYX"
+
+    def make_pbiviz_v(path, guid, version):
+        payload = {"visual": {"guid": guid, "name": "pbzTestVisual", "displayName": "PBZ Test Visual",
+                              "version": version},
+                   "apiVersion": "5.11.0",
+                   "capabilities": {"dataRoles": [{"name": "category", "kind": "Grouping", "displayName": "Category"}],
+                                    "dataViewMappings": [], "objects": {}},
+                   "content": {"js": f"var x = '{CANARY_JS}';", "css": "", "iconBase64": ""}}
+        manifest = {"visual": payload["visual"], "resources": [{"resourceId": "rId0", "sourceType": 5,
+                                                                 "file": f"resources/{guid}.pbiviz.json"}],
+                    "version": version}
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("package.json", json.dumps(manifest))
+            z.writestr(f"resources/{guid}.pbiviz.json", json.dumps(payload))
+
+    def tree(d):
+        out = {}
+        for cur, _ds, fs in os.walk(d):
+            for f in fs:
+                p = os.path.join(cur, f)
+                with open(p, "rb") as h:
+                    out[os.path.relpath(p, d)] = h.read()
+        return out
+
+    def rj_bytes():
+        with open(rj, "rb") as h:
+            return h.read()
+
+    def contract_bytes(guid):
+        p = visuals._contract_path(ws, guid)
+        if not os.path.isfile(p):
+            return None
+        with open(p, "rb") as h:
+            return h.read()
+
+    def pend_siblings(guid):
+        d = os.path.join(ws.private, visuals.PENDING)
+        return sorted(n for n in os.listdir(d) if n.startswith(guid)) if os.path.isdir(d) else []
+
+    def attempt(fn, *args, **kw):
+        try:
+            return ("ok", fn(*args, **kw))
+        except PbzError as e:
+            return ("pbz", e)
+        except Exception as e:  # noqa: BLE001
+            return ("err", e)
+
+    pv3 = os.path.join(tmp, "proto.pbiviz")
+    make_pbiviz_v(pv3, G2, "1.0.0")
+    r = keep(visuals.import_pbiviz(ws, project, pv3, "private"))
+    check(r.get("registered") == "private" and r.get("report_json") == "added", f"protocol control import: {r}")
+    pend2 = visuals._pending_dir(ws, G2)
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    check(base_contract is not None and set(base_pend) == {"package.json", f"resources/{G2}.pbiviz.json"},
+          f"protocol control state: {sorted(base_pend)}")
+    pv3b = os.path.join(tmp, "proto2.pbiviz")
+    make_pbiviz_v(pv3b, G2, "2.0.0")
+
+    # registration write fails during a first import: nothing may remain, and the
+    # exact injected error propagates
+    G6 = "pbzProtoRegFail44444444444DD"
+    pv6 = os.path.join(tmp, "proto-regfail.pbiviz")
+    make_pbiviz_v(pv6, G6, "1.0.0")
+    reg_boom = OSError("injected registration failure")
+    with patch.object(visuals, "commit_bytes", side_effect=reg_boom):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv6, "private")
+    check(kind == "err" and e is reg_boom, f"registration failure propagation: {kind} {e}")
+    check(rj_bytes() == base_rj and pend_siblings(G6) == [] and contract_bytes(G6) is None,
+          "a failed registration left report.json changed, a pending package or a contract")
+
+    # staging fails midway (entries 'a' and 'a/b' collide): the old package survives.
+    # Each fault scenario re-snapshots the G2 state it starts from, so an earlier
+    # scenario's residue cannot make a later scenario red.
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    pv3c = os.path.join(tmp, "proto-collide.pbiviz")
+    make_pbiviz_v(pv3c, G2, "3.0.0")
+    with zipfile.ZipFile(pv3c, "a") as z:
+        z.writestr("a", "x")
+        z.writestr("a/b", "y")
+    kind, e = attempt(visuals.import_pbiviz, ws, project, pv3c, "private", replace=True)
+    check(kind in ("err", "pbz"), f"a colliding package imported cleanly: {kind}")
+    check(rj_bytes() == base_rj and tree(pend2) == base_pend and contract_bytes(G2) == base_contract,
+          "a failed staging changed report.json, the pending package or the contract")
+    check(pend_siblings(G2) == [G2], f"staging left residue: {pend_siblings(G2)}")
+
+    # the registration snapshot read fails before any mutation
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    snap_boom = OSError("injected snapshot failure")
+    with patch.object(visuals, "_report_json", side_effect=snap_boom):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv3b, "private", replace=True)
+    check(kind == "err" and e is snap_boom, f"snapshot failure propagation: {kind} {e}")
+    check(rj_bytes() == base_rj and tree(pend2) == base_pend and contract_bytes(G2) == base_contract,
+          "a failed snapshot read changed report.json, the pending package or the contract")
+
+    # the install rename fails during a replacement: old package back in place, no residue
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    real_rename = os.rename
+    install_boom = OSError("injected install failure")
+
+    def rename_fail_install(src, dst):
+        if ".staging-" in src:
+            raise install_boom
+        return real_rename(src, dst)
+
+    with patch("os.rename", side_effect=rename_fail_install):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv3b, "private", replace=True)
+    check(kind == "err" and e is install_boom, f"install failure propagation: {kind} {e}")
+    check(tree(pend2) == base_pend and rj_bytes() == base_rj and contract_bytes(G2) == base_contract,
+          "a failed install changed the pending package, report.json or the contract")
+    check(pend_siblings(G2) == [G2], f"install failure left residue: {pend_siblings(G2)}")
+
+    # install and restore renames both fail: RECOVERY_REQUIRED, backup preserved untouched.
+    # Distinct instances per rename, so the chain must name the ORIGINAL (install) failure.
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    install_boom2 = OSError("injected install rename failure")
+    restore_boom = OSError("injected restore rename failure")
+
+    def rename_fail_both(src, dst):
+        if ".staging-" in src:
+            raise install_boom2
+        if ".backup-" in src:
+            raise restore_boom
+        return real_rename(src, dst)
+
+    with patch("os.rename", side_effect=rename_fail_both):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv3b, "private", replace=True)
+    sibs = pend_siblings(G2)
+    check(kind == "pbz" and e.code == "RECOVERY_REQUIRED", f"double rename failure: {kind} {e}")
+    if kind == "pbz":
+        check(e.__cause__ is install_boom2,
+              "RECOVERY_REQUIRED is not chained from the original install rename failure")
+        backup_path = os.path.join(ws.private, visuals.PENDING, sibs[0]) if sibs else ""
+        # pend2 is a prefix of backup_path, so the pending path must be named outside
+        # the backup path mention for the check to discriminate.
+        check(bool(backup_path) and backup_path in e.detail and pend2 in e.detail.replace(backup_path, ""),
+              f"RECOVERY_REQUIRED does not name both actual paths: {e.detail}")
+    check(len(sibs) == 1 and ".backup-" in sibs[0], f"double rename failure siblings: {sibs}")
+    if len(sibs) == 1:
+        check(tree(os.path.join(ws.private, visuals.PENDING, sibs[0])) == base_pend,
+              "the preserved backup does not hold the previous package byte for byte")
+    check(not os.path.isdir(pend2), "the pending dir exists after an unrecoverable swap")
+    check(rj_bytes() == base_rj and contract_bytes(G2) == base_contract,
+          "an unrecoverable swap changed report.json or the contract")
+    # restore the fixture state for the remaining scenarios
+    if len(sibs) == 1 and ".backup-" in sibs[0]:
+        os.rename(os.path.join(ws.private, visuals.PENDING, sibs[0]), pend2)
+
+    # first import whose install rename fails: no package, registration or contract remains
+    G3 = "pbzProtoFirst1111111111111AA"
+    pv4 = os.path.join(tmp, "proto-first.pbiviz")
+    make_pbiviz_v(pv4, G3, "1.0.0")
+    with patch("os.rename", side_effect=rename_fail_install):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv4, "private")
+    check(kind == "err" and e is install_boom, f"first-import install failure: {kind} {e}")
+    check(pend_siblings(G3) == [] and contract_bytes(G3) is None and G3.encode() not in rj_bytes(),
+          "a failed first import left a package, contract or registration behind")
+
+    # report.json changes between the registration snapshot and its commit: the commit
+    # refuses, the concurrent bytes survive, the staged package is removed
+    G7 = "pbzProtoRace55555555555555EE"
+    pv7 = os.path.join(tmp, "proto-race.pbiviz")
+    make_pbiviz_v(pv7, G7, "1.0.0")
+    race_rj = rj_bytes()
+    real_plan_text = getattr(visuals, "_plan_registration_text", None)
+    if real_plan_text is None:
+        check(False, "visuals._plan_registration_text seam missing (registration is not planned from one snapshot)")
+    else:
+        def plan_then_race(*args, **kw):
+            out = real_plan_text(*args, **kw)
+            with open(rj, "ab") as h:
+                h.write(b" ")
+            return out
+
+        with patch.object(visuals, "_plan_registration_text", side_effect=plan_then_race):
+            kind, e = attempt(visuals.import_pbiviz, ws, project, pv7, "private")
+        check(kind == "pbz" and e.code == "RECOVERY_REQUIRED", f"binding race outcome: {kind} {e}")
+        check(rj_bytes() == race_rj + b" ", "the binding race overwrote the concurrent report.json edit")
+        check(pend_siblings(G7) == [] and contract_bytes(G7) is None,
+              "the binding race left a pending package or a contract")
+        with open(rj, "wb") as h:
+            h.write(race_rj)
+
+    # the contract save fails after the registration committed, and a concurrent edit makes
+    # the registration unrestorable: the package rollback still runs, RECOVERY_REQUIRED
+    G8 = "pbzProtoSave66666666666666FF"
+    pv8 = os.path.join(tmp, "proto-save.pbiviz")
+    make_pbiviz_v(pv8, G8, "1.0.0")
+    save_rj = rj_bytes()
+
+    contract_boom = OSError("injected contract failure")
+
+    def save_contract_race(_ws, _c):
+        with open(rj, "ab") as h:
+            h.write(b" ")
+        raise contract_boom
+
+    with patch.object(visuals, "_save_contract", side_effect=save_contract_race):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv8, "private")
+    check(kind == "pbz" and e.code == "RECOVERY_REQUIRED", f"contract failure outcome: {kind} {e}")
+    if kind == "pbz":
+        check(e.__cause__ is contract_boom, "contract-failure RECOVERY_REQUIRED is not chained from the save error")
+    check(G8.encode() in rj_bytes() and rj_bytes().endswith(b" "),
+          "the unrestorable registration was removed or overwritten")
+    check(pend_siblings(G8) == [], "the package rollback was skipped when the registration restore failed")
+    check(contract_bytes(G8) is None, "a contract exists even though its save failed")
+    with open(rj, "wb") as h:
+        h.write(save_rj)
+
+    # public register and import: a failed registration write leaves no contract behind
+    G4 = "pbzProtoReg222222222222222BB"
+    reg_boom2 = OSError("injected registration failure")
+    with patch.object(visuals, "commit_bytes", side_effect=reg_boom2):
+        kind, e = attempt(visuals.register, ws, project, G4, "public", ["values:measure"])
+    check(kind == "err" and e is reg_boom2, f"register failure propagation: {kind} {e}")
+    check(contract_bytes(G4) is None and G4.encode() not in rj_bytes(),
+          "a failed public register left a contract or a registration behind")
+    r = keep(visuals.register(ws, project, G4, "public", ["values:measure"]))
+    check(r.get("registered") == "public" and r.get("report_json") == "added", f"register control: {r}")
+    G5 = "pbzProtoPub333333333333333CC"
+    pv5 = os.path.join(tmp, "proto-pub.pbiviz")
+    make_pbiviz_v(pv5, G5, "1.0.0")
+    reg_boom3 = OSError("injected registration failure")
+    with patch.object(visuals, "commit_bytes", side_effect=reg_boom3):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv5, "public")
+    check(kind == "err" and e is reg_boom3, f"public import failure propagation: {kind} {e}")
+    check(contract_bytes(G5) is None and G5.encode() not in rj_bytes(),
+          "a failed public import left a contract or a registration behind")
+    r = keep(visuals.import_pbiviz(ws, project, pv5, "public"))
+    check(r.get("report_json") == "added" and contract_bytes(G5) is not None, f"public import control: {r}")
+    # register with a failing contract save and a clean report: the registration is
+    # rolled back byte-identically and the original error propagates (not masked)
+    G9 = "pbzProtoRegSave77777777777GG"
+    reg_rj = rj_bytes()
+    reg_save_boom = OSError("injected contract failure")
+    with patch.object(visuals, "_save_contract", side_effect=reg_save_boom):
+        kind, e = attempt(visuals.register, ws, project, G9, "public", ["values:measure"])
+    check(kind == "err" and e is reg_save_boom, f"register contract failure propagation: {kind} {e}")
+    check(rj_bytes() == reg_rj and contract_bytes(G9) is None,
+          "a failed register contract save left the registration or a contract behind")
 
     # ---------------------------------------------------------------- package code stays out
     blobs = [json.dumps(outputs, ensure_ascii=False)]

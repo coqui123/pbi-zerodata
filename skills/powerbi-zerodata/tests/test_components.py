@@ -258,6 +258,69 @@ def main() -> int:
     if canary_available:
         check(any(f.get("code") == "REPORT_SCHEMA_PASSED" for f in staged_findings),
               f"Canary push did not run schema validation: {staged_findings}")
+    # ---------------------------------------------------------------- PKG-T1-02: geometry and bookmark gating
+    # A-components-1: non-finite or overflowing geometry must refuse before any write.
+    pages_dir = os.path.join(project.mirror_report, "definition", "pages")
+
+    def visual_files():
+        out = {}
+        for cur, _d, fs in os.walk(pages_dir):
+            for f in fs:
+                p = os.path.join(cur, f)
+                with open(p, "rb") as h:
+                    out[os.path.relpath(p, pages_dir)] = h.read()
+        return out
+
+    def refused_gate(fn, *args, **kw):
+        # Like refused(), but a non-PbzError escape (the base raises ValueError or
+        # OverflowError after committing) is a failed check, not a crashed suite.
+        try:
+            fn(*args, **kw)
+            check(False, f"{fn.__name__} {kw} should fail with BAD_REQUEST")
+        except PbzError as e:
+            check(e.code == "BAD_REQUEST", f"{fn.__name__}: {e.code} {e.detail} (want BAD_REQUEST)")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"{fn.__name__} {kw} raised {type(e).__name__} instead of a BAD_REQUEST refusal: {e}")
+
+    # Each case snapshots the page tree (paths and contents) immediately before its
+    # own call, so one case's residue can never make a later case red.
+    snap = visual_files()
+    refused_gate(components.copy_visual, ws, project, "Overview", "v_card", pos="nan,0")
+    check(visual_files() == snap, "copy_visual with --pos nan,0 wrote files before refusing")
+    snap = visual_files()
+    refused_gate(components.copy_visual, ws, project, "Overview", "v_card", pos="inf,0,300,200")
+    check(visual_files() == snap, "copy_visual with --pos inf wrote files before refusing")
+    card_path = vpath("p1", "v_card")
+    card = load(card_path)
+    orig_pos = dict(card["position"])
+    card["position"]["width"] = float("inf")
+    save(card_path, card)
+    snap = visual_files()
+    refused_gate(components.copy_visual, ws, project, "Overview", "v_card")
+    check(visual_files() == snap, "copy_visual with a stored infinite width wrote files before refusing")
+    card["position"] = dict(orig_pos, x=-1e308)
+    save(card_path, card)
+    snap = visual_files()
+    refused_gate(components.copy_visual, ws, project, "Overview", "v_card", pos="1e308,0")
+    check(visual_files() == snap, "copy_visual with an overflowing shift wrote files before refusing")
+    card["position"] = orig_pos
+    save(card_path, card)
+
+    # A-components-2: bookmark inspection must not raise after (or before) the copy commits.
+    bdir = os.path.join(project.mirror_report, "definition", "bookmarks")
+    os.makedirs(bdir, exist_ok=True)
+    with open(os.path.join(bdir, "Good.bookmark.json"), "w", encoding="utf-8") as f:
+        json.dump({"explorationState": {"activeSection": "p1", "sections": {}}}, f)
+    with open(os.path.join(bdir, "Bad.bookmark.json"), "w", encoding="utf-8") as f:
+        f.write("[1, 2, 3]\n")
+    os.makedirs(os.path.join(bdir, "Dir.bookmark.json"), exist_ok=True)
+    try:
+        rb = components.copy_page(ws, project, "Overview", "Bookmark Copy")
+        check(any("bookmarks are not copied (3 on the source page)" in n for n in rb["notes"]),
+              f"copy_page with malformed bookmarks: notes {rb.get('notes')}")
+    except Exception as e:  # noqa: BLE001 - the base raises AttributeError/OSError after committing
+        check(False, f"copy_page raised on malformed bookmarks after committing: {type(e).__name__} {e}")
+
     comparison_checks(check)
 
     if fails:

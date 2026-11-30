@@ -1230,6 +1230,78 @@ with open(sys.argv[1], 'a+b') as handle:
                                         {"state": state, "entries": []})
             self.assertEqual(result["result"], "RECOVERY_REQUIRED")
 
+    # ------------------------------------------------------ PKG-T1-02: commit durability unknown (A-mirror-8)
+    def _commit_save_and_reread_fail(self, persisted):
+        """The COMMITTED journal save fails and the reread of the journal fails too, so
+        durability is unknown. The caller is told the operation failed (RECOVERY_REQUIRED),
+        so the transaction's writes must be rolled back from the in-memory journal."""
+        import builtins
+        from pbz import mirror_txn
+        from pbz.common import PbzError
+        real_save = mirror_txn._save
+        real_open = builtins.open
+        armed = {"on": False}
+
+        def fail_commit(directory, journal):
+            if journal["state"] == "COMMITTED":
+                armed["on"] = True
+                if persisted:
+                    real_save(directory, journal)
+                raise OSError("commit save failed")
+            return real_save(directory, journal)
+
+        hits = {"n": 0}
+
+        def flaky_open(file, mode="r", *args, **kwargs):
+            if armed["on"] and str(file).endswith("journal.json") and mode in ("r", "rt"):
+                hits["n"] += 1
+                raise OSError("journal reread failed")
+            return real_open(file, mode, *args, **kwargs)
+
+        def edit():
+            self._write(self.path, b"new")
+            return "fn result"
+
+        with patch.object(mirror_txn, "_save", fail_commit), patch("builtins.open", flaky_open):
+            with self.assertRaises(PbzError) as caught:
+                self._run(edit)
+        self.assertGreaterEqual(hits["n"], 1, "the journal reread seam never fired")
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), self.before,
+                         "the failed transaction left its writes in place")
+        parent = mirror._transaction_dir(self.ws, self.project)
+        self.assertFalse([n for n in os.listdir(parent) if n.startswith("edit-")],
+                         "the rolled-back transaction left its journal directory behind")
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+
+    def test_commit_save_fails_before_persisting_and_reread_fails(self):
+        self._commit_save_and_reread_fail(False)
+
+    def test_commit_save_fails_after_persisting_and_reread_fails(self):
+        self._commit_save_and_reread_fail(True)
+
+    def test_transaction_rolls_back_all_writes_on_late_failure(self):
+        # Class-level assertion for PKG-T1-02: a transaction whose writes are all in place
+        # and verified inside fn() still ends byte-identical to its start when a late
+        # verification step fails; the exact error propagates and no journal remains.
+        second = os.path.join(self.project.mirror_model, "definition", "tables", "U.tmdl")
+        common.replace_bytes(second, b"table U\n", root=self.ws.mirror)
+        second_before = common.read_checked(second, root=self.ws.mirror)
+
+        def edit():
+            self._write(self.path, b"new one")
+            self._write(second, b"new two")
+            self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), b"new one")
+            self.assertEqual(common.read_checked(second, root=self.ws.mirror), b"new two")
+            raise RuntimeError("late verification failed")
+
+        with self.assertRaisesRegex(RuntimeError, "late verification failed"):
+            self._run(edit)
+        self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), self.before)
+        self.assertEqual(common.read_checked(second, root=self.ws.mirror), second_before)
+        parent = mirror._transaction_dir(self.ws, self.project)
+        self.assertFalse([n for n in os.listdir(parent) if n.startswith("edit-")])
+
 
 if __name__ == "__main__":
     unittest.main()
