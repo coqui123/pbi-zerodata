@@ -6,7 +6,7 @@ import json
 import os
 import re
 
-from . import tmdl
+from . import tmdl, tokens
 from .common import (PbzError, _workspace_root, anchor_mirror, commit_bytes, pbz_state_path,
                      preflight_regular, read_checked)
 from .describe import field_usage
@@ -214,7 +214,33 @@ def build(ws, project, include_all: bool = False) -> dict:
                     raise
                 except (OSError, ValueError, UnicodeError):
                     pass
-                pages.setdefault(pname, set()).add(f"{vid}: layout/format/binding changed" if vid else "page settings changed")
+                if vid:
+                    item = f"{vid}: layout/format/binding changed"
+                    if _page_segment(vid):
+                        vpath = os.path.join(project.mirror_report, "definition", "pages", pid,
+                                             "visuals", vid, "visual.json")
+                        vdoc = None
+                        try:
+                            if os.path.lexists(vpath):
+                                vdoc = json.loads(read_checked(vpath, root=ws.mirror).decode("utf-8-sig"))
+                        except PbzError:
+                            raise
+                        except (OSError, ValueError, UnicodeError):
+                            vdoc = None
+                        if isinstance(vdoc, dict):
+                            vstate, vversion = tokens.visual_schema_state(vdoc.get("$schema"))
+                            if tokens.visual_masked(vstate, vdoc.keys()):
+                                if vstate == "unsupported":
+                                    item = (f"{vid}: layout/format/binding changed (visualContainer schema "
+                                            f"{vversion} is not supported by this build, so the mirror cannot "
+                                            "show this visual: check it in Desktop)")
+                                else:
+                                    item = (f"{vid}: layout/format/binding changed (its $schema declaration "
+                                            "is missing or unusable, so the mirror cannot show this visual: "
+                                            "check it in Desktop)")
+                    pages.setdefault(pname, set()).add(item)
+                else:
+                    pages.setdefault(pname, set()).add("page settings changed")
             elif obj.strip():
                 model_items.append(obj)
     lines = [f"# Visual review checklist: {project.name}", "",
