@@ -205,7 +205,8 @@ def tree_digest(ws, project) -> str:
             raise PbzError("SCAN_FAILED", "filesystem scan failed") from None
         h.update(hashlib.sha256(data).digest())
 
-    def _walk_dir(prefix: str, root_dir: str, root_stat: tuple[int, int]) -> None:
+    def _walk_dir(prefix: str, root_dir: str, root_stat: tuple[int, int],
+                  read_roots: list[tuple[str, str]] | None = None) -> None:
         try:
             st_before = os.lstat(root_dir)
         except OSError:
@@ -262,7 +263,14 @@ def tree_digest(ws, project) -> str:
             for fname in files:
                 fpath = os.path.join(cur, fname)
                 rel = os.path.relpath(fpath, root_dir)
-                _hash_file(prefix, rel, fpath, root_dir)
+                read_root = root_dir
+                longest_subtree = ""
+                for subtree_abs, read_root_abs in read_roots or []:
+                    if ((fpath == subtree_abs or fpath.startswith(subtree_abs + os.sep)) and
+                            len(subtree_abs) > len(longest_subtree)):
+                        longest_subtree = subtree_abs
+                        read_root = read_root_abs
+                _hash_file(prefix, rel, fpath, read_root)
 
         # Post-traversal sweep: re-verify every recorded directory's identity, type, and link status
         for d_path, expected_stat in dir_identities.items():
@@ -285,6 +293,7 @@ def tree_digest(ws, project) -> str:
                 raise PbzError("UNSAFE_PATH", "directory modified or replaced during traversal")
 
     # 1. Mirror targets: model and report under project
+    project_roots: list[tuple[str, str]] = []
     model_dir = getattr(project, "mirror_model", None)
     if model_dir:
         checked = _inspect_path(model_dir, expect_dir=True, optional=True,
@@ -294,6 +303,7 @@ def tree_digest(ws, project) -> str:
             h.update(b"mirror:model:present:\n")
             abs_p, st_info = checked
             _walk_dir("mirror:model", abs_p, st_info)
+            project_roots.append((abs_p, abs_p))
         else:
             all_absent_paths.add(os.path.abspath(model_dir))
             h.update(b"mirror:model:absent:\n")
@@ -307,6 +317,7 @@ def tree_digest(ws, project) -> str:
             h.update(b"mirror:report:present:\n")
             abs_p, st_info = checked
             _walk_dir("mirror:report", abs_p, st_info)
+            project_roots.append((abs_p, abs_p))
         else:
             all_absent_paths.add(os.path.abspath(report_dir))
             h.update(b"mirror:report:absent:\n")
@@ -319,7 +330,7 @@ def tree_digest(ws, project) -> str:
         if checked:
             h.update(b"mirror:ws:present:\n")
             abs_p, st_info = checked
-            _walk_dir("mirror:ws", abs_p, st_info)
+            _walk_dir("mirror:ws", abs_p, st_info, read_roots=project_roots)
         else:
             all_absent_paths.add(os.path.abspath(ws_mirror))
             h.update(b"mirror:ws:absent:\n")

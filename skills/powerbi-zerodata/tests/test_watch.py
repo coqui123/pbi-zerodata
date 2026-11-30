@@ -1455,6 +1455,18 @@ class TestWatch(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
         self.assertEqual(ctx.exception.detail, "workspace root is required for watch")
 
+    def test_deep_project_file_at_containment_boundary_digests(self):
+        deepest = self.project.mirror_model
+        for depth in range(1, 64):
+            deepest = os.path.join(deepest, f"d{depth:02d}")
+        os.makedirs(deepest)
+        with open(os.path.join(deepest, "deep.tmdl"), "wb") as f:
+            f.write(b"table Deep\n")
+
+        digest = watch.tree_digest(self.ws, self.project)
+        self.assertIsInstance(digest, str)
+        self.assertEqual(len(digest), 64)
+
 
 if __name__ == "__main__":
     unittest.main()
