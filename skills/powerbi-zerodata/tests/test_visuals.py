@@ -422,6 +422,32 @@ def main() -> int:
     check(tree(pend2) == base_pend and contract_bytes(G2) == base_contract and rj_bytes() == base_rj,
           "a failed replacement contract save changed the package, the contract or report.json")
 
+    # replacement with an old package present but the registration absent from
+    # report.json: the registration write IS attempted, and its failure restores
+    # the old package, leaving the contract and report.json byte-identical
+    data = json.loads(rj_bytes())
+    data["resourcePackages"] = [e for e in data.get("resourcePackages", []) if e.get("name") != G2]
+    with open(rj, "w", encoding="utf-8") as h:
+        h.write(json.dumps(data, indent=2))
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    pv3d = os.path.join(tmp, "proto3.pbiviz")
+    make_pbiviz_v(pv3d, G2, "3.0.0")
+    reg_boom4 = OSError("injected replacement registration failure")
+    commit_calls = []
+
+    def commit_fail(ops, **kw):
+        commit_calls.append(ops)
+        raise reg_boom4
+
+    with patch.object(visuals, "commit_bytes", side_effect=commit_fail):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv3d, "private", replace=True)
+    check(kind == "err" and e is reg_boom4, f"replacement registration failure propagation: {kind} {e}")
+    check(bool(commit_calls) and str(commit_calls[0][0][1]).endswith("report.json"),
+          f"the registration write was never attempted: {commit_calls}")
+    check(tree(pend2) == base_pend and contract_bytes(G2) == base_contract and rj_bytes() == base_rj,
+          "a failed replacement registration changed the package, the contract or report.json")
+    check(pend_siblings(G2) == [G2], f"replacement registration failure left residue: {pend_siblings(G2)}")
+
     # public register and import: a failed registration write leaves no contract behind
     G4 = "pbzProtoReg222222222222222BB"
     reg_boom2 = OSError("injected registration failure")
