@@ -225,7 +225,7 @@ def main() -> int:
             for f in fs:
                 p = os.path.join(cur, f)
                 with open(p, "rb") as h:
-                    out[os.path.relpath(p, d)] = h.read()
+                    out[os.path.relpath(p, d).replace("\\", "/")] = h.read()
         return out
 
     def rj_bytes():
