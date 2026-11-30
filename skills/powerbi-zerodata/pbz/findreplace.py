@@ -176,12 +176,17 @@ def find(ws, project, pattern: str, kind: str = "any") -> dict:
     name_hits = [{"kind": k, "name": name, "table": table}
                  for k, name, table in _names(model, kind) if rx.search(name)]
     snippets = []
+    snippet_total = 0
     for rel, text in sorted(mirror.mirror_texts(ws, project).items()):
         for i, line in enumerate(text.split("\n"), 1):
-            if rx.search(line) and len(snippets) < 50:
+            if not rx.search(line):
+                continue
+            snippet_total += 1
+            if len(snippets) < 50:
                 snippets.append({"file": rel, "line": i, "text": _snippet(line)})
     return {"verb": "find", "project": project.name, "names": name_hits[:100],
-            "name_count": len(name_hits), "snippets": snippets, "snippet_count": len(snippets)}
+            "name_count": len(name_hits), "snippets": snippets, "snippet_count": len(snippets),
+            "snippet_total": snippet_total, "snippets_truncated": snippet_total > 50}
 
 
 def _outside_count(texts, rx) -> int:

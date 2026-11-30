@@ -164,15 +164,22 @@ def report(ws, project, extra_reports=(), include_all: bool = False, impact: boo
 
 
 def lineage(ws, project, target: str, direction: str = "down", depth: int = 6, extra_reports=()) -> dict:
+    if direction not in ("up", "down"):
+        raise PbzError("BAD_REQUEST", "direction must be 'up' or 'down'")
     g = usage.build(ws, project, extra_reports)
     hits = g.find(target)
     if not hits:
         raise PbzError("NOT_FOUND", target)
     trees = []
+    budget = {"remaining": 500, "truncated": False}
     for k in hits[:3]:
-        trees.append(_tree(g, k, direction, depth, set()))
+        if not budget["remaining"]:
+            budget["truncated"] = True
+            break
+        trees.append(_tree(g, k, direction, depth, set(), budget))
     return {"verb": "lineage", "project": project.name, "target": target, "direction": direction,
-            "state": {g.label(k): g.state[k] for k in hits[:3]}, "trees": trees}
+            "state": {g.label(k): g.state[k] for k in hits[:3]}, "trees": trees,
+            "hits_total": len(hits), "hits_truncated": len(hits) > 3, "trees_truncated": budget["truncated"]}
 
 
 def what_if(ws, project) -> dict:
@@ -212,7 +219,9 @@ def what_if(ws, project) -> dict:
             "columns": columns[:500]}
 
 
-def _tree(g, k, direction, depth, path) -> dict:
+def _tree(g, k, direction, depth, path, budget=None) -> dict:
+    if budget is not None:
+        budget["remaining"] -= 1
     o = g.objects[k]
     node = {"object": o.label(), "kind": o.kind}
     if o.kind in ("column", "measure", "hierarchy", "calc_item") and o.table:
@@ -229,14 +238,20 @@ def _tree(g, k, direction, depth, path) -> dict:
         for e in g.out.get(k, []):
             if e.via == "home":
                 continue
-            kids.append(dict(_tree(g, e.dst, direction, depth - 1, path), via=e.via))
+            if budget is not None and not budget["remaining"]:
+                node["truncated"] = budget["truncated"] = True
+                break
+            kids.append(dict(_tree(g, e.dst, direction, depth - 1, path, budget), via=e.via))
         if o.kind == "column" and o.extra.get("source_column"):
             node["source_column"] = o.extra["source_column"]
     else:
         for e in g.inc.get(k, []):
             if e.via in ("home", "calc_item"):
                 continue
-            kids.append(dict(_tree(g, e.src, direction, depth - 1, path), via=e.via))
+            if budget is not None and not budget["remaining"]:
+                node["truncated"] = budget["truncated"] = True
+                break
+            kids.append(dict(_tree(g, e.src, direction, depth - 1, path, budget), via=e.via))
         uses = g.usages.get(k, [])
         if uses:
             by_page: dict = {}

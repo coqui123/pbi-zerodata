@@ -156,29 +156,63 @@ def _azdo_value(value: str) -> str:
             .replace(";", "%3B").replace("]", "%5D"))
 
 
+def _severity_level(severity) -> str:
+    # Only the closed severity set _annotations() preserves maps to a level; bools and
+    # floats are not the integer levels (True == 1 and 2.0 == 2 in Python) and fall
+    # through to error like every other unknown value.
+    if type(severity) is int:
+        if severity == 1:
+            return "note"
+        if severity == 2:
+            return "warning"
+        return "error"
+    if severity == "informational":
+        return "note"
+    if severity == "warning":
+        return "warning"
+    return "error"
+
+
 def _ci_lines(kind: str, findings) -> list[str]:
     lines = []
     for ann in _annotations(findings):
+        level = _severity_level(ann["severity"])
         title = ann["rule"] or "pbz"
         # Rule and object only. Measure expressions are not annotation fields and stay out.
         message = f"{title} {ann['object']}".strip()
         if kind == "github":
-            lines.append("::error file=" + _github_property(ann["path"])
+            level = "notice" if level == "note" else level
+            lines.append(f"::{level} file=" + _github_property(ann["path"])
                          + ",title=" + _github_property(title)
                          + "::" + _github_data(message))
         elif kind == "azdo":
-            lines.append("##vso[task.logissue type=error;sourcepath="
+            level = "warning" if level == "note" else level
+            lines.append(f"##vso[task.logissue type={level};sourcepath="
                          + _azdo_value(ann["path"]) + "]" + _azdo_value(message))
+    omitted = len(findings) - 200
+    if omitted > 0:
+        message = f"{omitted} findings were not annotated"
+        if kind == "github":
+            lines.append(f"::warning::{message}")
+        elif kind == "azdo":
+            lines.append(f"##vso[task.logissue type=warning]{message}")
     return lines
 
 
 def _write_report(fmt: str, path: str, findings, root: str) -> None:
     if fmt == "sarif":
+        total = len(findings)
+        emitted = min(total, 500)
         body = json.dumps({
             "version": "2.1.0",
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
             "runs": [{"tool": {"driver": {"name": "pbz"}},
+                      "properties": {"pbz.total_findings": total,
+                                     "pbz.emitted_findings": emitted,
+                                     "pbz.omitted_findings": total - emitted,
+                                     "pbz.truncated": total > emitted},
                       "results": [{"ruleId": str(f.get("rule") or f.get("code") or "pbz"),
+                                   "level": _severity_level(f.get("severity")),
                                    "message": {"text": str(f.get("object") or f.get("rule") or "pbz")[:180]},
                                    "locations": [{"physicalLocation": {"artifactLocation": {
                                        "uri": str(f.get("where") or f.get("file") or "")}}}]}
@@ -239,6 +273,17 @@ def _write_report(fmt: str, path: str, findings, root: str) -> None:
             ET.SubElement(results, "UnitTestResult",
                           testName=str(finding.get("rule") or finding.get("code") or "pbz"),
                           outcome="Failed")
+        total = len(findings)
+        if total > 500:
+            sentinel = ET.SubElement(results, "UnitTestResult", testName="pbz.truncated", outcome="Failed")
+            output = ET.SubElement(sentinel, "Output")
+            error = ET.SubElement(output, "ErrorInfo")
+            ET.SubElement(error, "Message").text = (
+                f"Report truncated: 500 of {total} findings shown ({total - 500} omitted)"
+            )
+        summary = ET.SubElement(suite, "ResultSummary")
+        count = str(len(results))
+        ET.SubElement(summary, "Counters", total=count, executed=count, failed=count)
         body = ET.tostring(suite, encoding="unicode")
     else:
         raise PbzError("BAD_REQUEST", "format must be sarif, trx or junit")
@@ -263,9 +308,11 @@ def attach(ws, out: dict, findings, *, fail_on: str | None = None, since: str | 
     if ci:
         if ci not in ("github", "azdo"):
             raise PbzError("BAD_REQUEST", "ci must be github or azdo")
-        anns = _annotations(gated if fail_on else findings)
-        out["annotations"] = anns
-        _stderr(_ci_lines(ci, gated if fail_on else findings))
+        annotated = gated if fail_on else findings
+        out["annotations"] = _annotations(annotated)
+        out["annotations_total"] = len(annotated)
+        out["annotations_truncated"] = len(annotated) > 200
+        _stderr(_ci_lines(ci, annotated))
     if fmt:
         if not report:
             raise PbzError("BAD_REQUEST", "--format requires --out")

@@ -131,7 +131,7 @@ class EvidenceHonestyTests(unittest.TestCase):
             handle.write("".join(lines).encode("utf-8"))
         return path
 
-    def _review(self, accept=False):
+    def _review(self, accept=False, changes=None):
         def packet(ws, alias, text, folder):
             self.packets.append(text)
             return "pbz-workspace/REVIEW.md"
@@ -142,7 +142,7 @@ class EvidenceHonestyTests(unittest.TestCase):
 
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value=changes or {"result": "NO_HISTORY"}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", side_effect=accepted), \
@@ -781,6 +781,69 @@ class EvidenceHonestyTests(unittest.TestCase):
         checked = evidence.verify_chain(self.ws)
         self.assertEqual(checked["chain"], "OK")
         self.assertEqual(checked["records"], 2)
+
+    @staticmethod
+    def _changed(n: int) -> dict:
+        model = [{"kind": "column", "table": "Sales", "name": f"C{i:03d}", "status": "changed",
+                  "props": [{"prop": "description"}]} for i in range(n)]
+        return {"result": "CHANGED", "model": model, "report": []}
+
+    def test_changes_past_cap_disclose_total_and_truncation(self):
+        out = self._review(changes=self._changed(305))
+        self.assertEqual(len(out["changes"]), 300)
+        self.assertEqual(out["changes_total"], 305)
+        self.assertIs(out["changes_truncated"], True)
+
+    def test_changes_at_cap_are_not_truncated(self):
+        out = self._review(changes=self._changed(300))
+        self.assertEqual(len(out["changes"]), 300)
+        self.assertEqual(out["changes_total"], 300)
+        self.assertIs(out["changes_truncated"], False)
+
+    def test_skipped_entries_render_incomplete_section(self):
+        good = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
+        bad = [_line("validate", "NOPE", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"}),
+               _line("validate", "PARSED", "wrong-scope", {"errors": 0, "warnings": 0, "outcome": "PASS"}),
+               _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": SENTINEL})]
+        self._write_log("\n".join([good] + bad) + "\n")
+        out = self._review()
+        self.assertEqual(out["result"], "INCOMPLETE")
+        self.assertEqual(out["skipped"], 3)
+        packet = self.packets[-1]
+        self.assertIn("## Incomplete evidence", packet)
+        section = packet.split("## Incomplete evidence", 1)[1].split("\n## ", 1)[0]
+        self.assertRegex(section, r"\b3\b")
+        self.assertIn("INCOMPLETE", section)
+        self.assertNotIn(SENTINEL, packet)
+        # Placement: directly after the revision header lines, before the Evidence section.
+        self.assertLess(packet.index("Revision:"), packet.index("## Incomplete evidence"))
+        self.assertLess(packet.index("## Incomplete evidence"), packet.index("## Evidence"))
+
+    def test_incomplete_result_without_skips_renders_section(self):
+        out = {"verb": "review", "project": "Canary", "revision": {"mirror": M, "real": R},
+               "pending_edits": False, "edits_unknown": False, "classes": {}, "changes": [],
+               "changes_total": 0, "changes_truncated": False,
+               "next": [], "suggested_tests": [], "evidence": [],
+               "coverage": {"external_consumers": "none registered", "human_visual_review": "NOT_RUN"},
+               "result": "INCOMPLETE"}
+        text = evidence._markdown(out, self.ws, self.project, [])
+        self.assertIn("## Incomplete evidence", text)
+        section = text.split("## Incomplete evidence", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("INCOMPLETE", section)
+        # Placement: directly after the revision header lines.
+        self.assertLess(text.index("Revision:"), text.index("## Incomplete evidence"))
+        self.assertLess(text.index("## Incomplete evidence"), text.index("No pending edits"))
+
+    # Byte-identical control (D10): a complete packet is exactly what the base code renders.
+    COMPLETE_PACKET = '# Review packet: Canary\n\nRevision: mirror `maaaaaaaaaaaa`, real files `rbbbbbbbbbbbb`. Pending edits: no.\n\nNo pending edits since the last pull or push.\n\n## Evidence\n\n| Stage | Status | Verb | When | Summary |\n|---|---|---|---|---|\n| PARSED | CURRENT | validate | 2026-01-02T03:04:05 | {"errors": 0, "warnings": 0, "outcome": "PASS"} |\n| BOUND | NOT_RUN |  |  |  |\n| LOADED | NOT_RUN |  |  |  |\n| EXECUTED | NOT_RUN |  |  |  |\n| STATIC_CONTRACT | NOT_RUN |  |  |  |\n| SYNTHETIC | NOT_RUN |  |  |  |\n| HANDOFF | NOT_RUN |  |  |  |\n| HUMAN_ACCEPTED | NOT_RUN |  |  |  |\n\n### Evidence by scope\n\n| Stage | Scope | Freshness | Outcome |\n|---|---|---|---|\n| PARSED | validate | CURRENT | PASS |\n\n## Coverage\n\n- External consumers: none registered\n- Human visual review: NOT_RUN (`pbz review --accept` in a terminal)\n\nReal-data evidence above is verdicts only (counts and ids); values never enter this packet.\n'
+
+    def test_complete_review_has_no_incomplete_section(self):
+        self._write_log(_line("validate", "PARSED", "validate",
+                              {"errors": 0, "warnings": 0, "outcome": "PASS"}) + "\n")
+        out = self._review()
+        self.assertNotIn("result", out)
+        self.assertNotIn("## Incomplete evidence", self.packets[-1])
+        self.assertEqual(self.packets[-1], self.COMPLETE_PACKET)
 
 
 if __name__ == "__main__":

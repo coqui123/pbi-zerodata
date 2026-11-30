@@ -26,12 +26,18 @@ def verify(ws, project, extra_reports=()) -> dict:
         raise PbzError(res.get("class", "ENGINE_UNAVAILABLE"))
     g = usage.build(ws, project, extra_reports)
     engine_edges = set()
+    skipped = rejected = filtered = 0
     for e in res.get("edges", []):
         if len(e) != 6:
+            skipped += 1
             continue
         src, dst = _k(e[0], e[1], e[2]), _k(e[3], e[4], e[5])
-        if src and dst and src != dst and src[0] in ("measure", "column") and dst[0] in ("measure", "column"):
+        if src is None or dst is None:
+            rejected += 1
+        elif src != dst and src[0] in ("measure", "column") and dst[0] in ("measure", "column"):
             engine_edges.add((src, dst))
+        else:
+            filtered += 1
     ours = {(e.src, e.dst) for e in g.edges if e.via == "dax" and e.src[0] in ("measure", "column")
             and e.dst[0] in ("measure", "column")}
     engine_only = sorted(engine_edges - ours)
@@ -55,5 +61,9 @@ def verify(ws, project, extra_reports=()) -> dict:
     return {"verb": "unused-verify-engine", "project": project.name,
             "result": result,
             "edges": {"engine": len(engine_edges), "pbz": len(ours), "both": len(engine_edges & ours)},
-            "engine_only": [lab(p) for p in engine_only][:50], "pbz_only": [lab(p) for p in pbz_only][:50],
+            "engine_only": [lab(p) for p in engine_only[:50]], "pbz_only": [lab(p) for p in pbz_only[:50]],
+            "exclusions": {"engine_rows_skipped": skipped, "engine_rows_rejected": rejected,
+                           "engine_edges_filtered": filtered, "total": skipped + rejected + filtered},
+            "engine_only_total": len(engine_only), "pbz_only_total": len(pbz_only),
+            "engine_only_truncated": len(engine_only) > 50, "pbz_only_truncated": len(pbz_only) > 50,
             "note": note}

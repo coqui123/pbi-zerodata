@@ -459,6 +459,9 @@ def _equal(ws, project, model, left, right, by, where, tol) -> dict:
     if r.get("error"):
         return {"status": "ERROR", "class": r["error"]}
     rows = r["rows"]
+    if r.get("truncated"):
+        return {"status": "NOT_COMPARABLE", "mismatch": "UNKNOWN", "groups_compared": len(rows),
+                "note": f"only the first {MAX_ROWS} groups were returned"}
     if not rows:
         return {"status": "EMPTY", "mismatch": "NONE"}
     n = len(by)
@@ -468,8 +471,6 @@ def _equal(ws, project, model, left, right, by, where, tol) -> dict:
         out["failing_groups"] = len(bad)
         out["counterexample"] = [{"group": dict(zip(by, x[:n])), "left": x[n], "right": x[n + 1]}
                                  for x in sorted(bad, key=lambda x: json.dumps(x, default=str))[:MAX_EXAMPLES]]
-    if r.get("truncated"):
-        out["note"] = f"only the first {MAX_ROWS} groups were compared"
     return out
 
 
@@ -556,6 +557,9 @@ def _check_one(ws, project, model, c: dict) -> dict:
         r = _query(ws, project, "EVALUATE " + _calctable(f"SUMMARIZECOLUMNS({', '.join(cols)}, \"__pbz_v\", {f['expr']})", where))
         if r.get("error"):
             return {"status": "ERROR", "class": r["error"]}
+        if r.get("truncated"):
+            return {"status": "NOT_COMPARABLE", "groups": len(r["rows"]),
+                    "note": f"only the first {MAX_ROWS} groups were returned"}
         vals = [x[len(by)] for x in r["rows"] if x[len(by)] is not None]
         if row[0] is None and not vals:
             return {"status": "EMPTY"}

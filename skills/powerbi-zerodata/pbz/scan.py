@@ -21,7 +21,13 @@ def _rel(root: str, path: str) -> str:
 def scan(ws, apply: bool = True) -> dict:
     root = ws.root
     deny, scripts, reasons = [], [], []
-    for cur, dirs, files in os.walk(root):
+    skipped, walk_errors, truncated_files = [], [], []
+
+    def onerror(err):
+        walk_errors.append(_rel(root, err.filename) if getattr(err, "filename", None)
+                           else type(err).__name__)
+
+    for cur, dirs, files in os.walk(root, onerror=onerror):
         rcur = _rel(root, cur)
         low = rcur.lower()
         dirs[:] = [d for d in dirs if d.lower() not in (MIRROR_DIR, ".pbz", ".git", "node_modules", "__pycache__",
@@ -43,27 +49,30 @@ def scan(ws, apply: bool = True) -> dict:
             p = os.path.join(cur, f)
             rel = _rel(root, p)
             fl = f.lower()
-            if fl.endswith(SCRIPT_EXT):
-                try:
-                    with open(p, encoding="utf-8", errors="replace") as fh:
-                        text = fh.read(2_000_000)
-                except OSError:
-                    continue
+            is_script = fl.endswith(SCRIPT_EXT)
+            if not is_script and not (fl.endswith(TEXT_EXT) and not guard.classify_path(guard.norm(p))):
+                continue
+            try:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(2_000_001)
+            except OSError:
+                skipped.append(rel)
+                continue
+            if len(text) > 2_000_000:
+                truncated_files.append(rel)
+                text = text[:2_000_000]
+            if is_script:
                 if guard.script_bad(text, policy_mod.load(ws)):
                     scripts.append(f)
                     reasons.append((f, "script reads data files, real definitions or a Power BI engine"))
                 continue
-            if fl.endswith(TEXT_EXT) and not guard.classify_path(guard.norm(p)):
-                try:
-                    with open(p, encoding="utf-8", errors="replace") as fh:
-                        text = fh.read(2_000_000)
-                except OSError:
-                    continue
-                kb = max(len(text) / 1024, 1)
-                density = len(NUMERIC.findall(text)) / kb
-                emails = len(EMAIL.findall(text))
-                if density >= 3 or emails >= 3 or (len(text) > 50_000 and density >= 1):
-                    deny.append(rel)
-                    reasons.append((rel, f"looks data-heavy ({density:.1f} figures/KB, {emails} emails)"))
+            kb = max(len(text) / 1024, 1)
+            density = len(NUMERIC.findall(text)) / kb
+            emails = len(EMAIL.findall(text))
+            if density >= 3 or emails >= 3 or (len(text) > 50_000 and density >= 1):
+                deny.append(rel)
+                reasons.append((rel, f"looks data-heavy ({density:.1f} figures/KB, {emails} emails)"))
     added = policy_mod.tighten(ws, deny=deny, deny_scripts=sorted(set(scripts))) if apply else {"deny": deny, "deny_scripts": scripts}
-    return {"verb": "scan", "added": added, "reasons": [{"path": p, "why": w} for p, w in reasons]}
+    return {"verb": "scan", "added": added, "reasons": [{"path": p, "why": w} for p, w in reasons],
+            "skipped": skipped, "walk_errors": walk_errors, "truncated_files": truncated_files,
+            "incomplete": bool(skipped or walk_errors or truncated_files)}

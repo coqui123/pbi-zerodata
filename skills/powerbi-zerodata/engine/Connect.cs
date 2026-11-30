@@ -126,6 +126,39 @@ public sealed class Meta
     }
 }
 
+/// <summary>Row-accumulation core for Conn.Rows/Table and the flagged variants. With probe off it
+/// advances until the source is exhausted or maxRows rows are collected, whichever comes first, and
+/// never advances beyond that point (legacy consumption and exception behavior); the returned
+/// Truncated is false. With probe on, after collecting maxRows rows (maxRows finite) it performs
+/// exactly one extra advance to decide Truncated; a probe exception propagates. maxRows ==
+/// int.MaxValue never probes. With probe on and maxRows == 0 it probes once and returns empty with
+/// Truncated = whether a row exists. A negative maxRows with probe on throws
+/// ArgumentOutOfRangeException; with probe off it returns empty without advancing.</summary>
+internal static class Connect
+{
+    internal static (List<object?[]> Rows, bool Truncated) Accumulate(Func<bool> advance, Func<object?[]> current, int maxRows, bool probe)
+    {
+        if (probe && maxRows < 0) throw new ArgumentOutOfRangeException(nameof(maxRows));
+        var rows = new List<object?[]>();
+        while (rows.Count < maxRows && advance())
+            rows.Add(current());
+        bool truncated = false;
+        if (probe && maxRows != int.MaxValue && rows.Count == maxRows)
+            truncated = advance();
+        return (rows, truncated);
+    }
+
+    /// <summary>Sentinel accumulation for capped reads: runs Accumulate with probe off at
+    /// cap + 1 and derives Truncated from the sentinel-inclusive count. The returned list
+    /// includes the sentinel row; callers must apply Take(cap).</summary>
+    internal static (List<object?[]> Rows, bool Truncated) CappedRows(Func<bool> advance, Func<object?[]> current, int cap)
+    {
+        if (cap < 0 || cap == int.MaxValue) throw new ArgumentOutOfRangeException(nameof(cap));
+        var (rows, _) = Accumulate(advance, current, cap + 1, probe: false);
+        return (rows, rows.Count > cap);
+    }
+}
+
 /// <summary>One ADOMD connection to the local Desktop engine plus its metadata.</summary>
 public sealed class Conn : IDisposable
 {
@@ -260,10 +293,39 @@ public sealed class Conn : IDisposable
         ["DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS"] = new[] { "DIMENSION_NAME", "TABLE_ID", "COLUMN_ID", "USED_SIZE" },
     };
 
-    public List<object?[]> StorageDmv(string dmv, int maxRows)
+    /// <summary>The fixed column list of an allowed storage DMV (<see cref="StorageColumns"/>); any other DMV throws.</summary>
+    internal static string[] StorageColumnsFor(string dmv)
     {
         if (!StorageColumns.TryGetValue(dmv, out var columns)) throw new InvalidOperationException("storage DMV not allowed");
-        return Rows("SELECT " + string.Join(", ", columns.Select(c => "[" + c + "]")) + " FROM $SYSTEM." + dmv, maxRows);
+        return columns;
+    }
+
+    public List<object?[]> StorageDmv(string dmv, int maxRows)
+        => StorageQuery(dmv, (advance, current) => Connect.Accumulate(advance, current, maxRows, probe: false).Rows);
+
+    /// <summary>Capped storage read: returns at most cap + 1 rows (the sentinel row included) and
+    /// reports whether more rows exist. Advances no further than the two-argument overload called
+    /// with cap + 1, and materializes through the same path.</summary>
+    public List<object?[]> StorageDmv(string dmv, int cap, out bool truncated)
+    {
+        var (rows, trunc) = StorageQuery(dmv, (advance, current) => Connect.CappedRows(advance, current, cap));
+        truncated = trunc;
+        return rows;
+    }
+
+    T StorageQuery<T>(string dmv, Func<Func<bool>, Func<object?[]>, T> accumulate)
+    {
+        var columns = StorageColumnsFor(dmv);
+        string text = "SELECT " + string.Join(", ", columns.Select(c => "[" + c + "]")) + " FROM $SYSTEM." + dmv;
+        var c = Raw;
+        return _ctx.Guard(() =>
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = text;
+            cmd.CommandTimeout = _ctx.TimeoutSec;
+            using var r = cmd.ExecuteReader();
+            return accumulate(r.Read, () => MaterializeRow(r));
+        });
     }
 
     /// <summary>
@@ -315,6 +377,17 @@ public sealed class Conn : IDisposable
         });
     }
 
+    static object?[] MaterializeRow(System.Data.IDataRecord r)
+    {
+        var row = new object?[r.FieldCount];
+        for (int i = 0; i < r.FieldCount; i++)
+        {
+            object? v = r.GetValue(i);
+            row[i] = v is DBNull ? null : v;
+        }
+        return row;
+    }
+
     /// <summary>Runs a statement and returns rows (values stay inside the process).</summary>
     public List<object?[]> Rows(string text, int maxRows)
     {
@@ -325,18 +398,22 @@ public sealed class Conn : IDisposable
             cmd.CommandText = text;
             cmd.CommandTimeout = _ctx.TimeoutSec;
             using var r = cmd.ExecuteReader();
-            var rows = new List<object?[]>();
-            while (rows.Count < maxRows && r.Read())
-            {
-                var row = new object?[r.FieldCount];
-                for (int i = 0; i < r.FieldCount; i++)
-                {
-                    object? v = r.GetValue(i);
-                    row[i] = v is DBNull ? null : v;
-                }
-                rows.Add(row);
-            }
-            return rows;
+            return Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: false).Rows;
+        });
+    }
+
+    /// <summary>Rows with a truncation flag: after collecting maxRows rows it advances the reader
+    /// once more to decide the flag; an exception from that probe advance propagates.</summary>
+    public (List<object?[]> Rows, bool Truncated) RowsFlagged(string text, int maxRows)
+    {
+        var c = Raw;
+        return _ctx.Guard(() =>
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = text;
+            cmd.CommandTimeout = _ctx.TimeoutSec;
+            using var r = cmd.ExecuteReader();
+            return Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: true);
         });
     }
 
@@ -375,18 +452,24 @@ public sealed class Conn : IDisposable
             cmd.CommandTimeout = _ctx.TimeoutSec;
             using var r = cmd.ExecuteReader();
             var cols = Enumerable.Range(0, r.FieldCount).Select(r.GetName).ToList();
-            var rows = new List<object?[]>();
-            while (rows.Count < maxRows && r.Read())
-            {
-                var row = new object?[r.FieldCount];
-                for (int i = 0; i < r.FieldCount; i++)
-                {
-                    object? v = r.GetValue(i);
-                    row[i] = v is DBNull ? null : v;
-                }
-                rows.Add(row);
-            }
+            var rows = Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: false).Rows;
             return (cols, rows);
+        });
+    }
+
+    /// <summary>Table with a truncation flag; same probe behavior as <see cref="RowsFlagged"/>.</summary>
+    public (List<string> Columns, List<object?[]> Rows, bool Truncated) TableFlagged(string text, int maxRows)
+    {
+        var c = Raw;
+        return _ctx.Guard(() =>
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = text;
+            cmd.CommandTimeout = _ctx.TimeoutSec;
+            using var r = cmd.ExecuteReader();
+            var cols = Enumerable.Range(0, r.FieldCount).Select(r.GetName).ToList();
+            var (rows, truncated) = Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: true);
+            return (cols, rows, truncated);
         });
     }
 
