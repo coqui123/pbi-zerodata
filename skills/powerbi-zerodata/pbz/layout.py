@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from . import pbir
+from . import pbir, tokens
 from .common import PbzError, read_definition_text, list_names
 
 COLS, ROWS = 96, 30
@@ -41,6 +41,8 @@ def _visuals(page_dir: str) -> list[dict]:
         root = _load(os.path.join(vdir, vid, "visual.json"))
         if root is None:
             continue
+        state, version = tokens.visual_schema_state(root.get("$schema"))
+        opaque = tokens.visual_masked(state, [k.value for k, _ in root.pairs])
         pos = root.get("position")
         v = root.get("visual")
         vt = _s(v.get("visualType")) if isinstance(v, pbir.JObj) else ("group" if "visualGroup" in root else "?")
@@ -52,9 +54,13 @@ def _visuals(page_dir: str) -> list[dict]:
             for f in pbir.walk_fields(proj):
                 label = f"{f.table}[{f.name}]" if f.kind != "measure" else f"[{f.name}]"
                 fields.append(f"{role.value}: {label}")
-        out.append({"id": vid, "type": vt, "x": _num(pos, "x"), "y": _num(pos, "y"), "w": _num(pos, "width"),
-                    "h": _num(pos, "height"), "z": _num(pos, "z"), "tab": _num(pos, "tabOrder", -1),
-                    "hidden": hidden, "group": _s(root.get("parentGroupName")), "fields": fields})
+        rec = {"id": vid, "type": vt, "x": _num(pos, "x"), "y": _num(pos, "y"), "w": _num(pos, "width"),
+               "h": _num(pos, "height"), "z": _num(pos, "z"), "tab": _num(pos, "tabOrder", -1),
+               "hidden": hidden, "group": _s(root.get("parentGroupName")), "fields": fields}
+        if opaque:
+            rec["schema"] = version
+            rec["opaque"] = True
+        out.append(rec)
     return out
 
 
@@ -62,7 +68,7 @@ def _canvas(vis: list[dict], width: float, height: float) -> list[str]:
     grid = [[" "] * COLS for _ in range(ROWS)]
     sx, sy = COLS / max(width, 1), ROWS / max(height, 1)
     for i, v in sorted(enumerate(vis), key=lambda iv: iv[1]["z"]):
-        if v["type"] == "group" or v["hidden"]:
+        if v["type"] == "group" or v["hidden"] or v.get("opaque"):
             continue
         x0, y0 = int(v["x"] * sx), int(v["y"] * sy)
         x1, y1 = max(x0 + 1, int((v["x"] + v["w"]) * sx) - 1), max(y0 + 1, int((v["y"] + v["h"]) * sy) - 1)
@@ -82,8 +88,10 @@ def _canvas(vis: list[dict], width: float, height: float) -> list[str]:
 
 def _lint(vis: list[dict], width: float, height: float, page: str) -> list[dict]:
     out = []
-    shown = [v for v in vis if v["type"] != "group" and not v["hidden"]]
+    shown = [v for v in vis if v["type"] != "group" and not v["hidden"] and not v.get("opaque")]
     for v in vis:
+        if v.get("opaque"):
+            continue
         if v["w"] <= 0 or v["h"] <= 0:
             out.append({"code": "ZERO_SIZE", "visual": v["id"]})
         elif v["type"] != "group" and (v["w"] < 20 or v["h"] < 20):
@@ -145,7 +153,9 @@ def run(ws, project, page: str | None = None, show_map: bool = True) -> dict:
                "visuals": [{"label": LABELS[i] if i < len(LABELS) else "#", "id": v["id"], "type": v["type"],
                             "box": [int(v["x"]), int(v["y"]), int(v["w"]), int(v["h"])], "z": int(v["z"]),
                             **({"hidden": True} if v["hidden"] else {}), **({"group": v["group"]} if v["group"] else {}),
-                            **({"fields": v["fields"][:12]} if v["fields"] else {})} for i, v in enumerate(vis)]}
+                            **({"fields": v["fields"][:12]} if v["fields"] else {}),
+                            **({"schema": v["schema"], "opaque": True} if v.get("opaque") else {})}
+                           for i, v in enumerate(vis)]}
         if show_map and (page or len(ids) == 1):
             rec["map"] = _canvas(vis, width, height)
         out_pages.append(rec)

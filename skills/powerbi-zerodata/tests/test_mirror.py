@@ -17,7 +17,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, dpapi, layout, mirror, rename, style, tokens, validate  # noqa: E402
+from pbz import common, dpapi, findreplace, handoff, layout, mirror, pbircheck, rename, style, tokens, validate  # noqa: E402
 
 SECRETS = ["Jane Doe", "jane.doe@example.invalid", "Zed Quill", "918273", "CANARY-BLOB", "$1,234,567",
            "Ana Ruiz", "ana.ruiz@example.invalid"]
@@ -280,6 +280,7 @@ def main() -> int:
     shutil.rmtree(tmp, ignore_errors=True)
     scoped_visual_scenarios(check)
     diff_observed_scenarios(check)
+    unsupported_schema_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -1416,6 +1417,236 @@ def test_diff_observed_scenarios():
             failures.append(message)
 
     diff_observed_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def unsupported_schema_scenarios(check):
+    """PKG-N-02: an opaque visual (unreviewed visualContainer version, whole-object masked in
+    the mirror) is reported as UNSUPPORTED_SCHEMA by validate, layout, find, style, and
+    handoff, never as missing or broken, and no derived finding comes from its masked
+    properties. Readable files, broken or missing, keep today's outcomes exactly."""
+    from pbz.common import PbzError, pbz_state_path
+
+    schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+    canary = "CANARY-N02-SECRET"
+    opaque = {"$schema": f"{schema}/visualContainer/2.99.0/schema.json", "name": "v_opaque",
+              "position": {"x": 10.5, "y": 20, "z": 0, "width": 300, "height": 200},
+              "visual": {"visualType": "table", "objects": {"general": [
+                  {"properties": {"title": {"expr": {"Literal": {"Value": f"'{canary}'"}}}}}]}}}
+    broken = {"$schema": f"{schema}/visualContainer/2.4.0/schema.json", "name": "wrongname"}
+
+    tmp = tempfile.mkdtemp(prefix="pbzn02-")
+    root = os.path.join(tmp, "ws")
+    build(root)
+    r = os.path.join(root, "Mini.Report", "definition", "pages", "p2")
+    write(os.path.join(r, "page.json"), json.dumps(dict(PAGE, name="p2", displayName="Opaque Lab"), indent=2))
+    write(os.path.join(r, "visuals", "v_opaque", "visual.json"), json.dumps(opaque, indent=2))
+    write(os.path.join(r, "visuals", "v_broken", "visual.json"), json.dumps(broken, indent=2))
+    os.makedirs(os.path.join(r, "visuals", "v_missing"), exist_ok=True)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "private")
+    project = ws.project()
+    mirror.pull(ws, project)
+    vrel = lambda vid: f"definition/pages/p2/visuals/{vid}/visual.json"  # noqa: E731
+
+    # ------------------------------------------------ validate, mirror domain (via run_mirror)
+    findings = validate.run_mirror(ws, project)
+    op = [f for f in findings if f["where"] == vrel("v_opaque")]
+    check(len(op) == 1 and op[0]["code"] == "UNSUPPORTED_SCHEMA" and op[0]["severity"] == "warning"
+          and "p2" in op[0]["message"] and "v_opaque" in op[0]["message"] and "2.99.0" in op[0]["message"],
+          f"N-02 validate: opaque outcome is not the single UNSUPPORTED_SCHEMA warning: {op}")
+    check(not any(f["code"] in ("VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY") for f in op),
+          f"N-02 validate: derived findings not suppressed for the opaque visual: {op}")
+    br = [f for f in findings if f["where"] == vrel("v_broken")]
+    check({"VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY"} <= {f["code"] for f in br},
+          f"N-02 validate: broken visual lost its real findings: {br}")
+    check(not any(f["where"] in (f"definition/pages/p1/visuals/{v}/visual.json" for v in ("card1", "tb1"))
+                  and f["code"] in ("VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY", "UNSUPPORTED_SCHEMA")
+                  for f in findings),
+          "N-02 validate: readable p1 visuals gained findings")
+
+    # ------------------------------------------------ validate, readable domain (existing signature)
+    def readable(doc, vid="v_x"):
+        d = os.path.join(tempfile.mkdtemp(prefix="pbzn02r-"), "R.Report")
+        write(os.path.join(d, "definition", "pages", "p9", "page.json"),
+              json.dumps(dict(PAGE, name="p9", displayName="Readable Lab"), indent=2))
+        vdir = os.path.join(d, "definition", "pages", "p9", "visuals", vid)
+        os.makedirs(vdir)
+        if doc is not None:
+            write(os.path.join(vdir, "visual.json"), json.dumps(doc))
+        return d
+
+    def codes_for(d, vid="v_x"):
+        return {f["code"] for f in pbircheck.run(d) if f["where"].endswith(f"{vid}/visual.json")}
+
+    derived = {"VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY"}
+    decl = {"$schema": f"{schema}/visualContainer/2.99.0/schema.json"}
+    codes = codes_for(readable(decl))
+    check(derived <= codes and "UNSUPPORTED_SCHEMA" not in codes,
+          "N-02 readable: a bare unsupported declaration must keep its genuine findings")
+    wrong = {**decl, "name": "other"}
+    codes = codes_for(readable(wrong))
+    check(derived <= codes and "UNSUPPORTED_SCHEMA" not in codes,
+          "N-02 readable: a readable wrong-name unsupported visual must keep its genuine findings")
+    sound = {**decl, "name": "v_x", "position": {"x": 0, "y": 0, "width": 10, "height": 10},
+             "visual": {"visualType": "card"}}
+    check(not codes_for(readable(sound)), "N-02 readable: a sound unsupported visual gained findings")
+    spoof = {"$schema": "https://evil.example.com/json-schemas/fabric/item/report/definition/visualContainer/2.4.0/schema.json",
+             "name": "v_x", "visual": {"visualType": "card"}}
+    codes = codes_for(readable(spoof))
+    check("VISUAL_POSITION" in codes and "UNSUPPORTED_SCHEMA" not in codes,
+          "N-02 readable: an unusable declaration must keep its genuine findings")
+    padded = {"$schema": f"  {schema}/visualContainer/2.4.0/schema.json ",
+              "name": "v_x", "position": {"x": 0, "y": 0, "width": 10, "height": 10},
+              "visual": {"visualType": "card"}}
+    check(not codes_for(readable(padded)), "N-02 readable: a whitespace-padded known declaration gained findings")
+    check(any(f["code"] == "VISUAL_JSON_MISSING" and f["where"].endswith("visuals/v_x")
+              for f in pbircheck.run(readable(None))),
+          "N-02 readable: a missing visual.json must stay VISUAL_JSON_MISSING")
+
+    # ------------------------------------------------ layout
+    out = layout.run(ws, project, page="p2")
+    page = out["pages"][0]
+    recs = {v["id"]: v for v in page["visuals"]}
+    check(recs["v_opaque"].get("opaque") is True and recs["v_opaque"].get("schema") == "2.99.0",
+          f"N-02 layout: opaque record not marked: {recs['v_opaque']}")
+    check(not any(f.get("visual") == "v_opaque" or "v_opaque" in f.get("visuals", []) for f in out["findings"]),
+          f"N-02 layout: a finding derives from the placeholder box: {out['findings']}")
+    vis = layout._visuals(os.path.join(project.mirror_report, "definition", "pages", "p2"))
+    expected_map = layout._canvas([v for v in vis if v["id"] != "v_opaque"], 1280, 720)
+    check(page["map"] == expected_map, "N-02 layout: the canvas does not equal the map with the opaque record excluded")
+    check(recs["v_broken"]["label"] == "1" and recs["v_opaque"]["label"] == "2",
+          f"N-02 layout: labels renumbered: {page['visuals']}")
+    joined_map = "\n".join(page["map"])
+    check("1" in joined_map and "2" not in joined_map,
+          "N-02 layout: the placeholder box is drawn, or the readable label vanished")
+    check("opaque" not in recs["v_broken"]
+          and any(f.get("code") == "ZERO_SIZE" and f.get("visual") == "v_broken" for f in out["findings"]),
+          "N-02 layout: the broken visual lost its record or its real ZERO_SIZE finding")
+    check("v_missing" not in recs, "N-02 layout: the missing visual produced a record")
+    out1 = layout.run(ws, project, page="p1")
+    recs1 = {v["id"]: v for v in out1["pages"][0]["visuals"]}
+    check("opaque" not in recs1["card1"] and recs1["card1"]["box"] ==
+          [CARD["position"]["x"], CARD["position"]["y"], CARD["position"]["width"], CARD["position"]["height"]],
+          f"N-02 layout: the readable card1 record changed: {recs1['card1']}")
+    d = tempfile.mkdtemp(prefix="pbzn02l-")
+    pdir = os.path.join(d, "R.Report", "definition", "pages", "p9")
+    write(os.path.join(pdir, "visuals", "v_z", "visual.json"), json.dumps(
+        {"$schema": f"{schema}/visualContainer/2.99.0/schema.json", "name": "v_z",
+         "position": {"x": 0, "y": 0, "z": 0, "width": 0, "height": 50},
+         "visual": {"visualType": "card"}}))
+    recs12 = layout._visuals(pdir)
+    check(len(recs12) == 1 and "opaque" not in recs12[0] and recs12[0]["w"] == 0,
+          f"N-02 layout: a readable unsupported visual was marked opaque: {recs12}")
+    check(any(f["code"] == "ZERO_SIZE" for f in layout._lint(recs12, 1280, 720, "p9")),
+          "N-02 layout: a readable zero-width visual lost its ZERO_SIZE finding")
+
+    # ------------------------------------------------ find
+    fcan = findreplace.find(ws, project, canary)
+    check(fcan["name_count"] == 0 and fcan["snippet_total"] == 0,
+          f"N-02 find: the canary was found: {fcan['snippet_total']}")
+    fver = findreplace.find(ws, project, "2.99.0")
+    check(fver["snippet_total"] >= 1 and any("v_opaque" in s["file"] for s in fver["snippets"]),
+          "N-02 find: the $schema version line is no longer searchable")
+    check(findreplace.find(ws, project, "Active")["snippet_total"] >= 1,
+          "N-02 find: a visible literal is no longer searchable")
+    fbrk = findreplace.find(ws, project, "2.4.0")
+    check(any(s["file"].endswith("v_broken/visual.json") for s in fbrk["snippets"]),
+          "N-02 find: the broken visual's readable content is no longer searchable")
+    check(fver.get("opaque_files") == [{"file": "Mini.Report/definition/pages/p2/visuals/v_opaque/visual.json",
+                                        "schema": "2.99.0"}],
+          f"N-02 find: opaque_files wrong: {fver.get('opaque_files')}")
+    tmp2 = tempfile.mkdtemp(prefix="pbzn02f-")
+    root2 = os.path.join(tmp2, "ws")
+    build(root2)
+    ws2 = common.Workspace(root2)
+    ws2.private = os.path.join(tmp2, "private")
+    project2 = ws2.project()
+    mirror.pull(ws2, project2)
+    check(findreplace.find(ws2, project2, "Active").get("opaque_files") == [],
+          "N-02 find: opaque_files is not an empty list when nothing is opaque")
+
+    # ------------------------------------------------ style distinction (class-level, same fixture)
+    try:
+        style.run(ws, project, "p2", "v_opaque", show=True)
+        scode, sdetail = None, ""
+    except PbzError as e:
+        scode, sdetail = e.code, e.detail
+    check(scode == "UNSUPPORTED_SCHEMA", f"N-02 style: opaque show outcome is {scode}, not UNSUPPORTED_SCHEMA")
+
+    # ------------------------------------------------ handoff
+    log = pbz_state_path(ws, "push-log.jsonl")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+
+    def build_with(objects):
+        with open(log, "w", encoding="utf-8") as fh:
+            for o in objects:
+                fh.write(json.dumps({"stamp": "2026-11-30T00:00:00", "project": project.name,
+                                     "objects": [o]}) + "\n")
+        return handoff.build(ws, project, include_all=True).get("checklist", "")
+
+    cl_opaque = build_with(["~ definition/pages/p2/visuals/v_opaque/visual.json"])
+    oline = [l for l in cl_opaque.splitlines() if "v_opaque" in l]
+    check(oline and "visualContainer schema 2.99.0 is not supported by this build" in oline[0],
+          f"N-02 handoff: the opaque item is not annotated: {oline}")
+    cl = build_with(["~ definition/pages/p1/visuals/card1/visual.json",
+                     "~ definition/pages/p2/visuals/v_broken/visual.json",
+                     "~ definition/pages/p2/visuals/v_missing/visual.json"])
+    for vid in ("card1", "v_broken", "v_missing"):
+        line = [l for l in cl.splitlines() if f"{vid}:" in l]
+        check(line and "layout/format/binding changed" in line[0] and "not supported" not in line[0],
+              f"N-02 handoff: the {vid} item changed: {line}")
+
+    # ------------------------------------------------ class-level and privacy (same fixture, all five)
+    check(len(op) == 1 and op[0]["code"] == "UNSUPPORTED_SCHEMA"
+          and recs["v_opaque"].get("opaque") is True
+          and scode == "UNSUPPORTED_SCHEMA"
+          and fver.get("opaque_files") == [{"file": "Mini.Report/definition/pages/p2/visuals/v_opaque/visual.json",
+                                            "schema": "2.99.0"}]
+          and oline and "not supported by this build" in oline[0],
+          "N-02 class: the five consumers do not agree on the opaque visual's class outcome")
+    blob = json.dumps(findings) + json.dumps(out) + json.dumps(fver) + cl_opaque + sdetail
+    check(canary not in blob, "N-02 privacy: the canary leaked into a diagnostic output")
+
+    # ------------------------------------------------ handoff: unsafe segment, then symlink refusal
+    sentinel = os.path.join(project.mirror_report, "definition", "pages", "p2", "visual.json")
+    write(sentinel, json.dumps({"$schema": f"{schema}/visualContainer/2.99.0/schema.json",
+                                "«payload:schema#1»": "«payload:schema#2»"}))
+    cl = build_with(["~ definition/pages/p2/visuals/../visual.json"])
+    check(any("..: layout/format/binding changed" in l for l in cl.splitlines()) and "not supported" not in cl,
+          f"N-02 handoff: the unsafe segment was used or annotated: {cl}")
+    os.remove(sentinel)
+    mpath = os.path.join(project.mirror_report, "definition", "pages", "p2", "visuals", "v_opaque", "visual.json")
+    os.remove(mpath)
+    try:
+        os.symlink(os.path.join(root, "Mini.Report", "definition", "pages", "p2", "visuals",
+                                "v_opaque", "visual.json"), mpath)
+        linked = True
+    except OSError:
+        linked = False
+    if linked:
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"stamp": "2026-11-30T00:00:00", "project": project.name,
+                                 "objects": ["~ definition/pages/p2/visuals/v_opaque/visual.json"]}) + "\n")
+        try:
+            handoff.build(ws, project, include_all=True)
+            raised = None
+        except PbzError as e:
+            raised = e
+        check(raised is not None, "N-02 handoff: a symlinked visual.json did not raise the checked-read refusal")
+    else:
+        print("note: symlinks unavailable; N-02 handoff symlink check not run")
+
+
+def test_unsupported_schema_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    unsupported_schema_scenarios(check)
     assert not failures, "\n".join(failures)
 
 
