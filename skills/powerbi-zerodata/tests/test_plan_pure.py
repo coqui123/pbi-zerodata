@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -20,7 +21,7 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 import test_parity  # noqa: E402
 from pbz import (  # noqa: E402
     calendars, ciout, common, daxcatalog, expand, findreplace, lexers, mirror, mirror_txn,
-    perf, rewrite, ruleset, tmdl, tokens,
+    pa, perf, rewrite, ruleset, tmdl, tokens,
 )
 from pbz.common import PbzError  # noqa: E402
 
@@ -259,6 +260,95 @@ class PlanPureTests(unittest.TestCase):
         self.assertFalse(LEAK_EXPR in blob, "annotation contains a measure expression")
         self.assertFalse("«" in blob, "annotation contains a token")
         self.assertFalse(LEAK_TOKEN in blob, "annotation contains a token")
+
+    # --- A-findreplace-2 / A-pa-6: capped lists disclose their totals ---
+
+    def _matching_lines(self, pattern: str) -> int:
+        rx = re.compile(pattern)
+        return sum(1 for text in mirror.mirror_texts(self.ws, self.project).values()
+                   for line in text.split("\n") if rx.search(line))
+
+    def _pa_file(self, count: int, ids=None) -> str:
+        path = os.path.join(self.tmp.name, f"pa_{count}_{'known' if ids else 'new'}.json")
+        events = [{"visualId": ids[i % len(ids)] if ids else f"visual{i:04d}",
+                   "metrics": {"queryDuration": 10, "renderDuration": 600}}
+                  for i in range(count)]
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"events": events}, handle)
+        return path
+
+    def test_find_discloses_snippet_total_and_truncation(self):
+        expected = self._matching_lines(".")
+        self.assertGreater(expected, 50, "fixture must have more than 50 matching lines")
+        found = findreplace.find(self.ws, self.project, ".")
+        self.assertEqual(len(found["snippets"]), 50)
+        self.assertEqual(found["snippet_count"], 50, "snippet_count keeps its capped meaning")
+        self.assertEqual(found.get("snippet_total"), expected)
+        self.assertIs(found.get("snippets_truncated"), True)
+
+        small = self._matching_lines("Named Sales")
+        self.assertTrue(1 <= small <= 50, small)
+        found = findreplace.find(self.ws, self.project, "Named Sales")
+        self.assertEqual(found["snippet_count"], small)
+        self.assertEqual(found.get("snippet_total"), small)
+        self.assertIs(found.get("snippets_truncated"), False)
+        # Control: the names side keeps its existing split (names[:100] beside the full count).
+        self.assertEqual(found["name_count"], len(found["names"]))
+        wide = findreplace.find(self.ws, self.project, ".")
+        self.assertEqual(len(wide["names"]), min(100, wide["name_count"]))
+
+    def test_pa_load_discloses_total_and_truncation(self):
+        for count, truncated in ((0, False), (3, False), (200, False), (201, True), (250, True)):
+            with self.subTest(count=count):
+                out = pa.load(self.ws, self.project, self._pa_file(count))
+                self.assertEqual(len(out["visuals"]), min(count, 200))
+                self.assertEqual(out.get("total"), count)
+                self.assertIs(out.get("truncated"), truncated)
+                self.assertEqual(out["mapped"], 0, "unknown visual ids stay UNMAPPED")
+
+    def test_pa_load_mapped_counts_the_whole_list(self):
+        # Control (D8): `mapped` counts every accumulated visual, not only the capped 200.
+        known = sorted(pa._visuals(self.project))
+        self.assertTrue(known, "parity project must have report visuals")
+        out = pa.load(self.ws, self.project, self._pa_file(230, ids=known))
+        self.assertEqual(len(out["visuals"]), 200)
+        self.assertEqual(out.get("total"), 230)
+        self.assertIs(out.get("truncated"), True)
+        self.assertEqual(out["mapped"], 230)
+
+    def test_truncation_disclosure_class(self):
+        """Every capped surface in this package reports its own total and truncation flag."""
+        # findreplace find(): 50 snippets
+        expected_lines = self._matching_lines(".")
+        self.assertGreater(expected_lines, 50)
+        found = findreplace.find(self.ws, self.project, ".")
+        # pa load(): 200 visuals
+        perf_out = pa.load(self.ws, self.project, self._pa_file(230))
+        # ciout SARIF: 500 results
+        findings = [{"rule": f"R{i}", "object": f"T[M{i}]", "where": "tables/T.tmdl", "severity": 2}
+                    for i in range(520)]
+        sarif_path = os.path.join(self.tmp.name, "class.sarif")
+        ciout._write_report("sarif", sarif_path, findings, self.tmp.name)
+        with open(sarif_path, encoding="utf-8") as handle:
+            run = json.load(handle)["runs"][0]
+        props = run.get("properties") or {}
+
+        surfaces = {
+            "findreplace.find": (len(found["snippets"]), found.get("snippet_total"), found.get("snippets_truncated"),
+                                 50, expected_lines),
+            "pa.load": (len(perf_out["visuals"]), perf_out.get("total"), perf_out.get("truncated"), 200, 230),
+            "ciout.sarif": (len(run["results"]),
+                            int(props["pbz.total_findings"]) if "pbz.total_findings" in props else None,
+                            (str(props["pbz.truncated"]).lower() == "true") if "pbz.truncated" in props else None,
+                            500, 520),
+        }
+        for name, (emitted, total, truncated, cap, expected_total) in surfaces.items():
+            with self.subTest(surface=name):
+                self.assertEqual(emitted, cap)
+                self.assertEqual(total, expected_total, f"{name} must report its uncapped total")
+                self.assertIs(truncated, True, f"{name} must flag truncation")
+        self.assertEqual(str(props.get("pbz.emitted_findings")), "500")
+        self.assertEqual(str(props.get("pbz.omitted_findings")), "20")
 
 
 class PerfVerdictTests(unittest.TestCase):

@@ -279,6 +279,7 @@ def main() -> int:
 
     shutil.rmtree(tmp, ignore_errors=True)
     scoped_visual_scenarios(check)
+    scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
@@ -1212,6 +1213,109 @@ def scoped_visual_scenarios(check):
                      scoped_layout_and_style_edges, scoped_text_runs, scoped_binding_labels,
                      scoped_legacy_and_spelling_isolation):
         scenario(check)
+
+
+SCAN_LIMIT = 2_000_000
+SCAN_FIGURES = "Totals: $1,234 and 45% and 12,345 rows and 9,876 more " * 20
+
+
+def scan_disclosure(check):
+    """A-scan-1 / A-scan-2: scan() discloses skipped reads, walk errors and truncated reads."""
+    from pbz import scan
+
+    def run(files, label, unreadable=(), walk_error=False):
+        tmp = tempfile.mkdtemp(prefix="pbzscan-")
+        root = os.path.join(tmp, "ws")
+        locked = []
+        try:
+            write(os.path.join(root, "report-figures.md"), SCAN_FIGURES)
+            for name, text in files.items():
+                write(os.path.join(root, name), text)
+            stubbed = set()
+            for name in unreadable:
+                p = os.path.join(root, name)
+                os.chmod(p, 0)
+                locked.append(p)
+                try:
+                    with open(p, encoding="utf-8"):
+                        pass
+                    stubbed.add(os.path.normcase(os.path.abspath(p)))  # chmod ineffective (root/Windows)
+                except OSError:
+                    pass
+            real_open, real_walk = open, os.walk
+
+            def fake_open(path, *a, **k):
+                if os.path.normcase(os.path.abspath(path)) in stubbed:
+                    raise PermissionError(13, "Permission denied", path)
+                return real_open(path, *a, **k)
+
+            def fake_walk(top, topdown=True, onerror=None, followlinks=False):
+                if onerror is not None:
+                    onerror(PermissionError(13, "Permission denied", os.path.join(top, "locked")))
+                yield from real_walk(top, topdown=topdown, followlinks=followlinks)
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(scan, "open", fake_open, create=True))
+                if walk_error:
+                    stack.enter_context(patch.object(scan.os, "walk", fake_walk))
+                out = scan.scan(common.Workspace(root), apply=False)
+        finally:
+            for p in locked:
+                os.chmod(p, 0o600)
+            shutil.rmtree(tmp, ignore_errors=True)
+        # Control: decisions for readable files are unchanged.
+        check(out["added"] == {"deny": ["report-figures.md"], "deny_scripts": []},
+              f"scan {label}: decisions changed: {out['added']}")
+        return out
+
+    def disclosed(out, label, truncated=(), skipped=(), walk_errors=0):
+        for k in ("incomplete", "skipped", "walk_errors", "truncated_files"):
+            check(k in out, f"scan {label}: result lacks {k!r}: {sorted(out)}")
+        check(sorted(out.get("truncated_files") or []) == sorted(truncated),
+              f"scan {label}: truncated_files {out.get('truncated_files')!r}, expected {sorted(truncated)!r}")
+        check(sorted(out.get("skipped") or []) == sorted(skipped),
+              f"scan {label}: skipped {out.get('skipped')!r}, expected {sorted(skipped)!r}")
+        errs = out.get("walk_errors") or []
+        check(len(errs) == walk_errors and all("locked" in str(e) for e in errs),
+              f"scan {label}: walk_errors {errs!r}, expected {walk_errors} entry for 'locked'")
+        expect = bool(truncated or skipped or walk_errors)
+        check(out.get("incomplete") is expect, f"scan {label}: incomplete {out.get('incomplete')!r}, expected {expect}")
+
+    # Sized fixtures are built from short lines, never one giant character run: scan's NUMERIC
+    # regex is pathologically slow on a 2,000,000-character unbroken word-character run at base.
+    # The lines carry no digits or addresses, so the files are not data-heavy and stay readable.
+    def sized(n, line):
+        return (line * (n // len(line) + 1))[:n]
+
+    ascii_line = "the quick brown fox jumps over the lazy dog again\n"
+    multi_line = "é" * 99 + "\n"
+    # Boundary controls: exactly 2,000,000 characters is complete; multibyte text is measured in
+    # characters (multi-under is over 2,000,000 bytes but under the character limit).
+    out = run({"exact.txt": sized(SCAN_LIMIT, ascii_line), "multi-exact.txt": sized(SCAN_LIMIT, multi_line),
+               "multi-under.txt": sized(1_100_000, multi_line)}, "boundary")
+    disclosed(out, "boundary")
+    # Oversized only: one character past the limit, ASCII and multibyte.
+    out = run({"big.txt": sized(SCAN_LIMIT + 1, ascii_line), "multi-big.txt": sized(SCAN_LIMIT + 1, multi_line)},
+              "oversized")
+    disclosed(out, "oversized", truncated=("big.txt", "multi-big.txt"))
+    # Read failures in both read branches.
+    out = run({"unreadable.txt": "plain words", "tool.py": "print('synthetic')\n"}, "unreadable",
+              unreadable=("unreadable.txt", "tool.py"))
+    disclosed(out, "unreadable", skipped=("tool.py", "unreadable.txt"))
+    # Directory walk failure reported through os.walk's onerror.
+    out = run({"notes.txt": "plain words"}, "walk error", walk_error=True)
+    disclosed(out, "walk error", walk_errors=1)
+
+
+def test_scan_disclosure():
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    scan_disclosure(check)
+    assert not failures, "\n".join(failures)
 
 
 def test_visual_container_2130_scenarios():

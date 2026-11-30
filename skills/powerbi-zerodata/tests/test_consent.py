@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -253,6 +254,37 @@ class ConsentTests(unittest.TestCase):
         result=consent.status(self.ws)
         self.assertEqual(result['requests'][0]['id'],r['id'])
         self.assertNotIn('CANARY',json.dumps(result))
+
+    def _status_page(self, **kw):
+        if 'offset' not in inspect.signature(consent.status).parameters:
+            self.fail('consent.status() has no offset parameter (no continuation for >100 receipts)')
+        return consent.status(self.ws, **kw)
+
+    def _many_requests(self, n=105):
+        ids = [consent.request(self.ws, str(self.source(f'synthetic-{i:03d}.txt', b'Synthetic only')))['id']
+               for i in range(n)]
+        return sorted(ids)
+
+    def test_status_listing_discloses_total_and_pages(self):
+        ids = self._many_requests()
+        first = consent.status(self.ws)
+        self.assertEqual([r['id'] for r in first['requests']], ids[:100])
+        self.assertIs(first['truncated'], True)
+        self.assertEqual(first.get('total'), 105)
+        self.assertEqual(first.get('offset'), 0)
+        rest = self._status_page(offset=100)
+        self.assertEqual([r['id'] for r in rest['requests']], ids[100:])
+        self.assertIs(rest['truncated'], False)
+        self.assertEqual(rest.get('total'), 105)
+        self.assertEqual(rest.get('offset'), 100)
+
+    def test_status_offset_validation(self):
+        consent.request(self.ws, str(self.source()))
+        for bad in (True, False, -1, '5', 1.0):
+            with self.subTest(offset=bad):
+                with self.assertRaises(PbzError) as raised:
+                    self._status_page(offset=bad)
+                self.assertEqual(raised.exception.code, 'BAD_REQUEST')
 
     def test_swapped_handle_is_refused_before_content(self):
         p = self.source(data=b'SYNTHETIC')

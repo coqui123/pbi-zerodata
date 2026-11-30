@@ -1,6 +1,8 @@
 """Tests for PR 5: JUnit fingerprinting, versioning, legacy detection, and boundary conditions."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stderr
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -303,6 +306,226 @@ class CioutJUnitFingerprintingTests(unittest.TestCase):
         with open(report_path, "r", encoding="utf-8") as f:
             xml_text = f.read()
         self.assertNotIn(canary, xml_text)
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _find_all_local(root, name: str) -> list:
+    return [el for el in root.iter() if _local(el.tag) == name]
+
+
+def _child_local(el, name: str):
+    return next((c for c in el if _local(c.tag) == name), None)
+
+
+def _norm(value) -> str:
+    return str(value).lower()
+
+
+class CioutTruncationAndSeverityDisclosureTests(unittest.TestCase):
+    """A-ciout-3: severity levels in annotations and SARIF, annotation and report truncation disclosed."""
+
+    SEVERITY_CASES = [
+        (3, "error", "error"),
+        ("error", "error", "error"),
+        (2, "warning", "warning"),
+        ("warning", "warning", "warning"),
+        (1, "notice", "note"),
+        ("informational", "notice", "note"),
+        (None, "error", "error"),
+        ("bogus", "error", "error"),
+        (7, "error", "error"),
+    ]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = common.Workspace(self.tmp.name)
+        os.makedirs(os.path.join(self.ws.root, ".pbz", "baselines"), exist_ok=True)
+
+    def _findings(self, count: int, severity=2) -> list[dict]:
+        return [{"rule": f"RULE_{i:04d}", "code": f"C_{i:04d}", "object": f"Table[Measure_{i:04d}]",
+                 "where": f"tables/Table_{i:04d}.tmdl", "severity": severity} for i in range(count)]
+
+    def _attach_ci(self, findings, kind="github", **kw):
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            out = ciout.attach(self.ws, {}, findings, ci=kind, **kw)
+        lines = [ln for ln in buf.getvalue().split("\n") if ln]
+        return out, lines
+
+    # --- control: JUnit bytes for fixed inputs must not move ---
+
+    def test_junit_bytes_are_unchanged_control(self):
+        one = {"rule": "R", "code": "C", "object": "T[M]", "where": "tables/T.tmdl", "severity": 1}
+        fp = "v1:d34ccbce7de762925f8ed2b412b0067e33b438e6897686a3eabafc3123806f8c"
+        expected_one = (
+            '<testsuite name="pbz" tests="1" failures="1" errors="0" skipped="0"><properties>'
+            '<property name="pbz.fingerprint_version" value="1" />'
+            '<property name="pbz.total_findings" value="1" />'
+            '<property name="pbz.emitted_findings" value="1" />'
+            '<property name="pbz.omitted_findings" value="0" />'
+            '<property name="pbz.truncated" value="false" /></properties>'
+            '<testcase name="R" classname="T[M]"><properties>'
+            f'<property name="pbz.fingerprint" value="{fp}" />'
+            '<property name="pbz.fingerprint_version" value="1" /></properties>'
+            '<failure message="T[M]" /></testcase></testsuite>'
+        ).encode("utf-8")
+        expected_zero = (
+            '<testsuite name="pbz" tests="1" failures="0" errors="0" skipped="0"><properties>'
+            '<property name="pbz.fingerprint_version" value="1" />'
+            '<property name="pbz.total_findings" value="0" />'
+            '<property name="pbz.emitted_findings" value="0" />'
+            '<property name="pbz.omitted_findings" value="0" />'
+            '<property name="pbz.truncated" value="false" /></properties>'
+            '<testcase name="pbz" /></testsuite>'
+        ).encode("utf-8")
+        for name, findings, expected in (("one", [one], expected_one), ("zero", [], expected_zero)):
+            with self.subTest(case=name):
+                path = os.path.join(self.ws.root, f"control_{name}.xml")
+                ciout._write_report("junit", path, findings, self.ws.root)
+                with open(path, "rb") as handle:
+                    self.assertEqual(handle.read(), expected)
+        # Over the 500 cap (truncated path: omission properties and the sentinel testcase),
+        # the bytes are pinned by length and hash, taken from the base implementation.
+        path = os.path.join(self.ws.root, "control_over.xml")
+        ciout._write_report("junit", path, self._findings(501), self.ws.root)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        self.assertEqual(len(data), 150639)
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "2f31545bb1033cbb34a42fec9455540693a6adccc08419a32ad61bbce7b7c6a3")
+
+    # --- annotation severity levels ---
+
+    def test_github_annotation_level_follows_severity(self):
+        for severity, gh_level, _sarif in self.SEVERITY_CASES:
+            with self.subTest(severity=severity):
+                finding = {"rule": "R", "object": "T[M]", "where": "tables/T.tmdl", "severity": severity}
+                lines = ciout._ci_lines("github", [finding])
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(lines[0].startswith(f"::{gh_level} file="), lines[0])
+
+    def test_azdo_annotation_level_follows_severity(self):
+        # Azure has no notice level: informational emits type=warning (gated design D4).
+        for severity, gh_level, _sarif in self.SEVERITY_CASES:
+            az_level = "warning" if gh_level in ("warning", "notice") else "error"
+            with self.subTest(severity=severity):
+                finding = {"rule": "R", "object": "T[M]", "where": "tables/T.tmdl", "severity": severity}
+                lines = ciout._ci_lines("azdo", [finding])
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"type={az_level};", lines[0], lines[0])
+
+    # --- annotation truncation disclosure ---
+
+    def test_ci_lines_disclose_annotations_past_200(self):
+        for kind in ("github", "azdo"):
+            for count, extra in ((199, 0), (200, 0), (201, 1), (250, 50)):
+                with self.subTest(kind=kind, count=count):
+                    lines = ciout._ci_lines(kind, self._findings(count))
+                    if not extra:
+                        self.assertEqual(len(lines), count)
+                        continue
+                    self.assertEqual(len(lines), 201, "one disclosure line past the 200 annotations")
+                    disclosure = lines[-1]
+                    self.assertIn(str(extra), disclosure)
+                    self.assertNotIn("Measure_", disclosure)
+                    if kind == "github":
+                        self.assertTrue(disclosure.startswith("::warning"), disclosure)
+                    else:
+                        self.assertIn("type=warning", disclosure, disclosure)
+
+    def test_attach_reports_annotation_total_and_truncation(self):
+        out, lines = self._attach_ci(self._findings(250))
+        self.assertEqual(len(out["annotations"]), 200)
+        self.assertEqual(out.get("annotations_total"), 250)
+        self.assertIs(out.get("annotations_truncated"), True)
+        self.assertEqual(len(lines), 201)
+        self.assertIn("50", lines[-1])
+
+        out, lines = self._attach_ci(self._findings(200))
+        self.assertEqual(len(out["annotations"]), 200)
+        self.assertEqual(out.get("annotations_total"), 200)
+        self.assertIs(out.get("annotations_truncated"), False)
+        self.assertEqual(len(lines), 200)
+
+        # With a gate, the totals describe the gated set that was annotated.
+        mixed = self._findings(230, severity=3) + self._findings(40, severity=1)
+        out, lines = self._attach_ci(mixed, fail_on="high")
+        self.assertEqual(out["gate_count"], 230)
+        self.assertEqual(out.get("annotations_total"), 230)
+        self.assertIs(out.get("annotations_truncated"), True)
+        self.assertEqual(len(lines), 201)
+        self.assertIn("30", lines[-1])
+
+    # --- SARIF ---
+
+    def _sarif(self, findings) -> dict:
+        path = os.path.join(self.ws.root, "report.sarif")
+        ciout._write_report("sarif", path, findings, self.ws.root)
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_sarif_results_carry_level(self):
+        findings = [{"rule": f"R{i}", "object": f"T[M{i}]", "where": "tables/T.tmdl", "severity": sev}
+                    for i, (sev, _gh, _sarif) in enumerate(self.SEVERITY_CASES)]
+        results = self._sarif(findings)["runs"][0]["results"]
+        self.assertEqual(len(results), len(self.SEVERITY_CASES))
+        for result, (severity, _gh, sarif_level) in zip(results, self.SEVERITY_CASES):
+            with self.subTest(severity=severity):
+                self.assertEqual(result.get("level"), sarif_level)
+
+    def test_sarif_run_properties_disclose_truncation(self):
+        for count, emitted, omitted, truncated in ((0, 0, 0, False), (3, 3, 0, False), (500, 500, 0, False),
+                                                   (501, 500, 1, True), (700, 500, 200, True)):
+            with self.subTest(count=count):
+                run = self._sarif(self._findings(count))["runs"][0]
+                self.assertEqual(len(run["results"]), emitted)
+                props = run.get("properties") or {}
+                self.assertEqual(_norm(props.get("pbz.total_findings")), str(count))
+                self.assertEqual(_norm(props.get("pbz.emitted_findings")), str(emitted))
+                self.assertEqual(_norm(props.get("pbz.omitted_findings")), str(omitted))
+                self.assertEqual(_norm(props.get("pbz.truncated")), "true" if truncated else "false")
+
+    # --- TRX ---
+
+    def _trx(self, findings):
+        path = os.path.join(self.ws.root, "report.trx")
+        ciout._write_report("trx", path, findings, self.ws.root)
+        return ET.parse(path).getroot()
+
+    def test_trx_counters_and_truncation_sentinel(self):
+        # Counters total/executed/failed each equal the emitted UnitTestResult count,
+        # including the sentinel when truncated (501), per the gated design.
+        for count, results, truncated in ((0, 0, False), (3, 3, False), (500, 500, False),
+                                          (501, 501, True), (700, 501, True)):
+            failed = results
+            with self.subTest(count=count):
+                root = self._trx(self._findings(count))
+                units = _find_all_local(root, "UnitTestResult")
+                self.assertEqual(len(units), results)
+                self.assertEqual(sum(1 for u in units if u.get("outcome") == "Failed"), failed)
+                summaries = _find_all_local(root, "ResultSummary")
+                self.assertEqual(len(summaries), 1, "TRX needs a ResultSummary")
+                counters = _child_local(summaries[0], "Counters")
+                self.assertIsNotNone(counters, "ResultSummary needs Counters")
+                self.assertEqual(counters.get("total"), str(results))
+                self.assertEqual(counters.get("executed"), str(results))
+                self.assertEqual(counters.get("failed"), str(failed))
+                sentinels = [u for u in units if u.get("testName") == "pbz.truncated"]
+                if not truncated:
+                    self.assertEqual(sentinels, [])
+                    continue
+                self.assertEqual(len(sentinels), 1)
+                self.assertEqual(sentinels[0].get("outcome"), "Failed")
+                output = _child_local(sentinels[0], "Output")
+                info = _child_local(output, "ErrorInfo") if output is not None else None
+                message = _child_local(info, "Message") if info is not None else None
+                self.assertIsNotNone(message, "sentinel needs Output/ErrorInfo/Message")
+                self.assertEqual(message.text,
+                                 f"Report truncated: 500 of {count} findings shown ({count - 500} omitted)")
 
 
 if __name__ == "__main__":

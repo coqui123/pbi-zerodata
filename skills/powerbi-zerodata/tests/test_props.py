@@ -7,6 +7,7 @@ Run: python tests/test_props.py
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 
@@ -17,6 +18,88 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 import test_parity  # noqa: E402
 from pbz import common, mirror, props, tmdl, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+
+
+def block_and_cap_checks(check) -> None:
+    """A-props-4: get() reads back the block-type properties run() writes, and discloses its 500 cap.
+
+    Uses its own workspace so the main flow (and its TOM push) is untouched."""
+    tmp = tempfile.mkdtemp(prefix="pbzprops-cap-")
+    try:
+        _block_and_cap_body(check, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _block_and_cap_body(check, tmp) -> None:
+    root = os.path.join(tmp, "ws")
+    test_parity.build(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "private")
+    project = ws.project()
+    mirror.pull(ws, project)
+    mdef = os.path.join(project.mirror_model, "definition")
+
+    # Block-type read-back: lineageTag, detailRowsExpression, alternateOf.
+    tag = tmdl.load_model(mdef).measure("Total Sales").node.props.get("lineageTag", "").strip()
+    check(bool(tag), "fixture: [Total Sales] has a lineageTag")
+    g = props.get(ws, project, "[Total Sales]")["objects"][0]
+    check(g.get("lineageTag") == tag, f"get lineageTag: {g.get('lineageTag')!r} want {tag!r}")
+    props.run(ws, project, "[Total Sales]", ["lineageTag=regenerate"])
+    new_tag = tmdl.load_model(mdef).measure("Total Sales").node.props.get("lineageTag", "").strip()
+    g = props.get(ws, project, "[Total Sales]")["objects"][0]
+    check(new_tag != tag and g.get("lineageTag") == new_tag,
+          f"get lineageTag after regenerate: {g.get('lineageTag')!r} want {new_tag!r}")
+
+    detail = "VALUES(Sales[CustomerKey])"
+    props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={detail}"])
+    g = props.get(ws, project, "[Total Sales]")["objects"][0]
+    check(g.get("detailRowsExpression") == detail, f"get detailRowsExpression: {g.get('detailRowsExpression')!r}")
+    if isinstance(g.get("detailRowsExpression"), str):
+        r = props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={g['detailRowsExpression']}"])
+        check(r["result"] == "NOTHING_TO_CHANGE", f"detailRowsExpression read-back re-applies as a no-op: {r}")
+
+    props.run(ws, project, "[Sales Copy]", ["alternateOf=sum: 'Sales'[Amount]"])
+    alt = props.get(ws, project, "[Sales Copy]")["objects"][0].get("alternateOf")
+    check(isinstance(alt, str) and alt.lower().startswith("sum:") and "[Amount]" in alt,
+          f"get alternateOf in editor syntax: {alt!r}")
+    if isinstance(alt, str):
+        try:
+            r = props.run(ws, project, "[Sales Copy]", [f"alternateOf={alt}"])
+            check(r["result"] == "NOTHING_TO_CHANGE", f"alternateOf read-back re-applies as a no-op: {r}")
+        except PbzError as e:
+            check(False, f"alternateOf read-back {alt!r} is not accepted by run(): {e.code} {e.detail}")
+    props.run(ws, project, "[Sales Copy]", ["alternateOf=sum: [Total Sales]"])
+    alt = props.get(ws, project, "[Sales Copy]")["objects"][0].get("alternateOf")
+    check(isinstance(alt, str) and alt.lower().startswith("sum:") and "[Total Sales]" in alt,
+          f"get alternateOf over a measure: {alt!r}")
+
+    # Cap disclosure: at or under 500, and over 500. `more` is the count beyond 500
+    # (mirroring run()'s convention), an integer, 0 when not truncated.
+    one = props.get(ws, project, "[Total Sales]")
+    check(one.get("objects_total") == 1 and type(one.get("more")) is int and one.get("more") == 0,
+          f"get under the cap: objects_total={one.get('objects_total')!r} more={one.get('more')!r}")
+    path = os.path.join(mdef, "tables", "Sales.tmdl")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    marker = "\tpartition Sales = m\n"
+    check(marker in text, "fixture: Sales partition marker")
+    block = "".join(f"\tmeasure 'Cap {i:04d}' = 1\n\t\tlineageTag: 90000000-0000-0000-0000-{i:012d}\n\n"
+                    for i in range(520))
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text.replace(marker, block + marker, 1))
+    total = len(props._objects(tmdl.load_model(mdef), None, "measure", None, None, None))
+    check(total > 520, f"fixture: {total} measures selected")
+    many = props.get(ws, project, None, kind="measure")
+    check(len(many["objects"]) == 500, f"get caps at 500: {len(many['objects'])}")
+    check(many.get("objects_total") == total and type(many.get("more")) is int
+          and many.get("more") == total - 500,
+          f"get over the cap: objects_total={many.get('objects_total')!r} want {total}, more={many.get('more')!r}")
+    sales = props.get(ws, project, None, kind="measure", match="^Cap 0[0-4]")
+    check(len(sales["objects"]) == 500 and sales.get("objects_total") == 500
+          and type(sales.get("more")) is int and sales.get("more") == 0,
+          f"get at exactly the cap: {len(sales['objects'])} objects_total={sales.get('objects_total')!r} "
+          f"more={sales.get('more')!r}")
 
 
 def main() -> int:
@@ -85,6 +168,8 @@ def main() -> int:
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
     check(res["result"] == "PUSHED" and not errs and not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])),
           f"push (TOM validates the TMDL): {res.get('result')} {errs}")
+
+    block_and_cap_checks(check)
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))
