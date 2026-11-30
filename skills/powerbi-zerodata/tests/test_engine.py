@@ -1138,9 +1138,104 @@ Environment.ExitCode = failures.Count == 0 ? 0 : 1;
                not source_changes, {"paths": source_changes})
 
 
+def test_numeric_precision(tmp: Path) -> None:
+    """Offline .NET acceptance: exact engine value conversions (SynthQuery.ToNode, ColumnStats.L).
+
+    Requires the Windows .NET SDK; no Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "numeric-precision"
+    helper.mkdir()
+    artifacts = tmp / "numeric-precision-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "NumericPrecision.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+// SynthQuery.ToNode is private: invoke it by reflection. NodeText returns the node's JSON text, or a
+// throw marker, so base behavior fails an assertion instead of crashing the harness.
+var toNode = typeof(SynthQuery).GetMethod("ToNode", BindingFlags.NonPublic | BindingFlags.Static)!;
+string NodeText(object? v) { try { var n = (System.Text.Json.Nodes.JsonNode?)toNode.Invoke(null, new object?[] { v }); return n?.ToJsonString() ?? "null"; } catch (Exception e) { return "<throw:" + (e.InnerException?.GetType().Name ?? e.GetType().Name) + ">"; } }
+// PKG-T1-05: exact engine value conversions (E17-1, E17-2, E17-4, E08-5). Collecting checks: one
+// hosted run reports every failing label before the single Assert at the end.
+var t105Failures = new List<string>();
+void T105(bool ok, string label) { if (!ok) t105Failures.Add(label); }
+// E17-1: non-finite float values serialize as strings, as non-finite doubles already do.
+T105(NodeText(float.NaN) == "\"NaN\"", "E17-1: float NaN serializes as string");
+T105(NodeText(float.PositiveInfinity) == "\"Infinity\"", "E17-1: float +Infinity serializes as string");
+T105(NodeText(float.NegativeInfinity) == "\"-Infinity\"", "E17-1: float -Infinity serializes as string");
+T105(NodeText(double.NaN) == "\"NaN\"", "E17-1: double NaN control");
+T105(NodeText(1.5f) == "1.5", "E17-1: finite float control");
+// E17-2: decimal and ulong values keep every digit, and decimal keeps its scale.
+T105(NodeText(0.1234567890123456789012345678m) == "0.1234567890123456789012345678", "E17-2: decimal precision preserved");
+T105(NodeText(1.50m) == "1.50", "E17-2: decimal scale preserved");
+T105(NodeText(18446744073709551615UL) == "18446744073709551615", "E17-2: ulong max exact");
+T105(NodeText(9007199254740993UL) == "9007199254740993", "E17-2: ulong 2^53+1 exact");
+T105(NodeText(9007199254740993L) == "9007199254740993", "E17-2: long control");
+// E17-4: temporal values keep fractional seconds, the Utc kind and the DateTimeOffset offset.
+T105(NodeText(new DateTime(2026, 1, 2, 3, 4, 5).AddTicks(1234567)) == "\"2026-01-02T03:04:05.1234567\"", "E17-4: fractional seconds preserved");
+T105(NodeText(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddTicks(1000000)) == "\"2026-01-02T03:04:05.1Z\"", "E17-4: Utc kind marked with Z");
+T105(NodeText(new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.FromHours(-6)).AddTicks(2500000)) == "\"2026-01-02T03:04:05.25-06:00\"", "E17-4: DateTimeOffset keeps offset and fraction");
+T105(NodeText(new DateTime(2026, 1, 2, 3, 4, 5)) == "\"2026-01-02T03:04:05\"", "E17-4: whole-second control unchanged");
+// E08-5: ColumnStats.L keeps integral values exact, rounds decimals in decimal and throws on overflow.
+T105(ColumnStats.L(9007199254740993L) == 9007199254740993L, "E08-5: long count exact");
+T105(ColumnStats.L(9007199254740993UL) == 9007199254740993L, "E08-5: ulong count exact");
+T105(ColumnStats.L(9007199254740993m) == 9007199254740993L, "E08-5: decimal count exact");
+T105(ColumnStats.L(9007199254740993.4m) == 9007199254740993L, "E08-5: fractional decimal rounds in decimal");
+T105(ColumnStats.L(9223372036854775806.6m) == 9223372036854775807L, "E08-5: fractional decimal near long max");
+T105(ColumnStats.L(2.5m) == 2L, "E08-5: decimal midpoint 2.5 control");
+T105(ColumnStats.L(3.5m) == 4L, "E08-5: decimal midpoint 3.5 control");
+T105(ColumnStats.L(5) == 5L, "E08-5: small int control");
+T105(ColumnStats.L(null) == 0L, "E08-5: null control");
+T105(ColumnStats.L(true) == 1L, "E08-5: bool control");
+T105(ColumnStats.L(2.5) == 2L, "E08-5: fractional rounding control");
+bool ulongThrew = false; try { ColumnStats.L(ulong.MaxValue); } catch (OverflowException) { ulongThrew = true; }
+T105(ulongThrew, "E08-5: ulong overflow is deliberate");
+bool decimalThrew = false; try { ColumnStats.L(decimal.MaxValue); } catch (OverflowException) { decimalThrew = true; }
+T105(decimalThrew, "E08-5: decimal overflow is deliberate");
+bool doubleThrew = false; try { ColumnStats.L(1e30); } catch (OverflowException) { doubleThrew = true; }
+T105(doubleThrew, "E08-5: double overflow is deliberate");
+bool nanThrew = false; try { ColumnStats.L(double.NaN); } catch (OverflowException) { nanThrew = true; }
+T105(nanThrew, "E08-5: NaN floating input throws under checked conversion");
+bool twoTo63Threw = false; try { ColumnStats.L(9223372036854775808.0); } catch (OverflowException) { twoTo63Threw = true; }
+T105(twoTo63Threw, "E08-5: exactly representable 2^63 double throws under checked conversion");
+Assert(t105Failures.Count == 0, "numeric precision failures: " + string.Join("; ", t105Failures));
+Console.WriteLine("numeric precision acceptance passed");
+''', "utf-8")
+    label = "offline numeric precision: exact integer, decimal, temporal and non-finite conversions"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "NumericPrecision.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"numeric precision acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"numeric precision build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_snapshot_core(tmp)
+    test_numeric_precision(tmp)
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")

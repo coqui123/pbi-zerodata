@@ -24,6 +24,7 @@ import math
 import os
 import re
 import stat
+from fractions import Fraction
 
 from . import lexers, synth, tmdl
 from .common import PbzError, commit_bytes, pbz_state_path, preflight_regular, read_checked, read_text, write_text, list_names
@@ -175,8 +176,25 @@ def _number(v) -> bool:
 
 
 def _eq(a, b, tol: float) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
     if _number(a) and _number(b):
-        return math.isclose(float(a), float(b), rel_tol=tol, abs_tol=1e-12)
+        if tol < 0:
+            raise ValueError("tolerances must be non-negative")
+        if a == b:
+            return True
+        if (isinstance(a, float) and not math.isfinite(a)) or (isinstance(b, float) and not math.isfinite(b)):
+            return False
+        if isinstance(tol, float) and not math.isfinite(tol):
+            if math.isnan(tol):
+                return abs(Fraction(a) - Fraction(b)) <= Fraction(1e-12)
+            return True
+        fa, fb = Fraction(a), Fraction(b)
+        if fa == fb:
+            return True
+        if tol == 0:
+            return False
+        return abs(fa - fb) <= max(Fraction(tol) * max(abs(fa), abs(fb)), Fraction(1e-12))
     return a == b
 
 
