@@ -107,7 +107,7 @@ public static class Checks
                     break;
                 }
                 case "rls":
-                    Rls(chk, res, conn, ctx);
+                    Rls(chk, where, res, conn, ctx);
                     break;
                 case "sign":
                 {
@@ -153,8 +153,9 @@ public static class Checks
     /// An expected access error for OLS_INACCESSIBLE is handled in this method so the outer catch does not
     /// turn it into a generic ERROR.
     /// </summary>
-    static void Rls(JsonObject chk, JsonObject res, Conn conn, Ctx ctx)
+    static void Rls(JsonObject chk, List<string> where, JsonObject res, Conn conn, Ctx ctx)
     {
+        if (where.Count > 0) throw new BadRequestException("where is not supported for rls");
         string expect = J.ReqStr(chk, "expect");
         if (expect is not ("EMPTY" or "NON_EMPTY" or "LESS" or "EQUAL" or "OLS_INACCESSIBLE"))
             throw new BadRequestException("expect is not an rls verdict");
@@ -201,7 +202,8 @@ public static class Checks
             return;
         }
 
-        long openRows = RunCount(conn, target);
+        long openRows = 0;
+        if (RlsNeedsBaseline(expect)) openRows = RunCount(conn, target);
         long roleRows;
         try
         {
@@ -225,6 +227,7 @@ public static class Checks
         res["status"] = pass ? "PASS" : "FAIL";
     }
 
+    static bool RlsNeedsBaseline(string expect) => expect is "LESS" or "EQUAL";
     static string? BlankToNull(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 
     static RlsTarget RlsTargetOf(JsonObject chk, Conn conn)
