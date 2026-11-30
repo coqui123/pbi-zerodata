@@ -45,7 +45,7 @@ public static class Memory
     static readonly Regex PlainId = new(@"^(?<n>.*) \((?<id>\d+)\)$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.Singleline);
 
-    sealed class ColumnSize
+    internal sealed class ColumnSize
     {
         public long Dictionary, Data, Hierarchy;
         public int Segments;
@@ -72,7 +72,7 @@ public static class Memory
     }
 
     /// <summary>Attributed byte counts (internal only).</summary>
-    sealed class Storage
+    internal sealed class Storage
     {
         public long Total, Private, Other;
         public int Unattributed;
@@ -116,7 +116,7 @@ public static class Memory
         var results = new Dictionary<ColumnMeta, bool>();
         if (predicates)
         {
-            bool small = st.Total < SmallModelBytes;
+            bool small = IsSmallModel(st.Total, st.Truncated);
             var wanted = ids.Meta.UserTables.Where(t => ids.Imported.Contains(t))
                 .SelectMany(t => t.Columns)
                 .Where(c => PredicateKey(c) != null && (small || st.SizeOf(c) >= PredicateMinBytes))
@@ -128,6 +128,10 @@ public static class Memory
         var ri = RunIntegrity(conn, ctx, ids);
         return Ctx.Ok("memory", Build(ids, st, results, predicateState, ctx.Strict, ri));
     }
+
+    /// <summary>A partial (truncated) storage total is a lower bound, so it can never establish
+    /// that a model is small; truncated storage gets the conservative large-model policy.</summary>
+    internal static bool IsSmallModel(long totalBytes, bool truncated) => !truncated && totalBytes < SmallModelBytes;
 
     // ------------------------------------------------------------------ metadata
 
@@ -171,9 +175,9 @@ public static class Memory
     static Storage ReadStorage(Conn conn, Ids ids)
     {
         var st = new Storage();
-        var dictionaries = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMNS", MaxStorageRows + 1);
-        var segments = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS", MaxStorageRows + 1);
-        st.Truncated = dictionaries.Count > MaxStorageRows || segments.Count > MaxStorageRows;
+        var dictionaries = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMNS", MaxStorageRows, out bool dictionariesTruncated);
+        var segments = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS", MaxStorageRows, out bool segmentsTruncated);
+        st.Truncated = dictionariesTruncated || segmentsTruncated;
         // dictionaries of data columns only; the hierarchy and relationship structures hold no dictionary of their own
         foreach (var r in dictionaries.Take(MaxStorageRows))
             if (string.Equals(S(r[3]), "BASIC_DATA", StringComparison.Ordinal))
@@ -594,9 +598,18 @@ public static class Memory
         resp["relationships"] = rels;
         if (!strict && st.Unattributed > 0) resp["other"] = Bands(st.Other, total);
         if (!strict && (st.Private > 0 || ids.Meta.Tables.Any(t => t.IsPrivate))) resp["auto_datetime"] = Bands(st.Private, total);
-        resp["coverage"] = st.Unattributed == 0 && !st.Truncated ? "FULL" : "PARTIAL";
+        AddCoverage(resp, st);
         resp["predicates"] = predicateState;
         return resp;
+    }
+
+    /// <summary>Sets the coverage fields of the memory response: coverage exactly as before
+    /// (FULL iff nothing is unattributed and storage is not truncated), plus the additive
+    /// storage_truncated disclosure.</summary>
+    internal static void AddCoverage(JsonObject resp, Storage st)
+    {
+        resp["coverage"] = st.Unattributed == 0 && !st.Truncated ? "FULL" : "PARTIAL";
+        resp["storage_truncated"] = st.Truncated;
     }
 
     static TableMeta? Home(Storage st, RelInfo r) => r.From?.Table ?? st.RelationshipHome.GetValueOrDefault(r.Id);

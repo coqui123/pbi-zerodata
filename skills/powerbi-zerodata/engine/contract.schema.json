@@ -167,7 +167,9 @@
           }
         },
         "missing_refs": { "type": "array", "items": { "$ref": "#/$defs/relPath" } },
-        "orphan_files": { "type": "array", "items": { "$ref": "#/$defs/relPath" } }
+        "orphan_files": { "type": "array", "items": { "$ref": "#/$defs/relPath" } },
+        "resolution_errors_total": { "type": "integer", "minimum": 0 },
+        "resolution_errors_truncated": { "type": "boolean" }
       }
     },
 
@@ -539,6 +541,7 @@
         "other": { "$ref": "#/$defs/memoryBands" },
         "auto_datetime": { "$ref": "#/$defs/memoryBands" },
         "coverage": { "enum": ["FULL", "PARTIAL"] },
+        "storage_truncated": { "type": "boolean" },
         "predicates": { "enum": ["OFF", "DONE", "PARTIAL"] }
       }
     },

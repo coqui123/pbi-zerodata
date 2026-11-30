@@ -215,6 +215,8 @@ public static class TmdlValidate
         var scrub = new Scrubber(CollectNames(folder));
         var errors = new JsonArray();
         Database? db = null;
+        int? resolutionTotal = null;
+        bool resolutionTruncated = false;
         try
         {
             db = ctx.Guard(() => TmdlSerializer.DeserializeDatabaseFromFolder(folder));
@@ -228,13 +230,13 @@ public static class TmdlValidate
         catch (TmdlDeserializationWithReferenceErrorsException re)
         {
             ctx.Log(re, "tmdl");
-            int n = 0;
-            foreach (var e in re.ResolutionErrors)
-            {
-                if (++n > 50) break;
-                errors.Add(Entry(FileOfObjectPath(e.SourceObject?.ToString()), 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(e.Error)));
-            }
-            if (n == 0) errors.Add(Entry(null, 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(CleanMessage(re.Message, null))));
+            int total = re.ResolutionErrors.Count;
+            var projection = re.ResolutionErrors.Select(e => Entry(FileOfObjectPath(e.SourceObject?.ToString()), 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(e.Error)));
+            var (entries, truncated) = CapEntries(projection, total);
+            foreach (var entry in entries) errors.Add(entry);
+            if (total == 0) errors.Add(Entry(null, 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(CleanMessage(re.Message, null))));
+            resolutionTotal = total;
+            resolutionTruncated = truncated;
         }
         catch (TmdlSerializationException se)
         {
@@ -262,13 +264,32 @@ public static class TmdlValidate
                 throw new BadRequestException("SYNTH_MARKER_MISMATCH: candidate marker differs");
             SyntheticProvenance.Save(ctx, marker, SyntheticProvenance.Definition(db.Model));
         }
-        return Ctx.Ok("tmdl-validate", new JsonObject
+        var resp = new JsonObject
         {
             ["valid"] = errors.Count == 0 && missing.Count == 0,
             ["errors"] = errors,
             ["missing_refs"] = missingArr,
             ["orphan_files"] = orphanArr,
-        });
+        };
+        if (resolutionTotal is int rt)
+        {
+            resp["resolution_errors_total"] = rt;
+            resp["resolution_errors_truncated"] = resolutionTruncated;
+        }
+        return Ctx.Ok("tmdl-validate", resp);
+    }
+
+    /// <summary>Caps a lazily projected entry stream at the first 50 entries, enumerating at most
+    /// 50 from the source; Truncated reports whether the reported total exceeds the cap.</summary>
+    internal static (List<JsonObject> Entries, bool Truncated) CapEntries(IEnumerable<JsonObject> entries, int total)
+    {
+        var list = new List<JsonObject>();
+        foreach (var e in entries)
+        {
+            list.Add(e);
+            if (list.Count >= 50) break;
+        }
+        return (list, total > 50);
     }
 
     static JsonObject Entry(string? document, int line, ErrorClass cls, string message)
