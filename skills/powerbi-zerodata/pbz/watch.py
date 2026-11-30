@@ -150,7 +150,7 @@ def _inspect_path(path: str, expect_dir: bool, optional: bool = False,
 
 
 def tree_digest(ws, project) -> str:
-    """Compute deterministic SHA-256 digest of input set: mirror files, policy.json, and rule files.
+    """Compute deterministic SHA-256 digest of mirror files, policy.json, rule files, and the memory document.
 
     Traverses strictly without following symlinks and enforces containment.
     Fails closed on any read or traversal error. Hashes explicit presence/absence
@@ -205,7 +205,8 @@ def tree_digest(ws, project) -> str:
             raise PbzError("SCAN_FAILED", "filesystem scan failed") from None
         h.update(hashlib.sha256(data).digest())
 
-    def _walk_dir(prefix: str, root_dir: str, root_stat: tuple[int, int]) -> None:
+    def _walk_dir(prefix: str, root_dir: str, root_stat: tuple[int, int],
+                  read_roots: list[tuple[str, str]] | None = None) -> None:
         try:
             st_before = os.lstat(root_dir)
         except OSError:
@@ -262,7 +263,14 @@ def tree_digest(ws, project) -> str:
             for fname in files:
                 fpath = os.path.join(cur, fname)
                 rel = os.path.relpath(fpath, root_dir)
-                _hash_file(prefix, rel, fpath, root_dir)
+                read_root = root_dir
+                longest_subtree = ""
+                for subtree_abs, read_root_abs in read_roots or []:
+                    if ((fpath == subtree_abs or fpath.startswith(subtree_abs + os.sep)) and
+                            len(subtree_abs) > len(longest_subtree)):
+                        longest_subtree = subtree_abs
+                        read_root = read_root_abs
+                _hash_file(prefix, rel, fpath, read_root)
 
         # Post-traversal sweep: re-verify every recorded directory's identity, type, and link status
         for d_path, expected_stat in dir_identities.items():
@@ -285,17 +293,17 @@ def tree_digest(ws, project) -> str:
                 raise PbzError("UNSAFE_PATH", "directory modified or replaced during traversal")
 
     # 1. Mirror targets: model and report under project
-    has_project_mirror = False
+    project_roots: list[tuple[str, str]] = []
     model_dir = getattr(project, "mirror_model", None)
     if model_dir:
         checked = _inspect_path(model_dir, expect_dir=True, optional=True,
                                 stop_dir=abs_ws_root, ancestor_identities=ancestor_identities,
                                 absent_ancestors=all_absent_ancestors)
         if checked:
-            has_project_mirror = True
             h.update(b"mirror:model:present:\n")
             abs_p, st_info = checked
             _walk_dir("mirror:model", abs_p, st_info)
+            project_roots.append((abs_p, abs_p))
         else:
             all_absent_paths.add(os.path.abspath(model_dir))
             h.update(b"mirror:model:absent:\n")
@@ -306,27 +314,26 @@ def tree_digest(ws, project) -> str:
                                 stop_dir=abs_ws_root, ancestor_identities=ancestor_identities,
                                 absent_ancestors=all_absent_ancestors)
         if checked:
-            has_project_mirror = True
             h.update(b"mirror:report:present:\n")
             abs_p, st_info = checked
             _walk_dir("mirror:report", abs_p, st_info)
+            project_roots.append((abs_p, abs_p))
         else:
             all_absent_paths.add(os.path.abspath(report_dir))
             h.update(b"mirror:report:absent:\n")
 
-    if not has_project_mirror:
-        ws_mirror = getattr(ws, "mirror", None)
-        if ws_mirror:
-            checked = _inspect_path(ws_mirror, expect_dir=True, optional=True,
-                                    stop_dir=abs_ws_root, ancestor_identities=ancestor_identities,
-                                    absent_ancestors=all_absent_ancestors)
-            if checked:
-                h.update(b"mirror:ws:present:\n")
-                abs_p, st_info = checked
-                _walk_dir("mirror:ws", abs_p, st_info)
-            else:
-                all_absent_paths.add(os.path.abspath(ws_mirror))
-                h.update(b"mirror:ws:absent:\n")
+    ws_mirror = getattr(ws, "mirror", None)
+    if ws_mirror:
+        checked = _inspect_path(ws_mirror, expect_dir=True, optional=True,
+                                stop_dir=abs_ws_root, ancestor_identities=ancestor_identities,
+                                absent_ancestors=all_absent_ancestors)
+        if checked:
+            h.update(b"mirror:ws:present:\n")
+            abs_p, st_info = checked
+            _walk_dir("mirror:ws", abs_p, st_info, read_roots=project_roots)
+        else:
+            all_absent_paths.add(os.path.abspath(ws_mirror))
+            h.update(b"mirror:ws:absent:\n")
 
     # 2. Policy candidates
     policy_path = getattr(ws, "policy_path", None)
@@ -395,6 +402,20 @@ def tree_digest(ws, project) -> str:
     else:
         all_absent_paths.add(os.path.abspath(ws_rules))
         h.update(b"rule:workspace:absent:\n")
+
+    # 4. Saved memory document
+    memory_path = common.pbz_state_path(ws, "memory.json")
+    checked = _inspect_path(memory_path, expect_dir=False, optional=True,
+                            stop_dir=abs_ws_root, ancestor_identities=ancestor_identities,
+                            absent_ancestors=all_absent_ancestors)
+    if checked:
+        h.update(b"memory:state:present:\n")
+        abs_p, st_sig = checked
+        _hash_file("memory:state", os.path.basename(abs_p), abs_p, getattr(ws, "pbz_dir", abs_ws_root),
+                   expected_sig=st_sig)
+    else:
+        all_absent_paths.add(os.path.abspath(memory_path))
+        h.update(b"memory:state:absent:\n")
 
     # Re-verify recorded intermediate ancestors
     for anc_path, expected_anc_id in ancestor_identities.items():
