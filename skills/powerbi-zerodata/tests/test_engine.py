@@ -1841,11 +1841,345 @@ return failures.Count == 0 ? 0 : 1;
                not source_changes, {"paths": source_changes})
 
 
+def test_truncation_seams(tmp: Path) -> None:
+    """Offline .NET acceptance: truncation disclosure seams (Connect.Accumulate/CappedRows, Memory coverage, TmdlValidate.CapEntries).
+
+    Requires the Windows .NET SDK; no Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "truncation-seams"
+    helper.mkdir()
+    artifacts = tmp / "truncation-seams-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "TruncationSeams.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+using System.Text.Json.Nodes;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var t106Failures = new List<string>();
+void T106(bool ok, string label) { if (!ok) t106Failures.Add(label); }
+
+var asm = typeof(Conn).Assembly;
+Type? connectType = asm.GetType("PbzEngine.Connect");
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+const BindingFlags IF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+// Exact-signature resolution: candidates are matched by name, binding flags, exact declared
+// parameter types, and exact return type, with open generic methods excluded. The default
+// reflection binder is never asked to choose an overload (it would accept widened parameter
+// types, and invoking an open generic would throw outside the harness's catches). A missing
+// or mismatched seam resolves to null, so every check below fails as a collected label and
+// the invocation helpers only ever receive validated methods.
+static MethodInfo? Resolve(Type type, string name, BindingFlags flags, Type ret, params Type[] ps) =>
+    type.GetMethods(flags).FirstOrDefault(m => m.Name == name && !m.IsGenericMethodDefinition
+        && m.ReturnType == ret && m.GetParameters().Select(p => p.ParameterType).SequenceEqual(ps));
+var accumulateM = connectType is null ? null : Resolve(connectType, "Accumulate", SF,
+    typeof((List<object?[]>, bool)), typeof(Func<bool>), typeof(Func<object?[]>), typeof(int), typeof(bool));
+var cappedM = connectType is null ? null : Resolve(connectType, "CappedRows", SF,
+    typeof((List<object?[]>, bool)), typeof(Func<bool>), typeof(Func<object?[]>), typeof(int));
+var storageColsM = Resolve(typeof(Conn), "StorageColumnsFor", SF, typeof(string[]), typeof(string));
+var isSmallM = Resolve(typeof(Memory), "IsSmallModel", SF, typeof(bool), typeof(long), typeof(bool));
+var storageType = typeof(Memory).GetNestedType("Storage", BindingFlags.Public | BindingFlags.NonPublic);
+var addCoverageM = storageType is null ? null : Resolve(typeof(Memory), "AddCoverage", SF,
+    typeof(void), typeof(JsonObject), storageType);
+var capEntriesM = Resolve(typeof(TmdlValidate), "CapEntries", SF,
+    typeof((List<JsonObject>, bool)), typeof(IEnumerable<JsonObject>), typeof(int));
+
+static (Func<bool> Adv, Func<object?[]> Cur, Func<int> Advances, Func<int> Materialized)
+    MakeSrc(int rows, int throwAtAdvance = -1, int throwAtMaterialize = -1)
+{
+    int advances = 0, materialized = 0;
+    bool Adv()
+    {
+        advances++;
+        if (advances == throwAtAdvance) throw new InvalidOperationException("advance boom");
+        return advances <= rows;
+    }
+    object?[] Cur()
+    {
+        materialized++;
+        if (materialized == throwAtMaterialize) throw new InvalidOperationException("materialize boom");
+        return new object?[] { materialized };
+    }
+    return (Adv, Cur, () => advances, () => materialized);
+}
+
+static (List<object?[]> Rows, bool Truncated) InvokeAccum(MethodInfo m, object?[] args)
+{
+    var result = m.Invoke(null, args)!;
+    var type = result.GetType();
+    return ((List<object?[]>)type.GetField("Item1")!.GetValue(result)!,
+        (bool)type.GetField("Item2")!.GetValue(result)!);
+}
+
+static (List<object?[]> Rows, bool Truncated)? TryAccum(MethodInfo? m, object?[] args)
+{
+    if (m is null) return null;
+    try { return InvokeAccum(m, args); }
+    catch (TargetInvocationException) { return null; }
+}
+
+static bool Throws<T>(MethodInfo? m, object?[] args, string? message = null) where T : Exception
+{
+    if (m is null) return false;
+    try { m.Invoke(null, args); return false; }
+    catch (TargetInvocationException ex)
+    {
+        return ex.InnerException is T inner && (message is null || inner.Message == message);
+    }
+}
+
+T106(accumulateM?.ReturnType == typeof((List<object?[]>, bool))
+    && cappedM?.ReturnType == typeof((List<object?[]>, bool)), "E04-6: Connect.Accumulate/CappedRows seam present");
+
+// Each result check fails independently when reflection finds no method.
+var src = MakeSrc(3);
+var result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 10, false });
+T106(result?.Rows.Count == 3, "E04-6 accumulate probe-off under-cap: rows");
+T106(result?.Truncated == false, "E04-6 accumulate probe-off under-cap: not truncated");
+T106(result.HasValue && src.Materialized() == 3, "E04-6 accumulate probe-off under-cap: materializations");
+
+src = MakeSrc(5);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 5, false });
+T106(result?.Rows.Count == 5, "E04-6 accumulate probe-off at-cap: rows");
+T106(result.HasValue && src.Advances() == 5, "E04-6 accumulate probe-off at-cap: no advance past cap");
+T106(result?.Truncated == false, "E04-6 accumulate probe-off at-cap: not truncated");
+
+src = MakeSrc(5, throwAtAdvance: 6);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 5, false });
+T106(result?.Rows.Count == 5, "E04-6 accumulate probe-off: throwing advance past cap not observed");
+
+src = MakeSrc(8);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 5, false });
+T106(result?.Rows.Count == 5, "E04-6 accumulate probe-off over-cap: rows capped");
+T106(result.HasValue && src.Advances() == 5, "E04-6 accumulate probe-off over-cap: advances stop at cap");
+T106(result?.Truncated == false, "E04-6 accumulate probe-off over-cap: truncated not reported");
+
+src = MakeSrc(3);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 0, false });
+T106(result?.Rows.Count == 0 && result.HasValue && src.Advances() == 0, "E04-6 accumulate probe-off zero limit: empty without advancing");
+
+src = MakeSrc(3);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, -1, false });
+T106(result?.Rows.Count == 0 && result.HasValue && src.Advances() == 0, "E04-6 accumulate probe-off negative limit: empty without advancing");
+
+src = MakeSrc(3);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 10, true });
+T106(result?.Rows.Count == 3, "E04-6 accumulate probe-on under-cap: rows");
+T106(result?.Truncated == false, "E04-6 accumulate probe-on under-cap: not truncated");
+
+src = MakeSrc(5);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 5, true });
+T106(result?.Rows.Count == 5, "E04-6 accumulate probe-on at-cap: rows");
+T106(result?.Truncated == false, "E04-6 accumulate probe-on at-cap: not truncated");
+T106(result.HasValue && src.Advances() == 6, "E04-6 accumulate probe-on at-cap: one probe advance");
+
+src = MakeSrc(8);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 5, true });
+T106(result?.Rows.Count == 5, "E04-6 accumulate probe-on over-cap: rows");
+T106(result?.Truncated == true, "E04-6 accumulate probe-on over-cap: truncated");
+T106(result.HasValue && src.Advances() == 6, "E04-6 accumulate probe-on over-cap: exactly one probe advance");
+T106(result.HasValue && src.Materialized() == 5, "E04-6 accumulate probe-on over-cap: probe row not materialized");
+
+src = MakeSrc(2);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 0, true });
+T106(result?.Rows.Count == 0, "E04-6 accumulate probe-on zero limit: empty");
+T106(result?.Truncated == true, "E04-6 accumulate probe-on zero limit: truncated when rows exist");
+T106(result.HasValue && src.Advances() == 1, "E04-6 accumulate probe-on zero limit: single probe advance");
+
+src = MakeSrc(0);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, 0, true });
+T106(result?.Truncated == false, "E04-6 accumulate probe-on zero limit: not truncated when empty");
+
+src = MakeSrc(5, throwAtAdvance: 6);
+T106(Throws<InvalidOperationException>(accumulateM, new object?[] { src.Adv, src.Cur, 5, true }),
+    "E04-6 accumulate probe-on: probe exception propagates");
+
+src = MakeSrc(3);
+result = TryAccum(accumulateM, new object?[] { src.Adv, src.Cur, int.MaxValue, true });
+T106(result?.Rows.Count == 3, "E04-6 accumulate probe-on unbounded: rows");
+T106(result?.Truncated == false, "E04-6 accumulate probe-on unbounded: not truncated");
+
+src = MakeSrc(10);
+result = TryAccum(cappedM, new object?[] { src.Adv, src.Cur, 3 });
+T106(result?.Rows.Count == 4, "E04-6 capped rows: sentinel-inclusive count");
+T106(result?.Truncated == true, "E04-6 capped rows: truncated");
+T106(result.HasValue && src.Advances() == 4, "E04-6 capped rows: exactly cap+1 advances");
+T106(result.HasValue && src.Materialized() == 4, "E04-6 capped rows: exactly cap+1 materializations");
+
+src = MakeSrc(10, throwAtAdvance: 5);
+result = TryAccum(cappedM, new object?[] { src.Adv, src.Cur, 3 });
+T106(result?.Rows.Count == 4 && result?.Truncated == true,
+    "E04-6 capped rows: advance past sentinel never observed");
+
+src = MakeSrc(3);
+result = TryAccum(cappedM, new object?[] { src.Adv, src.Cur, 3 });
+T106(result?.Rows.Count == 3 && result?.Truncated == false, "E04-6 capped rows: exactly cap not truncated");
+
+src = MakeSrc(2);
+result = TryAccum(cappedM, new object?[] { src.Adv, src.Cur, 3 });
+T106(result?.Rows.Count == 2 && result?.Truncated == false, "E04-6 capped rows: under cap not truncated");
+
+src = MakeSrc(10, throwAtMaterialize: 4);
+T106(Throws<InvalidOperationException>(cappedM, new object?[] { src.Adv, src.Cur, 3 }),
+    "E04-6 capped rows: sentinel materialization exception propagates");
+
+src = MakeSrc(10);
+T106(Throws<ArgumentOutOfRangeException>(cappedM, new object?[] { src.Adv, src.Cur, -1 }),
+    "E04-6 capped rows: negative cap rejected");
+src = MakeSrc(10);
+T106(Throws<ArgumentOutOfRangeException>(cappedM, new object?[] { src.Adv, src.Cur, int.MaxValue }),
+    "E04-6 capped rows: int.MaxValue cap rejected");
+
+var rowsFlaggedM = Resolve(typeof(Conn), "RowsFlagged", IF,
+    typeof((List<object?[]>, bool)), typeof(string), typeof(int));
+T106(rowsFlaggedM != null, "E04-6 wiring: Conn.RowsFlagged present");
+var tableFlaggedM = Resolve(typeof(Conn), "TableFlagged", IF,
+    typeof((List<string>, List<object?[]>, bool)), typeof(string), typeof(int));
+T106(tableFlaggedM != null, "E04-6 wiring: Conn.TableFlagged present");
+var storageCappedM = Resolve(typeof(Conn), "StorageDmv", IF, typeof(List<object?[]>),
+    typeof(string), typeof(int), typeof(bool).MakeByRefType());
+T106(storageCappedM != null && storageCappedM.GetParameters()[2].IsOut,
+    "E04-6 wiring: Conn.StorageDmv capped overload present");
+T106(cappedM != null, "E04-6 wiring: Connect.CappedRows present");
+T106(storageColsM?.ReturnType == typeof(string[]), "E04-6 wiring: Conn.StorageColumnsFor present");
+
+bool StorageColumnsMatch(string dmv, string[] expected)
+{
+    try
+    {
+        return storageColsM?.Invoke(null, new object?[] { dmv }) is IEnumerable<string> columns
+            && columns.SequenceEqual(expected);
+    }
+    catch (TargetInvocationException) { return false; }
+}
+T106(StorageColumnsMatch("DISCOVER_STORAGE_TABLE_COLUMNS",
+        new[] { "DIMENSION_NAME", "TABLE_ID", "COLUMN_ID", "COLUMN_TYPE", "DICTIONARY_SIZE" }),
+    "E04-6 storage allowlist: table columns list");
+T106(StorageColumnsMatch("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS",
+        new[] { "DIMENSION_NAME", "TABLE_ID", "COLUMN_ID", "USED_SIZE" }),
+    "E04-6 storage allowlist: column segments list");
+T106(Throws<InvalidOperationException>(storageColsM, new object?[] { "TMSCHEMA_TABLES" }, "storage DMV not allowed"),
+    "E04-6 storage allowlist: non-storage DMV refused");
+
+T106((bool?)isSmallM?.Invoke(null, new object?[] { 50L * 1024 * 1024, false }) == true,
+    "E03-2 IsSmallModel: small total not truncated is small");
+T106((bool?)isSmallM?.Invoke(null, new object?[] { 50L * 1024 * 1024, true }) == false,
+    "E03-2 IsSmallModel: truncated low total is not small");
+T106((bool?)isSmallM?.Invoke(null, new object?[] { 200L * 1024 * 1024, false }) == false,
+    "E03-2 IsSmallModel: large total is not small");
+
+var truncatedF = storageType?.GetField("Truncated");
+var unattributedF = storageType?.GetField("Unattributed");
+foreach (var (truncated, unattributed, label) in new[]
+{
+    (false, 0, "E03-2 AddCoverage (false, 0): FULL + storage_truncated false"),
+    (true, 0, "E03-2 AddCoverage (true, 0): PARTIAL + storage_truncated true"),
+    (false, 2, "E03-2 AddCoverage (false, 2): PARTIAL + storage_truncated false"),
+    (true, 2, "E03-2 AddCoverage (true, 2): PARTIAL + storage_truncated true"),
+})
+{
+    if (addCoverageM is null || storageType is null || truncatedF is null || unattributedF is null)
+    {
+        T106(false, label);
+        continue;
+    }
+    var st = Activator.CreateInstance(storageType, true)!;
+    truncatedF.SetValue(st, truncated);
+    unattributedF.SetValue(st, unattributed);
+    var resp = new JsonObject();
+    addCoverageM.Invoke(null, new object?[] { resp, st });
+    var expected = unattributed == 0 && !truncated ? "FULL" : "PARTIAL";
+    T106(resp["coverage"]?.GetValue<string>() == expected
+        && resp["storage_truncated"]?.GetValue<bool>() == truncated, label);
+}
+
+static IEnumerable<JsonObject> LazyCounted(int n, Action onItem)
+{
+    for (int i = 0; i < n; i++)
+    {
+        onItem();
+        yield return new JsonObject { ["i"] = i };
+    }
+}
+
+(int Count, bool Truncated)? CapEntries(int n, int total, Action onItem)
+{
+    if (capEntriesM is null) return null;
+    var entries = capEntriesM.Invoke(null, new object?[] { LazyCounted(n, onItem), total })!;
+    var type = entries.GetType();
+    return (((System.Collections.IList)type.GetField("Item1")!.GetValue(entries)!).Count,
+        (bool)type.GetField("Item2")!.GetValue(entries)!);
+}
+
+int enumerated = 0;
+var capped = CapEntries(60, 60, () => enumerated++);
+T106(capped?.Count == 50, "E05-7 CapEntries: capped at 50 entries");
+T106(capped?.Truncated == true, "E05-7 CapEntries: truncated when total exceeds cap");
+T106(capped.HasValue && enumerated == 50, "E05-7 CapEntries: source enumerated at most 50");
+capped = CapEntries(50, 50, () => { });
+T106(capped?.Count == 50 && capped?.Truncated == false, "E05-7 CapEntries: exactly 50 not truncated");
+capped = CapEntries(50, 60, () => { });
+T106(capped?.Count == 50 && capped?.Truncated == true, "E05-7 CapEntries: flag follows total, not enumerated count");
+capped = CapEntries(0, 0, () => { });
+T106(capped?.Count == 0 && capped?.Truncated == false, "E05-7 CapEntries: empty not truncated");
+
+Assert(t106Failures.Count == 0, "truncation seams failures: " + string.Join("; ", t106Failures));
+Console.WriteLine("truncation seams acceptance passed");
+''', "utf-8")
+    label = "offline truncation seams: capped accumulation, storage coverage and resolution-error caps"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "TruncationSeams.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"truncation seams acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"truncation seams build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+    defs = SCHEMA["$defs"]
+    mem = defs["memory"]; tv = defs["tmdlValidate"]
+    expect("E03-2 schema: memory storage_truncated is an optional boolean",
+           (mem["properties"].get("storage_truncated") or {}).get("type") == "boolean" and "storage_truncated" not in mem["required"])
+    mem_base_properties = {'ok': {'const': True}, 'verb': {'const': 'memory'}, 'model': {'type': 'object', 'additionalProperties': False, 'required': ['size_band'], 'properties': {'size_band': {'$ref': '#/$defs/sizeBand'}}}, 'tables': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name', 'columns', 'hierarchies'], 'properties': {'name': {'$ref': '#/$defs/name'}, 'size_band': {'$ref': '#/$defs/sizeBand'}, 'share_band': {'$ref': '#/$defs/storageShareBand'}, 'columns': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name', 'dictionary_heavy'], 'properties': {'name': {'$ref': '#/$defs/name'}, 'size_band': {'$ref': '#/$defs/sizeBand'}, 'share_band': {'$ref': '#/$defs/storageShareBand'}, 'dictionary_heavy': {'type': 'boolean'}, 'time_part': {'type': 'boolean'}, 'fractional': {'type': 'boolean'}, 'long_text': {'type': 'boolean'}, 'encoding': {'enum': ['Hash', 'Value']}, 'segment_band': {'$ref': '#/$defs/countBucket'}, 'ri': {'enum': ['RI_OK', 'RI_VIOLATION']}, 'ri_count': {'$ref': '#/$defs/countBucket'}}}}, 'hierarchies': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {'name': {'$ref': '#/$defs/name'}, 'size_band': {'$ref': '#/$defs/sizeBand'}}}}}}}, 'relationships': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {'name': {'$ref': '#/$defs/name'}, 'from': {'type': 'string', 'maxLength': 1100, 'pattern': '^[^\\u0000-\\u001f]+\\[[^\\u0000-\\u001f]+\\]$'}, 'to': {'type': 'string', 'maxLength': 1100, 'pattern': '^[^\\u0000-\\u001f]+\\[[^\\u0000-\\u001f]+\\]$'}, 'size_band': {'$ref': '#/$defs/sizeBand'}, 'ri': {'enum': ['RI_OK', 'RI_VIOLATION']}, 'ri_count': {'$ref': '#/$defs/countBucket'}}}}, 'other': {'$ref': '#/$defs/memoryBands'}, 'auto_datetime': {'$ref': '#/$defs/memoryBands'}, 'coverage': {'enum': ['FULL', 'PARTIAL']}, 'predicates': {'enum': ['OFF', 'DONE', 'PARTIAL']}}
+    expect("E03-2 schema: memory required list and pre-existing properties unchanged",
+           mem["required"] == ["ok", "verb", "tables", "relationships", "coverage", "predicates"]
+           and {k: v for k, v in mem["properties"].items() if k != "storage_truncated"} == mem_base_properties)
+    expect("E05-7 schema: tmdlValidate resolution error fields are optional",
+           (tv["properties"].get("resolution_errors_total") or {}).get("type") == "integer"
+           and (tv["properties"].get("resolution_errors_truncated") or {}).get("type") == "boolean"
+           and "resolution_errors_total" not in tv["required"] and "resolution_errors_truncated" not in tv["required"])
+    tv_base_properties = {'ok': {'const': True}, 'verb': {'const': 'tmdl-validate'}, 'valid': {'type': 'boolean'}, 'errors': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': ['file', 'class', 'message'], 'properties': {'file': {'$ref': '#/$defs/relPath'}, 'line': {'type': 'integer', 'minimum': 1}, 'class': {'$ref': '#/$defs/errorClass'}, 'message': {'$ref': '#/$defs/message'}}}}, 'missing_refs': {'type': 'array', 'items': {'$ref': '#/$defs/relPath'}}, 'orphan_files': {'type': 'array', 'items': {'$ref': '#/$defs/relPath'}}}
+    expect("E05-7 schema: tmdlValidate required list and pre-existing properties unchanged",
+           tv["required"] == ["ok", "verb", "valid", "errors", "missing_refs", "orphan_files"]
+           and {k: v for k, v in tv["properties"].items() if k not in ("resolution_errors_total", "resolution_errors_truncated")} == tv_base_properties)
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
     test_tmdl_cleanup(tmp)
+    test_truncation_seams(tmp)
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")
@@ -1899,6 +2233,8 @@ def test_offline(env: Env, tmp: Path) -> None:
     e = (r or {}).get("errors") or [{}]
     expect("tmdl broken relationship: UNKNOWN_OBJECT in relationships.tmdl",
            r and r["valid"] is False and e[0].get("class") == "UNKNOWN_OBJECT" and e[0].get("file") == "relationships.tmdl", r)
+    expect("tmdl broken relationship: resolution_errors_total/truncated disclosed",
+           r and r.get("resolution_errors_total") == len(e) and r.get("resolution_errors_truncated") is False, r)
     d = variant("ghost", "model.tmdl", "ref table Notes", "ref table Notes\nref table Ghost")
     r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-missing-ref")
     expect("tmdl missing ref: missing_refs = tables/Ghost.tmdl, invalid", r and r["valid"] is False and r["missing_refs"] == ["tables/Ghost.tmdl"], r)
