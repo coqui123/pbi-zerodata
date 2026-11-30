@@ -11,12 +11,14 @@ Interactions set how one visual affects another on its page: filter, highlight, 
 """
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import os
 import re
 import secrets
 from datetime import datetime as _dt
+from decimal import Decimal, InvalidOperation
 
 from . import author, tmdl
 from .common import PbzError, commit_bytes, read_text_checked, list_names, walk_tree
@@ -24,6 +26,8 @@ from .tokens import TOKEN_RE
 
 OPS = {"=": 0, "==": 0, ">": 1, ">=": 2, "<": 3, "<=": 4}
 OP_TEXT = {v: k for k, v in OPS.items() if k != "=="}
+_DECIMAL_MAX = Decimal("79228162514264337593543950335")
+_DECIMAL_MIN = Decimal("1e-28")
 
 
 def _mirror_root(project) -> str:
@@ -94,6 +98,28 @@ def literal(raw: str, dtype: str) -> str:
 
 
 def _finite_literal(raw: str, suffix: str, dtype: str) -> str:
+    if suffix == "M":
+        try:
+            float(raw)
+        except ValueError:
+            raise PbzError("BAD_REQUEST", f"value is not a number ({dtype} column)")
+        try:
+            with decimal.localcontext() as _ctx:
+                _ctx.traps[decimal.InvalidOperation] = True
+                d = Decimal(raw)
+        except InvalidOperation:
+            if Decimal(raw.lower().split("e", 1)[0]) == 0:
+                d = Decimal(0)
+            else:
+                raise PbzError("BAD_REQUEST", f"value is out of range ({dtype} column)")
+        if not d.is_finite():
+            raise PbzError("BAD_REQUEST", f"value is not a finite number ({dtype} column)")
+        if d == 0:
+            return "0" + suffix
+        a = d.copy_abs()
+        if a > _DECIMAL_MAX or a < _DECIMAL_MIN:
+            raise PbzError("BAD_REQUEST", f"value is out of range ({dtype} column)")
+        return format(d, "f") + suffix
     v = float(raw)
     if not math.isfinite(v):
         raise PbzError("BAD_REQUEST", f"value is not a finite number ({dtype} column)")
