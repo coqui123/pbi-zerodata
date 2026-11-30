@@ -415,13 +415,14 @@ class SnapshotStoreTests(unittest.TestCase):
             (snaps_root / "projects" / project_id / "specs" / "fresh_snap.json").is_file())
 
     def test_snapshot_refuses_empty_queries_in_checks(self):
-        # snapshot() must fail closed with BAD_REQUEST when queries list is empty
+        # Save rejects empty queries; both actions reject missing or malformed lists.
         # and must not spend budget or invoke engine or write files
         with patch("pbz.desktop.require_port", return_value=1234), \
              patch("pbz.checks.spend") as mock_spend, \
              patch("pbz.checks.engine_call") as mock_engine:
             for action in ("save", "compare"):
-                for empty_spec in ({"queries": []}, {}, None):
+                refusal_specs = ({"queries": []}, {}, None) if action == "save" else ({}, None)
+                for empty_spec in (*refusal_specs, {"queries": None}, {"queries": "q1"}):
                     with self.subTest(action=action, empty_spec=empty_spec):
                         with self.assertRaises(PbzError) as ctx:
                             checks.snapshot(self.ws, None, action, "empty_snap", empty_spec)
@@ -458,18 +459,28 @@ class SnapshotStoreTests(unittest.TestCase):
         return str(root), str(private), snaps
 
     def test_public_cli_empty_query_leaves_snapshot_tree(self):
-        # Public launcher. Desktop is not required. Empty queries are invalid before any port probe.
+        # Public launcher. Save rejects empty queries before any port probe;
+        # compare accepts them and reaches the Desktop-down contract.
         for action in ("compare", "save"):
             with self.subTest(action=action):
                 workspace, private, snaps = self._seed_public_tree()
                 before = _tree(snaps)
                 proc = _public_snapshot(workspace, private, action, "different", '{"queries":[]}')
-                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 payload = json.loads(proc.stdout)
-                self.assertEqual(payload.get("error"), "BAD_REQUEST")
-                self.assertEqual(payload["outcome"]["status"], "INVALID")
-                self.assertEqual(payload["outcome"]["exit_code"], 2)
-                self.assertEqual(_tree(snaps), before)
+                if action == "save":
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertEqual(payload.get("error"), "BAD_REQUEST")
+                    self.assertEqual(payload["outcome"]["status"], "INVALID")
+                    self.assertEqual(payload["outcome"]["exit_code"], 2)
+                    self.assertEqual(_tree(snaps), before)
+                else:
+                    self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+                    self.assertEqual(payload.get("error"), "ENGINE_UNAVAILABLE")
+                    self.assertEqual(payload["outcome"]["status"], "UNAVAILABLE")
+                    self.assertEqual(payload["outcome"]["exit_code"], 4)
+                    lock_row = (f"projects/{self.public_project_id}/pending/different.lock",
+                                "file", hashlib.sha256(b"").hexdigest())
+                    self.assertIn(_tree(snaps), (before, tuple(sorted((*before, lock_row)))))
 
     def test_public_cli_valid_query_desktop_down_leaves_snapshot_tree(self):
         for action in ("compare", "save"):
@@ -509,13 +520,83 @@ class SnapshotStoreTests(unittest.TestCase):
         with patch("pbz.desktop.require_port") as port, \
              patch("pbz.checks.spend") as spend, \
              patch("pbz.checks.engine_call") as engine:
-            for action in ("save", "compare"):
-                with self.assertRaises(PbzError) as ctx:
-                    checks.snapshot(self.ws, None, action, "different", {"queries": []})
-                self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+            with self.assertRaises(PbzError) as ctx:
+                checks.snapshot(self.ws, None, "save", "different", {"queries": []})
+            self.assertEqual(ctx.exception.code, "BAD_REQUEST")
             port.assert_not_called()
             spend.assert_not_called()
             engine.assert_not_called()
+
+        self._seed_good_pair()
+
+        def fake_engine(verb, payload, **kwargs):
+            if verb == "ping":
+                return self._echo(payload, self._ping())
+            return self._echo(payload, {"ok": True, "queries": [{"id": "q1", "result": "MISSING"}]})
+
+        with patch("pbz.desktop.require_port", return_value=1234) as port, \
+             patch("pbz.checks.spend", return_value=True) as spend, \
+             patch("pbz.checks.engine_call", side_effect=fake_engine) as engine:
+            res = checks.snapshot(self.ws, None, "compare", "different", {"queries": []})
+            self.assertTrue(res.get("ok"))
+            port.assert_called()
+            spend.assert_called_once_with(self.ws, "snapshot_queries", 0)
+            requests = [call.args[1] for call in engine.call_args_list
+                        if call.args[0] == "snapshot-compare"]
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0]["queries"], [])
+
+    def test_compare_explicit_empty_queries_forwards_to_engine(self):
+        spec_path, spec_bytes = self._seed_good_pair()
+        saved_ids = list(json.loads((self.snaps / "results" / "different.json").read_bytes())["queries"])
+        missing = [{"id": qid, "result": "MISSING"} for qid in saved_ids]
+
+        def fake_engine(verb, payload, **kwargs):
+            if verb == "ping":
+                return self._echo(payload, self._ping())
+            self.assertEqual(verb, "snapshot-compare")
+            self.assertEqual(payload["queries"], [])
+            return self._echo(payload, {"ok": True, "queries": missing})
+
+        with patch("pbz.desktop.require_port", return_value=1234), \
+             patch("pbz.checks.spend", return_value=True) as spend, \
+             patch("pbz.checks.engine_call", side_effect=fake_engine) as engine:
+            res = checks.snapshot(self.ws, None, "compare", "different", {"queries": []})
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res["queries"], missing)
+        self.assertEqual(sum(call.args[0] == "snapshot-compare" for call in engine.call_args_list), 1)
+        spend.assert_called_once_with(self.ws, "snapshot_queries", 0)
+        self.assertEqual(spec_path.read_bytes(), spec_bytes)
+
+    def test_snapshot_name_with_space_refused_before_engine(self):
+        with patch("pbz.checks.engine_call") as engine:
+            with self.assertRaises(PbzError) as ctx:
+                checks.snapshot(self.ws, None, "save", "my snap", json.loads(VALID_SPEC))
+            self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+            engine.assert_not_called()
+
+    def test_snapshot_name_over_64_chars_refused_before_engine(self):
+        with patch("pbz.checks.engine_call") as engine:
+            with self.assertRaises(PbzError) as ctx:
+                checks.snapshot(self.ws, None, "save", "a" * 65, json.loads(VALID_SPEC))
+            self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+            engine.assert_not_called()
+
+    def test_snapshot_dotted_name_reaches_engine(self):
+        def fake_engine(verb, payload, **kwargs):
+            if verb == "ping":
+                return self._echo(payload, self._ping())
+            self.assertEqual(verb, "snapshot-save")
+            self.assertEqual(payload["name"], "monthly.spec")
+            return self._echo(payload, {"ok": True, "payload_state": "may_have_been_sent",
+                                        "queries": [{"id": "q1", "result": "ERROR", "class": "OTHER"}]})
+
+        with patch("pbz.desktop.require_port", return_value=1234), \
+             patch("pbz.checks.spend", return_value=True), \
+             patch("pbz.checks.engine_call", side_effect=fake_engine) as engine:
+            res = checks.snapshot(self.ws, None, "save", "monthly.spec", json.loads(VALID_SPEC))
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(sum(call.args[0] == "snapshot-save" for call in engine.call_args_list), 1)
 
     def test_unrelated_malformed_legacy_does_not_reject_another_name(self):
         (self.flat_snaps / "bad.json").write_text("{not-json", encoding="utf-8")
@@ -1013,7 +1094,7 @@ class SnapshotStoreTests(unittest.TestCase):
         )
         before = _tree(ns)
         before_flat = _tree(snaps)
-        for spec in ("{}", "null", '{"queries":[]}'):
+        for spec in ("{}", "null"):
             with self.subTest(spec=spec):
                 proc = _public_snapshot(workspace, private, "compare", "different", spec)
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -1023,6 +1104,17 @@ class SnapshotStoreTests(unittest.TestCase):
                 self.assertEqual(_tree(ns), before)
                 self.assertEqual(_tree(snaps), before_flat)
                 self.assertEqual(_public_budget(private, workspace), 0)
+        proc = _public_snapshot(workspace, private, "compare", "different", '{"queries":[]}')
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload.get("error"), "ENGINE_UNAVAILABLE")
+        self.assertEqual(payload["outcome"]["status"], "UNAVAILABLE")
+        ns_lock_row = ("pending/different.lock", "file", hashlib.sha256(b"").hexdigest())
+        self.assertIn(_tree(ns), (before, tuple(sorted((*before, ns_lock_row)))))
+        lock_row = (f"projects/{self.public_project_id}/pending/different.lock",
+                    "file", hashlib.sha256(b"").hexdigest())
+        self.assertIn(_tree(snaps), (before_flat, tuple(sorted((*before_flat, lock_row)))))
+        self.assertEqual(_public_budget(private, workspace), 0)
         omitted = _public_cli(workspace, private, ["snapshot", "compare", "different"])
         self.assertEqual(omitted.returncode, 4, omitted.stdout + omitted.stderr)
         payload = json.loads(omitted.stdout)
@@ -1144,18 +1236,27 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(res["queries"][0]["result"], "SAVED")
         self.assertEqual(json.loads(spec_path.read_text(encoding="utf-8")), self._stamped_spec(self._NEW_SPEC))
 
-    def test_engine_refuses_empty_queries_in_save_and_compare(self):
-        # Direct engine call with empty queries must return BAD_REQUEST
-        for verb in ("snapshot-save", "snapshot-compare"):
-            res = checks.engine_call(verb, {
-                "private_dir": self.ws.private,
-                "project_id": str(uuid.uuid4()),
-                "port": 9999,
-                "name": "empty_queries",
-                "queries": [],
-            })
-            self.assertFalse(res.get("ok"))
-            self.assertEqual(res.get("class"), "BAD_REQUEST")
+    def test_engine_refuses_empty_queries_in_save(self):
+        res = checks.engine_call("snapshot-save", {
+            "private_dir": self.ws.private,
+            "project_id": str(uuid.uuid4()),
+            "port": 9999,
+            "name": "empty_queries",
+            "queries": [],
+        })
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("class"), "BAD_REQUEST")
+
+    def test_engine_compare_empty_queries_reaches_connection(self):
+        res = checks.engine_call("snapshot-compare", {
+            "private_dir": self.ws.private,
+            "project_id": str(uuid.uuid4()),
+            "port": 9999,
+            "name": "empty_queries",
+            "queries": [],
+        })
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("class"), "ENGINE_UNAVAILABLE")
 
 
 class SnapshotPairPublicationTests(unittest.TestCase):
