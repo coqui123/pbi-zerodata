@@ -94,6 +94,7 @@ class Graph:
         self.out: dict[tuple, list[Edge]] = {}
         self.inc: dict[tuple, list[Edge]] = {}
         self.locks: dict[tuple, list[str]] = {}
+        self._registered_locks: dict[tuple, list[str]] = {}
         self.usages: dict[tuple, list[Usage]] = {}
         self.ext_usages: dict[tuple, list[Usage]] = {}   # registered external consumers (report = consumer id)
         self.consumers: list[dict] = []
@@ -117,6 +118,13 @@ class Graph:
         self.inc.setdefault(dst, []).append(e)
 
     def lock(self, k: tuple, reason: str) -> None:
+        if k in self.objects:
+            self._derive_lock(k, reason)
+            registered = self._registered_locks.setdefault(k, [])
+            if reason not in registered:
+                registered.append(reason)
+
+    def _derive_lock(self, k: tuple, reason: str) -> None:
         if k in self.objects and reason not in self.locks.setdefault(k, []):
             self.locks[k].append(reason)
 
@@ -145,6 +153,11 @@ class Graph:
         return seen
 
     def compute_states(self) -> None:
+        registered = {k: list(v) for k, v in self._registered_locks.items()}
+        self.locks.clear()
+        self.locks.update(registered)
+        self._registered_locks = {k: list(v) for k, v in registered.items()}
+        self.blocked_by.clear()
         used = self.closure(self.usages)
         ext = self.closure(self.ext_usages) - used
         locked = self.closure(self.locks) - used - ext
@@ -160,11 +173,11 @@ class Graph:
                 if o.kind == "relationship" and o.extra.get("active", True):
                     ft, tt = key("table", "", o.extra["from_table"]), key("table", "", o.extra["to_table"])
                     if ft in alive and tt in alive:
-                        self.lock(k, "relationship between used tables")
+                        self._derive_lock(k, "relationship between used tables")
                         locked |= self.closure([k]) - used - ext
                         changed = True
                 elif o.kind == "column" and o.extra.get("date_key") and key("table", "", o.table) in alive:
-                    self.lock(k, "date table key")
+                    self._derive_lock(k, "date table key")
                     locked |= self.closure([k]) - used - ext
                     changed = True
             if _retain_filter_paths(self, alive, locked, used, ext):
@@ -460,7 +473,7 @@ def _retain_filter_paths(graph, alive, locked, used, ext):
     for table in sorted(retained):
         reason = _FILTER_PATH_DEFINITE if table in definite else _FILTER_PATH_MANUAL
         previous = list(graph.locks.get(table, ()))
-        graph.lock(table, reason)
+        graph._derive_lock(table, reason)
         if graph.locks.get(table, ()) != previous:
             added = True
     extra_locked = graph.closure(retained) - used - ext

@@ -292,12 +292,16 @@ def perspective_move_texts(mdef: str, src: str, dst: str, measure: str, texts: d
     for rel, doc in pairs:
         text = doc.text
         moved = False
-        for p in (n for n in doc.nodes if n.kind == "perspective"):
+        count = sum(n.kind == "perspective" for n in doc.nodes)
+        for i in range(count):
+            doc_i = tmdl.parse(rel, text)
+            p = [n for n in doc_i.nodes if n.kind == "perspective"][i]
             pt = _child(p, "perspectiveTable", src)
             pm = _child(pt, "perspectiveMeasure", measure) if pt is not None else None
             if pm is None:
                 continue
-            text = apply_edits(text, [tmdl.block_span(doc, pm) + ("",)])
+            start, end = tmdl.block_span(doc_i, pm)
+            text = text[:start] + text[end:]
             d2 = tmdl.parse(rel, text)
             p2 = next(n for n in d2.nodes if n.kind == "perspective" and n.name == p.name)
             if _child(p2, "perspectiveTable", dst) is None:

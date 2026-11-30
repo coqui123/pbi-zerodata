@@ -84,6 +84,56 @@ class BpaFixAtomicTests(unittest.TestCase):
         self.assertNotIn("secret-bytes", str(caught.exception))
         self.assertEqual(file_map(self.project.mirror_model), before)
 
+    def _planned(self):
+        tables = os.path.join(self.project.mirror_model, "definition", "tables")
+        return {os.path.join(tables, name + ".tmdl") for name in ("Customer", "Sales")}
+
+    def test_edit_before_reread_refuses_whole_fix(self):
+        real = fix.read_text
+        seen = []
+        after = {}
+
+        def edit_then_read(path):
+            if not seen:
+                seen.append(path)
+                with open(path, "ab") as handle:
+                    handle.write(b"\n\tmeasure 'Edited Elsewhere' = 1\n")
+                after.update(file_map(self.project.mirror_model))
+            return real(path)
+
+        with patch("pbz.fix.read_text", edit_then_read):
+            with self.assertRaises(common.PbzError) as caught:
+                fix.run(self.ws, self.project, [self.rule])
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(len(seen), 1)
+        self.assertIn(seen[0], self._planned())
+        self.assertEqual(file_map(self.project.mirror_model), after)
+
+    def test_external_edit_at_commit_refuses_whole_fix(self):
+        original = file_map(self.project.mirror_model)
+        for index in (0, -1):  # the first and the last planned file must both be bound
+            with self.subTest(mutated=index):
+                for rel, data in original.items():
+                    with open(os.path.join(self.project.mirror_model, *rel.split("/")), "wb") as handle:
+                        handle.write(data)
+                before = dict(original)
+                real = fix.commit_bytes
+                planned = []
+
+                def edit_then_commit(ops, *args, **kwargs):
+                    planned.append({op[1] for op in ops})
+                    with open(ops[index][1], "ab") as handle:
+                        handle.write(b"// external save\n")
+                    before.update(file_map(self.project.mirror_model))
+                    return real(ops, *args, **kwargs)
+
+                with patch("pbz.fix.commit_bytes", edit_then_commit):
+                    with self.assertRaises(common.PbzError) as caught:
+                        fix.run(self.ws, self.project, [self.rule])
+                self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+                self.assertEqual(planned, [self._planned()])
+                self.assertEqual(file_map(self.project.mirror_model), before)
+
 
 if __name__ == "__main__":
     unittest.main()

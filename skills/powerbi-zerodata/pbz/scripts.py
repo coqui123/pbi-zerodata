@@ -6,8 +6,10 @@ same token is already in the measure.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 
 from . import tmdl
 from .common import PbzError, commit_bytes, read_text, write_text, _workspace_root
@@ -71,6 +73,8 @@ def _expressions_only(rel: str, before: str, after: str, expected: dict[tuple[st
 
 def export(ws, project, path: str) -> dict:
     _model, rows = _measures(project)
+    for row in rows:
+        row["base"] = hashlib.sha256(row["expression"].encode("utf-8")).hexdigest()
     doc = {"version": 1, "measures": rows}
     write_text(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", root=_workspace_root(ws))
     return {"verb": "script", "action": "export", "measures": len(rows), "file": os.path.basename(path)}
@@ -108,12 +112,20 @@ def apply(ws, project, path: str) -> dict:
         if key in seen:
             raise PbzError("BAD_REQUEST", "duplicate measure in script")
         seen.add(key)
-        if _script_expression(expr) == _script_expression(found.expression):
+        current = _script_expression(found.expression)
+        if _script_expression(expr) == current:
             continue
+        if "base" in item:
+            base = item["base"]
+            if not isinstance(base, str) or re.fullmatch(r"[0-9a-f]{64}", base) is None:
+                raise PbzError("BAD_REQUEST", "script base fingerprint is malformed")
+            if hashlib.sha256(current.encode("utf-8")).hexdigest() != base:
+                raise PbzError("REFUSED", f"script is stale for {table}[{name}]")
         by_file.setdefault(found.node.file, [])
         by_file[found.node.file].append((reg.start, reg.end, expr, found.table, found.name))
         changed.append(name)
     ops = []
+    expected_bytes = {}
     for rel, edits in by_file.items():
         before = model.docs[rel].text
         text = before
@@ -124,7 +136,8 @@ def apply(ws, project, path: str) -> dict:
             raise PbzError("REFUSED", "script did not keep the measure")
         path_ = os.path.join(project.mirror_model, "definition", *rel.split("/"))
         _old, bom = read_text(path_)
+        expected_bytes[path_] = bom + before.encode("utf-8")
         ops.append(("write", path_, text, bom))
     if ops:
-        commit_bytes(ops, root=ws.root)
+        commit_bytes(ops, root=ws.root, expected=expected_bytes)
     return {"verb": "script", "action": "apply", "measures": changed, "result": "CHANGED" if changed else "NOTHING_TO_CHANGE"}
