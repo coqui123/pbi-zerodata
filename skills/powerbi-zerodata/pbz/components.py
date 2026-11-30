@@ -143,10 +143,14 @@ def _bookmarks_on(rdir: str, pid: str) -> int:
     for f in list_names(bdir) if os.path.isdir(bdir) else []:
         if f.endswith(".bookmark.json"):
             try:
-                es = json.loads(read_definition_text(os.path.join(bdir, f))[0]).get("explorationState") or {}
-            except ValueError:
+                doc = json.loads(read_definition_text(os.path.join(bdir, f))[0])
+            except (ValueError, OSError, PbzError):
                 continue
-            if es.get("activeSection") == pid or pid in (es.get("sections") or {}):
+            es = doc.get("explorationState") if isinstance(doc, dict) else None
+            if not isinstance(es, dict):
+                continue
+            sections = es.get("sections")
+            if es.get("activeSection") == pid or (isinstance(sections, dict) and pid in sections):
                 n += 1
     return n
 
@@ -255,6 +259,7 @@ def copy_page(ws, project, page: str, new_name: str, after: str | None = None,
     meta["pageOrder"] = order
     _t, mbom = read_definition_text(meta_p) if os.path.exists(meta_p) else ("", b"")
     plan(meta_p, _json_text(meta), mbom)
+    marks = _bookmarks_on(rdir, src)
     commit_bytes(ops, root=anchor_mirror(ws))
     out = {"verb": "copy", "kind": "page", "from": src_display, "page": new_name.strip(), "id": new_pid,
            "position": pos, "visuals": len(vis), "filters_renamed": len(fmap) + vfilters,
@@ -270,7 +275,6 @@ def copy_page(ws, project, page: str, new_name: str, after: str | None = None,
         out["sync_groups"] = "renamed (independent of the originals)"
     elif kept_sync:
         out["sync_groups"] = "kept (the copies stay in sync with the original slicers)"
-    marks = _bookmarks_on(rdir, src)
     out["notes"] = [f"bookmarks are not copied ({marks} on the source page)" if marks else "bookmarks are not copied"]
     return out
 
@@ -311,6 +315,9 @@ def copy_visual(ws, project, page: str, visual: str, to_page: str | None = None,
     tpos = docs[top][0].get("position") or {}
     x0, y0 = _num(tpos.get("x")), _num(tpos.get("y"))
     w, h = _num(tpos.get("width"), 300.0), _num(tpos.get("height"), 200.0)
+    inf = float("inf")
+    if not all(abs(value) < inf for value in (x0, y0, w, h)):
+        raise PbzError("BAD_REQUEST", "source visual position and size must be finite")
     existing = [(d.get("position") or {}) for d, _b in (_load(ws, p) for _v, p in _page_visuals(pdir, dst_pid))]
     placed = "given"
     if pos:
@@ -320,15 +327,24 @@ def copy_visual(ws, project, page: str, visual: str, to_page: str | None = None,
             raise PbzError("BAD_REQUEST", "--pos is x,y or x,y,width,height")
         if len(parts) not in (2, 4):
             raise PbzError("BAD_REQUEST", "--pos is x,y or x,y,width,height")
+        if not all(abs(value) < inf for value in parts):
+            raise PbzError("BAD_REQUEST", "--pos values must be finite")
         nx, ny = parts[0], parts[1]
         if len(parts) == 4:
             if "visualGroup" in docs[top][0]:
                 raise PbzError("BAD_REQUEST", "a group copy takes --pos x,y (its children keep their sizes)")
             w, h = parts[2], parts[3]
-    else:
+    if w <= 0 or h <= 0:
+        raise PbzError("BAD_REQUEST", "visual width and height must be positive")
+    if not pos:
         pg = pages[dst_pid]
-        nx, ny, placed = author._free_spot(existing, w, h, _num(pg.get("width"), 1280.0), _num(pg.get("height"), 720.0))
+        pw, ph = _num(pg.get("width"), 1280.0), _num(pg.get("height"), 720.0)
+        if not all(abs(value) < inf for value in (pw, ph)):
+            raise PbzError("BAD_REQUEST", "destination page dimensions must be finite")
+        nx, ny, placed = author._free_spot(existing, w, h, pw, ph)
     dx, dy = nx - x0, ny - y0
+    if not all(abs(value) < inf for value in (dx, dy)):
+        raise PbzError("BAD_REQUEST", "visual position offset must be finite")
     zbase = max((_num(p.get("z")) for p in existing), default=0.0) + 1000
     tbase = max((_num(p.get("tabOrder")) for p in existing), default=0.0) + 1000
     zmin = min(_num((docs[m][0].get("position") or {}).get("z")) for m in members)
@@ -362,6 +378,8 @@ def copy_visual(ws, project, page: str, visual: str, to_page: str | None = None,
                 p["width"], p["height"] = w, h
             p["z"] = zbase + _num(p.get("z")) - zmin
             p["tabOrder"] = tbase + _num(p.get("tabOrder")) - tmin
+            if not all(abs(_num(p.get(key))) < inf for key in ("x", "y", "width", "height", "z", "tabOrder")):
+                raise PbzError("BAD_REQUEST", f"copied visual {vid} position and size must be finite")
         renamed += len(_rename_filters(v, taken_filters))
         dst = os.path.join(pdir, dst_pid, "visuals", vmap[vid], "visual.json")
         ops.append(("write", dst, _json_text(v), bom))
@@ -370,11 +388,12 @@ def copy_visual(ws, project, page: str, visual: str, to_page: str | None = None,
             d_f = os.path.join(pdir, dst_pid, "visuals", vmap[vid], rel_name)
             ops.append(("write", d_f, text, fb))
             files.append(d_f)
+    box = [int(nx), int(ny), int(w), int(h)]
     commit_bytes(ops, root=anchor_mirror(ws))
     tp = (docs[top][0].get("visual") or {}).get("visualType") if isinstance(docs[top][0].get("visual"), dict) else "group"
     out = {"verb": "copy", "kind": "visual", "type": tp or "group", "from": {"page": pages[src_pid].get("displayName", src_pid), "visual": top},
            "page": pages[dst_pid].get("displayName", dst_pid), "id": vmap[top], "copied": len(members),
-           "box": [int(nx), int(ny), int(w), int(h)], "placement": placed, "filters_renamed": renamed,
+           "box": box, "placement": placed, "filters_renamed": renamed,
            "files": sorted({_rel(ws, f) for f in files}),
            "next": "pbz layout --page <page>, pbz validate, then pbz push --reload"}
     if len(members) > 1:

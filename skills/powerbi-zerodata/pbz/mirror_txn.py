@@ -152,11 +152,13 @@ def transaction(root, fn, *, ws=None, project=None):
         journal = {"version": 1, "kind": "mirror_edit", "state": "APPLYING", "entries": []}
         _save(directory, journal)
         token = _active.set((ws, project, directory, journal))
+        committed = False
         try:
             result = fn()
             journal["state"] = "COMMITTED"
             try:
                 _save(directory, journal)
+                committed = True
             except BaseException:
                 try:
                     with open(os.path.join(directory, "journal.json"), encoding="utf-8") as handle:
@@ -171,6 +173,8 @@ def transaction(root, fn, *, ws=None, project=None):
             return result
         except BaseException:
             try:
+                if journal.get("state") == "COMMITTED" and not committed:
+                    journal["state"] = "APPLYING"
                 restored = restore(ws, project, directory, journal)
             except (OSError, PbzError):
                 raise PbzError("RECOVERY_REQUIRED", project.name) from None

@@ -8,7 +8,7 @@ import re
 import uuid
 
 from . import lexers, tmdl
-from .common import PbzError, commit_bytes, read_text, write_text
+from .common import PbzError, commit_bytes, read_text
 from .tokens import TOKEN_RE, apply_edits
 
 TI_ITEMS = {  # calculation item name -> DAX template ({date} = the date column), optional format string
@@ -84,14 +84,13 @@ def _plan_table(mdef: str, model, name: str, text: str, model_flags: list[str] =
 
 def _write_table(project, mdef: str, model, name: str, text: str, model_flags: list[str] = ()) -> list[str]:
     files = []
+    ops = []
     for path, body in _plan_table(mdef, model, name, text, model_flags):
         rel = os.path.relpath(path, mdef).replace("\\", "/")
-        if os.path.basename(path) == "model.tmdl":
-            _t, bom = read_text(path)
-            write_text(path, body, bom)
-        else:
-            write_text(path, body)
+        bom = read_text(path)[1] if rel == "model.tmdl" else b""
+        ops.append(("write", path, body, bom))
         files.append(f"{project.name}.SemanticModel/definition/{rel}")
+    commit_bytes(ops)
     return files
 
 

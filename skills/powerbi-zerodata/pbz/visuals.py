@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import uuid
 import zipfile
 
 from . import pbir
@@ -143,6 +144,10 @@ def registrations(report_dir: str) -> dict:
         data = json.loads(read_definition_text(os.path.join(report_dir, "definition", "report.json"))[0])
     except (OSError, ValueError):
         return {}
+    return _registrations_from(data)
+
+
+def _registrations_from(data: dict) -> dict:
     out: dict = {}
     for g in data.get("publicCustomVisuals") or []:
         if isinstance(g, str) and g:
@@ -437,6 +442,14 @@ def plan_registration(project, guid: str, kind: str, resource_file: str = "") ->
     """
     text, bom, _root = _report_json(project.mirror_report)
     reg = registrations(project.mirror_report)
+    vtype, change, op = _plan_registration_text(text, bom, reg, guid, kind, resource_file)
+    if op is not None:
+        op = (op[0], os.path.join(project.mirror_report, op[1]), op[2], op[3])
+    return vtype, change, op
+
+
+def _plan_registration_text(text, bom, reg, guid, kind, resource_file) -> tuple[str, str, tuple | None]:
+    """Plan a write relative to the report directory using the supplied snapshot."""
     vtype = guid + ORG if kind == "organizational" else guid
     if vtype in reg:
         if reg[vtype]["kind"] != kind:
@@ -459,8 +472,33 @@ def plan_registration(project, guid: str, kind: str, resource_file: str = "") ->
     else:
         raise PbzError("BAD_REQUEST", "register as public, private or organizational")
     pbir.parse_json(new)  # still valid JSON
-    path = os.path.join(project.mirror_report, "definition", "report.json")
+    path = os.path.join("definition", "report.json")
     return vtype, "added", ("write", path, new, bom)
+
+
+def _registration_plan(project, guid, kind, resource_file="") -> dict:
+    text0, bom0, _root = _report_json(project.mirror_report)
+    reg = _registrations_from(json.loads(text0))
+    vtype, change, op = _plan_registration_text(text0, bom0, reg, guid, kind, resource_file)
+    if op is not None:
+        op = (op[0], os.path.join(project.mirror_report, op[1]), op[2], op[3])
+    return {
+        "path": op[1] if op is not None else os.path.join(project.mirror_report, "definition", "report.json"),
+        "text0": text0, "bom0": bom0, "before_bytes": bom0 + text0.encode("utf-8"),
+        "op": op, "change": change, "vtype": vtype,
+        "after_bytes": op[3] + op[2].encode("utf-8") if op is not None else None,
+    }
+
+
+def _commit_registration(plan: dict) -> None:
+    if plan["op"] is not None:
+        commit_bytes([plan["op"]], expected={plan["path"]: plan["before_bytes"]})
+
+
+def _rollback_registration(plan: dict) -> None:
+    if plan["op"] is not None and plan["change"] == "added":
+        commit_bytes([("write", plan["path"], plan["text0"], plan["bom0"])],
+                     expected={plan["path"]: plan["after_bytes"]})
 
 
 def _register_in_mirror(project, guid: str, kind: str, resource_file: str = "") -> tuple[str, str]:
@@ -476,6 +514,17 @@ def _register_in_mirror(project, guid: str, kind: str, resource_file: str = "") 
 
 def _rel(ws, path: str) -> str:
     return os.path.relpath(path, ws.mirror).replace("\\", "/")
+
+
+def _save_registered_contract(ws, contract: dict, plan: dict) -> str:
+    try:
+        return _save_contract(ws, contract)
+    except Exception as error:
+        try:
+            _rollback_registration(plan)
+        except Exception:
+            raise PbzError("RECOVERY_REQUIRED", f"could not restore report.json registration at {plan['path']}") from error
+        raise
 
 
 def import_pbiviz(ws, project, path: str, as_: str = "contract", replace: bool = False) -> dict:
@@ -497,32 +546,114 @@ def import_pbiviz(ws, project, path: str, as_: str = "contract", replace: bool =
         real_pkg = os.path.join(project.report_dir, "CustomVisuals", guid)
         if os.path.isdir(real_pkg) and not replace:
             raise PbzError("CONFLICT", f"the report already holds a private package for {guid}; pass --replace")
-    out = {"verb": "visual", "action": "import", "guid": guid, "name": info.get("display_name") or info.get("name"),
-           "version": info.get("version"), "roles": [f"{r['name']}:{r['kind']}" for r in info["roles"]],
-           "conditions": conditions_text(info), "contract": _save_contract(ws, contract)}
-    if as_ == "private":
+        plan = _registration_plan(project, guid, "private", info["resource_file"])
         pending_root = os.path.join(ws.private, PENDING)
         if _reparse_link(pending_root):
             raise PbzError("UNSAFE_PATH", "refusing to write through a link")
         pend = _pending_dir(ws, guid)
         if _reparse_link(pend):
             raise PbzError("UNSAFE_PATH", "refusing to write through a link")
-        if os.path.lexists(pend):
-            _safe_rmtree(pending_root, pend)
-        for name, data in files.items():
-            dst = os.path.join(pend, *name.split("/"))
-            refuse_below(dst, pending_root)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            refuse_below(dst, pending_root)
-            if _reparse_link(dst):
-                raise PbzError("UNSAFE_PATH", "refusing to write through a link")
-            with open(dst, "wb") as f:
-                f.write(data)
-        vtype, change = _register_in_mirror(project, guid, "private", info["resource_file"])
+        had_old = os.path.lexists(pend)
+        staging = pend + ".staging-" + uuid.uuid4().hex
+        backup = pend + ".backup-" + uuid.uuid4().hex
+
+        def _cleanup(path):
+            try:
+                _safe_rmtree(pending_root, path, ignore_errors=True)
+            except Exception:
+                pass
+
+        try:
+            for name, data in files.items():
+                dst = os.path.join(staging, *name.split("/"))
+                refuse_below(dst, pending_root)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                refuse_below(dst, pending_root)
+                if _reparse_link(dst):
+                    raise PbzError("UNSAFE_PATH", "refusing to write through a link")
+                with open(dst, "wb") as f:
+                    f.write(data)
+        except Exception:
+            _cleanup(staging)
+            raise
+
+        backed_up = installed = False
+        if had_old:
+            try:
+                os.rename(pend, backup)
+                backed_up = True
+            except Exception:
+                _cleanup(staging)
+                raise
+        try:
+            os.rename(staging, pend)
+            installed = True
+        except Exception as error:
+            if backed_up:
+                try:
+                    os.rename(backup, pend)
+                except Exception as restore_error:
+                    _cleanup(staging)
+                    raise PbzError("RECOVERY_REQUIRED", f"could not restore pending package at {pend}: {restore_error}. "
+                                   f"The original package remains in the backup at {backup}") from error
+            _cleanup(staging)
+            raise
+
+        def _swap_back():
+            if installed:
+                os.rename(pend, staging)
+            if backed_up:
+                os.rename(backup, pend)
+            _cleanup(staging)
+
+        def _package_recovery():
+            evidence = (f"the original package remains in the backup at {backup}" if backed_up
+                        else f"the new package remains at {pend}")
+            return f"could not restore pending package at {pend} ({evidence})"
+
+        try:
+            _commit_registration(plan)
+        except Exception as error:
+            try:
+                _swap_back()
+            except Exception:
+                raise PbzError("RECOVERY_REQUIRED", _package_recovery()) from error
+            raise
+
+        try:
+            saved_path = _save_contract(ws, contract)
+        except Exception as error:
+            failures = []
+            try:
+                _rollback_registration(plan)
+            except Exception:
+                failures.append(f"could not restore report.json registration. "
+                                f"Inspect the current report.json bytes at {plan['path']}")
+            try:
+                _swap_back()
+            except Exception:
+                failures.append(_package_recovery())
+            if failures:
+                raise PbzError("RECOVERY_REQUIRED", ". ".join(failures)) from error
+            raise
+        if backed_up:
+            _cleanup(backup)
+    elif as_ == "public":
+        plan = _registration_plan(project, guid, "public")
+        _commit_registration(plan)
+        saved_path = _save_registered_contract(ws, contract, plan)
+    else:
+        saved_path = _save_contract(ws, contract)
+
+    out = {"verb": "visual", "action": "import", "guid": guid, "name": info.get("display_name") or info.get("name"),
+           "version": info.get("version"), "roles": [f"{r['name']}:{r['kind']}" for r in info["roles"]],
+           "conditions": conditions_text(info), "contract": saved_path}
+    if as_ == "private":
+        change = plan["change"]
         out.update(registered="private", report_json=change, package="staged (installed into the report by `pbz push`)",
                    files=[_rel(ws, os.path.join(project.mirror_report, "definition", "report.json"))] if change == "added" else [])
     elif as_ == "public":
-        vtype, change = _register_in_mirror(project, guid, "public")
+        change = plan["change"]
         out.update(registered="public", report_json=change,
                    note="Desktop downloads AppSource visuals on open (needs internet; tenant settings may block it)",
                    files=[_rel(ws, os.path.join(project.mirror_report, "definition", "report.json"))] if change == "added" else [])
@@ -539,6 +670,7 @@ def register(ws, project, guid: str, as_: str, roles: list[str] | None = None) -
     if as_ not in ("public", "organizational"):
         raise PbzError("BAD_REQUEST", "--as public or organizational (private visuals need `pbz visual import`)")
     out = {"verb": "visual", "action": "register", "guid": guid}
+    contract = None
     if roles:
         parsed = []
         for r in roles:
@@ -548,9 +680,12 @@ def register(ws, project, guid: str, as_: str, roles: list[str] | None = None) -
                 raise PbzError("BAD_REQUEST", "--role NAME:grouping|measure|either")
             parsed.append({"name": name.strip(), "kind": kind})
         old = contracts(ws).get(guid) or {}
-        out["contract"] = _save_contract(ws, dict(old, guid=guid, source=old.get("source", "manual"),
-                                                  register_as=as_, roles=parsed))
-    vtype, change = _register_in_mirror(project, guid, as_)
+        contract = dict(old, guid=guid, source=old.get("source", "manual"), register_as=as_, roles=parsed)
+    plan = _registration_plan(project, guid, as_)
+    _commit_registration(plan)
+    if contract is not None:
+        out["contract"] = _save_registered_contract(ws, contract, plan)
+    vtype, change = plan["vtype"], plan["change"]
     out.update(visual_type=vtype, registered=as_, report_json=change)
     if change == "added":
         out["files"] = [_rel(ws, os.path.join(project.mirror_report, "definition", "report.json"))]
