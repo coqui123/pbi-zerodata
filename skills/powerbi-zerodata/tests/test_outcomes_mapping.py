@@ -155,6 +155,17 @@ class OutcomeMappingTests(unittest.TestCase):
                 self.assertEqual(mcp_outcome["code"], code)
                 self.assertEqual(mcp_outcome["exit_code"], rc)
 
+    def test_invalid_row_fails_like_evidence(self):
+        # evidence._outcome maps INVALID to FAIL; envelope must agree.
+        out, rc = outcomes.envelope({"results": [{"id": "x", "status": "INVALID"}]})
+        self.assertEqual(out["outcome"]["status"], "FAILED")
+        self.assertEqual(out["outcome"]["code"], "ASSERTION_FAILED")
+        self.assertEqual(rc, 1)
+        out, rc = outcomes.envelope({"results": [{"id": "x", "status": "INVALID"}]}, diagnostic=True)
+        self.assertEqual(out["outcome"]["status"], "FINDINGS")
+        self.assertEqual(rc, 0)
+        self.assertEqual(evidence._outcome(["INVALID"]), "FAIL")
+
     def test_diagnostic_stays_exit_zero(self):
         payload = {"verb": "check", "results": [{"id": "c1", "status": "FAIL"}]}
         env, rc = outcomes.envelope(payload, diagnostic=True)
