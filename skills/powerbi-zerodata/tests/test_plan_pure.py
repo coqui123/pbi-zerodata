@@ -299,21 +299,27 @@ class PlanPureTests(unittest.TestCase):
     # ---------------------------------------------------------- PKG-T1-02: rewrite strict mode (A-rewrite-2)
     def test_rewrite_strict_refuses_not_run_with_closed_desktop(self):
         self._insert_measure("Strict Div", "a/b", "10000000-0000-0000-0000-000000000094")
+        before = self._file_bytes("tables/Sales.tmdl")
         with self._closed_desktop():
             with self.assertRaises(PbzError) as caught:
                 rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
         self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._file_bytes("tables/Sales.tmdl"), before,
+                         "the strict refusal changed the measure file")
         self.assertEqual(self._model().measure("Strict Div").expression.strip(), "a/b")
 
     def test_rewrite_strict_verdicts(self):
         from unittest.mock import Mock
         self._insert_measure("Strict Div", "a/b", "10000000-0000-0000-0000-000000000095")
         stub = Mock(return_value={"status": "NOT_RUN"})
+        before = self._file_bytes("tables/Sales.tmdl")
         with self._closed_desktop(), patch("pbz.rewrite.compile_candidate", stub):
             with self.assertRaises(PbzError) as caught:
                 rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
             self.assertEqual(caught.exception.code, "REFUSED")
             self.assertEqual(stub.call_count, 1, "the verdict must be computed exactly once")
+            self.assertEqual(self._file_bytes("tables/Sales.tmdl"), before,
+                             "the strict refusal changed the measure file")
             self.assertEqual(self._model().measure("Strict Div").expression.strip(), "a/b")
             stub.return_value = {"status": "FAIL"}
             with self.assertRaises(PbzError) as caught:

@@ -412,6 +412,16 @@ def main() -> int:
     with open(rj, "wb") as h:
         h.write(save_rj)
 
+    # replacement whose contract save fails cleanly: the old package is restored, the
+    # old contract and report.json are byte-identical, the original error propagates
+    base_rj, base_pend, base_contract = rj_bytes(), tree(pend2), contract_bytes(G2)
+    repl_save_boom = OSError("injected replacement contract failure")
+    with patch.object(visuals, "_save_contract", side_effect=repl_save_boom):
+        kind, e = attempt(visuals.import_pbiviz, ws, project, pv3b, "private", replace=True)
+    check(kind == "err" and e is repl_save_boom, f"replacement contract failure propagation: {kind} {e}")
+    check(tree(pend2) == base_pend and contract_bytes(G2) == base_contract and rj_bytes() == base_rj,
+          "a failed replacement contract save changed the package, the contract or report.json")
+
     # public register and import: a failed registration write leaves no contract behind
     G4 = "pbzProtoReg222222222222222BB"
     reg_boom2 = OSError("injected registration failure")

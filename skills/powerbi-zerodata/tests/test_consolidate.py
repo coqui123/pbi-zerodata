@@ -454,8 +454,14 @@ def main() -> int:
     refused(consolidate.merge, ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
             keep_alias=False, force=True, dry_run=True, code="REFUSED")
     check(mirror.mirror_texts(ws, project) == before, "a dry-run merge refused for leftovers wrote files")
-    refused(consolidate.merge, ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
-            keep_alias=False, force=True, code="REFUSED")
+    try:
+        consolidate.merge(ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
+                          keep_alias=False, force=True)
+        check(False, "merge with a surviving reference should fail with REFUSED")
+    except PbzError as e:
+        check(e.code == "REFUSED", f"merge refusal code: {e.code} (want REFUSED)")
+        check("v_alias" in e.detail and "visual.json" in e.detail,
+              f"the refusal does not name the leftover file: {e.detail}")
     check(mirror.mirror_texts(ws, project) == before,
           "merge committed the duplicate's removal while a report reference survived")
     tmp5, ws, project = alias_fixture("pbzcons5-")
