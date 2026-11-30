@@ -1490,10 +1490,67 @@ class EngdepsCompletenessTests(unittest.TestCase):
                 patch.object(engdeps.usage, "build", return_value=graph):
             return engdeps.verify(ws, project)
 
-    def _expected(self, result, engine_count, both, engine_only, pbz_only, note):
+    def _expected(self, result, engine_count, both, engine_only, pbz_only, note, exclusions=None):
+        # Post-fix shape (PKG-T1-06): exclusion buckets and difference totals are always disclosed.
+        # These cases stay under the 50-label cap, so the totals equal the list lengths.
+        exclusions = exclusions or {"engine_rows_skipped": 0, "engine_rows_rejected": 0,
+                                    "engine_edges_filtered": 0, "total": 0}
         return {"verb": "unused-verify-engine", "project": "Synthetic", "result": result,
                 "edges": {"engine": engine_count, "pbz": 1, "both": both},
-                "engine_only": engine_only, "pbz_only": pbz_only, "note": note}
+                "engine_only": engine_only, "pbz_only": pbz_only, "note": note,
+                "exclusions": exclusions,
+                "engine_only_total": len(engine_only), "pbz_only_total": len(pbz_only),
+                "engine_only_truncated": False, "pbz_only_truncated": False}
+
+    def test_exclusion_buckets_are_disclosed_and_verdict_unchanged(self):
+        rows = [self.E1,
+                ["MEASURE", "Sales"],                                    # skipped: len != 6
+                ["UNKNOWN", "Sales", "X", "COLUMN", "Sales", "Amount"],  # rejected: unknown kind
+                ["MEASURE", "?", "X", "COLUMN", "Sales", "Amount"],      # rejected: unresolved table
+                ["MEASURE", "Sales", "Total", "TABLE", "", "Sales"],     # filtered: table endpoint
+                ["MEASURE", "Sales", "Total", "MEASURE", "Sales", "Total"]]  # filtered: self-edge
+        out = self._verify(rows, truncated=False)
+        self.assertEqual(out, self._expected("MATCH", 1, 1, [], [], self.NOTE, exclusions={
+            "engine_rows_skipped": 1, "engine_rows_rejected": 2, "engine_edges_filtered": 2, "total": 5}))
+
+    def _verify_wide(self, n):
+        """n engine-only and n pbz-only edges; counts label() calls per key."""
+        amount = usage.key("column", "Sales", "Amount")
+        ours = [SimpleNamespace(src=usage.key("measure", "Sales", f"P{i:02d}"), dst=amount, via="dax")
+                for i in range(n)]
+        engine = [["MEASURE", "Sales", f"E{i:02d}", "COLUMN", "Sales", "Amount"] for i in range(n)]
+        calls = []
+
+        def label(k):
+            calls.append(k)
+            return k[2]
+
+        graph = SimpleNamespace(edges=ours, label=label)
+        res = {"ok": True, "verb": "deps", "edges": engine, "truncated": False}
+        with patch.object(engdeps.desktop, "require_port", return_value=5555), \
+                patch.object(engdeps, "engine_call", return_value=res), \
+                patch.object(engdeps.usage, "build", return_value=graph):
+            out = engdeps.verify(SimpleNamespace(private="unused"), SimpleNamespace(name="Synthetic"))
+        return out, calls
+
+    def test_difference_totals_disclosed_over_label_cap(self):
+        out, _calls = self._verify_wide(60)
+        self.assertEqual(out["result"], "DIFF")
+        self.assertEqual(out["engine_only"], [f"e{i:02d} -> amount" for i in range(50)])
+        self.assertEqual(out["pbz_only"], [f"p{i:02d} -> amount" for i in range(50)])
+        self.assertEqual(out.get("engine_only_total"), 60)
+        self.assertEqual(out.get("pbz_only_total"), 60)
+        self.assertIs(out.get("engine_only_truncated"), True)
+        self.assertIs(out.get("pbz_only_truncated"), True)
+
+    def test_labels_built_only_for_returned_differences(self):
+        # S01-11: at most 50 edges (100 label calls) are formatted per side.
+        _out, calls = self._verify_wide(60)
+        engine_side = sum(1 for k in calls if k[2].startswith("e"))
+        pbz_side = sum(1 for k in calls if k[2].startswith("p"))
+        self.assertLessEqual(engine_side * 2, 100, f"engine side formatted {engine_side} edges")
+        self.assertLessEqual(pbz_side * 2, 100, f"pbz side formatted {pbz_side} edges")
+        self.assertLessEqual(len(calls), 200)
 
     def test_complete_equal_inventory_matches(self):
         out = self._verify([self.E1], truncated=False)
@@ -1536,6 +1593,92 @@ class EngdepsCompletenessTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         _out, rc = envelope({**base, "result": "DIFF", "pbz_only": ["other -> amount"]})
         self.assertEqual(rc, 1)
+
+
+class LineageDisclosureTests(unittest.TestCase):
+    """A-unused-4: lineage() discloses its 3-hit cap, validates direction, and bounds
+    the forest with a 500-node budget. Synthetic usage graphs only."""
+
+    def _graph(self, dependents):
+        """dependents: {(table, name): [(table, name), ...]} meaning each listed measure uses the key."""
+        g = usage.Graph()
+        names = set(dependents)
+        for kids in dependents.values():
+            names.update(kids)
+        for table, name in sorted(names):
+            o = g.add(usage.Obj("measure", table, name))
+            g.state[o.key] = "used"
+        for (table, name), kids in dependents.items():
+            for kt, kn in kids:
+                g.edge(usage.key("measure", kt, kn), usage.key("measure", table, name), "dax")
+        return g
+
+    def _lineage(self, g, target, **kw):
+        with patch.object(unused.usage, "build", return_value=g):
+            return unused.lineage(SimpleNamespace(), SimpleNamespace(name="Synthetic"), target, **kw)
+
+    @staticmethod
+    def _count(node):
+        return 1 + sum(LineageDisclosureTests._count(c) for c in node.get("children", []))
+
+    @staticmethod
+    def _marked(node):
+        return node.get("truncated") is True or any(LineageDisclosureTests._marked(c)
+                                                    for c in node.get("children", []))
+
+    def test_hits_over_cap_are_disclosed(self):
+        g = self._graph({(f"T{i}", "Dup"): [] for i in range(5)})
+        out = self._lineage(g, "Dup")
+        self.assertEqual(len(out["trees"]), 3)
+        self.assertEqual(out.get("hits_total"), 5)
+        self.assertIs(out.get("hits_truncated"), True)
+
+    def test_invalid_direction_is_bad_request(self):
+        g = self._graph({("T", "Root"): []})
+        with self.assertRaises(PbzError) as raised:
+            self._lineage(g, "[Root]", direction="sideways")
+        self.assertEqual(raised.exception.code, "BAD_REQUEST")
+
+    def test_wide_graph_is_bounded_by_node_budget(self):
+        g = self._graph({("T", "Root"): [("T", f"K{i:03d}") for i in range(600)]})
+        out = self._lineage(g, "[Root]")
+        self.assertLessEqual(sum(self._count(t) for t in out["trees"]), 500)
+        self.assertTrue(any(self._marked(t) for t in out["trees"]), "no truncation marker on an emitted node")
+        self.assertIs(out.get("trees_truncated"), True)
+
+    def test_multi_root_forest_shares_one_budget(self):
+        g = self._graph({(t, "Hub"): [(t, f"K{i:03d}") for i in range(300)] for t in ("A", "B", "C")})
+        out = self._lineage(g, "Hub")
+        self.assertLessEqual(sum(self._count(t) for t in out["trees"]), 500)
+        self.assertTrue(any(self._marked(t) for t in out["trees"]), "no truncation marker on an emitted node")
+        self.assertIs(out.get("trees_truncated"), True)
+
+    def test_below_budget_forest_is_unchanged(self):
+        g = self._graph({("T", "Root"): [("T", "A"), ("T", "B")], ("T", "B"): [("T", "C")]})
+        out = self._lineage(g, "[Root]")
+
+        def node(name, **extra):
+            return {"object": f"[{name}]", "kind": "measure", "table": "T", **extra}
+
+        tree = node("Root", children=[node("A", via="dax"),
+                                      node("B", via="dax", children=[node("C", via="dax")])])
+        self.assertEqual(out, {"verb": "lineage", "project": "Synthetic", "target": "[Root]", "direction": "down",
+                               "state": {"[Root]": "used"}, "trees": [tree],
+                               "hits_total": 1, "hits_truncated": False, "trees_truncated": False})
+
+    def test_exactly_budget_sized_forest_completes(self):
+        g = self._graph({("T", "Root"): [("T", f"K{i:03d}") for i in range(499)]})
+        out = self._lineage(g, "[Root]")
+        self.assertEqual(sum(self._count(t) for t in out["trees"]), 500)
+        self.assertFalse(any(self._marked(t) for t in out["trees"]))
+        self.assertIs(out.get("trees_truncated"), False)
+
+    def test_root_after_exhausted_budget_is_omitted(self):
+        g = self._graph({("A", "Hub"): [("A", f"K{i:03d}") for i in range(499)], ("B", "Hub"): []})
+        out = self._lineage(g, "Hub")
+        self.assertEqual(len(out["trees"]), 1)
+        self.assertEqual(self._count(out["trees"][0]), 500)
+        self.assertIs(out.get("trees_truncated"), True)
 
 if __name__ == "__main__":
     unittest.main()

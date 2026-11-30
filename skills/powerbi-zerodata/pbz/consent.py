@@ -255,21 +255,23 @@ def _validate(ws, receipt: dict) -> tuple[dict, bytes | None]:
     return checked, data
 
 
-def status(ws, consent_id: str | None = None) -> dict:
+def status(ws, consent_id: str | None = None, offset: int = 0) -> dict:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise PbzError("BAD_REQUEST", "offset must be a non-negative integer")
     if consent_id is None:
         folder = _private(ws)
         if _reparse_link(str(folder)):
             raise PbzError("CONSENT_INVALID", "invalid private consent storage")
-        if not folder.exists():
-            return {"verb": "consent", "action": "status", "requests": []}
-        files = sorted(folder.glob("*.bin"))
+        files = sorted(folder.glob("*.bin")) if folder.exists() else []
+        total = len(files)
         receipts = []
-        for file in files[:100]:
+        for file in files[offset:offset + 100]:
             try:
                 receipts.append(_public(_check(ws, _load(ws, file.stem))[0]))
             except PbzError:
                 continue
-        return {"verb": "consent", "action": "status", "requests": receipts, "truncated": len(files) > 100}
+        return {"verb": "consent", "action": "status", "requests": receipts,
+                "total": total, "offset": offset, "truncated": offset + 100 < total}
     receipt, _ = _validate(ws, _load(ws, consent_id))
     return {"verb": "consent", "action": "status", **_public(receipt)}
 

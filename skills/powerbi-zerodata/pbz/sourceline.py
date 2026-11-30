@@ -271,7 +271,7 @@ def from_source(ws, project, table: str, column: str) -> dict:
             trees.append({"object": ref, "status": "NOT_FOUND"})
     return {"verb": "lineage", "from_source": {"table": table, "column": column},
             "columns": [{"table": r["table"], "column": r["column"], "origin": r.get("origin")} for r in rows],
-            "trees": trees}
+            "trees": trees, "trees_total": len(rows), "trees_truncated": len(rows) > 5}
 
 
 def impact(ws, project, source: str, mode: str, new_name: str | None = None) -> dict:
@@ -285,14 +285,23 @@ def impact(ws, project, source: str, mode: str, new_name: str | None = None) -> 
             tree = unused.lineage(ws, project, ref, "down", 3)
         except PbzError:
             objects.append({"column": ref, "origin": row.get("origin"),
-                            "dependents": [], "visuals": [], "lineage": "UNAVAILABLE"})
+                            "dependents": [], "visuals": [], "lineage": "UNAVAILABLE",
+                            "dependents_total": 0, "visuals_total": 0,
+                            "dependents_truncated": False, "visuals_truncated": False,
+                            "lineage_truncated": False})
             continue
         for node in (tree or {}).get("trees") or []:
             _dependents(node, dependents, visuals)
         objects.append({"column": ref, "origin": row.get("origin"),
-                        "dependents": dependents[:12], "visuals": visuals[:12]})
+                        "dependents": dependents[:12], "visuals": visuals[:12],
+                        "dependents_total": len(dependents), "visuals_total": len(visuals),
+                        "dependents_truncated": len(dependents) > 12, "visuals_truncated": len(visuals) > 12,
+                        "lineage_truncated": bool((tree or {}).get("trees_truncated")
+                                                   or (tree or {}).get("hits_truncated"))})
+    steps = sorted({str(r.get("origin")) for r in rows if r.get("origin")})
     out = {"verb": "impact", "action": mode, "source_column": source, "columns": objects,
-           "steps": sorted({str(r.get("origin")) for r in rows if r.get("origin")})[:20]}
+           "steps": steps[:20], "columns_total": len(rows), "columns_truncated": len(rows) > 8,
+           "steps_total": len(steps), "steps_truncated": len(steps) > 20}
     if mode == "rename":
         out["to"] = new_name
     return out

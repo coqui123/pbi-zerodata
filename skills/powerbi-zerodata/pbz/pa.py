@@ -3,7 +3,7 @@
 The file is protected because its query text can contain filter literals. This module maps a
 visual id onto the mirror and emits latency bands. Query text is never copied into the result
 or into an error. Replay runs only for a human, through `pbz perf`, and still does not print
-the query.
+the query. The mapped count covers all accumulated visuals, while the visuals list is capped at 200.
 """
 from __future__ import annotations
 
@@ -105,7 +105,8 @@ def load(ws, project, path: str, replay: bool = False, human: bool = False) -> d
         if isinstance(query, str) and query.strip():
             queries.append(query)
     out = {"verb": "perf", "source": "performance-analyzer", "visuals": visuals[:200],
-           "mapped": sum(1 for v in visuals if v["visual"] != "UNMAPPED")}
+           "mapped": sum(1 for v in visuals if v["visual"] != "UNMAPPED"),
+           "total": len(visuals), "truncated": len(visuals) > 200}
     if replay:
         if not human:
             raise PbzError("HUMAN_ONLY", "replay is the reviewer's: run it yourself in a terminal")

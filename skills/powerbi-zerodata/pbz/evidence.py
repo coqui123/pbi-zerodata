@@ -1346,7 +1346,8 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     out = {"verb": "review", "project": project.name, "revision": {"mirror": cur_m, "real": cur_r},
            "pending_edits": pending, "edits_unknown": edits_unknown,
            "classes": {c: by_class[c] for c in CLASS_ORDER if c in by_class},
-           "changes": rows[:300], "evidence": evidence, "coverage": coverage,
+           "changes": rows[:300], "changes_total": len(rows), "changes_truncated": len(rows) > 300,
+           "evidence": evidence, "coverage": coverage,
            "next": [f"{c}: {NEXT[c]}" for c in CLASS_ORDER if c in by_class],
            "suggested_tests": suggested}
     if skipped:
@@ -1362,6 +1363,11 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
     L = [f"# Review packet: {project.name}", "",
          f"Revision: mirror `{out['revision']['mirror']}`, real files `{out['revision']['real']}`. "
          f"Pending edits: {'unknown' if out.get('edits_unknown') else 'yes' if out['pending_edits'] else 'no'}.", ""]
+    if out.get("result") == "INCOMPLETE" or out.get("skipped"):
+        L += ["## Incomplete evidence", "", "The evidence is INCOMPLETE."]
+        if "skipped" in out:
+            L.append(f"Skipped {out['skipped']} evidence log entries.")
+        L.append("")
     if rows:
         L += ["## Changes by release class", "", "| Class | Kind | Object | Change | Impact |", "|---|---|---|---|---|"]
         for r in rows:

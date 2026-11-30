@@ -109,6 +109,50 @@ class SynthtestHonestyTests(unittest.TestCase):
         self.assertNotEqual(compared["result"], "SAME")
         self.assertTrue(str(compared["result"]).startswith("ERROR"))
 
+    def _grouped_stub(self, truncated, grouped, total):
+        """Synth-query stub: grouped (SUMMARIZECOLUMNS) answers carry `truncated`; ROW totals never do."""
+        def stub(ws, project, dax, max_rows=500):
+            if "SUMMARIZECOLUMNS" in dax:
+                return {"columns": ["k", "a", "b"][:len(grouped[0])], "rows": [list(r) for r in grouped],
+                        "truncated": truncated}
+            return {"columns": ["t"], "rows": [[total]], "truncated": False}
+        return stub
+
+    def _model(self):
+        from pbz import tmdl
+        return tmdl.load_model(os.path.join(self.project.mirror_model, "definition"),
+                               root=os.path.dirname(self.project.mirror_model))
+
+    def test_truncated_grouped_equal_is_not_comparable(self):
+        model = self._model()
+        by = ["'Customer'[Segment]"]
+        equal_rows = [["Corporate", 10.0, 10.0], ["Retail", 20.0, 20.0]]
+        with patch("pbz.synthtest.QUERY", self._grouped_stub(True, equal_rows, 30.0)):
+            out = synthtest._equal(self.ws, self.project, model, "[Total Sales]", "SUM('Sales'[Amount])",
+                                   by, [], 1e-9)
+        self.assertEqual(out["status"], "NOT_COMPARABLE", out)
+        self.assertEqual(out["mismatch"], "UNKNOWN", out)
+        self.assertEqual(out["groups_compared"], 2, out)
+        self.assertEqual(out["note"], f"only the first {synthtest.MAX_ROWS} groups were returned", out)
+        # Control: the same equal values untruncated still PASS.
+        with patch("pbz.synthtest.QUERY", self._grouped_stub(False, equal_rows, 30.0)):
+            ok = synthtest._equal(self.ws, self.project, model, "[Total Sales]", "SUM('Sales'[Amount])",
+                                  by, [], 1e-9)
+        self.assertEqual(ok["status"], "PASS", ok)
+
+    def test_truncated_additive_is_not_comparable(self):
+        model = self._model()
+        check = {"kind": "additive", "expr": "[Total Sales]", "by": ["'Customer'[Segment]"]}
+        rows = [["Corporate", 10.0], ["Retail", 20.0]]
+        with patch("pbz.synthtest.QUERY", self._grouped_stub(True, rows, 30.0)):
+            out = synthtest._check_one(self.ws, self.project, model, check)
+        self.assertEqual(out["status"], "NOT_COMPARABLE", out)
+        self.assertEqual(out["groups"], 2, out)
+        self.assertEqual(out["note"], f"only the first {synthtest.MAX_ROWS} groups were returned", out)
+        with patch("pbz.synthtest.QUERY", self._grouped_stub(False, rows, 30.0)):
+            ok = synthtest._check_one(self.ws, self.project, model, check)
+        self.assertEqual(ok["status"], "PASS", ok)
+
     def test_private_recovery_cli_and_mcp_redact(self):
         reg = consumers._reg_path(self.ws)
         cache = consumers._cache_path(self.ws, "c1")

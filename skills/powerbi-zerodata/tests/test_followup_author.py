@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -543,6 +544,69 @@ class FollowupAuthorTests(unittest.TestCase):
             self.assertNotIn(name, item["columns"])
         self.assertNotIn("server", item)
         self.assertNotIn("database", item)
+
+    def _many_mapping(self, n: int) -> list[dict]:
+        """n model columns that all come from Sales.Amount, each through its own step."""
+        return [{"table": "Sales", "column": f"Col{i:02d}", "source": "Amount",
+                 "origin": f"renamed from Amount in Step{i:02d}"} for i in range(n)]
+
+    @staticmethod
+    def _wide_lineage(n_deps: int, n_visuals: int):
+        def lineage(ws, project, ref, direction, depth):
+            node = {"object": ref,
+                    "children": [{"object": f"[Dep{i:02d}]"} for i in range(n_deps)],
+                    "used_in": {f"page{i:02d}/visual{i:02d}": [] for i in range(n_visuals)}}
+            return {"verb": "lineage", "trees": [node]}
+        return lineage
+
+    def test_from_source_discloses_totals_past_caps(self):
+        rows = self._many_mapping(25)
+        with mock.patch.object(sourceline, "_mapping", return_value=rows), \
+                mock.patch.object(sourceline.unused, "lineage", side_effect=self._wide_lineage(1, 1)):
+            out = sourceline.from_source(self.ws, self.project, "Sales", "Amount")
+        self.assertEqual(len(out["trees"]), 5)
+        self.assertEqual(out["trees_total"], 25)
+        self.assertIs(out["trees_truncated"], True)
+        self.assertEqual(len(out["columns"]), 25, "from_source columns are not capped")
+
+    def test_from_source_under_caps_is_not_truncated(self):
+        rows = self._many_mapping(3)
+        with mock.patch.object(sourceline, "_mapping", return_value=rows), \
+                mock.patch.object(sourceline.unused, "lineage", side_effect=self._wide_lineage(1, 1)):
+            out = sourceline.from_source(self.ws, self.project, "Sales", "Amount")
+        self.assertEqual((out["trees_total"], out["trees_truncated"]), (3, False))
+        self.assertEqual(len(out["trees"]), 3)
+        self.assertEqual(len(out["columns"]), 3)
+
+    def test_impact_discloses_dependents_visuals_and_steps_past_caps(self):
+        rows = self._many_mapping(25)
+        with mock.patch.object(sourceline, "_mapping", return_value=rows), \
+                mock.patch.object(sourceline.unused, "lineage", side_effect=self._wide_lineage(15, 14)):
+            out = sourceline.impact(self.ws, self.project, "Amount", "remove")
+        self.assertEqual(len(out["columns"]), 8)
+        self.assertEqual(out["columns_total"], 25)
+        self.assertIs(out["columns_truncated"], True)
+        for obj in out["columns"]:
+            self.assertEqual(len(obj["dependents"]), 12)
+            self.assertEqual(obj["dependents_total"], 15)
+            self.assertIs(obj["dependents_truncated"], True)
+            self.assertEqual(len(obj["visuals"]), 12)
+            self.assertEqual(obj["visuals_total"], 14)
+            self.assertIs(obj["visuals_truncated"], True)
+        self.assertEqual(len(out["steps"]), 20)
+        self.assertEqual(out["steps_total"], 25)
+        self.assertIs(out["steps_truncated"], True)
+
+    def test_impact_under_caps_is_not_truncated(self):
+        rows = self._many_mapping(2)
+        with mock.patch.object(sourceline, "_mapping", return_value=rows), \
+                mock.patch.object(sourceline.unused, "lineage", side_effect=self._wide_lineage(3, 2)):
+            out = sourceline.impact(self.ws, self.project, "Amount", "remove")
+        self.assertEqual((out["columns_total"], out["columns_truncated"]), (2, False))
+        for obj in out["columns"]:
+            self.assertEqual((obj["dependents_total"], obj["dependents_truncated"]), (3, False))
+            self.assertEqual((obj["visuals_total"], obj["visuals_truncated"]), (2, False))
+        self.assertEqual((out["steps_total"], out["steps_truncated"]), (2, False))
 
     def test_ci_lines_escape_github_and_azdo_separately(self):
         finding = {
