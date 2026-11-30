@@ -213,7 +213,7 @@ def _divide(expr: str) -> str | None:
 
 
 def run(ws, project, action: str, target: str, *, accept_semantic: bool = False,
-        format_string: str | None = None, description: str | None = None) -> dict:
+        strict: bool = False, format_string: str | None = None, description: str | None = None) -> dict:
     if action not in ACTIONS:
         raise PbzError("BAD_REQUEST", "rewrite action must be unused-var, qualify, divide, format or description")
     mdef, model = _model(project)
@@ -235,6 +235,10 @@ def run(ws, project, action: str, target: str, *, accept_semantic: bool = False,
         verdict = compile_candidate(ws, project, measure, new)
         if verdict.get("status") == "FAIL":
             raise PbzError("REFUSED", "candidate expression failed validation; no files changed")
+        if strict and verdict.get("status") != "PASS":
+            status = verdict.get("status")
+            raise PbzError("REFUSED", f"candidate expression was not verified (compile status {status}); "
+                                      "strict mode requires PASS, no files changed")
         _write_expr(ws, project, model, measure, new, mdef)
         out["result"] = "CHANGED"
         out.update(_compile(ws, project, model))

@@ -771,6 +771,8 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     p.add_argument("target", help="[Measure]")
     p.add_argument("--accept-semantic", action="store_true",
                    help="required for divide, which changes blank-divide semantics")
+    p.add_argument("--strict", action="store_true",
+                   help="require a PASS compile verdict before writing")
     p.add_argument("--format", help="format: a format string")
     p.add_argument("--description", help="description: text; {name} and {table} are filled in")
     p = sub.add_parser("expand", help="DEFINE block for a measure, its dependencies and the functions it calls")
@@ -1384,7 +1386,7 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         elif a.cmd == "rewrite":
             from pbz import rewrite
             out = rewrite.run(ws, project, a.action, a.target, accept_semantic=a.accept_semantic,
-                              format_string=a.format, description=a.description)
+                              strict=a.strict, format_string=a.format, description=a.description)
         elif a.cmd == "expand":
             from pbz import expand
             out = expand.run(ws, project, a.target)
