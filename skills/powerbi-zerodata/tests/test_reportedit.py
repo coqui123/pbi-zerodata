@@ -20,12 +20,24 @@ from pbz import author, common, filters, mirror, pbircheck, usage, validate  # n
 from pbz.common import PbzError  # noqa: E402
 
 
+def _final_push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push: {res.get('result')} {errs}")
+    return problems
+
+
 def main() -> int:
+    _orig_report_author = validate.report_author
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_final_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -160,8 +172,10 @@ def main() -> int:
     check("PBIR_LINK_TARGET_MISSING" in {f["code"] for f in pbircheck.run(project.mirror_report)}, "dangling link not flagged")
     open(bp, "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
-    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-    check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
+    fails.extend(_final_push_problems(res))
+
+    check(validate.report_author is _orig_report_author,
+          "restoration witness: validate.report_author was not restored")
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))

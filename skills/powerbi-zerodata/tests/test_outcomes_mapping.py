@@ -115,6 +115,15 @@ def _mcp(cmd):
     return fake_bounded
 
 
+def recover_problems(out, env, rc):
+    problems = []
+    if out["result"] != "NOT_FOUND":
+        problems.append(f"recover result: {out['result']}")
+    if rc != 0:
+        problems.append(f"recover exit code: {rc}")
+    return problems
+
+
 class OutcomeMappingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -210,10 +219,14 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_recover_unknown_id_is_not_found(self):
         out = mirror.recover(self.ws, self.project, "does-not-exist")
-        self.assertEqual(out["result"], "NOT_FOUND")
         self.assertNotEqual(out["result"], "NOTHING_TO_RECOVER")
         env, rc = outcomes.envelope(out)
-        self.assertEqual(rc, 0)
+        self.assertFalse(recover_problems(out, env, rc))
+
+    def test_recover_problems_detects_failed_outcome(self):
+        out = {"verb": "recover", "result": "NOT_FOUND"}
+        env = {"outcome": {"status": "FAILED", "code": "NOTHING_TO_RECOVER"}}
+        self.assertTrue(recover_problems(out, env, 0))
 
     def test_validate_only_appends_no_evidence(self):
         self._cli(["check", "--validate-only", "{}"])

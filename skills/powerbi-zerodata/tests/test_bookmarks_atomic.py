@@ -4,6 +4,7 @@ Run: python tests/test_bookmarks_atomic.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ sys.path.insert(0, SKILL)
 from pbz import bookmarks, common  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
+ROLLBACK_REGISTRY = []
 PAGE = '{"name": "p1", "displayName": "Page", "width": 1280, "height": 720}\n'
 VISUAL = {
     "name": "v1",
@@ -67,6 +69,7 @@ class BookmarkAtomicTests(unittest.TestCase):
         def boom(path, text, bom=b"", *, root=None, **_kw):
             calls["n"] += 1
             if calls["n"] >= 2:
+                ROLLBACK_REGISTRY.append(("add", calls["n"], "meta-absent", "persistent"))
                 raise OSError("disk")
             return real(path, text, bom, root=root)
 
@@ -85,6 +88,7 @@ class BookmarkAtomicTests(unittest.TestCase):
         real = common.write_text
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
+            ROLLBACK_REGISTRY.append(("remove", 1, "single-bookmark", "persistent"))
             raise OSError("disk")
 
         with patch("pbz.common.write_text", boom):
@@ -113,6 +117,21 @@ class BookmarkAtomicTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(ws.mirror, *rel.split("/"))))
         text = Path(os.path.join(project.mirror_report, "definition", "bookmarks", out["name"] + ".bookmark.json")).read_text(encoding="utf-8")
         self.assertIn('"suppressData": true', text)
+
+
+class ZRollbackCensus(unittest.TestCase):
+    def test_rollback_census(self):
+        ROLLBACK_REGISTRY.clear()
+        suite = unittest.TestLoader().loadTestsFromTestCase(BookmarkAtomicTests)
+        unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        required = {("add", 2, "meta-absent"), ("add", 2, "meta-existing"), ("add", 2, "sibling")}
+        covered = {(operation, position, prestate) for operation, position, prestate, _ in ROLLBACK_REGISTRY}
+        with self.subTest(requirement="add"):
+            self.assertEqual(sorted(required - covered), [], "missing bookmark add rollback cases")
+        with self.subTest(requirement="remove"):
+            self.assertTrue(any(operation == "remove" and prestate == "sibling"
+                                for operation, _, prestate in covered),
+                            "missing sibling bookmark removal rollback")
 
 
 if __name__ == "__main__":

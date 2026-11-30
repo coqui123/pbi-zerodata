@@ -293,6 +293,39 @@ def test_offline(tmp: Path) -> None:
         desktop.require_port, memory.engine_call, engine_mod.ENGINE_EXE = real_port, real_call, real_exe
 
 
+def test_detector_census(tmp: Path) -> None:
+    node_detectors = ("numbers", "bad_bands", "stray_strings")
+    sorting_detectors = ("name_sorted", "all_sorted")
+    namespace = globals()
+    originals = {name: namespace[name] for name in (*node_detectors, *sorting_detectors)}
+    calls = []
+
+    def record(name, detector):
+        def delegate(node, *args, **kwargs):
+            outcome = detector(node, *args, **kwargs)
+            input_is_fake = node is FAKE if name in node_detectors else None
+            calls.append((name, input_is_fake, outcome))
+            return outcome
+
+        return delegate
+
+    try:
+        for name, detector in originals.items():
+            namespace[name] = record(name, detector)
+        test_offline(tmp / "detector-census")
+    finally:
+        namespace.update(originals)
+
+    expect("detector census: TE.FILE_PATTERNS is non-empty", TE.FILE_PATTERNS)
+    expect("detector census: TE.OUT_PATTERNS is non-empty", TE.OUT_PATTERNS)
+    for name in node_detectors:
+        expect(f"detector census: {name} flags FAKE",
+               any(called == name and input_is_fake and outcome for called, input_is_fake, outcome in calls))
+    for name in sorting_detectors:
+        expect(f"detector census: {name} flags unsorted input",
+               any(called == name and outcome is False for called, _, outcome in calls))
+
+
 # --------------------------------------------------------------------------- live
 
 
@@ -429,6 +462,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="pbz-memory-test-"))
     try:
         test_offline(tmp)
+        test_detector_census(tmp)
         if args.live:
             if not args.ws or not (Path(args.ws) / "Canary.pbip").is_file():
                 expect("live: --ws points at a folder holding Canary.pbip", False, {"ws": args.ws})

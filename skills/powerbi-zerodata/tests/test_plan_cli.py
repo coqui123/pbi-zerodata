@@ -23,6 +23,10 @@ from pbz import cli, common, mcp, mirror, tmdl, validate  # noqa: E402
 LEAK_EXPR = "SUM(Sales[Amount])"
 
 
+def _dumps(obj):
+    return json.dumps(obj)
+
+
 def _subcommands(parser):
     import argparse
     for action in parser._actions:
@@ -32,6 +36,9 @@ def _subcommands(parser):
 
 
 class PlanCliParseTests(unittest.TestCase):
+    def test_dumps_keeps_literal_token_visible(self):
+        self.assertIn("«lit#1»", _dumps({"x": "«lit#1»"}))
+
     @classmethod
     def setUpClass(cls):
         cls.parser = cli.argument_parser()
@@ -250,7 +257,7 @@ class PlanCliWireTests(unittest.TestCase):
         self.assertEqual(body["outcome"]["code"], "GATE_FAILED")
         ann = body["annotations"][0]
         self.assertTrue(set(ann) <= {"rule", "object", "path", "severity"})
-        blob = json.dumps(ann) + err
+        blob = _dumps(ann) + err
         self.assertNotIn(LEAK_EXPR, blob)
         self.assertNotIn("«lit#1»", blob)
         self.assertIn("::error", err)
@@ -309,7 +316,7 @@ class PlanCliWireTests(unittest.TestCase):
         self.assertNotIn("file", body)
         self.assertIn("translations", body)
         self.assertNotIn("value", body)
-        self.assertNotIn(LEAK_EXPR, json.dumps(body))
+        self.assertNotIn(LEAK_EXPR, _dumps(body))
         bad = os.path.join(self.root, "bad-translations.json")
         with open(bad, "w", encoding="utf-8") as handle:
             json.dump({"version": 1, "translations": [{
@@ -318,7 +325,7 @@ class PlanCliWireTests(unittest.TestCase):
             }]}, handle)
         rc, body, _err = self._cli(["translate", "--import", "bad-translations.json"])
         self.assertEqual(body["error"], "BAD_REQUEST")
-        self.assertNotIn("«lit#1»", json.dumps(body))
+        self.assertNotIn("«lit#1»", _dumps(body))
 
     def test_function_import_stays_inside_the_workspace(self):
         rc, body, _err = self._cli(["function", "import", "https://example.invalid/fn.json"])

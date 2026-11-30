@@ -65,6 +65,20 @@ class EditRefusalTests(unittest.TestCase):
         self.assertEqual(_bytes(self.ws.mirror), self.before)
         return caught.exception
 
+    def test_refuse_detects_masked_write(self):
+        target = os.path.join(self.project.mirror_model, "definition", "tables", "Sales.tmdl")
+
+        def masked_write():
+            try:
+                common.write_text(target, SALES)
+            except AssertionError:
+                pass
+            raise common.PbzError("REFUSED", "masked write")
+
+        with self.assertRaises(AssertionError) as caught:
+            self._refuse(masked_write)
+        self.assertIn("not have been called", str(caught.exception))
+
     def test_sanitized_table_path_identity_refuses(self):
         mdef = os.path.join(self.project.mirror_model, "definition")
         tables = os.path.join(mdef, "tables")

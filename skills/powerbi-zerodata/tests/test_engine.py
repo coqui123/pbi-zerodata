@@ -128,6 +128,29 @@ def by_id(items: list[dict] | None) -> dict[str, dict]:
     return {i.get("id"): i for i in (items or [])}
 
 
+def check_lookup(items: list[dict] | None, submitted_ids: list[str]) -> tuple[dict[str, dict], list[str]]:
+    return by_id(items), _id_problems(items, submitted_ids)
+
+
+def _id_problems(items: list[dict] | None, submitted_ids: list[str]) -> list[str]:
+    result_ids = {item.get("id") for item in (items or [])}
+    return [f"missing result: {check_id}" for check_id in submitted_ids if check_id not in result_ids]
+
+
+def _grouping_problems(gq: dict) -> list[str]:
+    if (gq.get("mismatch") == "FEW" and all(set(x) == {"'Project'[Status]"} for x in gq.get("groups", []))
+            and not any("reveal" in v for x in gq.get("groups", []) for v in x.values())):
+        return []
+    return ["invalid quoted grouping"]
+
+
+def _strict_problems(c: dict[str, dict]) -> list[str]:
+    if ("mismatch" not in c.get("eq-status", {}) and "groups" not in c.get("eq-status", {})
+            and c.get("uq-email", {}).get("status") == "FAIL" and "offenders_bucket" not in c.get("uq-email", {})):
+        return []
+    return ["invalid strict check results"]
+
+
 # --------------------------------------------------------------------------- DPAPI + HMAC (Python side reference)
 
 
@@ -2708,6 +2731,35 @@ def test_perf_baseline_workloads(env: Env) -> None:
     expect("perf legacy unbound baseline ignored", result.get("baseline") == "MISSING" and "verdict" not in result, result)
 
 
+def test_result_guard_battery() -> None:
+    submitted_ids = ["eq-status", "uq-email"]
+    equality = {"id": "eq-status", "status": "FAIL"}
+    unique = {"id": "uq-email", "status": "FAIL"}
+    later_equality = {"id": "eq-status", "status": "PASS"}
+    extra = {"id": "extra", "status": "PASS"}
+    for name, items, wanted in (
+        ("duplicate", [equality, unique, later_equality], ["duplicate result: eq-status"]),
+        ("unexpected", [equality, unique, extra], ["unexpected result: extra"]),
+        ("missing-only", [unique], ["missing result: eq-status"]),
+        ("faithful", [equality, unique], []),
+        ("combined", [equality, later_equality], ["duplicate result: eq-status", "missing result: uq-email"]),
+    ):
+        lookup, problems = check_lookup(items, submitted_ids)
+        raw_problems = _id_problems(items, submitted_ids)
+        for guard, actual in (("check_lookup", problems), ("_id_problems", raw_problems)):
+            ok = actual == wanted if name in ("missing-only", "faithful") else all(p in actual for p in wanted)
+            expect(f"result guards: {guard} {name}", ok, {"expected": wanted, "actual": actual})
+        if name == "faithful":
+            expect("result guards: check_lookup faithful mapping", lookup == by_id(items), lookup)
+
+    problems = _grouping_problems({"mismatch": "FEW", "groups": []})
+    expect("result guards: quoted grouping rejects empty groups", bool(problems), problems)
+    problems = _strict_problems(by_id([unique]))
+    expect("result guards: strict rejects absent eq-status", bool(problems), problems)
+    problems = _strict_problems(by_id([later_equality, unique]))
+    expect("result guards: strict rejects PASS eq-status", bool(problems), problems)
+
+
 def test_live(env: Env, key_holder: dict) -> None:
     # v1.1: the engine never refreshes M partitions (Desktop refuses external mashup refreshes)
     r = engine("refresh", env.req(), "refresh-calculate")
@@ -2889,8 +2941,7 @@ def test_live(env: Env, key_holder: dict) -> None:
                {"Project[Status]": {"reveal": "Closed"}}, {"Project[Status]": {"reveal": "On Hold"}}, {"Project[Status]": {"blank": True}}]), r)
     gq = c.get("eq-status-q", {})
     expect("check v1.1: group keyed by the exact by-string, not revealed unless that exact string is in reveal",
-           gq.get("mismatch") == "FEW" and all(set(x) == {"'Project'[Status]"} for x in gq.get("groups", []))
-           and not any("reveal" in v for x in gq.get("groups", []) for v in x.values()), r)
+           not _grouping_problems(gq), r)
     key = key_holder["key"]
     gp = c.get("eq-person", {})
     hm = {v.get("hmac") for x in gp.get("groups", []) for v in x.values()}
@@ -2923,8 +2974,7 @@ def test_live(env: Env, key_holder: dict) -> None:
         {"id": "uq-email", "kind": "unique", "column": "Person[Email]"}]), "check-strict")
     c = by_id((r or {}).get("checks"))
     expect("check strict: no mismatch bucket, no groups, no offenders bucket",
-           "mismatch" not in c.get("eq-status", {}) and "groups" not in c.get("eq-status", {})
-           and c.get("uq-email", {}).get("status") == "FAIL" and "offenders_bucket" not in c.get("uq-email", {}), r)
+           not _strict_problems(c), r)
 
     # snapshots
     q1 = {"id": "q1", "dax": "EVALUATE SUMMARIZECOLUMNS(DimDate[Year], \"m\", [Total Hours])", "keys": ["DimDate[Year]"]}
@@ -3387,6 +3437,7 @@ def main() -> int:
         test_fixture_sanity()
         test_norm_reference()
         test_offline(env, tmp)
+        test_result_guard_battery()
         if not args.offline and ensure_desktop(env):
             test_perf_baseline_workloads(env)
             test_live(env, key_holder)

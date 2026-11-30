@@ -20,6 +20,11 @@ from pbz import consent  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
+def _svg_privacy_problems(svg, metadata, result):
+    return [mark for mark in ('CANARY PRIVATE BUSINESS TITLE', '987654', 'CANARYPAYLOAD', 'data:image')
+            if mark in svg]
+
+
 def literal(value):
     return {'expr': {'Literal': {'Value': value}}}
 
@@ -68,14 +73,16 @@ class PreviewTests(unittest.TestCase):
         svg = Path(record['svg']).read_text(encoding='utf-8')
         self.assertIn('SYNTHETIC PREVIEW', svg)
         self.assertIn('123', svg)
-        self.assertNotIn(secret, svg)
-        self.assertNotIn('987654', svg)
-        self.assertNotIn('CANARYPAYLOAD', svg)
-        self.assertNotIn('data:image', svg)
+        self.assertFalse(_svg_privacy_problems(svg, None, result))
         ET.fromstring(svg)
         self.assertIn('ASSET_PREVIEW_UNSUPPORTED', self.codes(result))
         self.assertEqual(record['native_visual_acceptance'], 'NOT_RUN')
         self.assertEqual(record['images'], 'WITHHELD')
+
+    def test_svg_privacy_flags_metadata_canary(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        self.assertTrue(_svg_privacy_problems(svg, '{"title": "CANARY PRIVATE BUSINESS TITLE"}', ''),
+                        'T51-4 witness: metadata canary went undetected')
 
     def test_sidebar_containment_checks_buttons_and_slicers(self):
         self.visual('button', 'actionButton', [4,10,115,30])

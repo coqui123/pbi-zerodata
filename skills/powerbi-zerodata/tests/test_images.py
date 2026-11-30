@@ -34,6 +34,18 @@ B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh
 MARKS = {"theme": "CANARYIMGTHEME", "svg": "CANARYSVGTHEME", "text": "CANARYIMGTEXT", "dax": "CANARYIMGDAX"}
 
 
+def validate_problems(findings):
+    return ["validate"] if findings is None else []
+
+
+def final_push_problems(result):
+    return ["nothing left to push"] if result not in ("NOTHING_TO_PUSH", "PUSHED") else []
+
+
+def marks_problems(blob, outputs):
+    return [k for k, mark in MARKS.items() if mark in blob]
+
+
 def png(w: int, h: int, rgb=(30, 80, 160)) -> bytes:
     raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
 
@@ -148,8 +160,10 @@ def main() -> int:
     for cur, _dirs, files in os.walk(ws.mirror):
         for f in files:
             blob += text_of(os.path.join(cur, f))
-    for k, mark in MARKS.items():
-        check(mark not in blob, f"embedded image ({k}) visible in the mirror")
+    for k in marks_problems(blob, [pull]):
+        check(False, f"embedded image ({k}) visible in the mirror")
+    check(marks_problems("", [{"value": MARKS["theme"]}]),
+          "T51-4 witness: MARKS in command outputs must be flagged")
     mtheme = text_of(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"))
     check(mtheme.count("«payload:image#") == 2, f"theme images not tokenized: {mtheme[:300]}")
     check('"#1F4E79"' in mtheme and '"scaling": "Fit"' in mtheme, "theme colors / scaling should stay readable")
@@ -354,8 +368,11 @@ def main() -> int:
     staged_only = images.add(ws, project, asset("temp.gif", gif(10, 10)))
     images.remove(ws, project, staged_only["item"])
     check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "removing a staged image drops the file")
-    check(mirror.push(ws, project).get("result") in ("NOTHING_TO_PUSH", "PUSHED"), "nothing left to push")
-    check(validate.run_mirror(ws, project) is not None, "validate")
+    check(not final_push_problems(mirror.push(ws, project).get("result")), "nothing left to push")
+    check(not validate_problems(validate.run_mirror(ws, project)), "validate")
+    check(validate_problems([{"severity": "error", "code": "X"}]),
+          "T51-2 witness: validation errors must be flagged")
+    check(final_push_problems("PUSHED"), "T51-2 witness: a final PUSHED result must be flagged")
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))

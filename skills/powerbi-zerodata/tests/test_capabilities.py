@@ -52,6 +52,46 @@ class CapabilitiesTests(unittest.TestCase):
         with patch("pbz.capabilities.os.path.exists", return_value=True):
             self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "available")
 
+    def test_validator_wrong_path_is_detectable(self):
+        real_matrix = capabilities.matrix
+
+        def wrong_path_matrix():
+            out = real_matrix()
+            out["features"]["report_validator"]["status"] = (
+                "available" if capabilities.os.path.exists("/nonexistent/unrelated-validator-path") else "unavailable"
+            )
+            return out
+
+        self._assert_validator_test_detects(wrong_path_matrix)
+
+    def test_validator_stale_bucket_is_detectable(self):
+        real_matrix = capabilities.matrix
+
+        def stale_bucket_matrix():
+            out = real_matrix()
+            buckets = out["buckets"]
+            name = "report_validator"
+            for source, target in (("available", "unavailable"), ("unavailable", "available")):
+                if name in buckets.get(source, []):
+                    buckets[source].remove(name)
+                    buckets.setdefault(target, []).append(name)
+                    break
+            else:
+                buckets.setdefault("unavailable", []).append(name)
+            return out
+
+        self._assert_validator_test_detects(stale_bucket_matrix)
+
+    def _assert_validator_test_detects(self, matrix):
+        case = CapabilitiesTests("test_report_validator_matches_validate_detection")
+        with patch("pbz.capabilities.matrix", side_effect=matrix):
+            case.setUp()
+            try:
+                with self.assertRaises(AssertionError):
+                    case.test_report_validator_matches_validate_detection()
+            finally:
+                case.tearDown()
+
     def test_cli_envelope_without_workspace(self):
         with patch("pbz.cli.find_workspace", side_effect=AssertionError("workspace discovery should not run")):
             buf = io.StringIO()

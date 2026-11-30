@@ -4,6 +4,7 @@ import ast
 import hashlib
 import copy
 import json
+import re
 from collections import Counter
 from pathlib import Path
 import subprocess
@@ -20,6 +21,41 @@ import unittest
 from unittest.mock import patch
 from ci_manifest import BASELINE, MANIFEST, allocate, controls, load, validate
 import run_offline
+
+
+def _workflow_steps(text):
+    steps = []
+    job = None
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
+            job = line.strip().rstrip(':')
+        if 'run: python' in line and '--rollout' not in line and ('run_offline.py' in line or 'ci_equivalence.py' in line):
+            env = {}
+            _, marker, value = lines[i - 1].partition('PBZ_CI_CONTROLS:')
+            if marker:
+                env['PBZ_CI_CONTROLS'] = value.strip()
+            steps.append(dict(job=job, env=env, run=line))
+    return steps
+
+
+def _executor_problems(text):
+    problems = []
+    job = None
+    in_run = False
+    for line in text.splitlines():
+        if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
+            job = line.strip().rstrip(':')
+        # Vendor validator and opt-in Desktop jobs have separate live contracts.
+        if job in ('vendor-validator', 'live-synth'):
+            continue
+        if 'run:' in line:
+            in_run = True
+        elif line.strip() and len(line) - len(line.lstrip()) <= 8:
+            in_run = False
+        if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
+            problems.append(f'{job}: direct suite invocation: {line.strip()}')
+    return problems
 
 
 class CiRegistrationTests(unittest.TestCase):
@@ -88,20 +124,43 @@ class CiRegistrationTests(unittest.TestCase):
     def test_workflow_offline_jobs_use_only_executors(self):
         root = Path(__file__).resolve().parents[3]
         for name in ('tests.yml', 'offline-shadow.yml'):
-            job = None
-            in_run = False
-            for line in (root / '.github/workflows' / name).read_text().splitlines():
-                if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
-                    job = line.strip().rstrip(':')
-                # Vendor validator and opt-in Desktop jobs have separate live contracts.
-                if job in ('vendor-validator', 'live-synth'):
-                    continue
-                if 'run:' in line:
-                    in_run = True
-                elif line.strip() and len(line) - len(line.lstrip()) <= 8:
-                    in_run = False
-                if in_run:
-                    self.assertNotRegex(line, r'tests[/\\]test_[A-Za-z0-9_]+\.py')
+            self.assertEqual(_executor_problems((root / '.github/workflows' / name).read_text()), [], name)
+
+    def test_executor_reports_eight_space_direct_suite_invocation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+    - run: python tests/run_offline.py
+    - run: |
+        python tests/test_engine.py
+"""
+        self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
+                            for problem in _executor_problems(text)),
+                        'Expected a direct suite invocation diagnostic for the eight-space command')
+
+    def test_executor_reports_missing_invocation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python --version
+"""
+        self.assertTrue(any('missing' in problem.lower() and 'executor' in problem.lower()
+                            for problem in _executor_problems(text)),
+                        'Expected a missing executor diagnostic')
+
+    def test_executor_reports_indented_direct_suite_invocation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - run: |
+          python tests/test_engine.py
+"""
+        self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
+                            for problem in _executor_problems(text)))
 
     def test_shards_cover_exact_inventory_once(self):
         groups = allocate(self.entries, 2)
@@ -306,12 +365,41 @@ class CiRegistrationTests(unittest.TestCase):
     def test_controls_are_workflow_environment_data(self):
         root = Path(__file__).resolve().parents[3]
         for name in ('tests.yml', 'offline-shadow.yml'):
-            lines = (root / '.github/workflows' / name).read_text().splitlines()
-            for i, line in enumerate(lines):
-                if 'run: python' in line and '--rollout' not in line and ('run_offline.py' in line or 'ci_equivalence.py' in line):
-                    self.assertNotIn('--controls', line)
-                    self.assertNotIn('PBZ_CI_CONTROLS', line)
-                    self.assertIn('PBZ_CI_CONTROLS:', lines[i-1])
+            for step in _workflow_steps((root / '.github/workflows' / name).read_text()):
+                self.assertNotIn('--controls', step['run'])
+                self.assertNotIn('PBZ_CI_CONTROLS', step['run'])
+                self.assertIn('PBZ_CI_CONTROLS', step['env'])
+
+    def test_workflow_discovers_multiline_run_with_env(self):
+        text = """jobs:
+  offline:
+    steps:
+      - env:
+          PBZ_CI_CONTROLS: fixture
+        run: |
+          python tests/run_offline.py
+          python --version
+"""
+        self.assertTrue(any(step['job'] == 'offline'
+                            and step['env'].get('PBZ_CI_CONTROLS') == 'fixture'
+                            and 'python tests/run_offline.py' in step['run']
+                            and 'python --version' in step['run']
+                            for step in _workflow_steps(text)),
+                        'Expected the multiline run and its environment')
+
+    def test_workflow_discovers_env_after_run(self):
+        text = """jobs:
+  offline:
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+"""
+        self.assertTrue(any(step['job'] == 'offline'
+                            and step['env'].get('PBZ_CI_CONTROLS') == 'fixture'
+                            and 'python tests/run_offline.py' in step['run']
+                            for step in _workflow_steps(text)),
+                        'Expected the run and its following environment')
 
     def test_staged_checker_isolates_absolute_outer_index(self):
         root = Path(__file__).resolve().parents[3]

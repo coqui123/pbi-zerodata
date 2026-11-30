@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
@@ -12,8 +13,12 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
+import pbz.fix as fix_mod  # noqa: E402
 import test_parity  # noqa: E402
 from pbz import common, fix, mirror  # noqa: E402
+
+
+ROLLBACK_REGISTRY = []
 
 
 def file_map(root):
@@ -60,6 +65,7 @@ class BpaFixAtomicTests(unittest.TestCase):
         def wrapped(path, text, bom=b"", *, root=None, **_kw):
             seen["n"] += 1
             if seen["n"] >= 2:
+                ROLLBACK_REGISTRY.append(("fix", seen["n"], "two-editable-tables", "persistent"))
                 raise OSError("second write")
             return real(path, text, bom, root=root)
 
@@ -83,6 +89,59 @@ class BpaFixAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertNotIn("secret-bytes", str(caught.exception))
         self.assertEqual(file_map(self.project.mirror_model), before)
+
+
+    def test_dry_run_commit_is_detectable(self):
+        real = fix.run
+
+        def commits_during_dry_run(ws, project, rules, dry_run=False):
+            out = real(ws, project, rules, dry_run=dry_run)
+            if dry_run:
+                planned = []
+                for rel in out["files"]:
+                    path = os.path.join(ws.mirror, *rel.split("/"))
+                    with open(path, "rb") as f:
+                        planned.append(("write_bytes", path, f.read()))
+                fix_mod.commit_bytes(planned)
+            return out
+
+        case = BpaFixAtomicTests("test_dry_run_unchanged_and_second_write_rolls_back")
+        self.addCleanup(case.doCleanups)
+        with patch("pbz.fix.run", commits_during_dry_run):
+            case.setUp()
+            try:
+                with self.assertRaises(AssertionError):
+                    case.test_dry_run_unchanged_and_second_write_rolls_back()
+            finally:
+                case.tearDown()
+
+    def test_refusal_commit_is_detectable(self):
+        def commits_before_refusal(ws, project, rules, dry_run=False):
+            path = os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
+            with open(path, "rb") as f:
+                current = f.read()
+            fix_mod.commit_bytes([("write_bytes", path, current)])
+            raise common.PbzError("REFUSED", "unreadable")
+
+        case = BpaFixAtomicTests("test_unreadable_target_refuses_before_write")
+        self.addCleanup(case.doCleanups)
+        with patch("pbz.fix.run", commits_before_refusal):
+            case.setUp()
+            try:
+                with self.assertRaises(AssertionError):
+                    case.test_unreadable_target_refuses_before_write()
+            finally:
+                case.tearDown()
+
+
+class ZRollbackCensus(unittest.TestCase):
+    def test_rollback_census(self):
+        ROLLBACK_REGISTRY.clear()
+        suite = unittest.TestLoader().loadTestsFromTestCase(BpaFixAtomicTests)
+        unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        required = {("fix", 1), ("fix", 2)}
+        covered = {(operation, position) for operation, position, _, _ in ROLLBACK_REGISTRY}
+        self.assertEqual(sorted(required - covered), [], "missing BPA fix rollback positions")
 
 
 if __name__ == "__main__":

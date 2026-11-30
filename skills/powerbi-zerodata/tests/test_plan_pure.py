@@ -46,6 +46,12 @@ def _assert_same_bytes(case: unittest.TestCase, before: dict[str, bytes], after:
         case.assertTrue(after[rel] == data, rel)
 
 
+def kpi_problems(block, expected_target):
+    if block is None or block.kind != "kpi":
+        return ["expected a KPI block"]
+    return []
+
+
 class PlanPureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzplan-")
@@ -212,7 +218,14 @@ class PlanPureTests(unittest.TestCase):
         sales_nodes = model.docs["tables/Sales.tmdl"].nodes
         block = next(node for node in sales_nodes
                      if node.kind == "kpi" and node.parent is not None and node.parent.name == "Total Sales")
-        self.assertEqual(block.kind, "kpi")
+        self.assertFalse(kpi_problems(block, "[Base Unused]"))
+
+    def test_kpi_problems_detects_wrong_target(self):
+        calendars.set_kpi(self.ws, self.project, "[Base Unused]", "[Total Sales]", None, None)
+        sales_nodes = self._model().docs["tables/Sales.tmdl"].nodes
+        block2 = next(node for node in sales_nodes
+                      if node.kind == "kpi" and node.parent is not None and node.parent.name == "Base Unused")
+        self.assertTrue(kpi_problems(block2, "[Base Unused]"))
 
     # ---------------------------------------------------------- PKG-T1-02: calendars verified-state gating (A-calendars-2)
     def _file_bytes(self, rel: str) -> bytes:

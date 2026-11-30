@@ -24,12 +24,25 @@ from pbz.common import PbzError  # noqa: E402
 SECRET_LING = "Zelda Quartermain"
 
 
+def _push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push after {{label}}: {res.get('result')} {errs}")
+    if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
+        problems.append("TOM did not run after {label}")
+    return problems
+
+
 def main() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -40,9 +53,8 @@ def main() -> int:
 
     def pushed(label, **kw):
         res = mirror.push(ws, project, **kw)
-        errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-        check(res["result"] == "PUSHED" and not errs, f"push after {label}: {res.get('result')} {errs}")
-        check(not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])), f"TOM did not run after {label}")
+        for problem in _push_problems(res):
+            fails.append(problem.replace("{label}", label, 1))
         return res
 
     tmp = tempfile.mkdtemp(prefix="pbzgov-")

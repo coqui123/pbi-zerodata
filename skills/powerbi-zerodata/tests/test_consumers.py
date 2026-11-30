@@ -145,6 +145,24 @@ def make_composite(root: str) -> str:
     return mdir
 
 
+def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
+    problems: list[str] = []
+    r = keep(consumers.add(ws, project, rdl))
+    if not (r["kind"] == "rdl" and r.get("gaps") == {"expression_query": 1}):
+        problems.append(f"rdl add: {r}")
+    rep = keep(unused.report(ws, project))
+    if not (rep["analysis"] == "incomplete" and rep["scope"]["external_coverage"] == "incomplete"):
+        problems.append(f"rdl gap: {rep['scope']}")
+    try:
+        unused.remove(ws, project, dry_run=True)
+        problems.append("removal allowed with an opaque consumer")
+    except PbzError as e:
+        if e.code != "INCOMPLETE":
+            problems.append(f"removal with gap: {e.code}")
+    keep(consumers.remove(ws, r["id"]))
+    return problems
+
+
 def main() -> int:
     fails: list[str] = []
     outputs: list = []
@@ -256,16 +274,21 @@ def main() -> int:
                 "<DataSet Name='b'><Query><DataSourceName>ds</DataSourceName><CommandText>=Code.BuildQuery()</CommandText></Query>"
                 "</DataSet></DataSets><ReportParameters><ReportParameter Name='p'><DefaultValue><Values><Value>Glimmerfen</Value>"
                 "</Values></DefaultValue></ReportParameter></ReportParameters></Report>")
-    r = keep(consumers.add(ws, project, rdl))
-    check(r["kind"] == "rdl" and r.get("gaps") == {"expression_query": 1}, f"rdl add: {r}")
-    rep = keep(unused.report(ws, project))
-    check(rep["analysis"] == "incomplete" and rep["scope"]["external_coverage"] == "incomplete", f"rdl gap: {rep['scope']}")
+    for problem in removal_safety_problems(ws, project, rdl, keep):
+        check(False, problem)
+
+    real_remove = unused.remove
+
+    def empty_plan_double(ws_, project_, *args, **kw):
+        out = real_remove(ws_, project_, *args, **kw)
+        return {"removed": []}
+
+    unused.remove = empty_plan_double
     try:
-        unused.remove(ws, project, dry_run=True)
-        check(False, "removal allowed with an opaque consumer")
-    except PbzError as e:
-        check(e.code == "INCOMPLETE", f"removal with gap: {e.code}")
-    keep(consumers.remove(ws, r["id"]))
+        witness_problems = removal_safety_problems(ws, project, rdl, keep)
+    finally:
+        unused.remove = real_remove
+    check(bool(witness_problems), "T40-1 witness: removal safety accepts an always-empty plan")
     scan = os.path.join(files, "scan.json")
     with open(scan, "w", encoding="utf-8") as f:
         json.dump({"workspaces": [{"id": "w1", "users": [{"emailAddress": "zara.secret@example.com"}],

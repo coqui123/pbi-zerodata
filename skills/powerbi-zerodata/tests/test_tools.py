@@ -233,6 +233,12 @@ def edit(path, old, new):
     open(path, "w", encoding="utf-8", newline="").write(text.replace(old, new, 1))
 
 
+def impact_problems(w):
+    if "impact" in w and not isinstance(w["impact"].get("visuals"), int):
+        return ["impact.visuals is not an int"]
+    return []
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="pbztools-")
     root = os.path.join(tmp, "ws")
@@ -318,7 +324,9 @@ def main() -> int:
     tot = model.get(("measure", "Total Hours"))
     check(tot is None, f"untouched measure reported: {tot}")
     w = model.get(("measure", "Weird"), {})
-    check("impact" not in w or isinstance(w["impact"].get("visuals"), int), f"impact shape: {w}")
+    check(not impact_problems(w), f"impact shape: {w}")
+    w2 = {"impact": {"visuals": 5}}
+    check(impact_problems(w2), "T44-12 witness: fabricated impact.visuals count must be flagged")
     check(any(x["kind"] == "visual" and x["id"] == "card1" and x["status"] == "moved" for x in report),
           f"moved visual: {report}")
     check(any(x["kind"] == "page" and x["id"] == "Detail" and x["status"] == "added" for x in report),

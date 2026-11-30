@@ -71,6 +71,17 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(source, result)
 
 
+def spec_problems(result, spec):
+    problems = []
+    if result['spec_valid']:
+        problems.append('spec_valid is not False')
+    if not all(r['class'] == 'BAD_REQUEST' for r in result['results']):
+        problems.append('result class is not BAD_REQUEST')
+    if 'private-value' in json.dumps(result):
+        problems.append('result contains private-value')
+    return problems
+
+
 class SpecTests(unittest.TestCase):
     def test_malformed_specs_reject_before_private_access(self):
         invalid = [None, {}, {'checks': 'secret-invalid'}, {'checks': [None]},
@@ -84,9 +95,11 @@ class SpecTests(unittest.TestCase):
         with patch.object(checks.policy_mod, 'load', side_effect=AssertionError('private access')):
             for spec in invalid:
                 result = checks.run_checks(None, SimpleNamespace(name='Synthetic'), spec)
-                self.assertFalse(result['spec_valid'])
-                self.assertTrue(all(r['class'] == 'BAD_REQUEST' for r in result['results']))
-                self.assertNotIn('private-value', json.dumps(result))
+                self.assertEqual(spec_problems(result, spec), [])
+
+    def test_spec_problems_flags_empty_results(self):
+        self.assertTrue(spec_problems({'spec_valid': False, 'results': []}, {}),
+                        'T52-3 witness: invalid spec with empty results went undetected')
 
     def test_valid_shapes_and_schema(self):
         self.assertTrue(checks.validate_spec({'checks': [

@@ -20,12 +20,26 @@ from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaff
 from pbz.common import PbzError  # noqa: E402
 
 
+def _push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push after {{label}}: {res.get('result')} {errs}")
+    if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
+        problems.append("TOM did not run after {label}")
+    return problems
+
+
 def main() -> int:
+    _orig_report_author = validate.report_author
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -36,9 +50,8 @@ def main() -> int:
 
     def pushed(label):
         res = mirror.push(ws, project)
-        errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-        check(res["result"] == "PUSHED" and not errs, f"push after {label}: {res.get('result')} {errs}")
-        check(not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])), f"TOM did not run after {label}")
+        for problem in _push_problems(res):
+            fails.append(problem.replace("{label}", label, 1))
 
     tmp = tempfile.mkdtemp(prefix="pbzauthor-")
     root = os.path.join(tmp, "ws")
@@ -162,6 +175,9 @@ def main() -> int:
     pushed("repair")
 
     shutil.rmtree(tmp, ignore_errors=True)
+    check(validate.report_author is _orig_report_author,
+          "restoration witness: validate.report_author was not restored")
+
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
