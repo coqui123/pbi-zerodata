@@ -15,6 +15,7 @@ public static class TmdlValidate
     internal static Action? BeforeInventoryForTests;
     internal static Action<string>? AfterCopyFileForTests;
     internal static Action<string>? AfterSnapshotCleanupForTests;
+    internal static Action<string>? DuringSnapshotCleanupForTests;
 
     static readonly ConcurrentDictionary<string, byte> ActiveSnapshots = new(StringComparer.OrdinalIgnoreCase);
 
@@ -101,16 +102,21 @@ public static class TmdlValidate
                 if (string.Equals(Path.TrimEndingDirectorySeparator(stale), Path.TrimEndingDirectorySeparator(folder),
                         StringComparison.OrdinalIgnoreCase)
                     || IsInsideFolder(stale, folder) || IsInsideFolder(folder, stale)) continue;
+                FileStream lease;
                 try
                 {
                     // Missing markers are unowned; an exclusive-open failure leaves a
                     // live owner's tree alone, including owners in another process.
-                    using (new FileStream(stale + ".pbz-owner", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                    lease = new FileStream(stale + ".pbz-owner", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
                 }
                 catch (IOException) { continue; }
                 catch (UnauthorizedAccessException) { continue; }
                 // Claim stale paths too, so concurrent sweeps cannot traverse the same tree.
-                if (ActiveSnapshots.TryAdd(stale, 0)) CleanupSnapshot(stale);
+                // The lease stays open through cleanup: CleanupSnapshot's finally disposes
+                // it after tree deletion and before marker deletion. A failed claim leaves
+                // the existing claim untouched and releases the just-acquired lease here.
+                if (!ActiveSnapshots.TryAdd(stale, 0)) { lease.Dispose(); continue; }
+                CleanupSnapshot(stale, lease);
             }
         }
         catch (IOException) { }
@@ -122,7 +128,8 @@ public static class TmdlValidate
         // Best effort: a leftover scratch directory must not fail a completed validation.
         try
         {
-            if (!LinkGuard.IsLink(snapshot) && Directory.Exists(snapshot))
+            DuringSnapshotCleanupForTests?.Invoke(snapshot);
+            if (!LinkGuard.IsLink(snapshot) && Directory.Exists(snapshot) && !TreeContainsLink(snapshot))
             {
                 ClearReadOnly(snapshot);
                 Directory.Delete(snapshot, recursive: true);
@@ -156,8 +163,23 @@ public static class TmdlValidate
             && candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
+    // Any descendant link refuses the whole cleanup (D1): the scan never follows a
+    // linked directory, and enumeration or attribute errors other than the not-found
+    // cases IsLink swallows propagate, so a scan failure aborts cleanup before any
+    // attribute or deletion work.
+    static bool TreeContainsLink(string root)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(root))
+        {
+            if (LinkGuard.IsLink(entry)) return true;
+            if (Directory.Exists(entry) && TreeContainsLink(entry)) return true;
+        }
+        return false;
+    }
+
     static void ClearReadOnly(string path)
     {
+        if (LinkGuard.IsLink(path)) return;
         var attributes = File.GetAttributes(path);
         File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
         if (attributes.HasFlag(FileAttributes.Directory))
