@@ -42,10 +42,10 @@ public static class Snapshots
         return id;
     }
 
-    static List<(string Id, string Dax, List<string> Keys)> Queries(Req req)
+    static List<(string Id, string Dax, List<string> Keys)> Queries(Req req, bool allowEmpty = false)
     {
         var arr = req.Arr("queries") ?? throw new BadRequestException("queries is required");
-        if (arr.Count == 0) throw new BadRequestException("queries must not be empty");
+        if (arr.Count == 0 && !allowEmpty) throw new BadRequestException("queries must not be empty");
         var list = new List<(string, string, List<string>)>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var n in arr)
@@ -189,7 +189,7 @@ public static class Snapshots
         int port = req.Port();
         string name = Name(req);
         string projectId = ProjectId(req);
-        var queries = Queries(req);
+        var queries = Queries(req, allowEmpty: true);
         string pd = ctx.RequirePrivateDir();
         var vault = Vault.Open(pd);
         using var conn = Conn.Open(ctx, port);
