@@ -304,5 +304,5 @@ def run_mirror(ws, project) -> list[dict]:
     if os.path.isdir(project.mirror_report):
         from . import images, visuals
         out += pbircheck.run(project.mirror_report, has_package=lambda n: visuals.package_present(ws, project, n),
-                             has_image=lambda n: images.present(ws, project, n))
+                             has_image=lambda n: images.present(ws, project, n), masked_input=True)
     return out
