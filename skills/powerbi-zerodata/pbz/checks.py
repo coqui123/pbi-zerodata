@@ -937,11 +937,13 @@ def harden_index(ws, pol: dict) -> tuple[int, dict[str, bytes | None]]:
 
 
 def _validate_snapshot_name(name: str) -> None:
-    """Validate snapshot name is a single path segment. Refuse .., separators, whitespace, or absolute paths."""
+    """Validate a single path segment, a strict subset of the engine NameRx set."""
     if not isinstance(name, str) or not name or name != name.strip() or name in (".", ".."):
         raise PbzError("BAD_REQUEST", "snapshot name must be a single path segment")
     if ".." in name or any(ch in name for ch in "/\\:\x00") or os.path.isabs(name) or os.path.basename(name) != name:
         raise PbzError("BAD_REQUEST", "snapshot name must be a single path segment")
+    if len(name) > 64 or re.fullmatch(r"[A-Za-z0-9._-]+", name) is None:
+        raise PbzError("BAD_REQUEST", "snapshot name must match [A-Za-z0-9._-]{1,64}")
 
 
 def _snapshot_spec_path(ws, name: str, project_id=None) -> str:
@@ -1150,14 +1152,17 @@ def migrate_snapshot_layout(ws) -> dict:
 _SNAPSHOT_ID = re.compile(r"\A[A-Za-z0-9_.:/\- ]{1,128}\Z")
 
 
-def _snapshot_query_list(spec: dict | None) -> list:
+def _snapshot_query_list(spec: dict | None, allow_empty: bool = False) -> list:
     """Reject a bad query list before any port, budget, or engine call.
 
     Shape only. DAX syntax stays in the engine. A single string `keys` value is
     the one-item list the engine already accepts. Missing `keys` means none.
+    Saves and saved-spec loads require queries. Caller-supplied compare specs
+    may explicitly supply [] with allow_empty to report all saved queries MISSING.
+    A missing queries key is always invalid.
     """
-    raw = spec.get("queries", []) if isinstance(spec, dict) else []
-    if not isinstance(raw, list) or not raw or any(not isinstance(q, dict) for q in raw):
+    raw = spec.get("queries") if isinstance(spec, dict) else None
+    if not isinstance(raw, list) or (not raw and not allow_empty) or any(not isinstance(q, dict) for q in raw):
         raise PbzError("BAD_REQUEST", "queries must not be empty")
     seen: set[str] = set()
     for query in raw:
@@ -1912,7 +1917,7 @@ def snapshot(ws, project, action: str, name: str, spec: dict | None) -> dict:
     _validate_snapshot_name(name)
     project = _resolve_selected_project(ws, project)
     # Step 2: name and query-list validation.
-    raw_queries = None if action == "compare" and spec is None else _snapshot_query_list(spec)
+    raw_queries = None if action == "compare" and spec is None else _snapshot_query_list(spec, allow_empty=(action == "compare"))
     # Step 3: every read-only refusal, before any engine contact.
     _preflight_snapshot_workspace(ws)
     planned = identity.resolve(ws, project, apply=False)
