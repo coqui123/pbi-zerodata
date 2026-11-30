@@ -129,6 +129,58 @@ def offline(fails: list) -> None:
     refused(synthtest.run, ws, project, "sales", code="ENGINE_UNAVAILABLE")
     stub.fail = {}
 
+    # ---------------------------------------------------------------- exact comparison
+    def raises_value_error(fn):
+        try:
+            fn()
+            return False
+        except ValueError:
+            return True
+
+    check(synthtest._eq(2**53 + 1, 2**53, 0) is False, "_eq: distinct large ints at zero tolerance")
+    check(synthtest._eq(2**53 + 1, 2**53, 1e-17) is False, "_eq: distinct large ints below float resolution")
+    check(synthtest._eq(0, 1e-13, 0) is False, "_eq: zero tolerance is exact at zero")
+    check(synthtest._eq(True, 1, 0) is False, "_eq: bool is not a number (True vs 1)")
+    check(synthtest._eq(False, 0, 0) is False, "_eq: bool is not a number (False vs 0)")
+    check(synthtest._eq(True, True, 0) is True, "_eq: equal bools")
+    check(synthtest._eq(2**53 + 1, 2**53 + 1, 0) is True, "_eq: equal large ints")
+    check(synthtest._eq(1.5, 1.5, 0) is True, "_eq: equal floats at zero tolerance")
+    check(synthtest._eq(100.0, 100.05, 1e-3) is True, "_eq: relative tolerance retained")
+    check(synthtest._eq(0.0, 1e-13, 1e-9) is True, "_eq: abs floor retained at positive tolerance")
+    check(synthtest._eq("a", "a", 0) is True, "_eq: string fallback")
+    check(synthtest._eq(None, None, 0) is True, "_eq: None fallback")
+    # math.isclose contract kept: tolerance validation, NaN and infinite tolerance, non-finite operands.
+    check(raises_value_error(lambda: synthtest._eq(1, 1, -1)), "_eq: negative tolerance raises (equal)")
+    check(raises_value_error(lambda: synthtest._eq(1, 2, -1)), "_eq: negative tolerance raises (unequal)")
+    check(raises_value_error(lambda: synthtest._eq(float("inf"), float("inf"), -1)),
+          "_eq: negative tolerance raises (non-finite)")
+    check(synthtest._eq(0.0, 1e-13, float("nan")) is True, "_eq: NaN tolerance, inside the absolute floor")
+    check(synthtest._eq(0.0, 1e-11, float("nan")) is False, "_eq: NaN tolerance, outside the absolute floor")
+    check(synthtest._eq(1.5, 2.5e300, float("inf")) is True, "_eq: infinite tolerance")
+    check(synthtest._eq(float("inf"), float("inf"), 0) is True, "_eq: +inf identity")
+    check(synthtest._eq(float("inf"), float("-inf"), 0) is False, "_eq: +inf vs -inf")
+    check(synthtest._eq(float("nan"), float("nan"), 0) is False, "_eq: NaN vs NaN")
+    # Intentional contract changes: exact arithmetic, where float isclose rounds or overflows to True.
+    check(synthtest._eq(1e308, -1e308, 1.9) is False, "_eq: overflow boundary is exact")
+    check(synthtest._eq(1.0, 3.0, 2 / 3) is False, "_eq: tolerance product is exact")
+    check(synthtest._eq(1000000.0, 999999.0, 1e-6) is False, "_eq: tolerance value is exact")
+    gold = {"columns": ["k", "v"], "rows": [["a", 2**53 + 1]], "keys": 1}
+    now = {"columns": ["k", "v"], "rows": [["a", 2**53]], "keys": 1}
+    check(synthtest.compare(gold, now, 0)["result"] == "DIFF", "compare: large-int cell difference is a DIFF at zero tolerance")
+    # A golden saved before exact ulong output holds the double-rounded value (int token, or float spelling).
+    gold2 = {"columns": ["k", "v"], "rows": [["a", 9007199254740992]], "keys": 1}
+    now2 = {"columns": ["k", "v"], "rows": [["a", 9007199254740993]], "keys": 1}
+    check(synthtest.compare(gold2, now2, 0)["result"] == "DIFF", "compare: old golden ulong value vs exact new value is a DIFF")
+    gold3 = {"columns": ["k", "v"], "rows": [["a", 9007199254740992.0]], "keys": 1}
+    check(synthtest.compare(gold3, now2, 0)["result"] == "DIFF",
+          "compare: float-spelled old golden value vs exact new value is a DIFF")
+    check(synthtest.compare(gold2, now2, 1e-9)["result"] == "SAME", "compare: golden difference inside the default tolerance")
+    goldk = {"columns": ["k", "v"], "rows": [[5, "x"]], "keys": 1}
+    nowk = {"columns": ["k", "v"], "rows": [[5.0, "x"]], "keys": 1}
+    r = synthtest.compare(goldk, nowk, 0)
+    check(r["result"] == "DIFF" and len(r.get("missing_rows", [])) == 1 and len(r.get("added_rows", [])) == 1
+          and "changed_cells" not in r, "compare: int-spelled and float-spelled keys do not pair")
+
     # ---------------------------------------------------------------- drift
     write_info(seed=8)
     r = synthtest.run(ws, project, "sales")

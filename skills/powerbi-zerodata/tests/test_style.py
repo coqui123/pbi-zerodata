@@ -7,6 +7,7 @@ Run: python tests/test_style.py
 """
 from __future__ import annotations
 
+import decimal
 import json
 import os
 import sys
@@ -119,6 +120,40 @@ def main() -> int:
     lst = style.list_(ws, project, "KPI", "indicator")
     check(lst["type"] == "kpi" and lst["visual"]["showIcon"] == "bool", f"list: {lst}")
     check("title" in style.list_(ws, project, "card")["container_objects"], "container objects not listed")
+
+    # ---------------------------------------------------------------- exact numbers (direct encode, no model)
+    def integer_refused(raw, detail):
+        try:
+            style.encode("integer", raw, None)
+            check(False, f"integer encode {raw} should fail with BAD_REQUEST")
+        except PbzError as e:
+            check(e.code == "BAD_REQUEST" and e.detail == detail,
+                  f"integer encode {raw}: {e.code} {e.detail} (want BAD_REQUEST, {detail})")
+
+    check(style.encode("integer", "9007199254740993", None) == lit("9007199254740993L"), "integer encode keeps 2^53+1 exact")
+    check(style.encode("integer", "9007199254740992", None) == lit("9007199254740992L"), "integer encode 2^53 control")
+    check(style.encode("integer", "5.0", None) == lit("5L"), "integer encode accepts 5.0")
+    check(style.encode("integer", "9223372036854775807", None) == lit("9223372036854775807L"),
+          "integer encode Int64 max exact")
+    check(style.encode("integer", "-9223372036854775808", None) == lit("-9223372036854775808L"),
+          "integer encode Int64 min exact")
+    # The first three are accepted on the base (rounded through float); the rest are refused before and after.
+    for raw in ("9223372036854775808", "-9223372036854775809", "5.0000000000000001", "1e999", "1e5000", "5.5", "1__2"):
+        refused(style.encode, "integer", raw=raw, model=None, code="BAD_REQUEST")
+    check(style.encode("integer", "0e99999999999999999999999999", None) == lit("0L"), "integer encode extreme zero")
+    # Nonzero values that float underflows to zero are refused, never emitted as 0L.
+    for raw in ("1e-99999999999999999999999999", "-1e-99999999999999999999999999"):
+        integer_refused(raw, f"{raw} is out of range for a whole number")
+    refused(style.encode, "integer", raw="1e-400", model=None, code="BAD_REQUEST")
+    integer_refused("inf", "inf is not a whole number")
+    with decimal.localcontext() as ctx:  # a caller context with the InvalidOperation trap off changes nothing
+        ctx.traps[decimal.InvalidOperation] = False
+        check(style.encode("integer", "0e99999999999999999999999999", None) == lit("0L"),
+              "integer encode extreme zero (InvalidOperation trap off)")
+        raw = "1e-99999999999999999999999999"
+        integer_refused(raw, f"{raw} is out of range for a whole number")
+    for raw in ("nan", "inf", "-inf", "1e999"):
+        refused(style.encode, "numeric", raw=raw, model=None, code="BAD_REQUEST")
 
     # ---------------------------------------------------------------- checks and push
     check(not pbircheck.run(project.mirror_report), f"formatted report fails checks: {pbircheck.run(project.mirror_report)}")

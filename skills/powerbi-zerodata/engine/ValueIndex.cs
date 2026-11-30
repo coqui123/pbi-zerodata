@@ -69,7 +69,22 @@ public static class ColumnStats
         return (rowCount, stats);
     }
 
-    public static long L(object? v) => v == null ? 0 : Norm.IsNumeric(v) ? (long)Math.Round(Norm.ToDouble(v)) : v is bool b ? (b ? 1 : 0) : 0;
+    public static long L(object? v) => v switch
+    {
+        null => 0,
+        bool b => b ? 1 : 0,
+        long l => l,
+        int i => i,
+        short s => s,
+        sbyte sb => sb,
+        byte by => by,
+        uint ui => ui,
+        ushort us => us,
+        ulong ul => checked((long)ul),
+        decimal m => (long)Math.Round(m),
+        _ when Norm.IsNumeric(v) => checked((long)Math.Round(Norm.ToDouble(v))),
+        _ => 0,
+    };
 }
 
 /// <summary>

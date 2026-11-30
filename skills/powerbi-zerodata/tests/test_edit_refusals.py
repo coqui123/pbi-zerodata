@@ -4,6 +4,7 @@ Run: python tests/test_edit_refusals.py
 """
 from __future__ import annotations
 
+import decimal
 import json
 import os
 import shutil
@@ -376,6 +377,54 @@ class EditRefusalTests(unittest.TestCase):
         added = filters.add(self.ws, self.project, "'Sales'[Region]", report=True, values_in=["East"])
         self.assertEqual(added["action"], "add")
         self.assertTrue(added["files"])
+
+    def test_decimal_literals_keep_full_precision(self):
+        self.assertEqual(filters.literal("0.1234567890123456789012345678", "decimal"), "0.1234567890123456789012345678M")
+        self.assertEqual(filters.literal("12345678901234567890.5", "currency"), "12345678901234567890.5M")
+        self.assertEqual(filters.literal("1.0000000000000000001", "decimal"), "1.0000000000000000001M")
+        self.assertEqual(filters.literal("1.50", "decimal"), "1.50M")
+        self.assertEqual(filters.literal("1.5", "decimal"), "1.5M")
+        self.assertEqual(filters.literal("2", "decimal"), "2M")
+        # Bounds: .NET decimal.MaxValue and its smallest positive value.
+        self.assertEqual(filters.literal("79228162514264337593543950335", "decimal"), "79228162514264337593543950335M")
+        self.assertEqual(filters.literal("-79228162514264337593543950335", "decimal"), "-79228162514264337593543950335M")
+        self.assertEqual(filters.literal("0.0000000000000000000000000001", "decimal"), "0.0000000000000000000000000001M")
+        self.assertEqual(filters.literal("0e99999999", "decimal"), "0M")
+        err = self._refuse(lambda: filters.literal("79228162514264337593543950336", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        err = self._refuse(lambda: filters.literal("1e-29", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        err = self._refuse(lambda: filters.literal("1e99999999", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        err = self._refuse(lambda: filters.literal("1__2", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is not a number (decimal column)")
+        self.assertEqual(filters.literal("0e99999999999999999999999999", "decimal"), "0M")
+        self.assertEqual(filters.literal("1e-7", "decimal"), "0.0000001M")
+        # Nonzero values that float underflows to zero are refused, never emitted as 0M.
+        err = self._refuse(lambda: filters.literal("1e-99999999999999999999999999", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is out of range (decimal column)")
+        err = self._refuse(lambda: filters.literal("-1e-99999999999999999999999999", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is out of range (decimal column)")
+        err = self._refuse(lambda: filters.literal("1e-400", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        err = self._refuse(lambda: filters.literal("inf", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is not a finite number (decimal column)")
+        # The caller's decimal context must not change any outcome.
+        with decimal.localcontext() as ctx:
+            ctx.traps[decimal.InvalidOperation] = False
+            self.assertEqual(filters.literal("0e99999999999999999999999999", "decimal"), "0M")
+            err = self._refuse(lambda: filters.literal("1e-99999999999999999999999999", "decimal"))
+            self.assertEqual(err.code, "BAD_REQUEST")
+            self.assertEqual(err.detail, "value is out of range (decimal column)")
+        with decimal.localcontext() as ctx:
+            ctx.prec = 6
+            self.assertEqual(filters.literal("0.1234567890123456789012345678", "decimal"),
+                             "0.1234567890123456789012345678M")
+            self.assertEqual(filters.literal("12345678901234567890.5", "currency"), "12345678901234567890.5M")
 
     def test_opposing_relationship_flags(self):
         parser = cli.argument_parser()
