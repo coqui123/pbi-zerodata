@@ -719,6 +719,1187 @@ class EquivalenceTests(unittest.TestCase):
             self.assertEqual(emitted['tom']['calls'], 1)
             self.assertEqual(emitted['discovery']['calls'], 1)
 
+    def test_r02_1_compare_binding_completeness_and_shape(self):
+        # R02-1 (i)-(iv), (vii), (ix), (x), (xi), all (W). Base: True for (i)-(iv) and (x); TypeError for (vii)
+        # and (ix) and KeyError for (xi), at line 102. (vi) (P) is the pre-existing test_positive_control.
+        # Each row gives the 'run' of the reference, shard 0 and shard 1; None leaves that report unbound.
+        serial = {'id': 'serial-fixture', 'attempt': '1'}
+        sharded = {'id': 'sharded-fixture', 'attempt': '1'}
+        for case, runs, named in [
+                ('(i) reference attempt 0', [dict(serial, attempt='0'), sharded, sharded], None),
+                ('(ii) unbound reference, shards on two runs', [None, sharded, dict(sharded, id='sharded-second')], None),
+                ('(iii) unbound reference, one shard unbound', [None, sharded, None], None),
+                ('(iv) bound reference, unbound shards', [serial, None, None], None),
+                ('(vii) string shard run beside a mapping', [serial, sharded, 'sharded-fixture'], r'shard 1(?!\d)'),
+                ('(ix) every run a string', ['sharded-fixture'] * 3, None),
+                ('(x) unbound reference, string shard runs', [None, 'sharded-fixture', 'sharded-fixture'], r'shard [01](?!\d)'),
+                ('(xi) shard mappings without id', [serial, {'attempt': '1'}, {'attempt': '1'}], None)]:
+            ref, shards = self.reports()
+            for report, run in zip([ref, *shards], runs):
+                if run is not None:
+                    report['run'] = copy.deepcopy(run)
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(ValueError, 'run binding') as caught:
+                    compare(ref, shards)
+                if named:
+                    self.assertRegex(str(caught.exception), named)
+
+    def test_r02_1_bind_reports_rejects_non_mapping_binding(self):
+        # R02-1 (viii) (W): a string or None 'run' on an otherwise matching report. Base: AttributeError at line 68.
+        from ci_equivalence import bind_reports
+        for target, intended in (('reference', 'serial-fixture'), ('shard 1', 'sharded-fixture')):
+            for value in (intended, None):
+                ref, shards = self.reports()
+                ref['run'] = {'id': 'serial-fixture', 'attempt': '1'}
+                for shard in shards: shard['run'] = {'id': 'sharded-fixture', 'attempt': '1'}
+                (ref if target == 'reference' else shards[1])['run'] = value
+                with self.subTest(target=target, run=value), self.assertRaisesRegex(ValueError, 'run binding'):
+                    bind_reports(ref, shards, 'serial-fixture', 'sharded-fixture', '1', '1')
+
+    def test_r02_1_shards_only_rejects_inconsistent_bindings(self):
+        # R02-1 (v) (W), main-level over two shard reports with valid, available payloads. Base: line 278 strips
+        # only the synthetic reference's binding, compare() never enters its binding branch, and every variant
+        # prints 'shard aggregate passed'.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('second-run', 'partial-binding', 'mixed-attempts', 'invalid-shared-attempt',
+                        'string-runs', 'string-beside-mapping', 'id-less-mappings'):
+            _, shards = self.reports()
+            for shard in shards: shard['run'] = {'id': 'sharded-fixture', 'attempt': '1'}
+            if variant == 'second-run':
+                shards[1]['run']['id'] = 'sharded-second'
+            elif variant == 'partial-binding':
+                shards[1].pop('run')
+            elif variant == 'mixed-attempts':
+                shards[1]['run']['attempt'] = '2'
+            elif variant == 'invalid-shared-attempt':
+                for shard in shards: shard['run']['attempt'] = '0'
+            elif variant == 'string-runs':
+                for shard in shards: shard['run'] = 'sharded-fixture'
+            elif variant == 'string-beside-mapping':
+                shards[0]['run'] = 'sharded-fixture'
+            else:
+                for shard in shards: shard['run'] = {'attempt': '1'}
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                for i, shard in enumerate(shards):
+                    Path(tmp, f'shard-{i}.json').write_text(json.dumps(shard), encoding='utf-8')
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--shards-only', tmp]), contextlib.redirect_stdout(output), self.assertRaisesRegex(ValueError, 'run binding'):
+                    ci_equivalence.main()
+                self.assertNotIn('shard aggregate passed', output.getvalue())
+
+    def test_r02_2_payload_must_be_available_and_match(self):
+        # R02-2 (W): base checks the payload only for falsiness (lines 122-123) and returns True.
+        for payload in ('unavailable', hashlib.sha256(b'another engine build').hexdigest()):
+            ref, shards = self.reports()
+            shards[0]['identity']['payload'] = payload
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'engine/environment identity: payload'):
+                compare(ref, shards)
+
+    def test_r02_2_falsy_payload_keeps_missing_identity_message(self):
+        # R02-2 (P) control: passes on the base and after the change.
+        for payload in (None, ''):
+            ref, shards = self.reports()
+            shards[0]['identity']['payload'] = payload
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'missing engine payload identity'):
+                compare(ref, shards)
+
+    def test_r02_3_invalid_measurements_name_pair_and_field(self):
+        # R02-3 item 3 diagnostic; each case carries its matrix label. (W) base: rollout() returns True, or KeyError
+        # for the missing key. (X) base: a threshold message for the sharded infinities, 'metric values differ from
+        # collected evidence' for NaN and the single-location values, the bare 'invalid hosted measurements' for
+        # False, zero and negative. Pair IDs become 'pair-<n>' so the pair check cannot match a stray digit.
+        import re
+        channels = [('serial_seconds', 'serial_metrics.elapsed_seconds'),
+                    ('serial_billed_minutes', 'serial_metrics.billed_minutes'),
+                    ('sharded_seconds', 'sharded_metrics.elapsed_seconds'),
+                    ('sharded_billed_minutes', 'sharded_metrics.billed_minutes')]
+        one, every, inf, nan = [3], range(10), float('inf'), float('nan')
+        cases = [('W', 'synchronized infinity', one, channel, inf) for channel in channels[:2]]
+        cases += [('W', 'synchronized True', one, channel, True) for channel in channels]
+        cases += [('W', 'all-pairs infinite elapsed', every, channels[0] + channels[2], inf)]
+        cases += [('X', 'synchronized infinity', one, channel, inf) for channel in channels[2:]]
+        cases += [('X', 'all-pairs infinity', every, channel, inf) for channel in channels[2:]]
+        cases += [('X', f'synchronized {value!r}', one, channel, value) for value in (nan, False, 0, -1) for channel in channels]
+        cases += [('X', f'single-location {value!r}', one, (location,), value)
+                  for value in (True, nan, inf) for channel in channels for location in channel]
+        cases += [('W', 'missing key', one, ('sharded_billed_minutes',), None)]  # None removes the key
+        for label, case, indices, locations, value in cases:
+            evidence = self.evidence()
+            for p in evidence['pairs']: p['pair_id'] = f'pair-{p["pair_id"]}'
+            for i in indices:
+                for location in locations:
+                    block, _, key = location.rpartition('.')
+                    target = evidence['pairs'][i][block] if block else evidence['pairs'][i]
+                    if value is None:
+                        target.pop(key)
+                    else:
+                        target[key] = value
+            with self.subTest(label=label, case=case, locations=locations):
+                with self.assertRaisesRegex(ValueError, 'invalid hosted measurements') as caught:
+                    rollout(evidence)
+                message = str(caught.exception)
+                starts = [match.start() for match in re.finditer('invalid hosted measurements', message)]
+                spans = [message[start:end] for start, end in zip(starts, starts[1:] + [len(message)])]
+                field_pattern = '|'.join(rf'(?<![\w.]){re.escape(location)}(?!\w|\.\w)' for location in locations)
+                for i in indices:
+                    pair_pattern = rf'(?<![\w-])pair-{i}(?![\w-])'
+                    self.assertTrue(
+                        any(re.search(pair_pattern, span) and re.search(field_pattern, span) for span in spans),
+                        f'pair-{i} has no diagnostic span naming any of {locations}: {message}',
+                    )
+                self.assertNotIn('metric values differ from collected evidence', message)
+
+    def test_r02_3_cli_rollout_non_finite_literals(self):
+        # R02-3 (W) CLI: the literal token at pair-3's serial_seconds and serial_metrics.elapsed_seconds. Base: the
+        # default parser reads both tokens as infinity, rollout() returns True and the run passes.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for token, reason in (('Infinity', 'non-standard constant'), ('1e999', 'invalid hosted measurements')):
+            evidence = self.evidence()
+            for p in evidence['pairs']: p['pair_id'] = f'pair-{p["pair_id"]}'
+            pair = evidence['pairs'][3]
+            pair['serial_seconds'] = pair['serial_metrics']['elapsed_seconds'] = 'MEASUREMENT'
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, 'rollout.json')
+                path.write_text(json.dumps(evidence).replace('"MEASUREMENT"', token), encoding='utf-8')
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--rollout', str(path)]), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, reason) as caught:
+                    ci_equivalence.main()
+                message = str(caught.exception)
+                if token == 'Infinity':
+                    self.assertIn('Infinity', message)
+                else:
+                    self.assertRegex(message, r'(?<![\w-])pair-3(?![\w-])')
+                    self.assertRegex(message, r'(?<![\w.])serial_seconds(?!\w|\.\w)|(?<![\w.])serial_metrics\.elapsed_seconds(?!\w|\.\w)')
+
+    def test_r02_3_thresholds_compare_exact_values(self):
+        # R02-3 on all ten pairs, metrics synchronized, other values at the control's. (W) base: True for both
+        # overflow cases and the subnormal case, 'median improvement below 30 percent' for 90/63 (0.7 * 90.0 is
+        # 62.99999999999999). (X) base: OverflowError from the median over 400-digit integers.
+        huge = 10 ** 399  # 400 digits
+        for label, case, values, reason in [
+                ('W', 'elapsed medians overflow', {'serial_seconds': 1e308, 'sharded_seconds': 1e308}, 'median improvement below 30 percent'),
+                ('W', 'billed sums overflow', {'serial_billed_minutes': 2e307, 'sharded_billed_minutes': 4e307}, 'billed runner-minute ceiling exceeded'),
+                ('X', '400-digit integers', {'serial_seconds': huge, 'sharded_seconds': huge}, 'median improvement below 30 percent'),
+                ('W', 'exactly 30 percent', {'serial_seconds': 90, 'sharded_seconds': 63}, None),
+                ('W', 'subnormal', {'serial_seconds': 5e-324, 'sharded_seconds': 5e-324}, 'median improvement below 30 percent')]:
+            evidence = self.evidence()
+            for pair in evidence['pairs']:
+                pair.update(values)
+                for mode in ('serial', 'sharded'):
+                    pair[mode + '_metrics']['elapsed_seconds'] = pair[mode + '_seconds']
+                    pair[mode + '_metrics']['billed_minutes'] = pair[mode + '_billed_minutes']
+            with self.subTest(label=label, case=case):
+                if reason is None:
+                    self.assertTrue(rollout(evidence))
+                else:
+                    with self.assertRaisesRegex(ValueError, reason) as caught:
+                        rollout(evidence)
+                    if case == 'billed sums overflow':
+                        self.assertNotIn('inf', str(caught.exception).lower())
+
+    def test_r02_4_single_run_modes_name_their_validation(self):
+        # R02-4 (W): neither mode compares independently executed runs. Base: both fall through to
+        # print('equivalence gate passed') at line 302.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for flag, message in (('--serial-only', 'serial validation passed (single-run, synthetic shard construction)'),
+                              ('--inventory-only', 'inventory validation passed')):
+            ref, _ = self.reports()
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', flag, tmp]), contextlib.redirect_stdout(output):
+                    ci_equivalence.main()
+                self.assertIn(message, output.getvalue())
+                self.assertNotIn('equivalence gate passed', output.getvalue())
+
+    def test_r02_4_comparison_mode_success_strings_unchanged(self):
+        # R02-4 (P) control: the ordinary comparison and --shards-only keep their strings, on the base and after.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for flags, message in (([], 'equivalence gate passed'), (['--shards-only'], 'shard aggregate passed')):
+            ref, shards = self.reports()
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                for i, report in enumerate(shards if flags else [ref, *shards]):
+                    Path(tmp, f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', *flags, tmp]), contextlib.redirect_stdout(output):
+                    ci_equivalence.main()
+                self.assertIn(message, output.getvalue())
+
+    def test_r02_5_compare_reads_inventory_files_as_utf8(self):
+        # R02-5 (W). Reads are recorded through Path.read_text and builtins open alike, and each file must be read
+        # at least once (item 10's accounting rule), so the check cannot pass vacuously. Base: inventory() passes
+        # UTF-8, but the PBZ_INVENTORY print re-reads both files with no encoding (lines 160-161).
+        import builtins
+        targets = {BASELINE.resolve(): 'baseline', (BASELINE.parent / 'offline_additions.json').resolve(): 'additions'}
+        reads = []
+        real_read_text, real_open = Path.read_text, builtins.open
+        def read_text(path, *args, **kwargs):
+            reads.append((path, kwargs.get('encoding', args[0] if args else None)))
+            return real_read_text(path, *args, **kwargs)
+        def recording_open(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)):
+                reads.append((Path(file), kwargs.get('encoding', args[2] if len(args) > 2 else None)))
+            return real_open(file, *args, **kwargs)
+        ref, shards = self.reports()
+        with patch.object(Path, 'read_text', read_text), patch('builtins.open', recording_open), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(compare(ref, shards))
+        recorded = [(targets[path.resolve()], encoding) for path, encoding in reads if path.resolve() in targets]
+        self.assertEqual({name for name, _ in recorded}, {'baseline', 'additions'})
+        self.assertEqual([(name, encoding) for name, encoding in recorded
+                          if str(encoding).lower().replace('_', '-') not in ('utf-8', 'utf8')], [])
+
+    def test_r02_6_directory_and_mode_flags_are_usage_errors(self):
+        # R02-6 (W). Base: no directory raises TypeError from Path(None) (line 272); --serial-only with
+        # --shards-only takes the --shards-only branch (line 273) and prints 'shard aggregate passed'; a directory
+        # beside --rollout is ignored and the rollout passes.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'shards')
+            directory.mkdir()
+            for i, shard in enumerate(self.reports()[1]):
+                (directory / f'shard-{i}.json').write_text(json.dumps(shard), encoding='utf-8')
+            evidence = Path(tmp, 'rollout.json')
+            evidence.write_text(json.dumps(self.evidence()), encoding='utf-8')
+            for case, args in [('no directory', []), ('no directory, --shards-only', ['--shards-only']),
+                               ('no directory, --serial-only', ['--serial-only']),
+                               ('no directory, --inventory-only', ['--inventory-only']),
+                               ('--serial-only with --shards-only', ['--serial-only', '--shards-only', str(directory)]),
+                               ('directory beside --rollout', ['--rollout', str(evidence), str(directory)])]:
+                output = io.StringIO()
+                with self.subTest(case=case), patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', *args]), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        ci_equivalence.main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertNotIn('passed', output.getvalue())
+
+    def test_r02_6_missing_or_non_directory_positional_names_the_path(self):
+        # R02-6 (W). Base: no report is found, then 'missing shard reports' under --shards-only and 'exactly one
+        # serial reference required' in the other directory modes, naming nothing. The distinctive final path
+        # component is asserted, which survives any resolution of the temporary directory's prefix.
+        import ci_equivalence
+        import re
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp, 'absent-evidence-directory')
+            regular = Path(tmp, 'evidence-file.txt')
+            regular.write_text('not a directory', encoding='utf-8')
+            for path in (missing, regular):
+                for flags in ([], ['--shards-only'], ['--serial-only'], ['--inventory-only']):
+                    with self.subTest(path=path.name, flags=flags), patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', *flags, str(path)]), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, re.escape(path.name)):
+                        ci_equivalence.main()
+
+    def test_r02_6_serial_only_rejects_duplicate_and_missing_executed_ids(self):
+        # R02-6 (W). Base: the row lookup at line 293 collapses the duplicate, so only compare()'s generic
+        # 'executed membership/multiplicity' surfaces; a missing allocated suite raises KeyError at lines 294-295.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        suite = 'formatstring_roundtrip'
+        for variant in ('duplicate', 'missing'):
+            ref, _ = self.reports()
+            row = next(r for r in ref['executed'] if r['id'] == suite)
+            if variant == 'duplicate':
+                ref['executed'].append(copy.deepcopy(row))
+            else:
+                ref['executed'].remove(row)
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--serial-only', tmp]), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError) as caught:
+                    ci_equivalence.main()
+                if variant == 'duplicate':
+                    self.assertRegex(str(caught.exception), '(?i)duplicat')
+                    self.assertIn(suite, str(caught.exception))
+
+    def test_r02_7_compare_failures_name_observed_values(self):
+        # R02-7 (W). Base: the bare 'different SHAs', 'executed membership/multiplicity' and
+        # 'engine/environment identity: dotnet', naming no value and no suite ID.
+        import re
+        for case in ('sha', 'membership', 'identity'):
+            ref, shards = self.reports()
+            if case == 'sha':
+                shards[1]['sha'] = 'observed-shard-sha'
+                texts = ('different SHAs', 'observed-shard-sha')
+            elif case == 'membership':
+                # The reference lacks one suite and carries an unknown one; the shards keep their allocation, so
+                # the base passes the allocation check and reaches the membership check.
+                ref['executed'] = [r for r in ref['executed'] if r['id'] != 'formatstring_roundtrip']
+                ref['executed'].append(dict(ref['executed'][0], id='unregistered-suite'))
+                texts = ('executed membership/multiplicity', 'formatstring_roundtrip', 'unregistered-suite')
+            else:
+                for report in (ref, shards[1]):
+                    report['identity']['dotnet'] = 'expected-dotnet-value'
+                shards[0]['identity']['dotnet'] = 'observed-dotnet-value'
+                texts = ('engine/environment identity: dotnet', 'expected-dotnet-value', 'observed-dotnet-value')
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(ValueError, re.escape(texts[0])) as caught:
+                    compare(ref, shards)
+                for text in texts[1:]:
+                    self.assertIn(text, str(caught.exception))
+
+    def test_r02_7_rollout_failures_name_pair_and_threshold(self):
+        # R02-7 (W). Base: 'run binding: report run/attempt mismatch' naming no pair, and the bare threshold texts.
+        # Exact thresholds: median 300 against 7/10 of 400 = 280; maximum 401 against 400; billed sum 110 against
+        # 3/2 of 70 = 105. Pair IDs become 'pair-<n>' so the pair check cannot match a stray digit.
+        import re
+        from decimal import Decimal
+
+        for case in ('binding', 'median', 'maximum', 'billed'):
+            evidence = self.evidence()
+            pairs = evidence['pairs']
+            for p in pairs: p['pair_id'] = f'pair-{p["pair_id"]}'
+            if case == 'binding':
+                pairs[4]['reference']['run']['id'] = 'unexpected-run'
+                texts = ('run binding', 'pair-4')
+            elif case == 'median':
+                for p in pairs: p['sharded_seconds'] = 300
+                texts = ('median improvement below 30 percent', '300', '280')
+            elif case == 'maximum':
+                pairs[0]['sharded_seconds'] = 401
+                texts = ('maximum elapsed regressed', '401', '400')
+            else:
+                for p in pairs: p['sharded_billed_minutes'] = 11
+                texts = ('billed runner-minute ceiling exceeded', '110', '105')
+            for p in pairs:
+                for mode in ('serial', 'sharded'):
+                    p[mode + '_metrics']['elapsed_seconds'] = p[mode + '_seconds']
+                    p[mode + '_metrics']['billed_minutes'] = p[mode + '_billed_minutes']
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(ValueError, re.escape(texts[0])) as caught:
+                    rollout(evidence)
+                message = str(caught.exception)
+                if case == 'binding':
+                    for text in texts[1:]:
+                        if text.startswith('pair-'):
+                            self.assertRegex(message, rf'(?<![\w-]){text}(?![\w-])')
+                        else:
+                            self.assertIn(text, message)
+                else:
+                    token = r'[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\d]|[.,]\d|\.[eE]|\s*/\s*\d)'
+                    threshold_pattern = r'(?:limit|ceiling|bound|cap|maximum\s+allowed|allowed\s+maximum)(?:\s+of)?\s*[:=]?\s*(' + token + ')'
+
+                    def role_value(role):
+                        match = re.search(r'(?<![\w-])' + role + r'(?![\w-])(?:\s+(?:median|mean|maximum|minimum|average|elapsed|billed)(?:\s+(?:minutes|seconds))?)?\s*(?:value\s*)?[:=]?\s*(?:value\s+)?(?:of\s+)?(' + token + ')', message)
+                        if match is None and role == 'observed':
+                            observed_message = message
+                            threshold_match = re.search(threshold_pattern, message)
+                            if threshold_match:
+                                start, end = threshold_match.span()
+                                observed_message = message[:start] + ' ' * (end - start) + message[end:]
+                            for fallback in re.finditer(r'(?:median|mean|maximum|minimum|average)(?!\s+allowed\b)(?:\s+elapsed)?\s*[:=]?\s*(' + token + ')', observed_message):
+                                if 'expected' not in message[max(0, fallback.start() - 12):fallback.start()]:
+                                    match = fallback
+                                    break
+                        if match is None and role == 'threshold':
+                            match = re.search(threshold_pattern, message)
+                        return Decimal(match.group(1).replace(',', '')) if match else None
+
+                    self.assertEqual(role_value('observed'), Decimal(texts[1]))
+                    self.assertEqual(role_value('threshold'), Decimal(texts[2]))
+
+    def test_r02_7_main_report_failure_names_source_file(self):
+        # R02-7 (W), main-level: a serial reference and two shards, so the base passes the shard-count check and
+        # raises the bare 'different SHAs', naming neither the observed SHA nor the file.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, shards = self.reports()
+        shards[1]['sha'] = 'observed-shard-sha'
+        name = 'shard-with-distinct-sha.json'
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename, report in (('serial.json', ref), ('shard-0.json', shards[0]), (name, shards[1])):
+                Path(tmp, filename).write_text(json.dumps(report), encoding='utf-8')
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', tmp]), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, 'different SHAs') as caught:
+                ci_equivalence.main()
+        self.assertIn('observed-shard-sha', str(caught.exception))
+        self.assertIn(name, str(caught.exception))
+
+    def test_r02_7_rollout_control_failure_names_the_control(self):
+        # R02-7 (W). Base: the historical control's compare() (line 239) raises the bare 'different SHAs'.
+        evidence = self.evidence()
+        evidence['historical_failure']['shards'][1]['sha'] = 'observed-control-sha'
+        with self.assertRaisesRegex(ValueError, 'different SHAs') as caught:
+            rollout(evidence)
+        self.assertIn('historical_failure', str(caught.exception))
+        self.assertIn('observed-control-sha', str(caught.exception))
+
+    def test_r02_8_serial_only_allocates_expected_shards(self):
+        # R02-8 (W). Base: SystemExit, '--expected-shards' is an unrecognized argument. A bare pass cannot show the
+        # flag was honored (a two-shard reconstruction compared against the default would also pass), so wrappers
+        # around the module-level allocate() and compare() that main() calls record the counts they receive.
+        import ci_equivalence
+        import inspect
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        real_allocate, real_compare = ci_equivalence.allocate, ci_equivalence.compare
+        signature = inspect.signature(real_compare)
+        counts, compared = [], []
+        def recording_allocate(entries, count):
+            counts.append(count)
+            return real_allocate(entries, count)
+        def recording_compare(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            compared.append((len(bound.arguments['shards']), bound.arguments['expected_shards']))
+            return real_compare(*args, **kwargs)
+        ref, _ = self.reports()
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--serial-only', '--expected-shards', '3', tmp]), patch.object(ci_equivalence, 'allocate', recording_allocate), patch.object(ci_equivalence, 'compare', recording_compare), contextlib.redirect_stdout(io.StringIO()):
+                ci_equivalence.main()
+        self.assertEqual(set(counts), {3})
+        self.assertEqual(set(compared), {(3, 3)})
+
+    def test_r02_8_expected_shards_must_be_a_positive_integer(self):
+        # R02-8 (X): the base also exits SystemExit, but because '--expected-shards' is unrecognized, so this
+        # fails on the base only at the new-behavior assertion that the value itself is the usage error. '0' is
+        # the matrix case.
+        import re
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, _ = self.reports()
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+            for value in ('0',):
+                errors = io.StringIO()
+                with self.subTest(value=value), patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--serial-only', '--expected-shards', value, tmp]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as caught:
+                        ci_equivalence.main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertNotIn('unrecognized arguments', errors.getvalue())
+                    line = errors.getvalue().strip().splitlines()[-1]
+                    low = line.lower()
+                    without_parentheses = re.sub(r'\([^()]*\)', '', low)
+                    combination = any(
+                        phrase in low for phrase in (
+                            'combination', 'conflicts', 'not allowed with', 'cannot be used with',
+                            'mutually exclusive', 'incompatible', 'used without',
+                        )
+                    )
+                    noun_after_constraint = re.search(
+                        r'(positive|greater|at least|> 0|>= 1|non-positive|nonpositive)'
+                        r'[^.;]*?(report|file|director|(?<!of )\bshards\b(?! count))', without_parentheses,
+                    )
+                    phrases = (
+                        'positive' in low or ('invalid' in low and 'value' in low)
+                        or 'greater' in low or 'at least' in low or '> 0' in low or '>= 1' in low
+                    )
+                    argparse_form = 'argument --expected-shards:' in line and phrases and not noun_after_constraint
+                    governed = re.search(
+                        r'--expected-shards(?::|\s+must\b|\s+should\b|\s+is\b|\s+requires\b)'
+                        r'[^.;]*?(positive|greater than|\bgreater\b|at least|non-positive|nonpositive|> 0|>= 1)', low,
+                    ) and not noun_after_constraint
+                    value_named = (
+                        re.search(r'--expected-shards[:=]?\s*(?:value\s*)?(?<!\d)0(?!\d)', line)
+                        and any(phrase in low for phrase in ('outside', 'range', 'minimum', 'invalid', 'allowed'))
+                        and not re.search(r'(report|file|director)', without_parentheses)
+                    )
+                    self.assertTrue(
+                        not combination and not re.search(r'\bindex\b', low)
+                        and (argparse_form or governed or value_named), line,
+                    )
+
+    def test_r02_8_comparison_modes_honor_expected_shards(self):
+        # R02-8 (W). Base: SystemExit, '--expected-shards' is an unrecognized argument. Three shard reports fail the
+        # default two-shard check, so a pass shows the count reached compare().
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, shards = self.reports()
+        rows = {e['id']: e for e in ref['executed']}
+        three = [dict(copy.deepcopy(shards[0]), shard=i, executed=copy.deepcopy([rows[e['id']] for e in group]))
+                 for i, group in enumerate(allocate(json.loads(MANIFEST.read_text()), 3))]
+        bound = copy.deepcopy(three)
+        for shard in bound: shard['run'] = {'id': 'sharded-fixture', 'attempt': '1'}
+        for flags, reports, message in (([], [ref, *three], 'equivalence gate passed'),
+                                        (['--shards-only'], bound, 'shard aggregate passed')):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                for i, report in enumerate(reports):
+                    Path(tmp, f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', *flags, '--expected-shards', '3', tmp]), contextlib.redirect_stdout(output):
+                    ci_equivalence.main()
+                self.assertIn(message, output.getvalue())
+
+    def test_r02_8_rollout_threads_expected_shards(self):
+        # R02-8 (W). Base: SystemExit, '--expected-shards' is an unrecognized argument. Every pair, both
+        # expected-failure controls and the canary are re-sharded into the three-way allocation compare() derives
+        # for them, so the run passes only if the count reaches every compare() call rollout() makes.
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        def reshard(unit, control_path=None):
+            allocation, _ = controls(json.loads(MANIFEST.read_text()), control_path, check_scripts=False)
+            rows = {e['id']: e for e in unit['reference']['executed']}
+            unit['shards'] = [dict(copy.deepcopy(unit['shards'][0]), shard=i, scan=dict(completed=True, ok=True),
+                                   executed=copy.deepcopy([rows[e['id']] for e in group]),
+                                   ok=all(rows[e['id']]['exit_code'] == 0 and not rows[e['id']].get('error') for e in group))
+                              for i, group in enumerate(allocate(allocation, 3))]
+        evidence = self.evidence()
+        for pair in evidence['pairs']:
+            reshard(pair)
+        for key in ('historical_failure', 'injected_failure'):
+            reshard(evidence[key], evidence[key]['controls'])
+        canary = evidence['canary_without_engine']
+        reshard(canary)
+        # Exactly one planted shard, lacking engine-offline (lines 246-253).
+        planted = next(r for r in canary['shards'] if not any(e['id'] == 'engine-offline' for e in r['executed']))
+        planted['ok'] = False
+        planted['scan'] = dict(completed=True, ok=False, failures=[{'reason': 'canary'}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'rollout.json')
+            path.write_text(json.dumps(evidence), encoding='utf-8')
+            output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', ['ci_equivalence.py', '--rollout', str(path), '--expected-shards', '3']), contextlib.redirect_stdout(output):
+                ci_equivalence.main()
+        self.assertIn('equivalence gate passed', output.getvalue())
+
+
+    def test_r02_9_compare_collects_independent_violations(self):
+        # R02-9 (i)-(iii) (W).
+        for variant, first_message in (
+            ('sha', 'different SHAs'),
+            ('binding', 'run binding: mixed shard attempts'),
+            ('membership', 'executed membership/multiplicity'),
+        ):
+            ref, shards = self.reports()
+            shards[0]['identity']['dotnet'] = 'different'
+            if variant == 'sha':
+                shards[1]['sha'] = 'different'
+            elif variant == 'binding':
+                ref['run'] = dict(id='serial-fixture', attempt='1')
+                shards[0]['run'] = dict(id='sharded-fixture', attempt='1')
+                shards[1]['run'] = dict(id='sharded-fixture', attempt='2')
+            else:
+                ref['executed'].pop()
+            with self.subTest(variant=variant):
+                with self.assertRaisesRegex(ValueError, first_message) as caught:
+                    compare(ref, shards)
+                self.assertIn('engine/environment identity: dotnet', str(caught.exception))
+
+    def test_r02_9_serial_inventory_collects_membership_and_argv(self):
+        # R02-9 (iv) (W).
+        ref, _ = self.reports()
+        ref['executed'].pop()
+        ref['executed'][0]['argv'] = ['wrong-argv']
+        with self.assertRaisesRegex(ValueError, 'serial executed membership/multiplicity') as caught:
+            serial_inventory(ref)
+        self.assertIn('serial executed argv', str(caught.exception))
+
+    def test_r02_9_rollout_collects_measurement_and_preflight_violations(self):
+        # R02-9 (v), (vii), (viii), and (x) (W).
+        import re
+
+        for variant in ('two-measurements', 'cancelled-and-measurement', 'reuse', 'invalid-identity-and-reuse'):
+            evidence = self.evidence()
+            first, second = evidence['pairs'][:2]
+            first['pair_id'], second['pair_id'] = 'pair-0', 'pair-1'
+            if variant in ('two-measurements', 'cancelled-and-measurement'):
+                pairs = (first, second) if variant == 'two-measurements' else (second,)
+                for pair in pairs:
+                    pair['serial_seconds'] = pair['serial_metrics']['elapsed_seconds'] = float('inf')
+                diagnostic = 'invalid hosted measurements'
+                if variant == 'cancelled-and-measurement':
+                    evidence['cancelled_attempts'].append(first['serial_run'])
+            else:
+                first['sharded_run'] = second['sharded_run']
+                first['sharded_metrics']['run_id'] = second['sharded_run']
+                for shard in first['shards']:
+                    shard['run']['id'] = second['sharded_run']
+                diagnostic = 'hosted runs reused across pairs'
+                if variant == 'invalid-identity-and-reuse':
+                    first['serial_run'] = ''
+            with self.subTest(variant=variant):
+                with self.assertRaisesRegex(ValueError, diagnostic) as caught:
+                    rollout(evidence)
+                message = str(caught.exception)
+                markers = ('run binding: counted run was cancelled', 'invalid hosted measurements',
+                           'hosted runs reused across pairs', 'run binding: invalid run identity')
+                starts = sorted({i for marker in markers for i in
+                                 (j for j in range(len(message)) if message.startswith(marker, j))})
+                spans = [message[start:(starts[n + 1] if n + 1 < len(starts) else len(message))]
+                         for n, start in enumerate(starts)]
+
+                def spans_for(marker):
+                    return [span for span in spans if span.startswith(marker)]
+
+                if variant == 'two-measurements':
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-0(?![\w-])', span) for span in spans_for('invalid hosted measurements')), variant)
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-1(?![\w-])', span) for span in spans_for('invalid hosted measurements')), variant)
+                elif variant == 'cancelled-and-measurement':
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-0(?![\w-])', span) and first['serial_run'] in span
+                                        for span in spans_for('run binding: counted run was cancelled')), variant)
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-1(?![\w-])', span)
+                                        and re.search(r'(?<![\w.])serial_seconds(?!\w|\.\w)|(?<![\w.])serial_metrics\.elapsed_seconds(?!\w|\.\w)', span)
+                                        for span in spans_for('invalid hosted measurements')), variant)
+                else:
+                    if variant == 'invalid-identity-and-reuse':
+                        self.assertTrue(any(re.search(r'(?<![\w-])pair-0(?![\w-])', span)
+                                            for span in spans_for('run binding: invalid run identity')), variant)
+                    reuse_spans = spans_for('hosted runs reused across pairs')
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-0(?![\w-])', span)
+                                        for span in reuse_spans), variant)
+                    self.assertTrue(any(re.search(r'(?<![\w-])pair-1(?![\w-])', span)
+                                        for span in reuse_spans), variant)
+
+    def test_r02_9_failed_scan_preserves_message_with_missing_report_fields(self):
+        # R02-9 (ix) (P). Pre-existing single-defect tests cover (vi).
+        ref, shards = self.reports()
+        shards[0]['scan'] = {}
+        del shards[0]['sha'], shards[0]['identity']
+        with self.assertRaisesRegex(ValueError, 'incomplete or failed scan'):
+            compare(ref, shards)
+
+    def test_r02_10_rollout_reads_each_inventory_file_once(self):
+        # R02-10 (W), with the positive rollout (P) control.
+        import builtins
+        evidence = self.evidence()
+        paths = (BASELINE, BASELINE.parent / 'offline_additions.json', MANIFEST)
+        reads = Counter()
+        read_text = Path.read_text
+        open_file = builtins.open
+
+        def record_read_text(path, *args, **kwargs):
+            reads[path.resolve()] += 1
+            return read_text(path, *args, **kwargs)
+
+        def record_open(file, mode='r', *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and ('r' in mode or '+' in mode):
+                reads[Path(file).resolve()] += 1
+            return open_file(file, mode, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', record_read_text), patch.object(builtins, 'open', record_open):
+            self.assertTrue(rollout(evidence))
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertGreaterEqual(reads[path.resolve()], 1)
+                self.assertLessEqual(reads[path.resolve()], 1)
+
+    def test_r02_11_cli_binding_flags(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, shards = self.reports()
+        ref['run'] = dict(id='serial-fixture', attempt='1')
+        for shard in shards:
+            shard['run'] = dict(id='sharded-fixture', attempt='1')
+        flags = ['--serial-run', 'serial-fixture', '--sharded-run', 'sharded-fixture',
+                 '--serial-attempt', '1', '--sharded-attempt', '1']
+        for variant, binding_args in (
+            ('mismatched-run', ['--serial-run', 'unexpected-run', *flags[2:]]),
+            ('matching', flags),
+            ('partial', flags[:-2]),
+            ('shards-only', ['--shards-only', *flags]),
+        ):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                if variant != 'shards-only':
+                    Path(tmp, 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+                for i, shard in enumerate(shards):
+                    Path(tmp, f'shard-{i}.json').write_text(json.dumps(shard), encoding='utf-8')
+                output = io.StringIO()
+                argv = ['ci_equivalence.py', tmp, *binding_args]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(output):
+                    if variant == 'mismatched-run':
+                        with self.assertRaisesRegex(ValueError, 'run binding'):
+                            ci_equivalence.main()
+                    elif variant == 'matching':
+                        ci_equivalence.main()
+                        self.assertIn('equivalence gate passed', output.getvalue())
+                    else:
+                        with self.assertRaises(SystemExit) as caught:
+                            ci_equivalence.main()
+                        self.assertEqual(caught.exception.code, 2)
+
+    def test_result_record_bound_shard_aggregate(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        _, shards = self.reports()
+        for shard in shards:
+            shard['run'] = dict(id='sharded-fixture', attempt='1')
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            result = Path(tmp, 'result.json')
+            for i, report in enumerate(shards):
+                (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+            argv = ['ci_equivalence.py', '--shards-only', str(directory), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                ci_equivalence.main()
+            record = json.loads(result.read_text(encoding='utf-8'))
+            self.assertEqual(record['mode'], 'shard-aggregate')
+            self.assertIs(record['synthetic'], True)
+            self.assertEqual(record['bindings'], 'bound')
+            self.assertIs(record['ok'], True)
+            self.assertCountEqual(record['checks'], ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence'))
+            self.assertEqual(record['checks_blocked'], [])
+
+    def test_result_record_bound_serial_only(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, _ = self.reports()
+        ref['run'] = dict(id='serial-fixture', attempt='1')
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            result = Path(tmp, 'result.json')
+            (directory / 'serial.json').write_text(json.dumps(ref), encoding='utf-8')
+            argv = ['ci_equivalence.py', '--serial-only', str(directory), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                ci_equivalence.main()
+            record = json.loads(result.read_text(encoding='utf-8'))
+            self.assertEqual(record['mode'], 'serial-only')
+            self.assertIs(record['synthetic'], True)
+            self.assertEqual(record['bindings'], 'bound')
+            self.assertIs(record['ok'], True)
+            self.assertCountEqual(record['checks'], ('allocation', 'scan', 'identity', 'verdict', 'equivalence'))
+            self.assertEqual(record['checks_blocked'], [])
+
+    def test_result_record_bound_ordinary(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, shards = self.reports()
+        ref['run'] = dict(id='serial-fixture', attempt='1')
+        for shard in shards:
+            shard['run'] = dict(id='sharded-fixture', attempt='1')
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            result = Path(tmp, 'result.json')
+            for i, report in enumerate([ref, *shards]):
+                (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+            argv = ['ci_equivalence.py', str(directory), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                ci_equivalence.main()
+            record = json.loads(result.read_text(encoding='utf-8'))
+            self.assertEqual(record['mode'], 'equivalence')
+            self.assertIs(record['synthetic'], False)
+            self.assertEqual(record['bindings'], 'bound')
+            self.assertIs(record['ok'], True)
+            self.assertCountEqual(record['checks'], ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence'))
+            self.assertEqual(record['checks_blocked'], [])
+
+    def test_result_record_rollout(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp, 'rollout.json')
+            evidence.write_text(json.dumps(self.evidence()), encoding='utf-8')
+            result = Path(tmp, 'result.json')
+            argv = ['ci_equivalence.py', '--rollout', str(evidence), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                ci_equivalence.main()
+            record = json.loads(result.read_text(encoding='utf-8'))
+            self.assertEqual(record['mode'], 'rollout')
+            self.assertIs(record['synthetic'], False)
+            self.assertEqual(record['bindings'], 'bound')
+            self.assertIs(record['ok'], True)
+            self.assertCountEqual(record['checks'], ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence', 'thresholds'))
+            self.assertEqual(record['checks_blocked'], [])
+
+    def test_result_record_collected_failure_blocked_check(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        ref, shards = copy.deepcopy(self.reports())
+        ref['executed'].pop()
+        shards[0]['identity']['dotnet'] = 'different'
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            result = Path(tmp, 'result.json')
+            for i, report in enumerate([ref, *shards]):
+                (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+            argv = ['ci_equivalence.py', str(directory), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, 'executed membership/multiplicity') as caught:
+                    ci_equivalence.main()
+            record = json.loads(result.read_text(encoding='utf-8'))
+            self.assertIs(record['ok'], False)
+            self.assertIn('identity', record['checks'])
+            self.assertIn('equivalence', record['checks_blocked'])
+            self.assertEqual(record['message'], str(caught.exception))
+            self.assertIn('executed membership/multiplicity', record['message'])
+            self.assertIn('engine/environment identity: dotnet', record['message'])
+
+    def test_r02_12_unbound_records_and_lifecycle(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('ordinary', 'serial-only', 'failure-record-overwrites-success', 'repeat-invocation'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                ref, shards = self.reports()
+                directory = Path(tmp, 'reports')
+                directory.mkdir()
+                result = Path(tmp, 'result.json')
+                serial_only = variant == 'serial-only'
+                reports = [ref] if serial_only else [ref, *shards]
+                for i, report in enumerate(reports):
+                    (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+                flags = ['--serial-only'] if serial_only else []
+                argv = ['ci_equivalence.py', *flags, str(directory), '--result-json', str(result)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                    ci_equivalence.main()
+                    record = json.loads(result.read_text(encoding='utf-8'))
+                    self.assertEqual(record['mode'], 'serial-only' if serial_only else 'equivalence')
+                    self.assertIs(record['synthetic'], serial_only)
+                    self.assertEqual(record['bindings'], 'unbound')
+                    self.assertIs(record['ok'], True)
+                    checks = ['allocation', 'scan', 'identity', 'verdict', 'equivalence']
+                    if not serial_only:
+                        checks.append('binding')
+                    self.assertCountEqual(record['checks'], checks)
+                    self.assertEqual(record['checks_blocked'], [])
+                    if variant == 'failure-record-overwrites-success':
+                        broken = copy.deepcopy(shards[0])
+                        broken['identity']['dotnet'] = 'different'
+                        (directory / 'report-1.json').write_text(json.dumps(broken), encoding='utf-8')
+                        with self.assertRaisesRegex(ValueError, 'engine/environment identity: dotnet') as caught:
+                            ci_equivalence.main()
+                        failure = json.loads(result.read_text(encoding='utf-8'))
+                        self.assertIs(failure['ok'], False)
+                        self.assertEqual(failure['message'], str(caught.exception))
+                    elif variant == 'repeat-invocation':
+                        second_output = io.StringIO()
+                        real_writer = ci_equivalence._write_result
+                        with patch.object(ci_equivalence, '_write_result', wraps=real_writer) as writer, contextlib.redirect_stdout(second_output):
+                            ci_equivalence.main()
+                        writer.assert_called_once()
+                        self.assertIn('equivalence gate passed', second_output.getvalue())
+                        self.assertEqual(json.loads(result.read_text(encoding='utf-8')), record)
+
+    def test_r02_12_rejects_result_in_scanned_directory(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp, 'result.json')
+            argv = ['ci_equivalence.py', tmp, '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    ci_equivalence.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(result.exists())
+
+    def test_r02_12_rejects_rollout_aliases(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp, 'rollout.json')
+            evidence.write_text(json.dumps(self.evidence()), encoding='utf-8')
+            original = evidence.read_bytes()
+            alias = Path(tmp, 'alias.json')
+            for variant, result in (
+                ('direct', str(evidence)),
+                ('different-spelling', os.path.join(tmp, '.', evidence.name)),
+                ('symlink', str(alias)),
+            ):
+                with self.subTest(variant=variant):
+                    if variant == 'symlink':
+                        os.symlink(evidence, alias)
+                    argv = ['ci_equivalence.py', '--rollout', str(evidence), '--result-json', result]
+                    with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises(SystemExit) as caught:
+                            ci_equivalence.main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertEqual(evidence.read_bytes(), original)
+                    if variant == 'symlink':
+                        self.assertTrue(alias.is_symlink())
+
+    def test_r02_12_rejects_hard_link_aliases(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('report', 'rollout'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp, 'reports')
+                directory.mkdir()
+                if variant == 'report':
+                    ref, shards = self.reports()
+                    for i, report in enumerate([ref, *shards]):
+                        (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+                    source = directory / 'report-0.json'
+                    args = [str(directory)]
+                else:
+                    source = Path(tmp, 'rollout.json')
+                    source.write_text(json.dumps(self.evidence()), encoding='utf-8')
+                    args = ['--rollout', str(source)]
+                result = Path(tmp, 'result.json')
+                os.link(source, result)
+                original = source.read_bytes()
+                argv = ['ci_equivalence.py', *args, '--result-json', str(result)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        ci_equivalence.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertTrue(os.path.samefile(source, result))
+
+    def test_r02_12_rejects_controls_alias(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            ref, shards = self.reports()
+            for i, report in enumerate([ref, *shards]):
+                (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+            controls_path = Path(tmp, 'controls.json')
+            original = b'[]\n'
+            controls_path.write_bytes(original)
+            args = ['--controls', str(controls_path)]
+            argv = ['ci_equivalence.py', str(directory), *args, '--result-json', str(controls_path)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    ci_equivalence.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertEqual(controls_path.read_bytes(), original)
+
+    def test_r02_12_rejects_gate_input_aliases(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            ref, shards = self.reports()
+            for i, report in enumerate([ref, *shards]):
+                (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+            sources = (BASELINE, MANIFEST, BASELINE.parent / 'offline_additions.json',
+                       BASELINE.parent / 'offline_skips.json')
+            originals = {Path(tmp, source.name): source.read_bytes() for source in sources}
+            for path, content in originals.items():
+                path.write_bytes(content)
+            with patch.object(ci_equivalence, 'BASELINE', Path(tmp, BASELINE.name)), patch.object(ci_equivalence, 'MANIFEST', Path(tmp, MANIFEST.name)):
+                for path in originals:
+                    for result in (str(path), os.path.join(tmp, '.', path.name)):
+                        with self.subTest(result=result):
+                            argv = ['ci_equivalence.py', str(directory), '--result-json', result]
+                            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                                with self.assertRaises(SystemExit) as caught:
+                                    ci_equivalence.main()
+                            self.assertEqual(caught.exception.code, 2)
+                            for protected, content in originals.items():
+                                self.assertEqual(protected.read_bytes(), content)
+
+    def test_r02_12_validates_destination_before_import_time_input_reads(self):
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        driver = """
+import sys
+from pathlib import Path
+import ci_manifest
+
+ci_manifest.BASELINE = Path(sys.argv[1]) / 'offline_baseline.json'
+import ci_equivalence
+
+sys.argv = ['ci_equivalence.py', sys.argv[1], '--result-json', sys.argv[2]]
+ci_equivalence.main()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp, 'result.json')
+            completed = subprocess.run(
+                [sys.executable, '-c', driver, tmp, str(result)],
+                cwd=Path(__file__).resolve().parent, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertIn('usage:', completed.stderr)
+            self.assertNotIn('FileNotFoundError', completed.stderr)
+            self.assertFalse(result.exists())
+
+    def test_r02_12_rejects_dangling_report_symlink(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, 'reports')
+            directory.mkdir()
+            result = Path(tmp, 'result.json')
+            os.symlink(result, directory / 'dangling.json')
+            argv = ['ci_equivalence.py', str(directory), '--result-json', str(result)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    ci_equivalence.main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertFalse(result.exists())
+
+    def test_r02_12_success_write_errors_propagate(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('existing-directory', 'writer-sentinel'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp, 'reports')
+                directory.mkdir()
+                ref, shards = self.reports()
+                for i, report in enumerate([ref, *shards]):
+                    (directory / f'report-{i}.json').write_text(json.dumps(report), encoding='utf-8')
+                result = Path(tmp, 'result.json')
+                argv = ['ci_equivalence.py', str(directory), '--result-json', str(result)]
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(output):
+                    if variant == 'existing-directory':
+                        result.mkdir()
+                        marker = result / 'keep.txt'
+                        marker.write_bytes(b'keep')
+                        with self.assertRaises(OSError):
+                            ci_equivalence.main()
+                        self.assertTrue(result.is_dir())
+                        self.assertEqual(list(result.iterdir()), [marker])
+                        self.assertEqual(marker.read_bytes(), b'keep')
+                    else:
+                        sentinel = OSError('result writer sentinel')
+                        with patch.object(ci_equivalence, '_write_result', side_effect=sentinel, create=True) as writer:
+                            with self.assertRaisesRegex(OSError, 'result writer sentinel') as caught:
+                                ci_equivalence.main()
+                        self.assertIs(caught.exception, sentinel)
+                        writer.assert_called_once()
+                for marker in ('equivalence gate passed', 'shard aggregate passed',
+                               'serial validation passed', 'inventory validation passed'):
+                    self.assertNotIn(marker, output.getvalue())
+
+    def test_r02_12_rollout_load_failure_overwrites_success(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('non-standard-constant', 'missing-evidence'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                evidence = self.evidence()
+                path = Path(tmp, 'rollout.json')
+                path.write_text(json.dumps(evidence), encoding='utf-8')
+                result = Path(tmp, 'result.json')
+                argv = ['ci_equivalence.py', '--rollout', str(path), '--result-json', str(result)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                    ci_equivalence.main()
+                    self.assertIs(json.loads(result.read_text(encoding='utf-8'))['ok'], True)
+                    if variant == 'non-standard-constant':
+                        broken = copy.deepcopy(evidence)
+                        broken['pairs'][0]['serial_seconds'] = 'MEASUREMENT'
+                        path.write_text(json.dumps(broken).replace('"MEASUREMENT"', 'Infinity'), encoding='utf-8')
+                        with self.assertRaises(ValueError) as caught:
+                            ci_equivalence.main()
+                        self.assertIn('non-standard constant', str(caught.exception))
+                        self.assertIn('Infinity', str(caught.exception))
+                    else:
+                        path.unlink()
+                        with self.assertRaises(FileNotFoundError) as caught:
+                            ci_equivalence.main()
+                record = json.loads(result.read_text(encoding='utf-8'))
+                self.assertEqual(record['mode'], 'rollout')
+                self.assertIs(record['synthetic'], False)
+                self.assertIs(record['ok'], False)
+                self.assertEqual(record['bindings'], 'unknown')
+                self.assertEqual(record['checks'], [])
+                self.assertCountEqual(record['checks_blocked'], ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence', 'thresholds'))
+                self.assertEqual(record['message'], str(caught.exception))
+
+    def test_r02_12_records_unknown_bindings_for_incomplete_evidence(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('missing-structure', 'empty-set'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                result = Path(tmp, 'result.json')
+                blocked = ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence')
+                if variant == 'missing-structure':
+                    evidence = copy.deepcopy(self.evidence())
+                    del evidence['pairs'][0]['reference']
+                    path = Path(tmp, 'rollout.json')
+                    path.write_text(json.dumps(evidence), encoding='utf-8')
+                    args = ['--rollout', str(path)]
+                    mode = 'rollout'
+                    blocked += ('thresholds',)
+                    diagnostic = 'executed reports and completed hosted metrics required'
+                else:
+                    directory = Path(tmp, 'reports')
+                    directory.mkdir()
+                    args = [str(directory)]
+                    mode = 'equivalence'
+                    diagnostic = 'exactly one serial reference required'
+                argv = ['ci_equivalence.py', *args, '--result-json', str(result)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, diagnostic) as caught:
+                        ci_equivalence.main()
+                record = json.loads(result.read_text(encoding='utf-8'))
+                self.assertEqual(record['mode'], mode)
+                self.assertIs(record['synthetic'], False)
+                self.assertIs(record['ok'], False)
+                self.assertEqual(record['bindings'], 'unknown')
+                self.assertEqual(record['checks'], [])
+                self.assertCountEqual(record['checks_blocked'], blocked)
+                self.assertEqual(record['message'], str(caught.exception))
+
+    def test_r02_12_rollout_records_blocked_checks(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        for variant in ('blocked-thresholds', 'control-failure'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                evidence = copy.deepcopy(self.evidence())
+                path = Path(tmp, 'rollout.json')
+                result = Path(tmp, 'result.json')
+                if variant == 'blocked-thresholds':
+                    pair = evidence['pairs'][3]
+                    pair['pair_id'] = 'pair-3'
+                    pair['sharded_seconds'] = pair['sharded_metrics']['elapsed_seconds'] = 'MEASUREMENT'
+                    text = json.dumps(evidence).replace('"MEASUREMENT"', '1e999')
+                    diagnostic = 'invalid hosted measurements'
+                else:
+                    evidence['historical_failure']['controls'][0]['purpose'] = 'unmatched'
+                    text = json.dumps(evidence)
+                    diagnostic = 'wrong expected-failure control purpose: historical_failure'
+                path.write_text(text, encoding='utf-8')
+                argv = ['ci_equivalence.py', '--rollout', str(path), '--result-json', str(result)]
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, diagnostic) as caught:
+                        ci_equivalence.main()
+                record = json.loads(result.read_text(encoding='utf-8'))
+                self.assertIs(record['ok'], False)
+                self.assertEqual(record['bindings'], 'bound')
+                self.assertEqual(record['message'], str(caught.exception))
+                self.assertIn('binding', record['checks_blocked'])
+                if variant == 'blocked-thresholds':
+                    self.assertEqual(record['checks'], [])
+                    self.assertIn('thresholds', record['checks_blocked'])
+                    self.assertRegex(record['message'], r'(?<![\w-])pair-3(?![\w-])')
+                    self.assertRegex(record['message'], r'(?<![\w.])sharded_seconds(?!\w|\.\w)')
+                    self.assertNotIn('non-standard constant', record['message'])
+                    self.assertNotIn('maximum elapsed regressed', record['message'])
+                else:
+                    self.assertIn('thresholds', record['checks'])
+                    self.assertIn('verdict', record['checks_blocked'])
+
+    def test_class_level_shard_aggregate_requires_equivalent_evidence(self):
+        import ci_equivalence
+        env = {k: v for k, v in os.environ.items() if k != 'PBZ_CI_CONTROLS'}
+        checks = ('allocation', 'binding', 'scan', 'identity', 'verdict', 'equivalence')
+        for leg, mixed_runs, unavailable_payload in (
+            ('both-defects', True, True),
+            ('mixed-runs-only', True, False),
+            ('unavailable-payload-only', False, True),
+        ):
+            diagnostic = 'run binding' if mixed_runs else 'engine/environment identity: payload'
+            for flagged in (False, True):
+                with self.subTest(leg=leg, result_json=flagged), tempfile.TemporaryDirectory() as tmp:
+                    _, shards = copy.deepcopy(self.reports())
+                    directory = Path(tmp, 'reports')
+                    directory.mkdir()
+                    result = Path(tmp, 'result.json')
+                    for i, shard in enumerate(shards):
+                        shard['run'] = dict(id='second-run' if mixed_runs and i == 1 else 'first-run',
+                                            attempt='1')
+                        if unavailable_payload:
+                            shard['identity']['payload'] = 'unavailable'
+                        (directory / f'shard-{i}.json').write_text(json.dumps(shard), encoding='utf-8')
+                    argv = ['ci_equivalence.py', '--shards-only', str(directory)]
+                    if flagged:
+                        argv += ['--result-json', str(result)]
+                    output = io.StringIO()
+                    with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), contextlib.redirect_stdout(output):
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            ci_equivalence.main()
+                    for marker in ('equivalence gate passed', 'shard aggregate passed',
+                                   'serial validation passed', 'inventory validation passed'):
+                        self.assertNotIn(marker, output.getvalue())
+                    if flagged:
+                        record = json.loads(result.read_text(encoding='utf-8'))
+                        self.assertIs(record['ok'], False)
+                        if mixed_runs:
+                            self.assertEqual(record['checks'], [])
+                            self.assertCountEqual(record['checks_blocked'], checks)
+                        else:
+                            self.assertEqual(record['bindings'], 'bound')
+                            self.assertCountEqual(record['checks'], checks)
+                            self.assertEqual(record['checks_blocked'], [])
+                            self.assertIn(diagnostic, record['message'])
+                    else:
+                        self.assertFalse(result.exists())
+
 
 def posix_skip_ownership_problems(windows, json_tests, json_exceptions, runner_ids):
     """Return problems with POSIX ownership of approved Windows platform skips."""
