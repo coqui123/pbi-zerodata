@@ -279,6 +279,7 @@ def main() -> int:
 
     shutil.rmtree(tmp, ignore_errors=True)
     scoped_visual_scenarios(check)
+    diff_observed_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -1327,6 +1328,94 @@ def test_visual_container_2130_scenarios():
             failures.append(message)
 
     scoped_visual_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def diff_observed_scenarios(check):
+    """diff(patch=True) renders the bytes classification observed and never reads a path it refused."""
+    from mirror_helpers import make_project, make_workspace
+
+    def pulled(tmp):
+        ws = make_workspace(tmp)
+        project = make_project(ws)
+        mirror.pull(ws, project)
+        return ws, project
+
+    with tempfile.TemporaryDirectory() as tmp:  # an edit after classification is not in the patch
+        ws, project = pulled(tmp)
+        rel = project.name + ".SemanticModel/definition/tables/T.tmdl"
+        path = Path(ws.mirror, *rel.split("/"))
+        classified = b"table T\n\tmeasure M = 1\n\tmeasure ClassifiedX = 1\n"
+        later = b"table T\n\tmeasure M = 1\n\tmeasure DiskY = 2\n"
+        path.write_bytes(classified)
+        real = mirror._mirror_changes_observed
+        calls = []
+
+        def classify_then_edit(*args, **kwargs):
+            result = real(*args, **kwargs)
+            calls.append(args)
+            path.write_bytes(later)
+            return result
+
+        with patch("pbz.mirror._mirror_changes_observed", classify_then_edit):
+            out = mirror.diff(ws, project, patch=True)
+        check(len(calls) == 1 and out["changed"] == [rel],
+              f"diff desync: {len(calls)} classification call(s), changed {out['changed']}")
+        check("ClassifiedX" in out["patch"] and "DiskY" not in out["patch"],
+              f"diff desync: patch is not the classified bytes: {out['patch']!r}")
+        check(path.read_bytes() == later, "diff desync: the later edit is not on disk")
+
+    with tempfile.TemporaryDirectory() as tmp:  # an added BOM + CRLF + non-ASCII file renders exactly
+        ws, project = pulled(tmp)
+        rel = project.name + ".SemanticModel/definition/tables/Added.tmdl"
+        text = "table Added\r\n\tmeasure 'Café Ü' = \"naïve – ✓\"\r\n"
+        Path(ws.mirror, *rel.split("/")).write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        out = mirror.diff(ws, project, patch=True)
+        added = [line[1:] for line in out["patch"].splitlines(keepends=True)
+                 if line.startswith("+") and not line.startswith("+++")]
+        check(out["added"] == [rel] and added == text.splitlines(keepends=True),
+              f"diff added file not rendered byte-faithfully: {out['patch']!r}")
+
+    with tempfile.TemporaryDirectory() as tmp:  # a boundary-refused manifest path is refused, never read
+        ws, project = pulled(tmp)
+        rel = project.name + ".SemanticModel/../Other.SemanticModel/definition/model.tmdl"
+        joined = os.path.join(ws.mirror, *rel.split("/"))
+        target = os.path.normpath(joined)
+        write(target, "model Other\n\tculture: en-US\n")
+        check(mirror._path_outside_project(joined, rel, ws, project), "diff _UNREAD: rel is not a boundary refusal")
+        man = mirror.load_manifest(ws, project)
+        man["files"][rel] = {"mirror": "0" * 64}
+        mirror.save_manifest(ws, project, man)
+        real = mirror._checked_raw
+        reads = []
+
+        def counted(path, root):
+            if os.path.normpath(path) == target:
+                reads.append(path)
+            return real(path, root)
+
+        with patch("pbz.mirror._checked_raw", counted):
+            try:
+                mirror.diff(ws, project, patch=True)
+                outcome = "rendered a patch"
+            except common.PbzError as e:
+                outcome = (e.code, e.detail)
+        check(outcome == ("RECOVERY_REQUIRED", f"{rel}: not inspected"), f"diff _UNREAD: patch=True {outcome!r}")
+        check(not reads, f"diff _UNREAD: {len(reads)} read(s) of the uninspected path")
+        plain = mirror.diff(ws, project)
+        check(plain == {"verb": "diff", "project": project.name, "changed": [rel], "added": [], "deleted": []},
+              f"diff _UNREAD: patch=False output changed: {plain}")
+
+
+def test_diff_observed_scenarios():
+    """Pytest entry point for the same diff scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    diff_observed_scenarios(check)
     assert not failures, "\n".join(failures)
 
 

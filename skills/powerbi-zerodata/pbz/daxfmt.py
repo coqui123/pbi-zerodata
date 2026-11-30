@@ -202,11 +202,13 @@ def run(ws, project, apply: bool = False, target: str | None = None) -> dict:
             changed.append(label)
     if apply and edits:
         ops = []
+        expected = {}
         for rel, eds in edits.items():
             path = os.path.join(mdef, *rel.split("/"))
             _t, bom = read_text(path)
+            expected[path] = bom + model.docs[rel].text.encode("utf-8")
             ops.append(("write", path, apply_edits(model.docs[rel].text, sorted(eds)), bom))
-        commit_bytes(ops)
+        commit_bytes(ops, expected=expected)
     return {"verb": "format", "mode": "apply" if apply else "check", "formatted": len(changed), "unchanged": unchanged,
             "objects": changed[:200], "skipped": skipped[:100],
             **({"next": "pbz diff, then pbz push"} if apply and changed else {})}

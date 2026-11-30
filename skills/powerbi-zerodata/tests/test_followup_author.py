@@ -4,20 +4,24 @@ Run: python tests/test_followup_author.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import ciout, common, expand, rewrite, scripts, sourceline  # noqa: E402
+from pbz import ciout, common, expand, rewrite, scripts, sourceline, tmdl  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 LEAK = "DO_NOT_LEAK_EXPR"
+TOTAL = "SUM(Sales[Amount])"
+EDITS = {"Total Sales": TOTAL + " + 0", "Rows": "COUNTROWS(Sales) + 0"}
 
 
 def _write(path: str, text: str) -> None:
@@ -265,6 +269,153 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertGreater(again["measures"], 0)
         quiet = scripts.apply(self.ws, self.project, path)
         self.assertEqual(quiet["result"], "NOTHING_TO_CHANGE")
+
+    def _two_tables(self) -> dict[str, str]:
+        mdef = self._model(
+            "table Sales\n"
+            f"\tmeasure 'Total Sales' = {TOTAL}\n"
+            "\t\tformatString: #,0\n"
+            "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n",
+        )
+        _write(os.path.join(mdef, "tables", "Metrics.tmdl"),
+               "table Metrics\n"
+               "\tmeasure Rows = COUNTROWS(Sales)\n"
+               "\tpartition Metrics = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n")
+        return {table: os.path.join(mdef, "tables", table + ".tmdl") for table in ("Sales", "Metrics")}
+
+    def _script(self, doc: dict) -> str:
+        path = os.path.join(self.root, "measures.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+        return path
+
+    def _exported(self, edits: dict[str, str]) -> tuple[str, dict]:
+        path = os.path.join(self.root, "measures.json")
+        scripts.export(self.ws, self.project, path)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        for item in doc["measures"]:
+            if item["name"] in edits:
+                item["expression"] = edits[item["name"]]
+        return self._script(doc), doc
+
+    def test_script_edit_after_load_on_first_file_refuses_both_files(self):
+        tables = self._two_tables()
+        path, doc = self._exported(EDITS)
+        # apply() processes files in the order of their first changed measure in the script
+        first = tables[next(item["table"] for item in doc["measures"] if item["name"] in EDITS)]
+        real = tmdl.load_model
+        calls = []
+        after = {}
+
+        def load_then_edit(*args, **kwargs):
+            model = real(*args, **kwargs)
+            calls.append(args)
+            if len(calls) == 1:
+                with open(first, "ab") as handle:
+                    handle.write(b"\tmeasure 'Edited Elsewhere' = 1\n")
+                after.update(_bytes(self.project.mirror_model))
+            return model
+
+        with patch("pbz.tmdl.load_model", load_then_edit):
+            with self.assertRaises(PbzError) as caught:
+                scripts.apply(self.ws, self.project, path)
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(_bytes(self.project.mirror_model), after)
+
+    def test_script_external_edit_at_commit_refuses_whole_apply(self):
+        for index in (0, -1):  # the first and the last planned file must both be bound
+            with self.subTest(mutated=index):
+                tables = self._two_tables()
+                path, _doc = self._exported(EDITS)
+                before = _bytes(self.project.mirror_model)
+                real = scripts.commit_bytes
+                planned = []
+
+                def edit_then_commit(ops, *args, **kwargs):
+                    planned.append({op[1] for op in ops})
+                    with open(ops[index][1], "ab") as handle:
+                        handle.write(b"// external save\n")
+                    before.update(_bytes(self.project.mirror_model))
+                    return real(ops, *args, **kwargs)
+
+                with patch("pbz.scripts.commit_bytes", edit_then_commit):
+                    with self.assertRaises(PbzError) as caught:
+                        scripts.apply(self.ws, self.project, path)
+                self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+                self.assertEqual(planned, [set(tables.values())])
+                self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_stale_script_is_refused(self):
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                tables = self._two_tables()
+                path, _doc = self._exported({"Total Sales": EDITS["Total Sales"]} if edited else {})
+                with open(tables["Sales"], "rb") as handle:
+                    newer = handle.read().replace(TOTAL.encode(), (TOTAL + " * 2").encode(), 1)
+                with open(tables["Sales"], "wb") as handle:
+                    handle.write(newer)
+                before = _bytes(self.project.mirror_model)
+                with self.assertRaises(PbzError) as caught:
+                    scripts.apply(self.ws, self.project, path)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertIn("stale", caught.exception.detail)
+                self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_script_base_absent_or_matching_applies(self):
+        item = {"table": "Sales", "name": "Total Sales", "expression": EDITS["Total Sales"]}
+        digest = hashlib.sha256(TOTAL.encode("utf-8")).hexdigest()
+        for extra in ({}, {"base": digest}):
+            with self.subTest(base=extra.get("base")):
+                tables = self._two_tables()
+                path = self._script({"version": 1, "measures": [{**item, **extra}]})
+                applied = scripts.apply(self.ws, self.project, path)
+                self.assertEqual(applied["result"], "CHANGED")
+                self.assertEqual(applied["measures"], ["Total Sales"])
+                with open(tables["Sales"], encoding="utf-8") as handle:
+                    self.assertIn(f"measure 'Total Sales' = {EDITS['Total Sales']}\n", handle.read())
+
+    def test_malformed_script_base_is_bad_request(self):
+        item = {"table": "Sales", "name": "Total Sales", "expression": EDITS["Total Sales"]}
+        for bad in (None, 123, "z" * 64):
+            with self.subTest(base=bad):
+                self._two_tables()
+                path = self._script({"version": 1, "measures": [{**item, "base": bad}]})
+                before = _bytes(self.project.mirror_model)
+                with self.assertRaises(PbzError) as caught:
+                    scripts.apply(self.ws, self.project, path)
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertIn("malformed", caught.exception.detail)
+                self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_applied_script_reapplies_as_nothing_to_change(self):
+        self._two_tables()
+        path, _doc = self._exported({"Total Sales": EDITS["Total Sales"]})
+        self.assertEqual(scripts.apply(self.ws, self.project, path)["result"], "CHANGED")
+        before = _bytes(self.project.mirror_model)
+        self.assertEqual(scripts.apply(self.ws, self.project, path)["result"], "NOTHING_TO_CHANGE")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_applied_script_is_single_use_for_that_measure(self):
+        self._two_tables()
+        path, _doc = self._exported({"Total Sales": EDITS["Total Sales"]})
+        with open(path, "rb") as handle:
+            script = handle.read()
+        self.assertEqual(scripts.apply(self.ws, self.project, path)["result"], "CHANGED")
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), script)
+        before = _bytes(self.project.mirror_model)
+        doc = json.loads(script)
+        next(item for item in doc["measures"] if item["name"] == "Total Sales")["expression"] = TOTAL + " + 1"
+        self._script(doc)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, path)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("stale", caught.exception.detail)
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+        path, _doc = self._exported({"Total Sales": TOTAL + " + 1"})
+        self.assertEqual(scripts.apply(self.ws, self.project, path)["result"], "CHANGED")
 
     def test_native_sql_balances_database_call(self):
         secret_server = "ServerSecretXYZ"

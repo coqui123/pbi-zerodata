@@ -92,5 +92,87 @@ class UsageBindingsTests(unittest.TestCase):
         self.assertNotIn(usage.key('m_query', '', 'Self'), graph.locks)
 
 
+DEAD_CHAIN = {'tables/T.tmdl': 'table T\n\tmeasure M = 1\n\tmeasure D = [M]\n'}
+RELATED = {
+    'tables/A.tmdl': 'table A\n\tcolumn k\n',
+    'tables/B.tmdl': 'table B\n\tcolumn k\n',
+    'relationships.tmdl': 'relationship R\n\tfromColumn: A.k\n\ttoColumn: B.k\n',
+}
+DERIVED = 'relationship between used tables'
+SEEN = usage.Usage('Report', 'Page', 'visual', 'field', 'visual.json')
+M, D = usage.key('measure', 'T', 'M'), usage.key('measure', 'T', 'D')
+A, B, R = usage.key('table', '', 'A'), usage.key('table', '', 'B'), usage.key('relationship', '', 'R')
+
+
+class RecomputeStateTests(unittest.TestCase):
+    """compute_states() output depends only on the inputs registered when it runs."""
+
+    graph = UsageBindingsTests.graph
+
+    def assertSameAsFresh(self, graph, fresh):
+        self.assertEqual(graph.state, fresh.state)
+        self.assertEqual(graph.blocked_by, fresh.blocked_by)
+        self.assertEqual(graph.locks, fresh.locks)
+
+    def test_blocked_by_is_recomputed_when_the_blocker_is_used(self):
+        graph, _ = self.graph(DEAD_CHAIN)
+        graph.compute_states()
+        self.assertEqual(graph.state[M], 'used_by_unused')
+        self.assertEqual(graph.blocked_by[M], [D])
+        graph.use(D, SEEN)
+        graph.compute_states()
+        self.assertEqual(graph.state[D], 'used')
+        self.assertEqual(graph.state[M], 'used')
+        self.assertNotIn(M, graph.blocked_by)
+
+    def test_derived_lock_is_dropped_when_its_tables_are_no_longer_used(self):
+        graph, _ = self.graph(RELATED)
+        graph.use(A, SEEN)
+        graph.use(B, SEEN)
+        graph.compute_states()
+        self.assertEqual(graph.state[R], 'locked')
+        self.assertIn(DERIVED, graph.locks[R])
+        graph.usages.clear()
+        graph.compute_states()
+        self.assertEqual(graph.state[R], 'unused')
+        self.assertNotIn(DERIVED, graph.locks.get(R, []))
+
+    def test_derived_then_registered_lock_is_kept_like_a_fresh_graph(self):
+        graph, _ = self.graph(RELATED)
+        graph.use(A, SEEN)
+        graph.use(B, SEEN)
+        graph.compute_states()
+        self.assertIn(DERIVED, graph.locks[R])
+        graph.lock(R, DERIVED)
+        graph.usages.clear()
+        graph.compute_states()
+        self.assertEqual(graph.state[R], 'locked')
+        self.assertIn(DERIVED, graph.locks[R])
+        fresh, _ = self.graph(RELATED)
+        fresh.lock(R, DERIVED)
+        fresh.compute_states()
+        self.assertSameAsFresh(graph, fresh)
+
+    def test_recomputation_matches_a_fresh_graph_with_the_final_inputs(self):
+        graph, _ = self.graph({**DEAD_CHAIN, **RELATED})
+        self.assertLessEqual({A, B, R, M, D}, set(graph.objects))
+        graph.use(A, SEEN)
+        graph.use(B, SEEN)
+        graph.compute_states()
+        self.assertEqual(graph.locks[R], [DERIVED])
+        self.assertEqual(graph.blocked_by[M], [D])
+        graph.usages.clear()
+        graph.compute_states()
+        graph.lock(R, 'explicit test lock')
+        graph.compute_states()
+        graph.use(D, SEEN)
+        graph.compute_states()
+        fresh, _ = self.graph({**DEAD_CHAIN, **RELATED})
+        fresh.lock(R, 'explicit test lock')
+        fresh.use(D, SEEN)
+        fresh.compute_states()
+        self.assertSameAsFresh(graph, fresh)
+
+
 if __name__ == '__main__':
     unittest.main()

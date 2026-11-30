@@ -75,6 +75,27 @@ def main() -> int:
     mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
     cdir = os.path.join(mdef, "cultures")
 
+    # ---------------------------------------------------------------- perspective move in a multi-perspective file
+    # P1 lacks the destination table, so its move appends a block and shifts every later offset in the text.
+    views = ("perspective P1\n\tperspectiveTable Sales\n\t\tperspectiveMeasure M\n\n"
+             "perspective P2\n\tperspectiveTable Sales\n\t\tperspectiveMeasure M\n\tperspectiveTable Metrics\n")
+
+    def members(text):
+        return {p.name: {t.name: [m.name for m in t.children if m.kind == "perspectiveMeasure"]
+                         for t in p.children if t.kind == "perspectiveTable"}
+                for p in tmdl.parse("perspectives/Views.tmdl", text).nodes if p.kind == "perspective"}
+
+    check(members(views) == {"P1": {"Sales": ["M"]}, "P2": {"Sales": ["M"], "Metrics": []}}, "perspective fixture")
+    try:
+        result = gv.perspective_move_texts(mdef, "Sales", "Metrics", "M", {"perspectives/Views.tmdl": views})
+        moved = members(result["perspectives/Views.tmdl"])
+    except Exception as e:  # a removal computed against stale offsets can destroy a later perspective
+        moved = {}
+        check(False, f"two-perspective move: {type(e).__name__} {e}")
+    check(sorted(moved) == ["P1", "P2"], f"two-perspective move perspectives: {sorted(moved)}")
+    for name, held in moved.items():
+        check(held.get("Metrics") == ["M"] and "M" not in held.get("Sales", []), f"perspective {name} after move: {held}")
+
     # ---------------------------------------------------------------- cultures in the mirror
     en = open(os.path.join(cdir, "en-US.tmdl"), encoding="utf-8").read()
     check(SECRET_LING not in en and "«payload:linguisticMetadata#" in en, "linguistic schema not a payload")
