@@ -61,6 +61,7 @@ def run(ws, project, rules: list[str], dry_run: bool = False) -> dict:
             fixed.append({"rule": rid, "object": h.obj, **({"note": note} if note else {})})
     files = []
     planned = []
+    expected = {}
     mdef = os.path.join(project.mirror_model, "definition")
     for rel, eds in edits.items():
         shown = f"{project.name}.SemanticModel/definition/{rel}"
@@ -70,9 +71,10 @@ def run(ws, project, rules: list[str], dry_run: bool = False) -> dict:
             _text, bom = read_text(path)
         except (OSError, UnicodeError, ValueError):
             raise PbzError("REFUSED", shown) from None
+        expected[path] = bom + model.docs[rel].text.encode("utf-8")
         planned.append((path, apply_edits(model.docs[rel].text, sorted(set(eds))), bom))
     if planned and not dry_run:
-        commit_bytes([("write", path, text, bom) for path, text, bom in planned])
+        commit_bytes([("write", path, text, bom) for path, text, bom in planned], expected=expected)
     return {"verb": "bpa-fix", "project": project.name, "result": "DRY_RUN" if dry_run else ("FIXED" if fixed else "NOTHING_TO_FIX"),
             "fixed": fixed, "skipped": skipped, "files": sorted(files),
             **({} if dry_run or not fixed else {"next": "pbz diff, pbz bpa (rerun), then pbz push"})}

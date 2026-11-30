@@ -705,17 +705,18 @@ def diff(ws: Workspace, project: Project, patch: bool = False) -> dict:
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     if patch:
         anchor_mirror(ws)
-    ch = mirror_changes(ws, project, man, checked=patch)
-    out = {"verb": "diff", "project": project.name, **ch}
+    changes, observed = _mirror_changes_observed(ws, project, man, checked=patch)
+    out = {"verb": "diff", "project": project.name, **changes}
     if patch:
         lines = []
-        for rel in ch["changed"] + ch["added"]:
+        for rel in changes["changed"] + changes["added"]:
+            b_raw = observed[rel]
+            if b_raw is _UNREAD:
+                raise PbzError("RECOVERY_REQUIRED", f"{rel}: not inspected")
             a_path = os.path.join(base_dir(ws, project), *rel.split("/"))
-            b_path = os.path.join(ws.mirror, *rel.split("/"))
             a_raw = _checked_raw(a_path, ws.private) if os.path.lexists(a_path) else b""
-            b_raw = _checked_raw(b_path, ws.mirror)
             a = _split_bom(a_raw or b"")[0].splitlines(keepends=True)
-            b = _split_bom(b_raw or b"")[0].splitlines(keepends=True)
+            b = _split_bom(b_raw)[0].splitlines(keepends=True)
             lines.extend(difflib.unified_diff(a, b, f"base/{rel}", f"mirror/{rel}"))
         out["patch"] = "".join(lines)
     return out
