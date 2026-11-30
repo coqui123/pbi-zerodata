@@ -389,11 +389,11 @@ def check_omitted_probes(check):
 
 
 def _model_score_matches(reported, raw, n):
-    return abs(reported - round(raw * math.log10(n), 1)) < 0.11
+    return reported == round(raw * math.log10(n), 1)
 
 
 def _report_score_matches(reported, raw):
-    return abs(reported - raw) < 0.11
+    return reported == round(raw, 1)
 
 
 def main() -> int:
