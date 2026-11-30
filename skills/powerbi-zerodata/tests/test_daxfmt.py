@@ -8,11 +8,12 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, daxfmt, lexers  # noqa: E402
+from pbz import common, daxfmt, lexers, tmdl  # noqa: E402
 
 SMALL = "SUM ( Sales[Amount] )"
 TOKENS = 'CALCULATE(SUM(Sales[Amount]), Sales[Region] = "North", Sales[Qty] > «num#2», Sales[Code] = «lit#1»)'
@@ -92,6 +93,78 @@ class DaxFmtTests(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), text)
         self.assertEqual(again["formatted"], 0)
+
+
+class DaxFmtStaleTextTests(unittest.TestCase):
+    """An edit that lands after the model was loaded is never overwritten by the format write."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = common.Workspace(tmp.name)
+        with open(os.path.join(tmp.name, "Fmt.pbip"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        self.project = common.Project(self.ws, "Fmt")
+        self.tables = os.path.join(self.project.mirror_model, "definition", "tables")
+        os.makedirs(self.tables)
+
+    def _table(self, name: str, text: str) -> str:
+        path = os.path.join(self.tables, name + ".tmdl")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        return path
+
+    def _read(self, path: str) -> bytes:
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_edit_after_load_refuses_and_keeps_the_edit(self):
+        path = self._table("Sales", "table Sales\n\n\tmeasure Total = SUM ( Sales[Amount] )\n\n"
+                                    "\tmeasure Noted = SUM(Sales[Amount]) // keep this comment\n")
+        real = tmdl.load_model
+        calls = []
+        edited = []
+
+        def load_then_edit(*args, **kwargs):
+            model = real(*args, **kwargs)
+            calls.append(args)
+            if len(calls) == 1:
+                data = self._read(path).replace(b"// keep this comment", b"// edited after load")
+                with open(path, "wb") as handle:
+                    handle.write(data)
+                edited.append(self._read(path))
+            return model
+
+        with patch("pbz.tmdl.load_model", load_then_edit):
+            with self.assertRaises(common.PbzError) as caught:
+                daxfmt.run(self.ws, self.project, apply=True)
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(len(calls), 1)
+        self.assertIn(b"// edited after load", edited[0])
+        self.assertEqual(self._read(path), edited[0])
+
+    def test_external_edit_at_commit_refuses_whole_format(self):
+        for index in (0, -1):  # the first and the last planned file must both be bound
+            with self.subTest(mutated=index):
+                sales = self._table("Sales", "table Sales\n\n\tmeasure Total = SUM ( Sales[Amount] )\n")
+                metrics = self._table("Metrics", "table Metrics\n\n\tmeasure Rows = COUNTROWS ( Sales )\n")
+                before = {path: self._read(path) for path in (sales, metrics)}
+                real = daxfmt.commit_bytes
+                planned = []
+
+                def edit_then_commit(ops, *args, **kwargs):
+                    planned.append(sorted(op[1] for op in ops))
+                    with open(ops[index][1], "ab") as handle:
+                        handle.write(b"// external save\n")
+                    before[ops[index][1]] = self._read(ops[index][1])
+                    return real(ops, *args, **kwargs)
+
+                with patch("pbz.daxfmt.commit_bytes", edit_then_commit):
+                    with self.assertRaises(common.PbzError) as caught:
+                        daxfmt.run(self.ws, self.project, apply=True)
+                self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+                self.assertEqual(planned, [sorted([sales, metrics])])
+                self.assertEqual({path: self._read(path) for path in (sales, metrics)}, before)
 
 
 if __name__ == "__main__":
