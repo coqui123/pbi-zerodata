@@ -66,6 +66,7 @@ def main(*, refusal_witness=True) -> int:
             keep(fn(*args, **kw))
             check(False, f"{fn.__name__} should fail with {code}")
         except PbzError as e:
+            outputs.append({"refused": str(e), "detail": e.detail})
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
     tmp = tempfile.mkdtemp(prefix="pbzvis-")
@@ -485,14 +486,25 @@ def main(*, refusal_witness=True) -> int:
           "a failed register contract save left the registration or a contract behind")
 
     # ---------------------------------------------------------------- package code stays out
+    check(os.path.isdir(ws.private), f"ws.private missing: {ws.private}")
+    pending = os.path.join(ws.private, visuals.PENDING)
     blobs = [json.dumps(outputs, ensure_ascii=False)]
-    for base in (ws.mirror, os.path.join(root, ".pbz")):
-        for cur, _d, fs in os.walk(base):
+    for base in (ws.mirror, os.path.join(root, ".pbz"), ws.private):
+        for cur, dirs, fs in os.walk(base):
+            dirs[:] = [d for d in dirs if os.path.join(cur, d) != pending]
             for fn in fs:
                 with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
                     blobs.append(h.read())
     check(not privacy_problems(blobs), "custom visual code reached the mirror or an output")
     pulled = keep(mirror.pull(ws, project, rebase=True))
+    blobs2 = [json.dumps(outputs, ensure_ascii=False), json.dumps(pulled, ensure_ascii=False)]
+    for base in (ws.mirror, os.path.join(root, ".pbz"), ws.private):
+        for cur, dirs, fs in os.walk(base):
+            dirs[:] = [d for d in dirs if os.path.join(cur, d) != pending]
+            for fn in fs:
+                with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
+                    blobs2.append(h.read())
+    check(not privacy_problems(blobs2), "custom visual code reached the mirror or an output after pull")
     check(not os.path.isdir(os.path.join(project.mirror_report, "CustomVisuals")), f"CustomVisuals mirrored: {pulled}")
 
     if refusal_witness:

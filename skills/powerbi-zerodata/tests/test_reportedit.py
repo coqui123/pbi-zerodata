@@ -1,6 +1,8 @@
 """Report authoring beyond visuals on the synthetic parity project: filters (basic, not-in, advanced
 with AND, Top N, measure filters, empty), interactions, tooltip and drillthrough pages, button
 actions and report-page tooltips, the link checks in validate, and a push of the result.
+Report schema validation is bypassed (validate.report_author is stubbed) while staged TOM
+validation runs, and the stub is restored on success and on exceptions.
 
 Run: python tests/test_reportedit.py
 """
@@ -10,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -20,16 +23,21 @@ from pbz import author, common, filters, mirror, pbircheck, usage, validate  # n
 from pbz.common import PbzError  # noqa: E402
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
 def _final_push_problems(res) -> list[str]:
     problems: list[str] = []
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
     if not (res["result"] == "PUSHED" and not errs):
         problems.append(f"push: {res.get('result')} {errs}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push: no TOM_PASSED evidence")
     return problems
 
 
-def main() -> int:
-    _orig_report_author = validate.report_author
+def _main_body() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -173,10 +181,30 @@ def main() -> int:
     open(bp, "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
     fails.extend(_final_push_problems(res))
+    return fails
 
-    check(validate.report_author is _orig_report_author,
-          "restoration witness: validate.report_author was not restored")
 
+def _restoration_control() -> bool:
+    orig = validate.report_author
+    try:
+        with patch.object(validate, "report_author", lambda *a, **k: []):
+            raise RuntimeError("restoration control")
+    except RuntimeError:
+        pass
+    return validate.report_author is orig
+
+
+def main() -> int:
+    if not _restoration_control():
+        print("FAIL restoration control: report_author not restored after an exception")
+        return 1
+    orig = validate.report_author
+    try:
+        fails = _main_body()
+    finally:
+        validate.report_author = orig
+    if validate.report_author is not orig:
+        fails.append("restoration witness: validate.report_author was not restored")
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1

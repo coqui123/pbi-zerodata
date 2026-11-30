@@ -99,6 +99,55 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertTrue(any(made["name"] in k for k in before))
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    def _assert_rollback(self, ws, operation, position, prestate, action):
+        before = _bytes(ws.mirror)
+        real = common.write_text
+        calls = 0
+
+        def boom(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls >= position:
+                ROLLBACK_REGISTRY.append((operation, calls, prestate, "persistent"))
+                raise OSError("disk")
+            return real(*args, **kwargs)
+
+        with patch("pbz.common.write_text", boom):
+            with self.assertRaises(PbzError) as caught:
+                action()
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertGreaterEqual(calls, position)
+        after = _bytes(ws.mirror)
+        self.assertEqual(after, before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        return after
+
+    def test_add_rollback_with_existing_metadata(self):
+        ws, project = self._project(meta="{}")
+        self._assert_rollback(
+            ws, "add", 2, "meta-existing",
+            lambda: bookmarks.add(ws, project, "Shown", "Page", hide=["v1"]),
+        )
+
+    def test_add_rollback_with_sibling(self):
+        ws, project = self._project()
+        sibling = bookmarks.add(ws, project, "Sibling", "Page", hide=["v1"])
+        after = self._assert_rollback(
+            ws, "add", 2, "sibling",
+            lambda: bookmarks.add(ws, project, "Shown", "Page", hide=["v1"]),
+        )
+        self.assertTrue(any(Path(path).name == sibling["name"] + ".bookmark.json" for path in after))
+
+    def test_remove_rollback_with_sibling(self):
+        ws, project = self._project()
+        shown = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        sibling = bookmarks.add(ws, project, "Sibling", "Page", hide=["v1"])
+        after = self._assert_rollback(
+            ws, "remove", 1, "sibling", lambda: bookmarks.remove(ws, project, "Shown"),
+        )
+        self.assertIn(shown["name"] + ".bookmark.json", {Path(path).name for path in after})
+        self.assertIn(sibling["name"] + ".bookmark.json", {Path(path).name for path in after})
+
     def test_malformed_meta_refuses(self):
         ws, project = self._project(meta="{")
         before = _bytes(ws.mirror)

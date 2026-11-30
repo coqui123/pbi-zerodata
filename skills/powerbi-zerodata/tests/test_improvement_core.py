@@ -71,42 +71,65 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(source, result)
 
 
+VALID_SPEC = {'checks': [
+    {'kind': 'subset', 'column': "'T'[Key]", 'of': "'U'[Key]"},
+    {'kind': 'equal', 'left': '[A]', 'right': '[B]', 'by': ['Date[Month]'], 'tol': 1e-9},
+    {'kind': 'sign', 'expr': '[A]', 'expect': ['ZERO', 'BLANK']},
+]}
+
+
 def spec_problems(result, spec):
     problems = []
     if result['spec_valid']:
         problems.append('spec_valid is not False')
     if not all(r['class'] == 'BAD_REQUEST' for r in result['results']):
         problems.append('result class is not BAD_REQUEST')
-    if 'private-value' in json.dumps(result):
+    if not result['results']:
+        problems.append('results are empty')
+    if len(result['results']) != len(checks.validate_spec(spec)['findings']):
+        problems.append('result count differs from validation finding count')
+    serialized = json.dumps(result)
+    if 'private-value' in serialized:
         problems.append('result contains private-value')
+    if 'secret-invalid' in serialized:
+        problems.append('result contains secret-invalid')
     return problems
 
 
 class SpecTests(unittest.TestCase):
     def test_malformed_specs_reject_before_private_access(self):
-        invalid = [None, {}, {'checks': 'secret-invalid'}, {'checks': [None]},
-                   {'checks': [{'kind': 'subset', 'column': 'T[C]', 'of': ['private-value']}]},
-                   {'checks': [{'kind': 'equal', 'left': '[A]'}]},
-                   {'checks': [{'kind': 'additive', 'expr': '[A]', 'by': []}]},
-                   {'checks': [{'id': 'same', 'kind': 'nonblank', 'expr': '[A]'},
-                               {'id': 'same', 'kind': 'nonblank', 'expr': '[B]'}]},
-                   {'checks': [{'kind': 'equal', 'left': '[A]', 'right': '1', 'tol': float('nan')}]},
-                   {'checks': [{'kind': 'equal', 'left': '[A]', 'right': '1', 'by': [7]}]}]
+        subset, equal, sign = VALID_SPEC['checks']
+        equal_without_right = {k: v for k, v in equal.items() if k != 'right'}
+        invalid = [
+            ('null', None),
+            ('empty', {}),
+            ('checks type', {**VALID_SPEC, 'checks': 'secret-invalid'}),
+            ('null check', {**VALID_SPEC, 'checks': [None, equal, sign]}),
+            ('subset target', {**VALID_SPEC, 'checks': [{**subset, 'of': ['private-value']}, equal, sign]}),
+            ('missing right', {**VALID_SPEC, 'checks': [subset, equal_without_right, sign]}),
+            ('empty grouping', {**VALID_SPEC, 'checks': [
+                subset, {'kind': 'additive', 'expr': equal['left'], 'by': []}, sign]}),
+            ('duplicate id', {**VALID_SPEC, 'checks': [
+                {**subset, 'id': 'same'}, {**equal, 'id': 'same'}, sign]}),
+            ('nan tolerance', {**VALID_SPEC, 'checks': [subset, {**equal, 'tol': float('nan')}, sign]}),
+            ('grouping type', {**VALID_SPEC, 'checks': [subset, {**equal, 'by': [7]}, sign]}),
+        ]
         with patch.object(checks.policy_mod, 'load', side_effect=AssertionError('private access')):
-            for spec in invalid:
-                result = checks.run_checks(None, SimpleNamespace(name='Synthetic'), spec)
-                self.assertEqual(spec_problems(result, spec), [])
+            for label, spec in invalid:
+                with self.subTest(label=label):
+                    result = checks.run_checks(None, SimpleNamespace(name='Synthetic'), spec)
+                    self.assertEqual(spec_problems(result, spec), [])
+                    if label == 'duplicate id':
+                        self.assertEqual(len(result['results']), 1)
+                        self.assertEqual(result['results'][0]['field'], 'checks[1].id')
+                        self.assertEqual(result['results'][0]['note'], 'check ids must be unique')
 
     def test_spec_problems_flags_empty_results(self):
         self.assertTrue(spec_problems({'spec_valid': False, 'results': []}, {}),
                         'T52-3 witness: invalid spec with empty results went undetected')
 
     def test_valid_shapes_and_schema(self):
-        self.assertTrue(checks.validate_spec({'checks': [
-            {'kind': 'subset', 'column': "'T'[Key]", 'of': "'U'[Key]"},
-            {'kind': 'equal', 'left': '[A]', 'right': '[B]', 'by': ['Date[Month]'], 'tol': 1e-9},
-            {'kind': 'sign', 'expr': '[A]', 'expect': ['ZERO', 'BLANK']},
-        ]})['valid'])
+        self.assertTrue(checks.validate_spec(VALID_SPEC)['valid'])
         self.assertEqual(checks.check_schema()['properties']['checks']['type'], 'array')
 
 

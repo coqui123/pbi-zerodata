@@ -24,6 +24,10 @@ from pbz.common import PbzError  # noqa: E402
 SECRET_LING = "Zelda Quartermain"
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
 def _push_problems(res) -> list[str]:
     problems: list[str] = []
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
@@ -31,6 +35,8 @@ def _push_problems(res) -> list[str]:
         problems.append(f"push after {{label}}: {res.get('result')} {errs}")
     if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
         problems.append("TOM did not run after {label}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push after {label}: no TOM_PASSED evidence")
     return problems
 
 

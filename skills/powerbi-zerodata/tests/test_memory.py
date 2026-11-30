@@ -178,6 +178,20 @@ def probes_used(ws: Workspace) -> int:
 
 
 def test_offline(tmp: Path) -> None:
+    expect("detectors: bad_bands flags FAKE", bad_bands(FAKE))
+    expect("detectors: numbers flags FAKE", numbers(FAKE))
+    expect("detectors: name_sorted flags unsorted input",
+           not name_sorted([{"name": "Zeta"}, {"name": "Alpha"}]))
+    expect("detectors: name_sorted accepts sorted input",
+           name_sorted([{"name": "Alpha"}, {"name": "Zeta"}]))
+    expect("detectors: all_sorted flags unsorted input",
+           not all_sorted({"tables": [{"name": "Zeta", "columns": [], "hierarchies": []},
+                                      {"name": "Alpha", "columns": [], "hierarchies": []}],
+                           "relationships": []}))
+    expect("detectors: all_sorted accepts sorted input",
+           all_sorted({"tables": [{"name": "Alpha", "columns": [], "hierarchies": []},
+                                  {"name": "Zeta", "columns": [], "hierarchies": []}],
+                       "relationships": []}))
     defs = SCHEMA["$defs"]
     expect("bands: wrapper, contract schema and the fixed policy lists agree",
            memory.SIZE_BANDS == SIZE == tuple(defs["sizeBand"]["enum"])
@@ -210,6 +224,9 @@ def test_offline(tmp: Path) -> None:
     # wrapper: a fixture copy that no Desktop holds -> ENGINE_UNAVAILABLE, nothing saved, nothing charged
     ws = fixture_copy(tmp, "ws")
     project = ws.project()
+    _model, live_allowed = model_names(ws, project)
+    live_allowed |= set(SIZE) | set(SHARE) | ENUMS
+    expect("detectors: stray_strings flags FAKE", stray_strings(FAKE, live_allowed))
     try:
         memory.run(ws, project)
         expect("wrapper: Desktop not open -> PbzError ENGINE_UNAVAILABLE", False, {"raised": None})

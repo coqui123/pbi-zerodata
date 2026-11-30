@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -1287,11 +1288,15 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
                     source = self._m3_source("Events", self.EVENTS, expr)
                     self.assertNotIn("qz-4815 widget", self._m3_roundtrip(source, model, pol))
 
-    def _shape_problems(self, line, output, spellings, payload_count):
+    def _shape_problems(self, line, output, spellings, payload_count, shape):
         problems = [f"spelling {spelling!r} appears in output" for spelling in spellings if spelling in output]
         count = line.count("«payload:")
         if count != payload_count:
             problems.append(f"expected {payload_count} payload tokens, found {count}")
+        if shape in ("g", "h") and re.search(r"[0-9]", re.sub(r"«[^»]*»", "", line)):
+            problems.append("readable digit outside payload token")
+        if shape == "extraValues" and "731" in output:
+            problems.append("spelling '731' appears in output")
         return problems
 
     def test_uncertain_shapes_withheld(self):
@@ -1340,7 +1345,7 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
                     source = self._m3_source("Events", self.EVENTS, expr, kind)
                     output, tm = self._m3_tok(source, model)
                     line = self._m3_source_line(output)
-                self.assertFalse(self._shape_problems(line, output, spellings, payload_count))
+                self.assertFalse(self._shape_problems(line, output, spellings, payload_count, shape))
                 if shape == "b":
                     self.assertIn("«pii#", output)
                 if shape in ("g", "h", "r", "s"):
@@ -1375,7 +1380,7 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
     def test_shape_problems_flags_readable_digits_outside_tokens(self):
         line = 'source = #table({"Amount"}, «payload:Events#1») & {{731}}'
         output = line
-        self.assertTrue(self._shape_problems(line, output, (), 1), "readable digits outside payload token")
+        self.assertTrue(self._shape_problems(line, output, (), 1, "g"), "readable digits outside payload token")
 
     def _m3_row_bindings(self, expr, model, expected):
         sig = self._m3_sig(expr)
@@ -1614,13 +1619,15 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
 
     def _guard_problems(self, root, model):
         problems = []
+        visited = {"dax": 0, "m": 0}
         if not model.tables:
             problems.append("model has no tables")
         for path in sorted(root.rglob("*.tmdl")):
             relpath = path.relative_to(root).as_posix()
             text = path.read_text(encoding="utf-8")
             for region in tmdl.parse(relpath, text).regions:
-                if region.kind in ("dax", "m"):
+                if region.kind in visited:
+                    visited[region.kind] += 1
                     segment = text[region.start:region.end]
                     lex = lexers.lex_dax if region.kind == "dax" else lexers.lex_m
                     sig = lexers.significant(lex(segment, region.start))
@@ -1629,6 +1636,10 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
                         problems.append(f"{relpath}:{region.start}: expected a tuple from bind_literals")
                     elif result[1] != []:
                         problems.append(f"{relpath}:{region.start}: expected zero opaque spans, got {result[1]!r}")
+        if not visited["dax"]:
+            problems.append("no DAX regions visited")
+        if not visited["m"]:
+            problems.append("no M regions visited")
         return problems
 
     def test_fixture_guard_zero_opaque_spans(self):

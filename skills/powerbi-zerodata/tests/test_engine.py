@@ -133,19 +133,30 @@ def check_lookup(items: list[dict] | None, submitted_ids: list[str]) -> tuple[di
 
 
 def _id_problems(items: list[dict] | None, submitted_ids: list[str]) -> list[str]:
-    result_ids = {item.get("id") for item in (items or [])}
-    return [f"missing result: {check_id}" for check_id in submitted_ids if check_id not in result_ids]
+    result_ids = [item.get("id") for item in (items or [])]
+    counts = {}
+    problems = []
+    for check_id in result_ids:
+        counts[check_id] = counts.get(check_id, 0) + 1
+        if counts[check_id] == 2:
+            problems.append(f"duplicate result: {check_id}")
+    problems.extend(f"missing result: {check_id}" for check_id in submitted_ids if check_id not in counts)
+    submitted = set(submitted_ids)
+    problems.extend(f"unexpected result: {check_id}" for check_id in result_ids if check_id not in submitted)
+    return problems
 
 
 def _grouping_problems(gq: dict) -> list[str]:
-    if (gq.get("mismatch") == "FEW" and all(set(x) == {"'Project'[Status]"} for x in gq.get("groups", []))
+    if (gq.get("mismatch") == "FEW" and gq.get("groups")
+            and all(set(x) == {"'Project'[Status]"} for x in gq.get("groups", []))
             and not any("reveal" in v for x in gq.get("groups", []) for v in x.values())):
         return []
     return ["invalid quoted grouping"]
 
 
 def _strict_problems(c: dict[str, dict]) -> list[str]:
-    if ("mismatch" not in c.get("eq-status", {}) and "groups" not in c.get("eq-status", {})
+    if ("eq-status" in c and c["eq-status"].get("status") == "FAIL"
+            and "mismatch" not in c["eq-status"] and "groups" not in c["eq-status"]
             and c.get("uq-email", {}).get("status") == "FAIL" and "offenders_bucket" not in c.get("uq-email", {})):
         return []
     return ["invalid strict check results"]
@@ -2924,7 +2935,8 @@ def test_live(env: Env, key_holder: dict) -> None:
         {"id": "info-fn", "kind": "nonblank", "expr": "COUNTROWS(INFO.STORAGETABLES())"},
     ]
     r = engine("check", env.req(reveal=["Project[Status]", "DimDate[Year]"], checks=checks), "check")
-    c = by_id((r or {}).get("checks"))
+    c, problems = check_lookup((r or {}).get("checks"), [check["id"] for check in checks])
+    expect("check: all submitted result IDs present", not problems, problems)
     st = {k: v.get("status") for k, v in c.items()}
     expect("check executes: PASS / ERROR OTHER (ERROR()) / CONVERSION / UNKNOWN_OBJECT, class only",
            st.get("exec-ok") == "PASS" and c.get("exec-errfn", {}).get("class") == "OTHER"
@@ -2972,7 +2984,10 @@ def test_live(env: Env, key_holder: dict) -> None:
     r = engine("check", env.req(disclosure="strict", reveal=["Project[Status]"], checks=[
         {"id": "eq-status", "kind": "equal", "left": "[Total Hours]", "right": "[Active Hours]", "by": ["Project[Status]"]},
         {"id": "uq-email", "kind": "unique", "column": "Person[Email]"}]), "check-strict")
-    c = by_id((r or {}).get("checks"))
+    items = (r or {}).get("checks")
+    problems = _id_problems(items, ["eq-status", "uq-email"])
+    expect("check strict: all submitted result IDs present", not problems, problems)
+    c = by_id(items)
     expect("check strict: no mismatch bucket, no groups, no offenders bucket",
            not _strict_problems(c), r)
 

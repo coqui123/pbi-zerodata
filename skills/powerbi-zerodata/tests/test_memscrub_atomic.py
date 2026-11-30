@@ -19,6 +19,8 @@ from pbz.common import PbzError  # noqa: E402
 
 
 def isolation_problems(out):
+    if not out["isolation"]:
+        return ["no isolation entries"]
     if all(item["status"] == "unverified" for item in out["isolation"]):
         return []
     return ["isolation status is not unverified"]
@@ -29,11 +31,24 @@ class _EnumerationWatch:
         self.target = target
         self.count = 0
         self._listdir = os.listdir
+        self._scandir = os.scandir
+        self._walk = os.walk
 
-    def listdir(self, path):
+    def _record(self, path):
         if os.path.abspath(str(path)) == os.path.abspath(self.target):
             self.count += 1
+
+    def listdir(self, path="."):
+        self._record(path)
         return self._listdir(path)
+
+    def scandir(self, path="."):
+        self._record(path)
+        return self._scandir(path)
+
+    def walk(self, top, *args, **kwargs):
+        self._record(top)
+        yield from self._walk(top, *args, **kwargs)
 
 
 class MemscrubAtomicTests(unittest.TestCase):
@@ -229,7 +244,7 @@ class MemscrubAtomicTests(unittest.TestCase):
             self.skipTest("creating a junction is unavailable")
         memory = os.path.join(link, "inner")
         watch = _EnumerationWatch(memory)
-        with patch("os.listdir", watch.listdir):
+        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, memory, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
@@ -252,9 +267,16 @@ class MemscrubAtomicTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             os.mkdir(os.path.join(root, "child"))
             watch = _EnumerationWatch(root)
-            with patch("os.listdir", watch.listdir):
+            with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
                 list(os.walk(root))
             self.assertGreater(watch.count, 0)
+
+    def test_enumeration_watch_records_listdir(self):
+        with tempfile.TemporaryDirectory() as target:
+            watch = _EnumerationWatch(target)
+            with patch("os.listdir", watch.listdir):
+                os.listdir(target)
+            self.assertEqual(watch.count, 1)
 
     def test_mcp_memscrub_counts_only_no_note_text(self):
         import json

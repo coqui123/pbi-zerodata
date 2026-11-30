@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -147,6 +148,49 @@ def make_composite(root: str) -> str:
 
 def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
     problems: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="pbzcons-removal-") as tmp:
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws2 = common.Workspace(root)
+        ws2.private = os.path.join(tmp, "private")
+        project2 = ws2.project()
+        mirror.pull(ws2, project2)
+
+        rep = keep(unused.report(ws2, project2))
+        if not any(o["state"] == "unused" for o in rep["objects"]):
+            problems.append("isolated removal fixture has no unused objects")
+
+        xl = os.path.join(tmp, "Finance pack.xlsx")
+        make_xlsx(xl)
+        keep(consumers.add(ws2, project2, xl))
+        rep = keep(unused.report(ws2, project2))
+        control = next((o for o in rep["objects"]
+                        if o["state"] == "unused" and o["kind"] in ("column", "measure", "table")), None)
+        plan = keep(unused.remove(ws2, project2, dry_run=True))
+        removed = plan["removed"]
+        if not removed:
+            problems.append("isolated removal plan is empty")
+        if control is None:
+            problems.append("isolated removal fixture has no unused control after workbook registration")
+        else:
+            obj = usage.Obj(control["kind"], control["table"], control["name"])
+            if f"{obj.kind} {obj.label()}" not in removed:
+                problems.append(f"isolated removal plan omits unused control: {obj.label()}")
+        if {"measure [Top Unused]", "measure [Base Unused]"}.intersection(removed):
+            problems.append("isolated removal plan includes an externally kept measure")
+
+        rdl2 = shutil.copyfile(rdl, os.path.join(tmp, os.path.basename(rdl)))
+        keep(consumers.add(ws2, project2, rdl2))
+        rep = keep(unused.report(ws2, project2))
+        if not (rep["analysis"] == "incomplete" and rep["scope"]["external_coverage"] == "incomplete"):
+            problems.append(f"isolated rdl gap: {rep['scope']}")
+        try:
+            unused.remove(ws2, project2, dry_run=True)
+            problems.append("isolated removal allowed with an opaque consumer")
+        except PbzError as e:
+            if e.code != "INCOMPLETE":
+                problems.append(f"isolated removal with gap: {e.code}")
+
     r = keep(consumers.add(ws, project, rdl))
     if not (r["kind"] == "rdl" and r.get("gaps") == {"expression_query": 1}):
         problems.append(f"rdl add: {r}")

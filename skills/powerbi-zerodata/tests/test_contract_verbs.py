@@ -18,8 +18,20 @@ ENGINE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 
 
 def dispatch_verbs(text: str) -> list[str]:
-    body = text.split("static JsonObject Dispatch", 1)[1].split("static readonly JsonSerializerOptions", 1)[0]
-    return re.findall(r'"([A-Za-z0-9_-]+)"\s*=>', body)
+    _, opening, remainder = text.partition("static JsonObject Dispatch")
+    if not opening:
+        raise ValueError("missing dispatch boundary: static JsonObject Dispatch")
+    body, closing, _ = remainder.partition("static readonly JsonSerializerOptions")
+    if not closing:
+        raise ValueError("missing dispatch boundary: static readonly JsonSerializerOptions")
+    verbs = []
+    for line in body.splitlines():
+        if line.lstrip().startswith("//"):
+            continue
+        pattern, arrow, _ = line.partition("=>")
+        if arrow:
+            verbs.extend(re.findall(r'"([^"]*)"', pattern))
+    return verbs
 
 
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
@@ -46,9 +58,18 @@ def headings(text: str) -> list[str]:
 
 
 def _contract_problems(program, schema, contract):
+    try:
+        dispatch = dispatch_verbs(program)
+    except ValueError as exc:
+        return [str(exc)]
+    if not dispatch:
+        return ["empty dispatch"]
+    missing_core = {"probe", "health", "synth-query", "deps", "check"} - set(dispatch)
+    if missing_core:
+        return [f"dispatch missing core verbs: {', '.join(sorted(missing_core))}"]
     enum, consts = schema_verbs(schema)
     missing = []
-    for verb in dispatch_verbs(program):
+    for verb in dispatch:
         if verb not in enum or verb not in consts:
             missing.append(f"schema:{verb}")
         if not any(f"`{verb}`" in line for line in headings(contract)):
@@ -123,11 +144,30 @@ class ContractVerbTests(unittest.TestCase):
         schema = json.load(open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8"))
         contract = open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8").read()
         self.assertEqual(_contract_problems(program, schema, contract), [])
+        dispatch = dispatch_verbs(program)
+        self.assertTrue(dispatch)
+        verbs = set(dispatch)
+        self.assertLessEqual({"probe", "health", "synth-query", "deps", "check"}, verbs)
+        self.assertEqual(len(dispatch), len(verbs))
+        enum, consts = schema_verbs(schema)
+        self.assertEqual(verbs, enum)
+        self.assertEqual(verbs, consts)
+        heading_tokens = {token for line in headings(contract) for token in re.findall(r"`([^`]+)`", line)}
+        self.assertLessEqual(verbs, heading_tokens)
+        self.assertEqual(heading_tokens - verbs, {"message"})
 
     def test_contract_reports_empty_dispatch(self):
         program = "static JsonObject Dispatch {} static readonly JsonSerializerOptions"
         schema = {"$defs": {"verb": {"enum": []}}}
         self.assertTrue(_contract_problems(program, schema, ""), "Expected a problem for an empty dispatch")
+
+    def test_contract_reports_missing_core_verbs(self):
+        program = ('static JsonObject Dispatch { "probe" => a, "health" => b } '
+                   'static readonly JsonSerializerOptions')
+        schema = {"$defs": {"verb": {"enum": ["probe", "health"]}}}
+        problems = _contract_problems(program, schema, "### `probe`\n### `health`")
+        self.assertTrue(any("core verbs" in problem for problem in problems),
+                        "Expected the guard to require the core verb set")
 
     def test_contract_reports_missing_opening_boundary(self):
         program = "static readonly JsonSerializerOptions"
@@ -139,13 +179,18 @@ class ContractVerbTests(unittest.TestCase):
         self.assertIsInstance(problems, list)
         self.assertTrue(any("boundary" in problem.lower() for problem in problems),
                         "Expected a diagnostic for the missing opening boundary")
+        self.assertTrue(any("static JsonObject Dispatch" in problem for problem in problems),
+                        "Expected the diagnostic to name the missing opening boundary")
 
     def test_contract_reports_missing_closing_boundary(self):
         program = 'static JsonObject Dispatch { "a" => result }'
         schema = {"$defs": {"verb": {"enum": ["a"]}, "arm": {"verb": {"const": "a"}}}}
-        self.assertTrue(any("boundary" in problem.lower()
-                            for problem in _contract_problems(program, schema, "### `a`")),
+        problems = _contract_problems(program, schema, "### `a`")
+        self.assertTrue(any("boundary" in problem.lower() for problem in problems),
                         "Expected a diagnostic for the missing closing boundary")
+        self.assertTrue(any("static readonly JsonSerializerOptions" in problem
+                            for problem in problems),
+                        "Expected the diagnostic to name the missing closing boundary")
 
     def test_dispatch_verbs_ignore_commented_arm(self):
         program = """static JsonObject Dispatch {

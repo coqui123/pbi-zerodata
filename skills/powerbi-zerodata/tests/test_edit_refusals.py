@@ -59,9 +59,12 @@ class EditRefusalTests(unittest.TestCase):
         self.before = _bytes(self.ws.mirror)
 
     def _refuse(self, fn):
-        with patch("pbz.common.write_text", side_effect=AssertionError("wrote")):
-            with self.assertRaises(PbzError) as caught:
-                fn()
+        with patch("pbz.common.write_text", side_effect=AssertionError("wrote")) as write_text:
+            try:
+                with self.assertRaises(PbzError) as caught:
+                    fn()
+            finally:
+                self.assertFalse(write_text.called, "write_text must not have been called")
         self.assertEqual(_bytes(self.ws.mirror), self.before)
         return caught.exception
 

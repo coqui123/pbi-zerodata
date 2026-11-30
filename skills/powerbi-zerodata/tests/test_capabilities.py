@@ -8,8 +8,10 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,10 +49,30 @@ class CapabilitiesTests(unittest.TestCase):
     def test_report_validator_matches_validate_detection(self):
         present = "available" if os.path.exists(validate.REPORT_AUTHOR) else "unavailable"
         self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], present)
-        with patch("pbz.capabilities.os.path.exists", return_value=False):
-            self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "unavailable")
-        with patch("pbz.capabilities.os.path.exists", return_value=True):
-            self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "available")
+        for validator_exists, expected in ((True, "available"), (False, "unavailable")):
+            queried = []
+
+            def fake_exists(path):
+                queried.append(path)
+                return validator_exists and path == capabilities.REPORT_AUTHOR
+
+            with patch("pbz.capabilities.os.path.exists", side_effect=fake_exists):
+                out = capabilities.matrix()
+            status = out["features"]["report_validator"]["status"]
+            self.assertEqual(status, expected)
+            if validator_exists:
+                self.assertEqual(set(queried), {capabilities.REPORT_AUTHOR})
+            for bucket in ("available", "unavailable"):
+                self.assertEqual("report_validator" in out["buckets"].get(bucket, []), status == bucket)
+
+    def test_report_validator_relocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            validator = Path(tmp) / "validator"
+            validator.touch()
+            with patch("pbz.capabilities.REPORT_AUTHOR", str(validator)):
+                self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "available")
+            with patch("pbz.capabilities.REPORT_AUTHOR", str(validator.with_name("missing"))):
+                self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "unavailable")
 
     def test_validator_wrong_path_is_detectable(self):
         real_matrix = capabilities.matrix

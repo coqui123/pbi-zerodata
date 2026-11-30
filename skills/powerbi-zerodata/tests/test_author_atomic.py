@@ -50,7 +50,7 @@ def visual_orphans(after):
     orphans = []
     for key in after:
         normalized = key.replace("\\", "/")
-        if normalized.endswith("/visual.json") and "visuals" in normalized and "p1" not in normalized:
+        if normalized == "visual.json" or normalized.endswith("/visual.json"):
             orphans.append(key)
     return orphans
 
@@ -84,6 +84,7 @@ class AuthorAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "NOT_FOUND")
         self.assertEqual(_new_files(before, _bytes(ws.mirror)), [])
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        self.assertEqual(_bytes(ws.mirror), before)
 
     def test_unknown_after_refuses_detects_in_place_modification(self):
         def modifies_pages(ws, project, *_args, **_kwargs):
@@ -149,6 +150,53 @@ class AuthorAtomicTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertFalse(visual_orphans(after))
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+
+    def _add_operation(self, operation, ws, project):
+        if operation == "add_page":
+            return author.add_page(ws, project, "Later")
+        return author.add_visual(ws, project, "VizAbc", "Page", ["[M]"])
+
+    def _assert_rollback(self, operation, position, prestate, mode="persistent"):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        real = common.write_text
+        calls = 0
+
+        def boom(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == position or (calls > position and mode == "persistent"):
+                ROLLBACK_REGISTRY.append((operation, calls, prestate, mode))
+                raise OSError("disk")
+            return real(*args, **kwargs)
+
+        with patch("pbz.common.write_text", boom):
+            with self.assertRaises(PbzError) as caught:
+                self._add_operation(operation, ws, project)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertGreaterEqual(calls, position)
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_page_first_write_rolls_back(self):
+        self._assert_rollback("add_page", 1, "page-existing")
+
+    def test_visual_first_write_rolls_back(self):
+        self._assert_rollback("add_visual", 1, "public-contract")
+
+    def test_every_write_position_rolls_back(self):
+        for operation, prestate in (("add_page", "page-existing"),
+                                    ("add_visual", "public-contract")):
+            ws, project = self._project()
+            with patch("pbz.common.write_text", wraps=common.write_text) as counter:
+                self._add_operation(operation, ws, project)
+            for position in range(1, counter.call_count + 1):
+                with self.subTest(operation=operation, position=position):
+                    self._assert_rollback(operation, position, prestate)
+
+    def test_page_fail_once_rolls_back(self):
+        self._assert_rollback("add_page", 1, "page-existing", mode="fail-once")
 
 
 class ZRollbackCensus(unittest.TestCase):

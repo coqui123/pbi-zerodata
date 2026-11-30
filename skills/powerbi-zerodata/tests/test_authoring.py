@@ -1,5 +1,7 @@
 """Authoring verbs on the synthetic parity project: `new` scaffolds, `relationship`, `add page|visual`
-and `repair`. Every result is pushed through the full staged validation (TOM, PBIR integrity, fields).
+and `repair`. Every result is pushed through staged validation (TOM, PBIR integrity, fields);
+report schema validation is bypassed (validate.report_author is stubbed) while staged TOM
+validation runs, and the stub is restored on success and on exceptions.
 
 Run: python tests/test_authoring.py
 """
@@ -10,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -20,6 +23,10 @@ from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaff
 from pbz.common import PbzError  # noqa: E402
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
 def _push_problems(res) -> list[str]:
     problems: list[str] = []
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
@@ -27,11 +34,12 @@ def _push_problems(res) -> list[str]:
         problems.append(f"push after {{label}}: {res.get('result')} {errs}")
     if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
         problems.append("TOM did not run after {label}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push after {label}: no TOM_PASSED evidence")
     return problems
 
 
-def main() -> int:
-    _orig_report_author = validate.report_author
+def _main_body() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -173,11 +181,31 @@ def main() -> int:
     check(not [f for f in validate.run_mirror(ws, project) if f["code"] == "DUPLICATE_LINEAGE_TAG"], "lineage still duplicated")
     check("10000000-0000-0000-0000-000000000002" in open(sp, encoding="utf-8").read(), "the first object lost its tag")
     pushed("repair")
-
     shutil.rmtree(tmp, ignore_errors=True)
-    check(validate.report_author is _orig_report_author,
-          "restoration witness: validate.report_author was not restored")
+    return fails
 
+
+def _restoration_control() -> bool:
+    orig = validate.report_author
+    try:
+        with patch.object(validate, "report_author", lambda *a, **k: []):
+            raise RuntimeError("restoration control")
+    except RuntimeError:
+        pass
+    return validate.report_author is orig
+
+
+def main() -> int:
+    if not _restoration_control():
+        print("FAIL restoration control: report_author not restored after an exception")
+        return 1
+    orig = validate.report_author
+    try:
+        fails = _main_body()
+    finally:
+        validate.report_author = orig
+    if validate.report_author is not orig:
+        fails.append("restoration witness: validate.report_author was not restored")
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")

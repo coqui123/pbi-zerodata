@@ -35,7 +35,10 @@ def _files(root: str) -> dict[str, bytes]:
 
 
 def handoff_problems(root):
-    return [path for path in Path(root).rglob("HANDOFF.md")
+    paths = list(Path(root).rglob("HANDOFF.md"))
+    if not paths:
+        return ["no HANDOFF.md found"]
+    return [path for path in paths
             if "OUTSIDE" in path.read_text(encoding="utf-8")]
 
 

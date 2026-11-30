@@ -55,7 +55,9 @@ class BpaFixAtomicTests(unittest.TestCase):
 
     def test_dry_run_unchanged_and_second_write_rolls_back(self):
         before = file_map(self.project.mirror_model)
-        dry = fix.run(self.ws, self.project, [self.rule], dry_run=True)
+        with patch("pbz.fix.commit_bytes") as commit:
+            dry = fix.run(self.ws, self.project, [self.rule], dry_run=True)
+        commit.assert_not_called()
         self.assertEqual(dry["result"], "DRY_RUN")
         self.assertGreaterEqual(len(dry["files"]), 2)
         self.assertEqual(file_map(self.project.mirror_model), before)
@@ -83,11 +85,29 @@ class BpaFixAtomicTests(unittest.TestCase):
         def wrapped(path):
             raise UnicodeError("secret-bytes")
 
-        with patch("pbz.fix.read_text", wrapped), patch("pbz.common.commit_bytes", side_effect=AssertionError("commit")):
+        for dry_run in (True, False):
+            with patch("pbz.fix.read_text", wrapped), patch("pbz.fix.commit_bytes") as commit:
+                with self.subTest(dry_run=dry_run):
+                    with self.assertRaises(common.PbzError) as caught:
+                        fix.run(self.ws, self.project, [self.rule], dry_run=dry_run)
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    self.assertNotIn("secret-bytes", str(caught.exception))
+                    self.assertNotIn("secret-bytes", caught.exception.detail)
+                    self.assertEqual(file_map(self.project.mirror_model), before)
+            # The witness invokes this method directly and needs the spy assertion to raise.
+            commit.assert_not_called()
+
+    def test_first_write_rolls_back(self):
+        before = file_map(self.project.mirror_model)
+
+        def boom(*args, **kwargs):
+            ROLLBACK_REGISTRY.append(("fix", 1, "two-editable-tables", "persistent"))
+            raise OSError("first write")
+
+        with patch("pbz.common.write_text", boom):
             with self.assertRaises(common.PbzError) as caught:
-                fix.run(self.ws, self.project, [self.rule], dry_run=True)
-        self.assertEqual(caught.exception.code, "REFUSED")
-        self.assertNotIn("secret-bytes", str(caught.exception))
+                fix.run(self.ws, self.project, [self.rule])
+        self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(file_map(self.project.mirror_model), before)
 
     def _planned(self):

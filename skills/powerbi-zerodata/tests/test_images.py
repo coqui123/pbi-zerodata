@@ -35,15 +35,16 @@ MARKS = {"theme": "CANARYIMGTHEME", "svg": "CANARYSVGTHEME", "text": "CANARYIMGT
 
 
 def validate_problems(findings):
-    return ["validate"] if findings is None else []
+    return ["validate"] if findings is None or any(f.get("severity") == "error" for f in findings) else []
 
 
 def final_push_problems(result):
-    return ["nothing left to push"] if result not in ("NOTHING_TO_PUSH", "PUSHED") else []
+    return ["nothing left to push"] if result != "NOTHING_TO_PUSH" else []
 
 
 def marks_problems(blob, outputs):
-    return [k for k, mark in MARKS.items() if mark in blob]
+    serialized = json.dumps(outputs, ensure_ascii=False, default=str)
+    return [k for k, mark in MARKS.items() if mark in blob or mark in serialized]
 
 
 def png(w: int, h: int, rgb=(30, 80, 160)) -> bytes:
@@ -210,9 +211,11 @@ def main() -> int:
 
     logo = asset("Company Logo.png", png(400, 100))
     bgp = asset("bg.png", png(64, 36, (240, 240, 240)))
-    for name, data, w, h in (("photo.jpg", jpeg(800, 600), 800, 600), ("anim.gif", gif(48, 24), 48, 24),
-                             ("old.bmp", bmp(30, 20), 30, 20)):
+    for name, kind, data, w, h in (("photo.jpg", "jpeg", jpeg(800, 600), 800, 600),
+                                   ("anim.gif", "gif", gif(48, 24), 48, 24),
+                                   ("old.bmp", "bmp", bmp(30, 20), 30, 20)):
         k, iw, ih = images.sniff(data)
+        check(k == kind, f"{name}: kind {k} (want {kind})")
         check((iw, ih) == (w, h), f"{name}: pixels {(iw, ih)} (want {(w, h)})")
     check(images.sniff(b'<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40"/>'.replace(b"/>", b"></svg>"))[1:] == (120, 40),
           "svg width/height")

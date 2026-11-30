@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import contextlib
 import io
 import os
@@ -23,24 +24,84 @@ from ci_manifest import BASELINE, MANIFEST, allocate, controls, load, validate
 import run_offline
 
 
+def _workflow_blocks(lines, pattern):
+    starts = [i for i, line in enumerate(lines) if re.match(pattern, line)]
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        yield lines[start].strip(), lines[start + 1:end]
+
+
+def _workflow_jobs(text):
+    workflow = _workflow_fields(text.splitlines(), 0)
+    _, jobs = workflow.get('jobs', ('', []))
+    yield from _workflow_fields(jobs, 2).items()
+
+
+def _workflow_fields(lines, indent):
+    fields = {}
+    for header, body in _workflow_blocks(lines, ' ' * indent + r'[\w.-]+:'):
+        key, _, value = header.partition(':')
+        fields[key] = value.strip(), body
+    return fields
+
+
+def _workflow_env(fields, indent):
+    _, lines = fields.get('env', ('', []))
+    return {key: value for key, (value, _) in _workflow_fields(lines, indent).items()}
+
+
 def _workflow_steps(text):
     steps = []
-    job = None
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
-            job = line.strip().rstrip(':')
-        if 'run: python' in line and '--rollout' not in line and ('run_offline.py' in line or 'ci_equivalence.py' in line):
-            env = {}
-            _, marker, value = lines[i - 1].partition('PBZ_CI_CONTROLS:')
-            if marker:
-                env['PBZ_CI_CONTROLS'] = value.strip()
-            steps.append(dict(job=job, env=env, run=line))
+    workflow = _workflow_fields(text.splitlines(), 0)
+    workflow_env = _workflow_env(workflow, 2)
+    for job, (_, job_lines) in _workflow_jobs(text):
+        fields = _workflow_fields(job_lines, 4)
+        inherited = {**workflow_env, **_workflow_env(fields, 6)}
+        env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
+        _, step_lines = fields.get('steps', ('', []))
+        first_item = next((line for line in step_lines if line.lstrip().startswith('- ')), None)
+        if first_item is None:
+            continue
+        item_indent = len(first_item) - len(first_item.lstrip())
+        field_indent = item_indent + 2
+        for header, body in _workflow_blocks(step_lines, ' ' * item_indent + '- '):
+            step_fields = _workflow_fields([' ' * field_indent + header[2:], *body], field_indent)
+            if 'run' not in step_fields:
+                continue
+            run, run_lines = step_fields['run']
+            if re.fullmatch(r'[|>](?:[+-]\d?|\d[+-]?)?', run):
+                run = dedent('\n'.join(
+                    line for line in run_lines if not line.strip()
+                    or len(line) - len(line.lstrip()) > field_indent
+                )).strip('\n')
+            if run:
+                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, field_indent + 2)}, run=run))
     return steps
+
+
+def _is_executor(run):
+    return 'run_offline.py' in run or ('ci_equivalence.py' in run and '--rollout' not in run)
 
 
 def _executor_problems(text):
     problems = []
+    executor_jobs = set()
+    for step in _workflow_steps(text):
+        job, run = step['job'], step['run']
+        if _is_executor(run):
+            executor_jobs.add(job)
+        # Vendor validator and opt-in Desktop jobs have separate live contracts.
+        if job in ('vendor-validator', 'live-synth'):
+            continue
+        for line in run.splitlines():
+            if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
+                problems.append(f'{job}: direct suite invocation: {line.strip()}')
+    for job, _ in _workflow_jobs(text):
+        if job in {'offline', 'serial', 'shard', 'reference', 'aggregate'} and job not in executor_jobs:
+            problems.append(f'{job}: missing executor invocation')
+    # Union pass: the parent raw line scan, retained verbatim, preserving
+    # direct-suite diagnostics for forms the structural pass misses,
+    # including commented block headers and commands on the following
+    # line.
     job = None
     in_run = False
     for line in text.splitlines():
@@ -54,7 +115,9 @@ def _executor_problems(text):
         elif line.strip() and len(line) - len(line.lstrip()) <= 8:
             in_run = False
         if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
-            problems.append(f'{job}: direct suite invocation: {line.strip()}')
+            problem = f'{job}: direct suite invocation: {line.strip()}'
+            if problem not in problems:
+                problems.append(problem)
     return problems
 
 
@@ -123,8 +186,21 @@ class CiRegistrationTests(unittest.TestCase):
 
     def test_workflow_offline_jobs_use_only_executors(self):
         root = Path(__file__).resolve().parents[3]
-        for name in ('tests.yml', 'offline-shadow.yml'):
-            self.assertEqual(_executor_problems((root / '.github/workflows' / name).read_text()), [], name)
+        for name, runner_jobs, equivalence_job, expected_suffixes in (
+            ('tests.yml', ('serial', 'shard'), 'offline', {'--shards-only', '--inventory-only'}),
+            ('offline-shadow.yml', ('reference', 'shard'), 'aggregate', {'--serial-only', '--shards-only'}),
+        ):
+            text = (root / '.github/workflows' / name).read_text()
+            self.assertEqual(_executor_problems(text), [], name)
+            steps = _workflow_steps(text)
+            for job in runner_jobs:
+                self.assertEqual(sum(step['job'] == job and 'run_offline.py' in step['run']
+                                     for step in steps), 1, (name, job))
+            suffixes = {token for step in steps
+                        if step['job'] == equivalence_job and 'ci_equivalence.py' in step['run']
+                        for token in step['run'].split()
+                        if token.startswith('--') and token.endswith('-only')}
+            self.assertEqual(suffixes, expected_suffixes, (name, equivalence_job))
 
     def test_executor_reports_eight_space_direct_suite_invocation(self):
         text = """jobs:
@@ -161,6 +237,45 @@ class CiRegistrationTests(unittest.TestCase):
 """
         self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
                             for problem in _executor_problems(text)))
+
+    def test_executor_reports_direct_suite_invocation_under_stripped_block_scalar(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - run: |-
+          python tests/test_engine.py
+"""
+        self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
+                            for problem in _executor_problems(text)),
+                        'Expected a direct suite invocation diagnostic under a |- block scalar')
+
+    def test_executor_reports_direct_suite_invocation_under_commented_block_header(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - run: | # pwsh block
+          python tests/test_engine.py
+"""
+        self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
+                            for problem in _executor_problems(text)),
+                        'Expected a direct suite invocation diagnostic under a commented block header')
+
+    def test_executor_reports_direct_suite_invocation_on_following_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - run:
+          python tests/test_engine.py
+"""
+        self.assertTrue(any('direct suite invocation' in problem and 'tests/test_engine.py' in problem
+                            for problem in _executor_problems(text)),
+                        'Expected a direct suite invocation diagnostic for a command on the following line')
 
     def test_shards_cover_exact_inventory_once(self):
         groups = allocate(self.entries, 2)
@@ -366,6 +481,8 @@ class CiRegistrationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         for name in ('tests.yml', 'offline-shadow.yml'):
             for step in _workflow_steps((root / '.github/workflows' / name).read_text()):
+                if not _is_executor(step['run']) or '--rollout' in step['run']:
+                    continue
                 self.assertNotIn('--controls', step['run'])
                 self.assertNotIn('PBZ_CI_CONTROLS', step['run'])
                 self.assertIn('PBZ_CI_CONTROLS', step['env'])

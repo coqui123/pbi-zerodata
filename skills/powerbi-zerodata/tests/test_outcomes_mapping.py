@@ -121,6 +121,10 @@ def recover_problems(out, env, rc):
         problems.append(f"recover result: {out['result']}")
     if rc != 0:
         problems.append(f"recover exit code: {rc}")
+    if env["outcome"]["status"] != "SUCCEEDED":
+        problems.append(f"recover outcome status: {env['outcome']['status']}")
+    if env["outcome"]["code"] != "NOT_FOUND":
+        problems.append(f"recover outcome code: {env['outcome']['code']}")
     return problems
 
 
@@ -219,7 +223,6 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_recover_unknown_id_is_not_found(self):
         out = mirror.recover(self.ws, self.project, "does-not-exist")
-        self.assertNotEqual(out["result"], "NOTHING_TO_RECOVER")
         env, rc = outcomes.envelope(out)
         self.assertFalse(recover_problems(out, env, rc))
 

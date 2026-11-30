@@ -234,8 +234,10 @@ def edit(path, old, new):
 
 
 def impact_problems(w):
-    if "impact" in w and not isinstance(w["impact"].get("visuals"), int):
-        return ["impact.visuals is not an int"]
+    if "impact" in w:
+        visuals = w["impact"].get("visuals")
+        if not (isinstance(visuals, int) and visuals == 0):
+            return ["impact.visuals is not an integer zero"]
     return []
 
 

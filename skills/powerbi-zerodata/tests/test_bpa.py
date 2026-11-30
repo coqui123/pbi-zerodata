@@ -425,9 +425,15 @@ def main() -> int:
         return [f for f in out["findings"] if f["rule"] == rule]
 
     def _overlay_problems(base, ov):
-        if not all(f["severity"] == 3 for f in hits(ov, "HIDE_FOREIGN_KEYS")):
-            return ["overlay severity"]
-        return []
+        problems = []
+        overlay_hits = hits(ov, "HIDE_FOREIGN_KEYS")
+        if not all(f["severity"] == 3 for f in overlay_hits):
+            problems.append("overlay severity")
+        overlay_ids = sorted((f["object"], f.get("id")) for f in overlay_hits)
+        base_ids = sorted((f["object"], f.get("id")) for f in hits(base, "HIDE_FOREIGN_KEYS"))
+        if overlay_ids != base_ids:
+            problems.append("overlay HIDE_FOREIGN_KEYS identities")
+        return problems
 
     def has(out, rule, obj=None, id=None):
         return any((obj is None or f["object"] == obj) and (id is None or f.get("id") == id) for f in hits(out, rule))

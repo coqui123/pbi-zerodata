@@ -24,7 +24,7 @@ LEAK_EXPR = "SUM(Sales[Amount])"
 
 
 def _dumps(obj):
-    return json.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False)
 
 
 def _subcommands(parser):
