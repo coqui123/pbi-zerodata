@@ -656,7 +656,7 @@ TOOLS = [
          pos=[("action", E("unused-var", "qualify", "divide", "format", "description"), True),
               ("target", D(S, "[Measure]"), True)],
          opts={"accept_semantic": ("--accept-semantic", D(B, "required for divide"), "flag"),
-               "strict": ("--strict", D(B, "require a PASS compile verdict before writing"), "flag"),
+               "strict": ("--strict", D(B, "expression rewrites: require a PASS compile verdict before writing"), "flag"),
                "format": ("--format", D(S, "format: a format string"), "value"),
                "description": ("--description", D(S, "description text; {name} and {table} are filled in"), "value")},
          read_only=False),
