@@ -215,6 +215,127 @@ class TestWatch(unittest.TestCase):
             self.assertEqual(len(out["passes"]), 2)
 
     @patch("time.sleep", return_value=None)
+    def test_sibling_bound_report_change_means_rerun(self, mock_sleep):
+        val_calls = [0]
+        def mock_val(ws, proj):
+            val_calls[0] += 1
+            return []
+
+        sibling = os.path.join(self.ws.mirror, "Other.Report")
+        os.makedirs(sibling, exist_ok=True)
+        with open(os.path.join(sibling, "definition.pbir"), "wb") as f:
+            f.write(b'{"datasetReference": {"byPath": {"path": "../model.SemanticModel"}}}\n')
+        visual = os.path.join(sibling, "visual.json")
+        with open(visual, "wb") as f:
+            f.write(b'{"v": 1}\n')
+
+        def sleep_side_effect(sec):
+            if mock_sleep.call_count == 1:
+                with open(visual, "wb") as f:
+                    f.write(b'{"v": 2}\n')
+
+        mock_sleep.side_effect = sleep_side_effect
+
+        with patch.object(validate, "run_mirror", side_effect=mock_val), \
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=2)
+            self.assertEqual(val_calls[0], 2)
+            self.assertEqual(len(out["passes"]), 2)
+
+    @patch("time.sleep", return_value=None)
+    def test_non_report_mirror_file_change_means_rerun(self, mock_sleep):
+        val_calls = [0]
+        def mock_val(ws, proj):
+            val_calls[0] += 1
+            return []
+
+        loose = os.path.join(self.ws.mirror, "notes.txt")
+        with open(loose, "wb") as f:
+            f.write(b"a\n")
+
+        def sleep_side_effect(sec):
+            if mock_sleep.call_count == 1:
+                with open(loose, "wb") as f:
+                    f.write(b"b\n")
+
+        mock_sleep.side_effect = sleep_side_effect
+
+        with patch.object(validate, "run_mirror", side_effect=mock_val), \
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=2)
+            self.assertEqual(val_calls[0], 2)
+            self.assertEqual(len(out["passes"]), 2)
+
+    @patch("time.sleep", return_value=None)
+    def test_memory_document_change_means_rerun(self, mock_sleep):
+        val_calls = [0]
+        def mock_val(ws, proj):
+            val_calls[0] += 1
+            return []
+
+        memory_path = os.path.join(self.root, ".pbz", "memory.json")
+        with open(memory_path, "wb") as f:
+            f.write(b'{"verb": "memory", "v": 1}\n')
+
+        def sleep_side_effect(sec):
+            if mock_sleep.call_count == 1:
+                with open(memory_path, "wb") as f:
+                    f.write(b'{"verb": "memory", "v": 2}\n')
+
+        mock_sleep.side_effect = sleep_side_effect
+
+        with patch.object(validate, "run_mirror", side_effect=mock_val), \
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=2)
+            self.assertEqual(val_calls[0], 2)
+            self.assertEqual(len(out["passes"]), 2)
+
+    @patch("time.sleep", return_value=None)
+    def test_memory_document_creation_means_rerun(self, mock_sleep):
+        val_calls = [0]
+        def mock_val(ws, proj):
+            val_calls[0] += 1
+            return []
+
+        memory_path = os.path.join(self.root, ".pbz", "memory.json")
+
+        def sleep_side_effect(sec):
+            if mock_sleep.call_count == 1:
+                with open(memory_path, "wb") as f:
+                    f.write(b'{"verb": "memory", "v": 1}\n')
+
+        mock_sleep.side_effect = sleep_side_effect
+
+        with patch.object(validate, "run_mirror", side_effect=mock_val), \
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=2)
+            self.assertEqual(val_calls[0], 2)
+            self.assertEqual(len(out["passes"]), 2)
+
+    @patch("time.sleep", return_value=None)
+    def test_memory_document_deletion_means_rerun(self, mock_sleep):
+        val_calls = [0]
+        def mock_val(ws, proj):
+            val_calls[0] += 1
+            return []
+
+        memory_path = os.path.join(self.root, ".pbz", "memory.json")
+        with open(memory_path, "wb") as f:
+            f.write(b'{"verb": "memory", "v": 1}\n')
+
+        def sleep_side_effect(sec):
+            if mock_sleep.call_count == 1:
+                os.unlink(memory_path)
+
+        mock_sleep.side_effect = sleep_side_effect
+
+        with patch.object(validate, "run_mirror", side_effect=mock_val), \
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+            out = watch.run(self.ws, self.project, seconds=1, intervals=2)
+            self.assertEqual(val_calls[0], 2)
+            self.assertEqual(len(out["passes"]), 2)
+
+    @patch("time.sleep", return_value=None)
     def test_rescan_forces_rerun_even_if_tree_unchanged(self, mock_sleep):
         val_calls = [0]
         def mock_val(ws, proj):
@@ -1333,6 +1454,18 @@ class TestWatch(unittest.TestCase):
             watch.tree_digest(ws_empty, self.project)
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
         self.assertEqual(ctx.exception.detail, "workspace root is required for watch")
+
+    def test_deep_project_file_at_containment_boundary_digests(self):
+        deepest = self.project.mirror_model
+        for depth in range(1, 64):
+            deepest = os.path.join(deepest, f"d{depth:02d}")
+        os.makedirs(deepest)
+        with open(os.path.join(deepest, "deep.tmdl"), "wb") as f:
+            f.write(b"table Deep\n")
+
+        digest = watch.tree_digest(self.ws, self.project)
+        self.assertIsInstance(digest, str)
+        self.assertEqual(len(digest), 64)
 
 
 if __name__ == "__main__":
