@@ -682,8 +682,357 @@ try {
                not source_changes, {"paths": source_changes})
 
 
+def test_snapshot_core(tmp: Path) -> None:
+    """Offline .NET acceptance: execute the production snapshot comparison core on synthetic results.
+
+    Requires the Windows .NET SDK; no Desktop connection or engine process.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "snapshot-core"
+    helper.mkdir()
+    artifacts = tmp / "snapshot-core-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "SnapshotCore.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Reflection;
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+// PKG-T1-07: snapshot comparison correctness (E09-1 to E09-9). Collecting checks: one
+// hosted run reports every failing label. Production entry points are reached by
+// reflection so this harness compiles on the base: the shim prefers SnapshotCore (the
+// seam this package adds) and falls back to the private Snapshots members on the base.
+// Hand-built Results carry each key's rows in the order capture would have produced
+// (the join sort in that capture's own column order), because Diff consumes stored
+// order and does not sort.
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) { failures.Add(label); Console.WriteLine("FAIL: " + label); } }
+
+var asm = typeof(Snapshots).Assembly;
+Type? coreType = asm.GetType("PbzEngine.SnapshotCore");
+Type hostType = coreType ?? typeof(Snapshots);
+Type resultType = (coreType?.GetNestedType("Result", BindingFlags.Public | BindingFlags.NonPublic)
+                   ?? typeof(Snapshots).GetNestedType("Result", BindingFlags.Public | BindingFlags.NonPublic))!;
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+MethodInfo? DiffM = hostType.GetMethod("Diff", SF);
+MethodInfo? FromJsonM = hostType.GetMethod("FromJson", SF);
+MethodInfo? ToJsonM = hostType.GetMethod("ToJson", SF);
+MethodInfo? BuildM = coreType?.GetMethod("Build", BindingFlags.Public | BindingFlags.Static);
+MethodInfo? ValidateDocM = coreType?.GetMethod("ValidateDocument", BindingFlags.Public | BindingFlags.Static);
+MethodInfo? LoadQueriesM = coreType?.GetMethod("LoadQueries", BindingFlags.Public | BindingFlags.Static);
+MethodInfo? RefreshMovedM = coreType?.GetMethod("RefreshMoved", BindingFlags.Public | BindingFlags.Static);
+MethodInfo? GuardedResultM = coreType?.GetMethod("GuardedResult", BindingFlags.Public | BindingFlags.Static);
+MethodInfo? ShouldPublishM = coreType?.GetMethod("ShouldPublish", BindingFlags.Public | BindingFlags.Static);
+T(DiffM != null && FromJsonM != null && ToJsonM != null, "shim: comparison entry points resolved");
+
+object NewResult(string[] columns, int[] keyIdx)
+{
+    var r = Activator.CreateInstance(resultType, true)!;
+    ((List<string>)resultType.GetField("Columns")!.GetValue(r)!).AddRange(columns);
+    ((List<int>)resultType.GetField("KeyIdx")!.GetValue(r)!).AddRange(keyIdx);
+    return r;
+}
+void PutRows(object r, string key, params string[][] rows)
+    => ((Dictionary<string, List<List<string>>>)resultType.GetField("Rows")!.GetValue(r)!)[key]
+       = rows.Select(c => c.ToList()).ToList();
+void PutMs(object r, string h, int n)
+    => ((Dictionary<string, int>)resultType.GetField("Multiset")!.GetValue(r)!)[h] = n;
+(bool Same, List<string> Cols, long Groups) CallDiff(object a, object b)
+{
+    var res = DiffM!.Invoke(null, new[] { a, b })!;
+    var t = res.GetType();
+    return ((bool)t.GetField("Item1")!.GetValue(res)!,
+            (List<string>)t.GetField("Item2")!.GetValue(res)!,
+            (long)t.GetField("Item3")!.GetValue(res)!);
+}
+bool ThrowsBadRequest(Action act)
+{
+    try { act(); return false; }
+    catch (TargetInvocationException ex) { return ex.InnerException is BadRequestException; }
+    catch (BadRequestException) { return true; }
+    catch { return false; }
+}
+bool ThrowsAny(Action act) { try { act(); return false; } catch { return true; } }
+JsonObject J(string json) => JsonNode.Parse(json)!.AsObject();
+string ColsOf((bool Same, List<string> Cols, long Groups) d) => string.Join("|", d.Cols);
+
+// E09-1: duplicate-key rows pair by named values, not by capture order.
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 });
+    PutRows(a, "key1", new[] { "h1", "h2" }, new[] { "h2", "h1" });
+    var b = NewResult(new[] { "K", "B", "A" }, new[] { 0 });
+    PutRows(b, "key1", new[] { "h1", "h2" }, new[] { "h2", "h1" });
+    var d = CallDiff(a, b);
+    T(d.Same && d.Cols.Count == 0, "E09-1: duplicate-key reorder compares SAME");
+}
+// Class level: reorder plus exactly one changed cell attributes exactly that column.
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 });
+    PutRows(a, "key1", new[] { "h1", "h2" }, new[] { "h2", "h1" });
+    var b = NewResult(new[] { "K", "B", "A" }, new[] { 0 });
+    PutRows(b, "key1", new[] { "h1", "h2" }, new[] { "h2", "h3" });
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "A", "CLASS: reorder plus one changed cell attributes exactly the changed column");
+}
+// Unique drop: no identical tuples; only the drop test isolates the changed column.
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 });
+    PutRows(a, "key1", new[] { "t1", "t1" }, new[] { "t2", "t2" });
+    var b = NewResult(new[] { "K", "A", "B" }, new[] { 0 });
+    PutRows(b, "key1", new[] { "t0", "t2" }, new[] { "t3", "t1" });
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "A", "CLASS-DROP: unique drop-column attribution without identical tuples");
+}
+// Regression guard (passes on the base): the order-crossing fixture the canonical
+// sort-only algorithm mispairs; the base already attributes exactly A here.
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 });
+    PutRows(a, "key1", new[] { "h1", "h1" }, new[] { "h2", "h2" });
+    var b = NewResult(new[] { "K", "B", "A" }, new[] { 0 });
+    PutRows(b, "key1", new[] { "h1", "h3" }, new[] { "h2", "h2" });
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "A", "GUARD: order-crossing fixture attributes exactly A (sort-only pairing regression guard)");
+}
+// E09-5: a key-only membership change attributes the key column.
+{
+    var a = NewResult(new[] { "K" }, new[] { 0 });
+    PutRows(a, "key1", new[] { Array.Empty<string>() });
+    var b = NewResult(new[] { "K" }, new[] { 0 });
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "K", "E09-5: key-only membership change attributes the key column");
+}
+// E09-6: an unkeyed column reorder is a difference, attributed to the moved columns.
+{
+    var a = NewResult(new[] { "A", "B", "C" }, new int[0]);
+    PutMs(a, "r1", 1); PutMs(a, "r2", 1);
+    var b = NewResult(new[] { "B", "A", "C" }, new int[0]);
+    PutMs(b, "r1", 1); PutMs(b, "r2", 1);
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "A|B", "E09-6: unkeyed column reorder is DIFF attributed to the moved columns only");
+}
+// E09-7: multiset totals widen before aggregation (the base Sum overflows in int).
+{
+    var a = NewResult(new[] { "K", "V" }, new[] { 0 });
+    PutRows(a, "key1", new[] { "x" });
+    var b = NewResult(new[] { "K", "V" }, new int[0]);
+    PutMs(b, "m1", 1500000000); PutMs(b, "m2", 1500000000);
+    long groups = -1; bool threw = false;
+    try { groups = CallDiff(a, b).Groups; } catch { threw = true; }
+    T(!threw && groups == 3000000000L, "E09-7: multiset totals widen before aggregation");
+}
+// E09-2: FromJson rejects malformed per-query baselines as BAD_REQUEST.
+void BadFromJson(string label, string json)
+    => T(ThrowsBadRequest(() => FromJsonM!.Invoke(null, new object[] { J(json) })), "E09-2: " + label);
+void GoodFromJson(string label, string json)
+    => T(!ThrowsAny(() => FromJsonM!.Invoke(null, new object[] { J(json) })), "E09-2 control: " + label);
+GoodFromJson("valid keyed baseline loads", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[\"x\"]]}}");
+GoodFromJson("valid unkeyed baseline loads", "{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":{\"m1\":2}}");
+BadFromJson("missing columns rejected", "{\"key_columns\":[],\"multiset\":{}}");
+BadFromJson("missing key_columns rejected", "{\"columns\":[\"A\"],\"multiset\":{}}");
+BadFromJson("key index out of range rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[5],\"rows\":{}}");
+BadFromJson("duplicate key indexes rejected", "{\"columns\":[\"K\",\"A\",\"B\"],\"key_columns\":[0,0],\"rows\":{}}");
+BadFromJson("row wider than value columns rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[\"x\",\"y\"]]}}");
+BadFromJson("row narrower than value columns rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[]]}}");
+BadFromJson("negative multiset count rejected", "{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":{\"m1\":-1}}");
+BadFromJson("fractional multiset count rejected", "{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":{\"m1\":1.5}}");
+BadFromJson("string multiset count rejected", "{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":{\"m1\":\"3\"}}");
+BadFromJson("duplicate normalized column names rejected", "{\"columns\":[\"K\",\"M\",\"m\"],\"key_columns\":[0],\"rows\":{}}");
+BadFromJson("both rows and multiset rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{},\"multiset\":{}}");
+BadFromJson("neither rows nor multiset rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0]}");
+BadFromJson("rows without keys rejected", "{\"columns\":[\"A\"],\"key_columns\":[],\"rows\":{\"r1\":[[\"x\"]]}}");
+BadFromJson("multiset with keys rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"multiset\":{\"m1\":1}}");
+BadFromJson("rows container of wrong type rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":[[\"x\"]]}");
+BadFromJson("multiset container of wrong type rejected", "{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":[1]}");
+BadFromJson("null cell rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[null]]}}");
+BadFromJson("numeric cell rejected", "{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[3]]}}");
+// E09-2: document validation and eager entry decoding (new API, probed by reflection).
+T(ValidateDocM != null, "E09-2: ValidateDocument exists");
+if (ValidateDocM != null)
+{
+    void BadDoc(string label, string json)
+        => T(ThrowsBadRequest(() => ValidateDocM.Invoke(null, new object[] { J(json) })), "E09-2: " + label);
+    BadDoc("version other than 1 rejected", "{\"version\":2,\"refreshed\":\"x\",\"queries\":{}}");
+    BadDoc("missing version rejected", "{\"refreshed\":\"x\",\"queries\":{}}");
+    BadDoc("missing queries rejected", "{\"version\":1,\"refreshed\":\"x\"}");
+    BadDoc("queries of wrong type rejected", "{\"version\":1,\"refreshed\":\"x\",\"queries\":[]}");
+    BadDoc("missing refreshed rejected", "{\"version\":1,\"queries\":{}}");
+    BadDoc("non-string refreshed rejected", "{\"version\":1,\"refreshed\":7,\"queries\":{}}");
+    T(!ThrowsAny(() => ValidateDocM.Invoke(null, new object[] { J("{\"version\":1,\"refreshed\":\"x\",\"queries\":{}}") })),
+      "E09-2 control: well-formed document shell validates");
+}
+T(LoadQueriesM != null, "E09-2: LoadQueries exists");
+if (LoadQueriesM != null)
+{
+    const string validEntry = "\"q2\":{\"columns\":[\"A\"],\"key_columns\":[],\"multiset\":{\"m1\":1}}";
+    T(ThrowsBadRequest(() => LoadQueriesM.Invoke(null, new object[] { J("{\"version\":1,\"refreshed\":\"x\",\"queries\":{\"q1\":5," + validEntry + "}}") })),
+      "E09-2: scalar query entry rejected at load");
+    T(ThrowsBadRequest(() => LoadQueriesM.Invoke(null, new object[] { J("{\"version\":1,\"refreshed\":\"x\",\"queries\":{\"q1\":[]," + validEntry + "}}") })),
+      "E09-2: array query entry rejected at load");
+    T(ThrowsBadRequest(() => LoadQueriesM.Invoke(null, new object[] { J("{\"version\":1,\"refreshed\":\"x\",\"queries\":{\"q1\":null," + validEntry + "}}") })),
+      "E09-2: null query entry rejected at load");
+    var ok = LoadQueriesM.Invoke(null, new object[] { J("{\"version\":1,\"refreshed\":\"x\",\"queries\":{\"q1\":{\"columns\":[\"K\",\"A\"],\"key_columns\":[0],\"rows\":{\"key1\":[[\"x\"]]}}," + validEntry + "}}") });
+    T(ok is System.Collections.IDictionary dict && dict.Count == 2, "E09-2 control: valid entries decode at load");
+}
+// E09-4: refresh guard semantics (new API, probed by reflection).
+T(RefreshMovedM != null && GuardedResultM != null && ShouldPublishM != null, "E09-4: refresh guard functions exist");
+if (RefreshMovedM != null && GuardedResultM != null && ShouldPublishM != null)
+{
+    T((bool)RefreshMovedM.Invoke(null, new object?[] { "a", "a" })! == false, "E09-4: stable stamp is not moved");
+    T((bool)RefreshMovedM.Invoke(null, new object?[] { "a", "b" })! == true, "E09-4: changed stamp is moved");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "SAME", true })! == "STALE_DATA", "E09-4: SAME becomes STALE_DATA when moved");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "DIFF", true })! == "STALE_DATA", "E09-4: DIFF becomes STALE_DATA when moved");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "NEW", true })! == "NEW", "E09-4: NEW passes through when moved");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "ERROR", true })! == "ERROR", "E09-4: ERROR passes through when moved");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "SAME", false })! == "SAME", "E09-4: SAME stands when stable");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "DIFF", false })! == "DIFF", "E09-4: DIFF stands when stable");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "NEW", false })! == "NEW", "E09-4: NEW stands when stable");
+    T((string)GuardedResultM.Invoke(null, new object?[] { "ERROR", false })! == "ERROR", "E09-4: ERROR stands when stable");
+    T((bool)ShouldPublishM.Invoke(null, new object?[] { 1, false })! == true, "E09-4: publish when stored and stable");
+    T((bool)ShouldPublishM.Invoke(null, new object?[] { 1, true })! == false, "E09-4: no publish when moved");
+    T((bool)ShouldPublishM.Invoke(null, new object?[] { 0, false })! == false, "E09-4: no publish when nothing stored");
+}
+// Preservation: verdicts the base already gets right must not move.
+{
+    var a = NewResult(new[] { "K", "A" }, new[] { 0 }); PutRows(a, "key1", new[] { "x" });
+    var b = NewResult(new[] { "K", "A" }, new[] { 0 }); PutRows(b, "key1", new[] { "x" });
+    var d = CallDiff(a, b);
+    T(d.Same && d.Cols.Count == 0, "PRESERVE: identical keyed results compare SAME");
+}
+{
+    var a = NewResult(new[] { "A" }, new int[0]); PutMs(a, "m1", 3);
+    var b = NewResult(new[] { "A" }, new int[0]); PutMs(b, "m1", 3);
+    T(CallDiff(a, b).Same, "PRESERVE: identical unkeyed results compare SAME");
+}
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 }); PutRows(a, "key1", new[] { "x", "y" });
+    var b = NewResult(new[] { "K", "A", "B" }, new[] { 0 }); PutRows(b, "key1", new[] { "z", "y" });
+    var d = CallDiff(a, b);
+    T(!d.Same && ColsOf(d) == "A", "PRESERVE: single-column change attributes that column");
+}
+{
+    var a = NewResult(new[] { "K", "A", "B" }, new[] { 0 }); PutRows(a, "key1", new[] { "x", "y" });
+    var b = NewResult(new[] { "K", "A", "B" }, new int[0]); PutMs(b, "m1", 1);
+    var d = CallDiff(a, b);
+    T(!d.Same && new HashSet<string>(d.Cols).SetEquals(new[] { "K", "A", "B" }),
+      "PRESERVE: key-shape change attributes key and value columns");
+}
+{
+    var a = NewResult(new[] { "A" }, new int[0]); PutMs(a, "m1", int.MaxValue); PutMs(a, "m2", int.MaxValue);
+    var b = NewResult(new[] { "A" }, new int[0]);
+    var d = CallDiff(a, b);
+    T(!d.Same && d.Groups == 4294967294L, "PRESERVE: unkeyed delta accumulates exactly in 64-bit");
+}
+{
+    var a = NewResult(new[] { "K", "A" }, new[] { 0 }); PutRows(a, "key1", new[] { "x" });
+    var json1 = (JsonObject)ToJsonM!.Invoke(null, new[] { a })!;
+    var back = FromJsonM!.Invoke(null, new object[] { json1.DeepClone() })!;
+    var json2 = (JsonObject)ToJsonM.Invoke(null, new[] { back })!;
+    T(JsonNode.DeepEquals(json1, json2) && CallDiff(a, back).Same, "PRESERVE: well-formed baseline round-trips unchanged");
+}
+// E09-3, E09-8, E09-9: capture shaping through Build (new API, probed by reflection).
+string vaultDir = Path.Combine(Path.GetTempPath(), "pbz-snapcore-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(vaultDir);
+try
+{
+    var vault = Vault.Open(vaultDir);
+    T(BuildM != null, "E09-3/E09-8/E09-9: Build exists");
+    if (BuildM != null)
+    {
+        object Build(List<string> cols, List<object?[]> rows, string[] keys)
+            => BuildM.Invoke(null, new object?[] { cols, rows, keys, vault })!;
+        T(ThrowsBadRequest(() => Build(new List<string> { "[M]", "M", "K" },
+            new List<object?[]> { new object?[] { "1", "2", "3" } }, new[] { "M" })),
+          "E09-3: ambiguous normalized result names refused at capture");
+        // Build equals an independently computed reference shaping (small keyed case).
+        var built = Build(new List<string> { "K", "A" },
+            new List<object?[]> { new object?[] { "k1", "v1" }, new object?[] { "k1", "v2" }, new object?[] { "k2", "v1" } },
+            new[] { "K" });
+        var expected = NewResult(new[] { "K", "A" }, new[] { 0 });
+        var g1 = new List<string[]> { new[] { vault.Hmac("v1") }, new[] { vault.Hmac("v2") } };
+        g1.Sort((x, y) => string.CompareOrdinal(x[0], y[0]));
+        PutRows(expected, vault.HmacTuple(new object?[] { "k1" }), g1.ToArray());
+        PutRows(expected, vault.HmacTuple(new object?[] { "k2" }), new[] { vault.Hmac("v1") });
+        var builtJson = (JsonObject)ToJsonM!.Invoke(null, new[] { built })!;
+        var expectedJson = (JsonObject)ToJsonM.Invoke(null, new[] { expected })!;
+        T(JsonNode.DeepEquals(builtJson, expectedJson), "E09-9 control: Build output equals reference shaping on a small keyed result");
+        // E09-8: stored order equals the element-wise order and the join order.
+        var rows = new List<object?[]>();
+        for (int i = 0; i < 30; i++) rows.Add(new object?[] { "k", "val" + i, "w" + i });
+        var big = Build(new List<string> { "K", "A", "B" }, rows, new[] { "K" });
+        var bigRows = ((Dictionary<string, List<List<string>>>)resultType.GetField("Rows")!.GetValue(big)!)[vault.HmacTuple(new object?[] { "k" })];
+        var elemSorted = bigRows.OrderBy(r => r, Comparer<List<string>>.Create((x, y) =>
+        {
+            for (int i = 0; i < Math.Min(x.Count, y.Count); i++) { int c = string.CompareOrdinal(x[i], y[i]); if (c != 0) return c; }
+            return x.Count.CompareTo(y.Count);
+        })).ToList();
+        var joinSorted = bigRows.OrderBy(r => string.Join(",", r), StringComparer.Ordinal).ToList();
+        T(bigRows.SequenceEqual(elemSorted) && bigRows.SequenceEqual(joinSorted),
+          "E09-8: duplicate-key row order equals element-wise and join orders for hex cells");
+        // E09-9: a wide composite-key result equals the reference shaping.
+        var cols = Enumerable.Range(0, 40).Select(i => "c" + i).ToList();
+        var wrows = new List<object?[]>();
+        for (int r = 0; r < 50; r++)
+        {
+            var row = new object?[40];
+            for (int c = 0; c < 40; c++) row[c] = "g" + (r / 3) + "v" + c + ((c == 3 || c == 17) ? "" : "x" + r);
+            wrows.Add(row);
+        }
+        var wide = Build(cols, wrows, new[] { "c3", "c17" });
+        var keyIdx = new List<int> { 3, 17 };
+        var exp = NewResult(cols.ToArray(), keyIdx.ToArray());
+        var expRows = (Dictionary<string, List<List<string>>>)resultType.GetField("Rows")!.GetValue(exp)!;
+        foreach (var row in wrows)
+        {
+            string kh = vault.HmacTuple(keyIdx.Select(i => row[i]));
+            var cells = new List<string>();
+            for (int i = 0; i < row.Length; i++) if (!keyIdx.Contains(i)) cells.Add(vault.Hmac(row[i]));
+            if (!expRows.TryGetValue(kh, out var l)) expRows[kh] = l = new List<List<string>>();
+            l.Add(cells);
+        }
+        foreach (var l in expRows.Values)
+            l.Sort((x, y) => { for (int i = 0; i < Math.Min(x.Count, y.Count); i++) { int c = string.CompareOrdinal(x[i], y[i]); if (c != 0) return c; } return x.Count.CompareTo(y.Count); });
+        var wideJson = (JsonObject)ToJsonM!.Invoke(null, new[] { wide })!;
+        var expJson = (JsonObject)ToJsonM.Invoke(null, new[] { exp })!;
+        T(JsonNode.DeepEquals(wideJson, expJson), "E09-9: wide composite-key Build equals reference shaping");
+        var vc = (List<string>)resultType.GetProperty("ValueColumns")!.GetValue(wide)!;
+        T(vc.Count == 38 && vc[0] == "c0" && vc[3] == "c4", "E09-9: ValueColumns excludes exactly the key columns");
+    }
+}
+finally { Directory.Delete(vaultDir, true); }
+
+Console.WriteLine(failures.Count == 0 ? "snapshot core acceptance passed" : $"snapshot core acceptance FAILED ({failures.Count})");
+Environment.ExitCode = failures.Count == 0 ? 0 : 1;
+''', "utf-8")
+    label = "offline snapshot core: exact verdicts, attribution, validation and guards"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "SnapshotCore.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"snapshot core acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"snapshot core build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
+    test_snapshot_core(tmp)
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")
