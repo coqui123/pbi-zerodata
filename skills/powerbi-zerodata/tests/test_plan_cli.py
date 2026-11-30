@@ -104,6 +104,13 @@ class PlanCliParseTests(unittest.TestCase):
         self.assertTrue(args.what_if)
         self.assertFalse(args.remove)
 
+    def test_rewrite_strict_parses(self):
+        # PKG-T1-02 (A-rewrite-2): --strict is opt-in and defaults off.
+        args = self.parser.parse_args(["rewrite", "qualify", "[X]", "--strict"])
+        self.assertTrue(args.strict)
+        plain = self.parser.parse_args(["rewrite", "qualify", "[X]"])
+        self.assertFalse(plain.strict)
+
     def test_changes_against_parses(self):
         args = self.parser.parse_args(["changes", "--against", "other-workspace"])
         self.assertEqual(args.against, "other-workspace")
@@ -183,6 +190,18 @@ class PlanCliWireTests(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             rc = cli.main(["--workspace", self.root, "--project", "Parity", *argv])
         return rc, json.loads(out.getvalue()), err.getvalue()
+
+    def test_rewrite_strict_reaches_run(self):
+        # PKG-T1-02 (A-rewrite-2): dispatch forwards --strict to rewrite.run, default off.
+        from unittest.mock import Mock, patch
+        with patch("pbz.rewrite.run", Mock(return_value={"verb": "rewrite", "result": "CHANGED"})) as run_mock:
+            rc, _body, _err = self._cli(["rewrite", "qualify", "[Total Sales]", "--strict"])
+            self.assertEqual(rc, 0)
+            self.assertIs(run_mock.call_args.kwargs.get("strict"), True)
+            run_mock.reset_mock()
+            rc, _body, _err = self._cli(["rewrite", "qualify", "[Total Sales]"])
+            self.assertEqual(rc, 0)
+            self.assertIs(run_mock.call_args.kwargs.get("strict"), False)
 
     def test_relationship_paths_on_the_parity_model(self):
         rc, body, _err = self._cli(["relationship", "paths", "Sales", "Date"])

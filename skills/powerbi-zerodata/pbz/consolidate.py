@@ -493,8 +493,8 @@ def merge(ws, project, dup: str, into: str, keep_alias: bool | None = None, forc
                                       f"{d.table} in " + ", ".join(sorted(refused)) + ": edit those filters by hand "
                                       "(or merge into a measure of the same table)")
     if leftovers:
-        warnings.append({"code": "UNRETARGETED", "files": sorted(leftovers),
-                         "message": f"references to [{d.name}] remain (pbz validate names them): fix them by hand"})
+        raise PbzError("REFUSED", f"references to duplicate measure [{d.name}] remain in "
+                                   + ", ".join(sorted(leftovers)) + "; nothing was changed")
     files = sorted(os.path.relpath(p, ws.mirror).replace("\\", "/") for p in plan)
     if not dry_run:
         commit_bytes(_write_ops(list(plan.items())))

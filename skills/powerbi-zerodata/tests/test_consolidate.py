@@ -418,10 +418,63 @@ def main() -> int:
     clean_mirror(ws, project, "calc group")
     pushed(ws, project, "calc group")
 
+    # ================================================================ 4. PKG-T1-02: merge must refuse on unretargeted references
+    # A filter whose field header binds the duplicate through a Source alias defined in the
+    # sibling filter object is not retargeted by any planner (its field header resolves to the
+    # duplicate's table, the rename planner binds the target's table, and the move planner only
+    # sees aliases inside its own scope). The reference survives rewriting: the merge must
+    # refuse instead of committing the duplicate's removal.
+    def alias_fixture(prefix):
+        tmp, ws, project = setup(prefix)
+        mdef = os.path.join(project.mirror_model, "definition")
+        rdef = os.path.join(project.mirror_report, "definition")
+        scaffold.measure_table(ws, project, "_Measures")
+        mp = os.path.join(mdef, "tables", "_Measures.tmdl")
+        wr(mp, rd(mp).replace("\tcolumn Value", "\tmeasure 'Copy Total' = SUM(Sales[Amount])\n\t\tformatString: #,0\n"
+                                                "\t\tlineageTag: 13000000-0000-0000-0000-000000000009\n\n\tcolumn Value", 1))
+        alias_field = {"Measure": {"Expression": {"SourceRef": {"Source": "Sales"}}, "Property": "Sales Copy"}}
+        vdir = os.path.join(rdef, "pages", "p1", "visuals", "v_alias")
+        wj(os.path.join(vdir, "visual.json"), {
+            "$schema": f"{SCHEMA}/visualContainer/2.4.0/schema.json", "name": "v_alias",
+            "position": {"x": 1, "y": 1, "z": 1, "height": 10, "width": 10},
+            "visual": {"visualType": "card",
+                       "query": {"queryState": {"Values": {"projections": [
+                           {"field": col("Sales", "Region"), "queryRef": "Sales.Region"}]}}}},
+            "filterConfig": {"filters": [{"field": alias_field, "type": "Include",
+                                          "filter": {"Version": 2,
+                                                     "From": [{"Name": "Sales", "Entity": "Sales", "Type": 0}],
+                                                     "Where": [{"Condition": {"Comparison": {"ComparisonKind": 2,
+                                                                "Left": {"Measure": {"Expression": {"SourceRef": {"Source": "Sales"}},
+                                                                                     "Property": "Sales Copy"}},
+                                                                "Right": {"Literal": {"Value": "0L"}}}}}]}}]}})
+        return tmp, ws, project
+
+    tmp4, ws, project = alias_fixture("pbzcons4-")
+    before = mirror.mirror_texts(ws, project)
+    refused(consolidate.merge, ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
+            keep_alias=False, force=True, dry_run=True, code="REFUSED")
+    check(mirror.mirror_texts(ws, project) == before, "a dry-run merge refused for leftovers wrote files")
+    try:
+        consolidate.merge(ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
+                          keep_alias=False, force=True)
+        check(False, "merge with a surviving reference should fail with REFUSED")
+    except PbzError as e:
+        check(e.code == "REFUSED", f"merge refusal code: {e.code} (want REFUSED)")
+        check("v_alias" in e.detail and "visual.json" in e.detail,
+              f"the refusal does not name the leftover file: {e.detail}")
+    check(mirror.mirror_texts(ws, project) == before,
+          "merge committed the duplicate's removal while a report reference survived")
+    tmp5, ws, project = alias_fixture("pbzcons5-")
+    kept = consolidate.merge(ws, project, "'Sales'[Sales Copy]", "'_Measures'[Copy Total]",
+                             keep_alias=True, force=True)
+    outputs.append(kept)
+    check(kept["result"] == "MERGED" and kept["alias_kept"],
+          f"alias-retained control merge over the same fixture must still succeed: {kept}")
+
     blob = json.dumps(outputs, ensure_ascii=False)
     for s in test_parity.SECRETS:
         check(s not in blob, f"secret in verb output: {s!r}")
-    for t in (tmp1, tmp2, tmp3):
+    for t in (tmp1, tmp2, tmp3, tmp4, tmp5):
         shutil.rmtree(t, ignore_errors=True)
     for f in fails:
         print("FAIL", f)

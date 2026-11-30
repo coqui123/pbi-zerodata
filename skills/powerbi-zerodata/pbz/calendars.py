@@ -18,15 +18,14 @@ def _model(project):
     return mdef, tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
 
 
-def _insert(mdef, doc, node, block: str, root: str):
+def _insert(path: str, doc, node, block: str, root: str, bom: bytes, expected: bytes) -> bytes:
     _s, end = tmdl.block_span(doc, node)
     eol = "\r\n" if "\r\n" in doc.text else "\n"
     if end > 0 and doc.text[end - 1] != "\n":
         block = eol + block
     text = doc.text[:end] + block + ("" if block.endswith(eol) else eol) + doc.text[end:]
-    path = os.path.join(mdef, *doc.path.split("/"))
-    _old, bom = read_text(path)
-    commit_bytes([("write", path, text, bom)], root=root)
+    commit_bytes([("write", path, text, bom)], root=root, expected={path: expected})
+    return bom + text.encode("utf-8")
 
 
 def _named_calendar(table_node, name: str):
@@ -65,9 +64,11 @@ def add_calendar(ws, project, table: str, name: str, column: str, unit: str = "D
              f"{ind}\t\tunit: {unit}\n")
     doc = model.docs[found.node.file]
     path = _definition_path(mdef, doc)
-    with open(path, "rb") as handle:
-        previous = handle.read()
-    _insert(mdef, doc, found.node, block, ws.root)
+    text, bom = read_text(path)
+    previous = bom + text.encode("utf-8")
+    if text != doc.text:
+        raise PbzError("RECOVERY_REQUIRED", "file changed since it was read")
+    written = _insert(path, doc, found.node, block, ws.root, bom, previous)
     node = None
     try:
         again = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
@@ -77,7 +78,10 @@ def add_calendar(ws, project, table: str, name: str, column: str, unit: str = "D
     except Exception:
         node = None
     if node is None:
-        commit_bytes([("write_bytes", path, previous)], root=ws.root)
+        try:
+            commit_bytes([("write_bytes", path, previous)], root=ws.root, expected={path: written})
+        except PbzError as exc:
+            raise PbzError("RECOVERY_REQUIRED", "file changed before restore") from exc
         raise PbzError("BAD_REQUEST", "calendar block did not parse")
     return {"verb": "calendar", "action": "add", "table": found.name, "name": node.name, "unit": unit}
 
@@ -105,9 +109,11 @@ def set_kpi(ws, project, measure: str, target: str | None, status: str | None, t
         lines.append(f"{ind}\ttrendExpression = {trend}")
     doc = model.docs[found.node.file]
     path = _definition_path(mdef, doc)
-    with open(path, "rb") as handle:
-        previous = handle.read()
-    _insert(mdef, doc, found.node, "\n".join(lines) + "\n", ws.root)
+    text, bom = read_text(path)
+    previous = bom + text.encode("utf-8")
+    if text != doc.text:
+        raise PbzError("RECOVERY_REQUIRED", "file changed since it was read")
+    written = _insert(path, doc, found.node, "\n".join(lines) + "\n", ws.root, bom, previous)
     node = None
     try:
         again = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
@@ -116,7 +122,10 @@ def set_kpi(ws, project, measure: str, target: str | None, status: str | None, t
     except Exception:
         node = None
     if node is None:
-        commit_bytes([("write_bytes", path, previous)], root=ws.root)
+        try:
+            commit_bytes([("write_bytes", path, previous)], root=ws.root, expected={path: written})
+        except PbzError as exc:
+            raise PbzError("RECOVERY_REQUIRED", "file changed before restore") from exc
         raise PbzError("BAD_REQUEST", "kpi block did not parse")
     return {"verb": "kpi", "action": "set", "measure": found.name,
             "set": [p for p, v in (("target", target), ("status", status), ("trend", trend)) if v]}

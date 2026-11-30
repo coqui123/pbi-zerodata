@@ -214,6 +214,137 @@ class PlanPureTests(unittest.TestCase):
                      if node.kind == "kpi" and node.parent is not None and node.parent.name == "Total Sales")
         self.assertEqual(block.kind, "kpi")
 
+    # ---------------------------------------------------------- PKG-T1-02: calendars verified-state gating (A-calendars-2)
+    def _file_bytes(self, rel: str) -> bytes:
+        with open(os.path.join(self.project.mirror_model, "definition", *rel.split("/")), "rb") as handle:
+            return handle.read()
+
+    def _append_file(self, rel: str, data: bytes) -> bytes:
+        path = os.path.join(self.project.mirror_model, "definition", *rel.split("/"))
+        with open(path, "ab") as handle:
+            handle.write(data)
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_calendar_refuses_when_file_changes_between_parse_and_read(self):
+        real_model = calendars._model
+        before = self._file_bytes("tables/Date.tmdl")
+
+        edited = {"done": False}
+
+        def parse_then_edit(project):
+            out = real_model(project)
+            if not edited["done"]:
+                edited["done"] = True
+                self._append_file("tables/Date.tmdl", b"\n")
+            return out
+
+        with patch.object(calendars, "_model", side_effect=parse_then_edit):
+            with self.assertRaises(PbzError) as caught:
+                calendars.add_calendar(self.ws, self.project, "Date", "Order", "Date", unit="Day")
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(self._file_bytes("tables/Date.tmdl"), before + b"\n",
+                         "the verb wrote over a file that no longer matched what it parsed")
+
+    def test_calendar_refuses_when_file_changes_between_read_and_commit(self):
+        real_insert = calendars._insert
+
+        def edit_then_insert(*args, **kwargs):
+            # Signature-agnostic seam: locate the target file from whichever
+            # calling convention _insert uses (positional or keyword), land
+            # the concurrent edit, then call through with the original call.
+            values = list(args) + list(kwargs.values())
+            doc = next((a for a in values if hasattr(a, "path")), None)
+            mdef = next((a for a in values if isinstance(a, str) and os.path.isdir(a)), None)
+            direct = next((a for a in values if isinstance(a, str) and a.endswith(".tmdl")), None)
+            path = direct or os.path.join(mdef, *doc.path.split("/"))
+            with open(path, "ab") as handle:
+                handle.write(b"\n")
+            return real_insert(*args, **kwargs)
+
+        before = self._file_bytes("tables/Date.tmdl")
+        with patch.object(calendars, "_insert", side_effect=edit_then_insert):
+            with self.assertRaises(PbzError) as caught:
+                calendars.add_calendar(self.ws, self.project, "Date", "Order", "Date", unit="Day")
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(self._file_bytes("tables/Date.tmdl"), before + b"\n",
+                         "the commit overwrote the concurrent edit (or restored over it)")
+
+    def _restore_race(self, rel: str, invoke) -> None:
+        real_load = tmdl.load_model
+        calls = {"n": 0}
+        mutated: dict[str, bytes] = {}
+
+        def load_then_break(mdef, *args, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_load(mdef, *args, **kw)
+            mutated["bytes"] = self._append_file(rel, b"\n// concurrent\n")
+            raise RuntimeError("verification reload failed")
+
+        with patch.object(tmdl, "load_model", side_effect=load_then_break):
+            with self.assertRaises(PbzError) as caught:
+                invoke()
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        self.assertEqual(self._file_bytes(rel), mutated["bytes"],
+                         "the restore overwrote the concurrent edit")
+
+    def test_calendar_restore_refuses_over_concurrent_edit(self):
+        self._restore_race("tables/Date.tmdl",
+                           lambda: calendars.add_calendar(self.ws, self.project, "Date", "Order", "Date", unit="Day"))
+
+    def test_kpi_restore_refuses_over_concurrent_edit(self):
+        self._restore_race("tables/Sales.tmdl",
+                           lambda: calendars.set_kpi(self.ws, self.project, "[Total Sales]", "[Base Unused]", None, None))
+
+    # ---------------------------------------------------------- PKG-T1-02: rewrite strict mode (A-rewrite-2)
+    def test_rewrite_strict_refuses_not_run_with_closed_desktop(self):
+        self._insert_measure("Strict Div", "a/b", "10000000-0000-0000-0000-000000000094")
+        before = self._file_bytes("tables/Sales.tmdl")
+        with self._closed_desktop():
+            with self.assertRaises(PbzError) as caught:
+                rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._file_bytes("tables/Sales.tmdl"), before,
+                         "the strict refusal changed the measure file")
+        self.assertEqual(self._model().measure("Strict Div").expression.strip(), "a/b")
+
+    def test_rewrite_strict_verdicts(self):
+        from unittest.mock import Mock
+        self._insert_measure("Strict Div", "a/b", "10000000-0000-0000-0000-000000000095")
+        stub = Mock(return_value={"status": "NOT_RUN"})
+        before = self._file_bytes("tables/Sales.tmdl")
+        with self._closed_desktop(), patch("pbz.rewrite.compile_candidate", stub):
+            with self.assertRaises(PbzError) as caught:
+                rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(stub.call_count, 1, "the verdict must be computed exactly once")
+            self.assertEqual(self._file_bytes("tables/Sales.tmdl"), before,
+                             "the strict refusal changed the measure file")
+            self.assertEqual(self._model().measure("Strict Div").expression.strip(), "a/b")
+            stub.return_value = {"status": "FAIL"}
+            with self.assertRaises(PbzError) as caught:
+                rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertIn("failed validation", caught.exception.detail)
+            stub.return_value = {"status": "PASS"}
+            out = rewrite.run(self.ws, self.project, "divide", "[Strict Div]", accept_semantic=True, strict=True)
+            self.assertEqual(out["result"], "CHANGED")
+            self.assertIn("DIVIDE(a, b)", self._model().measure("Strict Div").expression)
+
+    def test_rewrite_default_mode_not_run_still_writes(self):
+        # Control, passes on the base by design: without strict, a NOT_RUN verdict
+        # still writes, exactly as today. Kept in its own method so the base run
+        # reaches it (the strict methods above are red on the base).
+        from unittest.mock import Mock
+        self._insert_measure("Loose Div", "a/b", "10000000-0000-0000-0000-000000000096")
+        stub = Mock(return_value={"status": "NOT_RUN"})
+        with self._closed_desktop(), patch("pbz.rewrite.compile_candidate", stub):
+            out = rewrite.run(self.ws, self.project, "divide", "[Loose Div]", accept_semantic=True)
+        self.assertEqual(out["result"], "CHANGED", "default mode keeps today's unverified-write behavior")
+        self.assertIn("DIVIDE(a, b)", self._model().measure("Loose Div").expression,
+                      "the default-mode write did not land")
+
     def test_dax_arity_names_the_function(self):
         before = daxcatalog.findings(self._model())
         self.assertFalse(any(item["object"] == "[Total Sales]" for item in before))

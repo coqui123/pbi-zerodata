@@ -1595,6 +1595,17 @@ class InstallerEntryPointTests(unittest.TestCase):
                     self.assertEqual(json.loads(result.stdout), [str(guard), '--agent', 'claude'])
 
 
+class RewriteStrictForwardingTests(unittest.TestCase):
+    # PKG-T1-02 (A-rewrite-2): the MCP rewrite tool forwards strict as --strict, default off.
+    def test_strict_forwards_as_flag(self):
+        tool = mcp.BY_NAME["rewrite"]
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, _cwd = mcp.build_argv(tool, {"action": "qualify", "target": "[X]", "strict": True}, tmp, None)
+            self.assertIn("--strict", argv)
+            plain, _cwd = mcp.build_argv(tool, {"action": "qualify", "target": "[X]"}, tmp, None)
+            self.assertNotIn("--strict", plain)
+
+
 class CatalogBuilderTests(unittest.TestCase):
     def setUp(self):
         from contextlib import ExitStack
@@ -1758,7 +1769,8 @@ def main() -> int:
 
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
                                 for cls in (OutputBudgetTests, GitHookTests, InstallerTransactionTests,
-                                            InstallerEntryPointTests, CatalogBuilderTests)])
+                                            InstallerEntryPointTests, CatalogBuilderTests,
+                                            RewriteStrictForwardingTests)])
     check(unittest.TextTestRunner().run(suite).wasSuccessful(), "budget / git hook fixtures")
     tmp = tempfile.mkdtemp(prefix="pbzmcp-")
     root = os.path.join(tmp, "ws")
