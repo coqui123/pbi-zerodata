@@ -638,8 +638,35 @@ def _reject_constant(token):
     raise ValueError(f'non-standard constant: {token}')
 
 
+def _resolved(path):
+    path = Path(path)
+    if path.exists():
+        return path.resolve()
+    for _ in range(40):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            break
+        target = Path(target)
+        if not target.is_absolute():
+            target = path.parent.resolve() / target
+        path = target
+    if os.name == 'nt':
+        # os.readlink on Windows can return the extended-length form
+        # (\\?\ or \\?\UNC\); Path.resolve() preserves that prefix when
+        # the input already carries it, which would break equality with
+        # a plainly spelled path to the same file. The strip mirrors
+        # realpath's own conditions, so volume GUID paths keep theirs.
+        text = str(path)
+        if text.startswith('\\\\?\\UNC\\'):
+            path = Path('\\\\' + text[8:])
+        elif text.startswith('\\\\?\\') and text[5:7] == ':\\':
+            path = Path(text[4:])
+    return path.resolve()
+
+
 def _result_destination(parser, args, directory, report_paths):
-    destination = args.result_json.resolve()
+    destination = _resolved(args.result_json)
     if directory is not None and destination.is_relative_to(directory.resolve()):
         parser.error('--result-json must be outside the scanned directory')
 
@@ -647,7 +674,7 @@ def _result_destination(parser, args, directory, report_paths):
               BASELINE.with_name('offline_skips.json'), *report_paths]
     inputs.extend(Path(path) for path in (args.rollout, args.controls) if path is not None)
     for path in inputs:
-        if destination == path.resolve():
+        if destination == _resolved(path):
             parser.error(f'--result-json aliases input {path}')
         try:
             if destination.exists() and path.exists() and os.path.samefile(destination, path):
