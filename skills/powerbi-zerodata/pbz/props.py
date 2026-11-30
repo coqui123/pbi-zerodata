@@ -15,7 +15,7 @@ import uuid
 
 from . import tmdl
 from .common import PbzError, commit_bytes, read_text
-from .lexers import tmdl_name
+from .lexers import dax_table_name, tmdl_name
 from .tokens import TOKEN_RE, apply_edits
 
 CATEGORIES = ["Uncategorized", "Address", "City", "Continent", "Country", "County", "Latitude", "Longitude",
@@ -184,7 +184,10 @@ def _swap_child(doc, node, kind: str, block: str | None) -> list[tuple[int, int,
         return [(s, e, "")]
     if child is not None:
         s, e = tmdl.block_span(doc, child)
-        return [] if doc.text[s:e] == block else [(s, e, block)]
+        # block_span includes the blank line that separates the block from the next
+        # declaration; a block differing only by that separator is not a change.
+        existing = doc.text[s:e]
+        return [] if existing == block or existing == block + _eol(doc.text) else [(s, e, block)]
     return _insert_at_end(doc, node, block)
 
 
@@ -357,6 +360,39 @@ def run(ws, project, target: str | None = None, sets: list[str] | None = None, u
     return out
 
 
+def _read_block(doc, node, typ: str) -> str | None:
+    kind = "detailRowsDefinition" if typ == "daxblock" else "alternateOf"
+    child = next((c for c in node.children if c.kind == kind), None)
+    if child is None:
+        return None
+    if typ == "daxblock":
+        s, e = tmdl.block_span(doc, child)
+        first, _, rest = doc.text[s:e].partition("\n")
+        inline = first.partition("=")[2].strip()
+        indent = "\t" * (child.indent + 1)
+        body = [line.removeprefix(indent) for line in rest.splitlines()]
+        while body and not body[-1].strip():
+            body.pop()
+        if inline.startswith("```"):
+            lines = []
+            for line in body:
+                if line.strip() == "```":
+                    break
+                lines.append(line)
+            return "\n".join(lines).strip() or None
+        parts = ([inline] if inline else []) + body
+        return "\n".join(parts).strip() or None
+    summarization = child.prop("summarization")
+    column = child.props.get("baseColumn", "").strip()
+    base = column or child.props.get("baseMeasure", "").strip()
+    parts = tmdl.split_dotted(base)
+    if summarization and len(parts) == 2:
+        table, name = parts
+        ref = f"{dax_table_name(table)}[{name}]" if column else f"[{name}]"
+        return f"{summarization}: {ref}"
+    return None
+
+
 def get(ws, project, target: str | None = None, kind: str | None = None, table: str | None = None,
         match: str | None = None, folder: str | None = None) -> dict:
     mdef = os.path.join(project.mirror_model, "definition")
@@ -364,20 +400,26 @@ def get(ws, project, target: str | None = None, kind: str | None = None, table: 
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
     rows = []
-    for k, label, node in _objects(model, target, kind, table, match, folder)[:500]:
+    objects = _objects(model, target, kind, table, match, folder)
+    for k, label, node in objects[:500]:
         doc = model.docs[node.file]
         rec = {"object": label, "kind": k}
         desc = [doc.text[r.start:r.end].strip() for r in doc.regions_for(node) if r.prop == "description"]
         if desc:
             rec["description"] = "\n".join(desc)
         for prop, (kinds, typ, _a) in PROPS.items():
-            if k not in kinds or typ == "description" or typ in _BLOCK_TYPES:
+            if k not in kinds or typ == "description":
                 continue
             if typ == "flag":
                 if any(ln.strip() == prop for ln in doc.text[slice(*tmdl.block_span(doc, node))].splitlines()
                        if len(ln) - len(ln.lstrip("\t")) == node.indent + 1):
                     rec[prop] = True
+            elif typ in ("daxblock", "altblock"):
+                value = _read_block(doc, node, typ)
+                if value is not None:
+                    rec[prop] = value
             elif prop in node.props:
                 rec[prop] = node.props[prop].strip()
         rows.append(rec)
-    return {"verb": "get", "project": project.name, "objects": rows}
+    return {"verb": "get", "project": project.name, "objects": rows,
+            "objects_total": len(objects), "more": len(objects) - len(rows)}
