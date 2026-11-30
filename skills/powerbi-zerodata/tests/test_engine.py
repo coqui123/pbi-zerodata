@@ -556,6 +556,46 @@ T124(NeedsBaseline("EQUAL") == true, "E02-6: baseline kept for EQUAL");
 foreach (var expect in new[] { "EMPTY", "NON_EMPTY", "LESS", "EQUAL", "OLS_INACCESSIBLE" })
     T124(RlsOutcome(RlsChk(expect, false), filtered) == "BAD_REQUEST", "class: " + expect + " with where is rejected");
 Assert(t124Failures.Count == 0, "PKG-T1-24 failures: " + string.Join("; ", t124Failures));
+// PKG-T1-25: additive check precision (E02-3). Collecting checks: one hosted run
+// reports every failing label before the single Assert at the end of the block.
+// The block drives the production Checks.AdditiveAggregate through its existing
+// public API, which exists unchanged on the base, so it compiles on the base
+// and fails by assertion.
+var t125Failures = new List<string>();
+void T125(bool ok, string label) { if (!ok) t125Failures.Add(label); }
+string AdditiveStatus(object? total, double tol, double absTol, params object?[] values)
+{
+    var agg = new Checks.AdditiveAggregate(0);
+    foreach (var v in values) agg.Accept(new object?[] { v });
+    var result = new JsonObject();
+    agg.Write(result, total, tol, absTol);
+    return (string?)result["status"] ?? "<none>";
+}
+// E02-3 reproductions: precision lost in accumulation or in the comparison.
+T125(AdditiveStatus(9007199254740992L, 0.0, 0.0, 9007199254740992L, 1L) == "FAIL", "E02-3: total 2^53 vs values 2^53 and 1 at tol 0 FAIL");
+T125(AdditiveStatus(1L, 0.0, 0.0, 9007199254740992L, 1L, -9007199254740992L) == "PASS", "E02-3: integral cancellation 2^53, 1, -2^53 vs total 1 at tol 0 PASS");
+var tenths = new object?[10];
+for (int i = 0; i < tenths.Length; i++) tenths[i] = 0.1m;
+T125(AdditiveStatus(1m, 0.0, 0.0, tenths) == "PASS", "E02-3: ten 0.1m vs total 1m at tol 0 PASS");
+T125(AdditiveStatus(9007199254740993m, 0.0, 0.5, 9007199254740992L, 1L) == "PASS", "E02-3: total 2^53+1 vs values 2^53 and 1 at abs_tol 0.5 PASS");
+T125(AdditiveStatus(9007199254740992m, 0.0, 0.0, 9007199254740992L, 1m) == "FAIL", "E02-3: total 2^53 decimal vs values 2^53 long and 1 decimal at tol 0 FAIL");
+T125(AdditiveStatus(9007199254740992L, 1e-18, 0.0, 9007199254740992L, 1L) == "FAIL", "E02-3: total 2^53 vs values 2^53 and 1 at tol 1e-18 FAIL");
+T125(AdditiveStatus(9007199254740992.0, 0.0, 0.0, 9007199254740992L, 1L) == "FAIL", "E02-3: total 2^53 double vs values 2^53 and 1 at tol 0 FAIL");
+// Preservation controls: pass on the base and after the change.
+T125(AdditiveStatus(9007199254740993L, 0.0, 0.0, 9007199254740992L, 1L) == "PASS", "control: total 2^53+1 vs values 2^53 and 1 at tol 0 PASS");
+T125(AdditiveStatus(5L, 0.0, 0.0, 2L, 3L) == "PASS", "control: 2 and 3 vs total 5 PASS");
+T125(AdditiveStatus(6L, 0.0, 0.0, 2L, 3L) == "FAIL", "control: 2 and 3 vs total 6 FAIL");
+T125(AdditiveStatus(0.0, 1e-9, 0.0, 1e16, 1.0, -1e16) == "PASS", "control: floating values keep legacy accumulation, 1e16 1 -1e16 vs total 0 at tol 1e-9 PASS");
+T125(AdditiveStatus(1.0, 0.0, 0.0, double.NaN) == "FAIL", "control: NaN value vs total 1 FAIL");
+T125(AdditiveStatus(double.PositiveInfinity, 0.0, 0.0, double.PositiveInfinity) == "PASS", "control: +Infinity value vs +Infinity total PASS");
+T125(AdditiveStatus(1L, 0.0, 0.0, 1L, double.PositiveInfinity) == "FAIL", "control: 1 and +Infinity vs total 1 FAIL");
+T125(AdditiveStatus(null, 0.0, 0.0) == "EMPTY", "control: no values and null total EMPTY");
+T125(AdditiveStatus(null, 0.0, 0.0, new object?[] { null }) == "EMPTY", "control: null value and null total EMPTY");
+T125(AdditiveStatus(9007199254740993m, 0.0, 0.5, 9007199254740992L) == "FAIL", "control: total 2^53+1 vs single value 2^53 at abs_tol 0.5 FAIL");
+T125(AdditiveStatus(9007199254740993m, 0.0, 1.0, 9007199254740992L) == "PASS", "control: total 2^53+1 vs single value 2^53 at abs_tol 1.0 PASS");
+T125(AdditiveStatus(0L, 0.0, 0.0, new object?[] { null, null }) == "PASS", "control: null values vs total 0 PASS");
+T125(AdditiveStatus(1L, 0.0, 0.0, new object?[] { null, null }) == "FAIL", "control: null values vs total 1 FAIL");
+Assert(t125Failures.Count == 0, "PKG-T1-25 failures: " + string.Join("; ", t125Failures));
 // PR 4a: exact int64 and tol == 0 assertions on Checks.ValuesEqual
 Assert(!Checks.ValuesEqual(9007199254740993L, 9007199254740992L, 0.0), "exact int64 tol=0 inequality");
 Assert(Checks.ValuesEqual(9007199254740993L, 9007199254740993L, 0.0), "exact int64 tol=0 identity");

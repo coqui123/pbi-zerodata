@@ -377,6 +377,9 @@ public static class Checks
     {
         readonly int column;
         double sum;
+        BigInteger exactNum;
+        BigInteger exactDen = BigInteger.One;
+        bool floatingSeen;
         bool any;
         public long RowsConsumed { get; private set; }
         public AdditiveAggregate(int column) { this.column = column; }
@@ -388,6 +391,16 @@ public static class Checks
             if (!Norm.IsNumeric(v)) throw new EngineException(ErrorClass.TYPE_MISMATCH, "additive needs numeric values");
             sum += Norm.ToDouble(v);
             any = true;
+            if (v is double or float) floatingSeen = true;
+            else if (!floatingSeen)
+            {
+                var (vn, vd) = Rational(v);
+                var g = BigInteger.GreatestCommonDivisor(exactDen, vd);
+                exactNum = exactNum * (vd / g) + vn * (exactDen / g);
+                exactDen = exactDen / g * vd;
+                var g2 = BigInteger.GreatestCommonDivisor(BigInteger.Abs(exactNum), exactDen);
+                if (g2 > BigInteger.One) { exactNum /= g2; exactDen /= g2; }
+            }
         }
         public void Write(JsonObject result, object? total, double tol) => Write(result, total, tol, 0);
         public void Write(JsonObject result, object? total, double tol, double absTol)
@@ -395,9 +408,19 @@ public static class Checks
             if (total == null && !any) { result["status"] = "EMPTY"; return; }
             if (total != null && !Norm.IsNumeric(total))
                 throw new EngineException(ErrorClass.TYPE_MISMATCH, "additive needs a numeric total");
-            // A positive absTol decides on the original total, never on its double conversion.
-            bool equal = absTol > 0 ? ExactWithin(total ?? 0, sum, tol, absTol)
-                : NumEqual(total == null ? 0 : Norm.ToDouble(total), sum, tol);
+            // Exact path: while every accepted value was an exact type, the accumulated
+            // rational decides, so large integral and decimal totals keep full precision.
+            // Any floating value, a nonfinite total, or a nonfinite tolerance keeps the
+            // legacy double decision below, bit-for-bit.
+            bool equal;
+            if (!floatingSeen && double.IsFinite(tol) && double.IsFinite(absTol) && absTol >= 0
+                && (total == null || IsExactType(total)
+                    || (total is double td && double.IsFinite(td))
+                    || (total is float tf && float.IsFinite(tf))))
+                equal = ExactWithinRational(total == null ? (BigInteger.Zero, BigInteger.One) : Rational(total), (exactNum, exactDen), tol, absTol);
+            else
+                equal = absTol > 0 ? ExactWithin(total ?? 0, sum, tol, absTol)
+                    : NumEqual(total == null ? 0 : Norm.ToDouble(total), sum, tol);
             result["status"] = equal ? "PASS" : "FAIL";
         }
     }
@@ -587,8 +610,13 @@ public static class Checks
     static bool ExactWithin(object a, object b, double tol, double absTol)
     {
         if (IsNonFinite(a) || IsNonFinite(b)) return IsNonFinite(a) && IsNonFinite(b) && Norm.ToDouble(a) == Norm.ToDouble(b);
-        var (an, ad) = Rational(a);
-        var (bn, bd) = Rational(b);
+        return ExactWithinRational(Rational(a), Rational(b), tol, absTol);
+    }
+
+    static bool ExactWithinRational((BigInteger Num, BigInteger Den) a, (BigInteger Num, BigInteger Den) b, double tol, double absTol)
+    {
+        var (an, ad) = a;
+        var (bn, bd) = b;
         var (tn, td) = Rational(tol);
         var (sn, sd) = Rational(absTol);
         // Over the common denominator ad * bd, A is x and B is y.
