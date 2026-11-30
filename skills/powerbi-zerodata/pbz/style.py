@@ -13,10 +13,13 @@ values and are never written. Edits are mirror edits: `pbz validate`, then `pbz 
 """
 from __future__ import annotations
 
+import decimal
 import difflib
 import json
+import math
 import os
 import re
+from decimal import Decimal, InvalidOperation
 
 from . import pbir, tmdl
 from .common import PbzError, commit_bytes, read_definition_text, write_text, list_names
@@ -107,6 +110,8 @@ def _num(raw: str) -> str:
         v = float(raw)
     except ValueError:
         raise PbzError("BAD_REQUEST", f"{raw} is not a number")
+    if not math.isfinite(v):
+        raise PbzError("BAD_REQUEST", f"{raw} is not a finite number")
     return (str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)) + "D"
 
 
@@ -175,12 +180,25 @@ def encode(code, raw: str, model, image_ref=None) -> dict:
         return _lit(_num(str(UNITS.get(raw.lower(), raw))))
     if code == "integer":
         try:
-            n = float(raw)
+            float(raw)
         except ValueError:
             raise PbzError("BAD_REQUEST", f"{raw} is not a whole number")
-        if not n.is_integer():
+        try:
+            with decimal.localcontext() as _ctx:
+                _ctx.traps[decimal.InvalidOperation] = True
+                d = Decimal(raw)
+        except InvalidOperation:
+            if Decimal(raw.lower().split("e", 1)[0]) == 0:
+                d = Decimal(0)
+            else:
+                raise PbzError("BAD_REQUEST", f"{raw} is out of range for a whole number")
+        if not d.is_finite():
             raise PbzError("BAD_REQUEST", f"{raw} is not a whole number")
-        return _lit(f"{int(n)}L")
+        if d > Decimal("9223372036854775807") or d < Decimal("-9223372036854775808"):
+            raise PbzError("BAD_REQUEST", f"{raw} is out of range for a whole number")
+        if d != d.to_integral_value():
+            raise PbzError("BAD_REQUEST", f"{raw} is not a whole number")
+        return _lit(f"{int(d)}L")
     if code == "color":
         return _color(raw, model)
     if code in ("text", "fontFamily", "formatString"):

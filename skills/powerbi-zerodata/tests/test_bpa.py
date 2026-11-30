@@ -388,6 +388,14 @@ def check_omitted_probes(check):
     check(examined == 0 and not hits, "one-direction relationship was examined")
 
 
+def _model_score_matches(reported, raw, n):
+    return reported == round(raw * math.log10(n), 1)
+
+
+def _report_score_matches(reported, raw):
+    return reported == round(raw, 1)
+
+
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="pbzbpa-")
     root = os.path.join(tmp, "ws")
@@ -620,9 +628,13 @@ def main() -> int:
     for o, label in ((out, "default"), (ov, "overlay")):
         n = o["model"]["objects"]
         model_raw = sum(f["severity"] for f in o["findings"] if f["scope"] == "model")
-        check(abs(o["model"]["score"] - round(model_raw * math.log10(n), 1)) < 0.11, f"model score formula ({label})")
+        check(_model_score_matches(o["model"]["score"], model_raw, n), f"model score formula ({label})")
         report_raw = sum(f["severity"] * (1 + f.get("excess", 0)) for f in o["findings"] if f["scope"] == "report")
-        check(abs(o["report"]["score"] - report_raw) < 0.11, f"report score formula ({label})")
+        check(_report_score_matches(o["report"]["score"], report_raw), f"report score formula ({label})")
+        check(not _model_score_matches(o["model"]["score"] + 0.1, model_raw, n), f"model score check rejects +0.1 ({label})")
+        check(not _model_score_matches(o["model"]["score"] - 0.1, model_raw, n), f"model score check rejects -0.1 ({label})")
+        check(not _report_score_matches(o["report"]["score"] + 0.1, report_raw), f"report score check rejects +0.1 ({label})")
+        check(not _report_score_matches(o["report"]["score"] - 0.1, report_raw), f"report score check rejects -0.1 ({label})")
         check(0 <= o["model"]["rate"] <= 100 and 0 <= o["report"]["rate"] <= 100, f"rate range ({label})")
         check(o["model"]["grade"] == bpa.grade(o["model"]["score"], "model"), f"model grade ({label})")
     hfk = len(hits(out, "HIDE_FOREIGN_KEYS"))

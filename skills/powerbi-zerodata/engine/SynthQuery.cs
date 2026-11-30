@@ -42,16 +42,29 @@ public static class SynthQuery
         null => null,
         bool b => JsonValue.Create(b),
         string s => JsonValue.Create(s),
-        DateTime d => JsonValue.Create(d.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture)),
+        DateTime d => JsonValue.Create(FormatDateTime(d)),
+        DateTimeOffset dto => JsonValue.Create(dto.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", CultureInfo.InvariantCulture)),
         double d when double.IsNaN(d) || double.IsInfinity(d) => JsonValue.Create(d.ToString(CultureInfo.InvariantCulture)),
         double d => JsonValue.Create(d),
+        float f when float.IsNaN(f) || float.IsInfinity(f) => JsonValue.Create(f.ToString(CultureInfo.InvariantCulture)),
         float f => JsonValue.Create((double)f),
-        decimal m => JsonValue.Create((double)m),
+        decimal m => JsonValue.Create(m),
         long l => JsonValue.Create(l),
         int i => JsonValue.Create(i),
         short s16 => JsonValue.Create((int)s16),
         byte b8 => JsonValue.Create((int)b8),
-        ulong u => JsonValue.Create((double)u),
+        ulong u => JsonValue.Create(u),
         _ => JsonValue.Create(Convert.ToString(v, CultureInfo.InvariantCulture) ?? ""),
     };
+
+    static string FormatDateTime(DateTime d)
+    {
+        string s = d.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture);
+        return d.Kind switch
+        {
+            DateTimeKind.Utc => s + "Z",
+            DateTimeKind.Local => s + d.ToString("zzz", CultureInfo.InvariantCulture),
+            _ => s,
+        };
+    }
 }
