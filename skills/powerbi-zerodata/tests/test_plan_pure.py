@@ -248,11 +248,18 @@ class PlanPureTests(unittest.TestCase):
     def test_calendar_refuses_when_file_changes_between_read_and_commit(self):
         real_insert = calendars._insert
 
-        def edit_then_insert(mdef, doc, node, block, root):
-            path = os.path.join(mdef, *doc.path.split("/"))
+        def edit_then_insert(*args, **kwargs):
+            # Signature-agnostic seam: locate the target file from whichever
+            # calling convention _insert uses (positional or keyword), land
+            # the concurrent edit, then call through with the original call.
+            values = list(args) + list(kwargs.values())
+            doc = next((a for a in values if hasattr(a, "path")), None)
+            mdef = next((a for a in values if isinstance(a, str) and os.path.isdir(a)), None)
+            direct = next((a for a in values if isinstance(a, str) and a.endswith(".tmdl")), None)
+            path = direct or os.path.join(mdef, *doc.path.split("/"))
             with open(path, "ab") as handle:
                 handle.write(b"\n")
-            return real_insert(mdef, doc, node, block, root)
+            return real_insert(*args, **kwargs)
 
         before = self._file_bytes("tables/Date.tmdl")
         with patch.object(calendars, "_insert", side_effect=edit_then_insert):

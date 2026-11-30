@@ -79,8 +79,13 @@ class ScaffoldAtomicTests(unittest.TestCase):
             return real_replace(path, data, root=root)
 
         with patch.object(common, "replace_bytes", side_effect=flaky_replace):
-            with self.assertRaises(OSError):
+            # Base: the raw OSError propagates from the per-file write loop.
+            # Fixed: commit_bytes restores its snapshot and wraps the write
+            # failure as PbzError FAILED (chained from the OSError).
+            with self.assertRaises((OSError, PbzError)) as caught:
                 scaffold.measure_table(ws, project, "Ghost")
+            if isinstance(caught.exception, PbzError):
+                self.assertEqual(caught.exception.code, "FAILED")
         self.assertIn("Ghost.tmdl", seen, "the table-file write never happened")
         self.assertIn("model.tmdl", seen, "the model.tmdl write was never attempted")
         self.assertEqual(_bytes(ws.mirror), before,
