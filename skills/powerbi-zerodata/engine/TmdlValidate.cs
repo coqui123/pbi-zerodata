@@ -164,15 +164,17 @@ public static class TmdlValidate
     }
 
     // Any descendant link refuses the whole cleanup (D1): the scan never follows a
-    // linked directory, and enumeration or attribute errors other than the not-found
-    // cases IsLink swallows propagate, so a scan failure aborts cleanup before any
-    // attribute or deletion work.
+    // linked directory. Classification reads attributes directly, so an entry whose
+    // attributes cannot be read (including one that vanished mid-scan) throws into
+    // CleanupSnapshot's catches instead of being skipped: a scan failure aborts
+    // cleanup before any attribute or deletion work.
     static bool TreeContainsLink(string root)
     {
         foreach (var entry in Directory.EnumerateFileSystemEntries(root))
         {
-            if (LinkGuard.IsLink(entry)) return true;
-            if (Directory.Exists(entry) && TreeContainsLink(entry)) return true;
+            var attributes = File.GetAttributes(entry);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint)) return true;
+            if (attributes.HasFlag(FileAttributes.Directory) && TreeContainsLink(entry)) return true;
         }
         return false;
     }
