@@ -2758,7 +2758,7 @@ def test_result_guard_battery() -> None:
         lookup, problems = check_lookup(items, submitted_ids)
         raw_problems = _id_problems(items, submitted_ids)
         for guard, actual in (("check_lookup", problems), ("_id_problems", raw_problems)):
-            ok = actual == wanted if name in ("missing-only", "faithful") else all(p in actual for p in wanted)
+            ok = sorted(actual) == sorted(wanted)
             expect(f"result guards: {guard} {name}", ok, {"expected": wanted, "actual": actual})
         if name == "faithful":
             expect("result guards: check_lookup faithful mapping", lookup == by_id(items), lookup)

@@ -518,6 +518,44 @@ class CiRegistrationTests(unittest.TestCase):
                             for step in _workflow_steps(text)),
                         'Expected the run and its following environment')
 
+    def test_workflow_discovers_job_level_env(self):
+        text = """jobs:
+  offline:
+    env:
+      PBZ_CI_CONTROLS: fixture
+    steps:
+      - run: python tests/run_offline.py
+"""
+        self.assertTrue(any(step['job'] == 'offline'
+                            and step['env'].get('PBZ_CI_CONTROLS') == 'fixture'
+                            and 'python tests/run_offline.py' in step['run']
+                            for step in _workflow_steps(text)),
+                        'Expected the job-level environment to be inherited by the step')
+
+    def test_workflow_discovers_workflow_level_env(self):
+        text = """env:
+  PBZ_CI_CONTROLS: fixture
+jobs:
+  offline:
+    steps:
+      - run: python tests/run_offline.py
+"""
+        self.assertTrue(any(step['job'] == 'offline'
+                            and step['env'].get('PBZ_CI_CONTROLS') == 'fixture'
+                            and 'python tests/run_offline.py' in step['run']
+                            for step in _workflow_steps(text)),
+                        'Expected the workflow-level environment to be inherited by the step')
+
+    def test_workflow_step_without_controls_declaration(self):
+        text = """jobs:
+  offline:
+    steps:
+      - run: python tests/run_offline.py
+"""
+        steps = [step for step in _workflow_steps(text) if step['job'] == 'offline']
+        self.assertTrue(steps and all('PBZ_CI_CONTROLS' not in step['env'] for step in steps),
+                        'Expected the executor step to be discovered with no controls declaration')
+
     def test_staged_checker_isolates_absolute_outer_index(self):
         root = Path(__file__).resolve().parents[3]
         with tempfile.TemporaryDirectory() as tmp:

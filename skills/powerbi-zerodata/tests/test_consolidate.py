@@ -82,6 +82,10 @@ def main() -> int:
 
     check(_push_problems({"result": "PUSHED", "findings": []}),
           "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
 
     def refused(fn, *args, code, **kw):
         try:

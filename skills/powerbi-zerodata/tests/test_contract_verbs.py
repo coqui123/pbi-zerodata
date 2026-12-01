@@ -28,9 +28,8 @@ def dispatch_verbs(text: str) -> list[str]:
     for line in body.splitlines():
         if line.lstrip().startswith("//"):
             continue
-        pattern, arrow, _ = line.partition("=>")
-        if arrow:
-            verbs.extend(re.findall(r'"([^"]*)"', pattern))
+        for segment in line.split("=>")[:-1]:
+            verbs.extend(re.findall(r'"([^"]*)"', segment))
     return verbs
 
 
@@ -164,6 +163,7 @@ class ContractVerbTests(unittest.TestCase):
     def test_contract_reports_missing_core_verbs(self):
         program = ('static JsonObject Dispatch { "probe" => a, "health" => b } '
                    'static readonly JsonSerializerOptions')
+        self.assertEqual(dispatch_verbs(program), ["probe", "health"])
         schema = {"$defs": {"verb": {"enum": ["probe", "health"]}}}
         problems = _contract_problems(program, schema, "### `probe`\n### `health`")
         self.assertTrue(any("core verbs" in problem for problem in problems),

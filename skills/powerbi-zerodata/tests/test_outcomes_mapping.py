@@ -125,6 +125,8 @@ def recover_problems(out, env, rc):
         problems.append(f"recover outcome status: {env['outcome']['status']}")
     if env["outcome"]["code"] != "NOT_FOUND":
         problems.append(f"recover outcome code: {env['outcome']['code']}")
+    if env["outcome"].get("exit_code") != 0:
+        problems.append(f"recover outcome exit_code: {env['outcome'].get('exit_code')}")
     return problems
 
 
@@ -230,6 +232,13 @@ class OutcomeMappingTests(unittest.TestCase):
         out = {"verb": "recover", "result": "NOT_FOUND"}
         env = {"outcome": {"status": "FAILED", "code": "NOTHING_TO_RECOVER"}}
         self.assertTrue(recover_problems(out, env, 0))
+
+    def test_recover_problems_pins_envelope_exit_code(self):
+        out = {"verb": "recover", "result": "NOT_FOUND"}
+        good = {"outcome": {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 0}}
+        self.assertFalse(recover_problems(out, good, 0))
+        bad = {"outcome": {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 1}}
+        self.assertTrue(recover_problems(out, bad, 0))
 
     def test_validate_only_appends_no_evidence(self):
         self._cli(["check", "--validate-only", "{}"])

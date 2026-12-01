@@ -48,6 +48,10 @@ def _main_body() -> int:
 
     check(_push_problems({"result": "PUSHED", "findings": []}),
           "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -185,13 +189,27 @@ def _main_body() -> int:
     return fails
 
 
-def _restoration_control() -> bool:
+def _run_body(body):
     orig = validate.report_author
     try:
-        with patch.object(validate, "report_author", lambda *a, **k: []):
-            raise RuntimeError("restoration control")
+        return body()
+    finally:
+        validate.report_author = orig
+
+
+def _restoration_control() -> bool:
+    orig = validate.report_author
+
+    def boom():
+        validate.report_author = lambda *a, **k: []
+        raise RuntimeError("restoration control")
+
+    try:
+        _run_body(boom)
     except RuntimeError:
         pass
+    else:
+        return False
     return validate.report_author is orig
 
 
@@ -200,10 +218,7 @@ def main() -> int:
         print("FAIL restoration control: report_author not restored after an exception")
         return 1
     orig = validate.report_author
-    try:
-        fails = _main_body()
-    finally:
-        validate.report_author = orig
+    fails = _run_body(_main_body)
     if validate.report_author is not orig:
         fails.append("restoration witness: validate.report_author was not restored")
     for f in fails:

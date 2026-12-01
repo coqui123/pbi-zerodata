@@ -185,6 +185,22 @@ class BpaFixAtomicTests(unittest.TestCase):
             finally:
                 case.tearDown()
 
+    def test_refusal_detail_leak_is_detectable(self):
+        def leaks_only_in_detail(ws, project, rules, dry_run=False):
+            err = common.PbzError("REFUSED", "unreadable")
+            err.detail = "secret-bytes"
+            raise err
+
+        case = BpaFixAtomicTests("test_unreadable_target_refuses_before_write")
+        self.addCleanup(case.doCleanups)
+        with patch("pbz.fix.run", leaks_only_in_detail):
+            case.setUp()
+            try:
+                with self.assertRaises(AssertionError):
+                    case.test_unreadable_target_refuses_before_write()
+            finally:
+                case.tearDown()
+
     def test_refusal_commit_is_detectable(self):
         def commits_before_refusal(ws, project, rules, dry_run=False):
             path = os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
