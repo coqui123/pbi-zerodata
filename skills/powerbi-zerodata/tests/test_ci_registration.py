@@ -36,16 +36,259 @@ def _workflow_jobs(text):
     yield from _workflow_fields(jobs, 2).items()
 
 
+def _field_key_value(header):
+    stripped = header.lstrip()
+    if stripped[:1] in ('"', "'"):
+        quote = stripped[0]
+        k = 1
+        while k < len(stripped):
+            ch = stripped[k]
+            if quote == '"' and ch == '\\':
+                k += 2
+                continue
+            if ch == quote:
+                if quote == "'" and stripped[k + 1:k + 2] == "'":
+                    k += 2
+                    continue
+                break
+            k += 1
+        rest = stripped[k + 1:].lstrip()
+        if k < len(stripped) and rest.startswith(':'):
+            return _flow_scalar(stripped[:k + 1]), rest[1:].strip()
+    key, _, value = header.partition(':')
+    return key.strip(), value.strip()
+
+
+def _is_property_only(line):
+    return not _strip_properties(_flow_strip_comments(line.strip())).strip()
+
+
 def _workflow_fields(lines, indent):
+    prefix = ' ' * indent
+    merged = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line[len(prefix):] if line.startswith(prefix) else None
+        if stripped is not None and (stripped == '?' or stripped.startswith('? ')):
+            key_text = _strip_properties(_strip_run_comment(stripped[1:])).strip()
+            j = i + 1
+            if not key_text:
+                while j < len(lines) and (not lines[j].strip() or lines[j].lstrip().startswith('#')
+                                          or _is_property_only(lines[j])):
+                    j += 1
+                if j < len(lines):
+                    key_text = _strip_properties(_strip_run_comment(lines[j].strip())).strip()
+                    j += 1
+            if key_text[:1] in ('"', "'"):
+                while j < len(lines):
+                    quote = key_text[0]
+                    scan = 1
+                    closed = False
+                    while scan < len(key_text):
+                        ch = key_text[scan]
+                        if quote == '"' and ch == '\\':
+                            scan += 2
+                            continue
+                        if ch == quote:
+                            if quote == "'" and key_text[scan + 1:scan + 2] == "'":
+                                scan += 2
+                                continue
+                            closed = True
+                            break
+                        scan += 1
+                    if closed:
+                        key_text = _flow_scalar(key_text[:scan + 1])
+                        break
+                    key_text += '\n' + lines[j].strip()
+                    j += 1
+            if key_text and re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', key_text):
+                indicator = key_text
+                verbatim = []
+                digit = next((ch for ch in indicator[1:] if ch in '123456789'), None)
+                content_indent = indent + int(digit) if digit is not None else None
+                k = j
+                while k < len(lines):
+                    nxt = lines[k]
+                    nstripped = nxt[len(prefix):] if nxt.startswith(prefix) else None
+                    if nstripped is not None and (nstripped == ':' or nstripped.startswith(': ')):
+                        break
+                    if nxt.strip():
+                        line_indent = len(nxt) - len(nxt.lstrip())
+                        if line_indent <= indent:
+                            break
+                        if content_indent is None:
+                            content_indent = line_indent
+                        elif line_indent < content_indent:
+                            break
+                    verbatim.append(nxt)
+                    k += 1
+                if k < len(lines):
+                    raw = []
+                    for entry in verbatim:
+                        if not entry.strip():
+                            raw.append(entry[content_indent:]
+                                       if content_indent is not None and len(entry) >= content_indent else '')
+                        elif content_indent is not None and entry.startswith(' ' * content_indent):
+                            raw.append(entry[content_indent:])
+                        else:
+                            raw.append(entry.strip())
+                    trailing = 0
+                    while raw and raw[-1] == '':
+                        raw.pop()
+                        trailing += 1
+                    if indicator.startswith('>'):
+                        core_text = ''
+                        blank_run = 0
+                        for entry in raw:
+                            if entry == '':
+                                blank_run += 1
+                                continue
+                            if not core_text:
+                                core_text = '\n' * blank_run + entry if blank_run else entry
+                            elif blank_run:
+                                core_text += '\n' * blank_run + entry
+                            else:
+                                core_text += ' ' + entry
+                            blank_run = 0
+                    else:
+                        core_text = '\n'.join(raw)
+                    if '-' in indicator:
+                        key_text = core_text
+                    elif '+' in indicator:
+                        key_text = core_text + ('\n' * (trailing + 1) if core_text else '')
+                    else:
+                        key_text = core_text + ('\n' if core_text else '')
+                    j = k
+            k = j
+            while k < len(lines) and (not lines[k].strip() or lines[k].lstrip().startswith('#')):
+                k += 1
+            if key_text and '\n' not in key_text and k < len(lines):
+                nxt = lines[k]
+                nstripped = nxt[len(prefix):] if nxt.startswith(prefix) else None
+                if nstripped is not None and (nstripped == ':' or nstripped.startswith(': ')):
+                    merged.append(prefix + json.dumps(key_text) + ': ' + nstripped[1:].strip())
+                    i = k + 1
+                    continue
+        merged.append(line)
+        i += 1
+    cleaned = []
+    for line in merged:
+        if line.startswith(prefix):
+            rest = line[len(prefix):]
+            if rest[:1] in ('!', '&'):
+                stripped_rest = _strip_properties(rest)
+                if stripped_rest != rest:
+                    line = prefix + stripped_rest
+        cleaned.append(line)
+    pattern = prefix + r'(?:[\w.-]+|"(?:\\.|[^"\\])*"|\'(?:\'\'|[^\'])*\')[ \t]*:'
+    joined = []
+    i = 0
+    while i < len(cleaned):
+        line = cleaned[i]
+        if re.match(pattern, line):
+            _, value = _field_key_value(line[len(prefix):])
+            scan_value = _strip_properties(_flow_strip_comments(value)).strip()
+            start = i
+            if not scan_value:
+                nxt = i + 1
+                while nxt < len(cleaned) and (not cleaned[nxt].strip()
+                                              or cleaned[nxt].lstrip().startswith('#')
+                                              or _is_property_only(cleaned[nxt])):
+                    nxt += 1
+                if nxt < len(cleaned):
+                    cand_line = cleaned[nxt]
+                    cand_indent = len(cand_line) - len(cand_line.lstrip())
+                    candidate = _strip_properties(cand_line.strip()).strip()
+                    if cand_indent > indent and candidate[:1] in ('{', '['):
+                        scan_value = candidate
+                        start = nxt
+                        line += '\n' + cand_line.strip()
+                    elif cand_indent > indent and candidate[:1] in ('"', "'"):
+                        probe = candidate
+                        scan = 1
+                        closed = False
+                        while scan < len(probe):
+                            ch = probe[scan]
+                            if candidate[0] == '"' and ch == '\\':
+                                scan += 2
+                                continue
+                            if ch == candidate[0]:
+                                if candidate[0] == "'" and probe[scan + 1:scan + 2] == "'":
+                                    scan += 2
+                                    continue
+                                closed = True
+                                break
+                            scan += 1
+                        rest = probe[scan + 1:].lstrip(' \t') if closed else ''
+                        if not closed or not rest.startswith(':'):
+                            scan_value = candidate
+                            start = nxt
+                            line += '\n' + cand_line.strip()
+            if scan_value[:1] in ('{', '['):
+                probe = scan_value
+                j = start
+                while _flow_brace_depth(_flow_strip_comments(probe)) > 0 and j + 1 < len(cleaned):
+                    j += 1
+                    line += '\n' + cleaned[j].strip()
+                    probe += '\n' + cleaned[j].strip()
+                i = j
+            if scan_value[:1] in ('"', "'"):
+                quote = scan_value[0]
+                probe = scan_value
+                j = start
+                while True:
+                    scan = 1
+                    closed = False
+                    while scan < len(probe):
+                        ch = probe[scan]
+                        if quote == '"' and ch == '\\':
+                            scan += 2
+                            continue
+                        if ch == quote:
+                            if quote == "'" and probe[scan + 1:scan + 2] == "'":
+                                scan += 2
+                                continue
+                            closed = True
+                            break
+                        scan += 1
+                    if closed or j + 1 >= len(cleaned):
+                        break
+                    j += 1
+                    line += '\n' + cleaned[j].strip()
+                    probe += '\n' + cleaned[j].strip()
+                i = j
+        joined.append(line)
+        i += 1
     fields = {}
-    for header, body in _workflow_blocks(lines, ' ' * indent + r'[\w.-]+:'):
-        key, _, value = header.partition(':')
-        fields[key] = value.strip(), body
+    for header, body in _workflow_blocks(joined, pattern):
+        key, value = _field_key_value(header)
+        fields[key] = value, body
     return fields
 
 
 def _workflow_env(fields, indent):
-    _, lines = fields.get('env', ('', []))
+    value, lines = fields.get('env', ('', []))
+    value = _strip_properties(_flow_strip_comments(value)).strip()
+    if not value:
+        start = next((idx for idx, line in enumerate(lines)
+                      if line.strip() and not line.lstrip().startswith('#')
+                      and not _is_property_only(line)), None)
+        if start is not None and _strip_properties(lines[start].strip()).startswith('{'):
+            value = _strip_properties(lines[start].strip())
+            lines = lines[start + 1:]
+    if value.startswith('{'):
+        idx = 0
+        while _flow_brace_depth(_flow_strip_comments(value)) > 0 and idx < len(lines):
+            value += '\n' + lines[idx].strip()
+            idx += 1
+        return {key: _flow_scalar(val) for key, val
+                in _flow_mapping(_flow_strip_comments(value)).items()}
+    substantive = [len(line) - len(line.lstrip()) for line in lines
+                   if line.strip() and not line.lstrip().startswith('#')
+                   and not _is_property_only(line)]
+    if substantive:
+        indent = substantive[0]
     return {key: value for key, (value, _) in _workflow_fields(lines, indent).items()}
 
 
@@ -481,12 +724,13 @@ def _workflow_steps(text):
         inherited = {**workflow_env, **_workflow_env(fields, 6)}
         env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
         _, step_lines = fields.get('steps', ('', []))
-        first_item = next((line for line in step_lines if line.lstrip().startswith('- ')), None)
+        first_item = next((line for line in step_lines
+                           if line.lstrip() == '-' or line.lstrip().startswith('- ')), None)
         if first_item is None:
             continue
         item_indent = len(first_item) - len(first_item.lstrip())
         field_indent = item_indent + 2
-        for header, body in _workflow_blocks(step_lines, ' ' * item_indent + '- '):
+        for header, body in _workflow_blocks(step_lines, ' ' * item_indent + r'-(?: |$)'):
             flow = _flow_strip_comments(_strip_properties(header[2:])).strip()
             if not flow:
                 while body:
@@ -495,9 +739,13 @@ def _workflow_steps(text):
                         body.pop(0)
                         flow = candidate
                         break
+                    if candidate.startswith('*'):
+                        raise ValueError(f'unsupported alias step item: {candidate[:60]}')
                     if candidate:
                         break
                     body.pop(0)
+            if flow.startswith('*'):
+                raise ValueError(f'unsupported alias step item: {flow[:60]}')
             if flow.startswith('{'):
                 while _flow_brace_depth(_flow_strip_comments(flow)) > 0 and body:
                     flow += '\n' + body.pop(0).strip()
@@ -506,26 +754,123 @@ def _workflow_steps(text):
                 pairs = _flow_mapping(_flow_strip_comments(flow))
                 if not pairs:
                     raise ValueError(f'unsupported flow step form: {flow[:60]}')
+                if '<<' in pairs:
+                    raise ValueError(f'unsupported merge key in step mapping: {flow[:60]}')
+                if any(key.startswith('*') for key in pairs):
+                    raise ValueError(f'unsupported alias key in step mapping: {flow[:60]}')
                 if 'run' in pairs:
                     flow_env = {}
                     if 'env' in pairs:
                         flow_env = {key: _flow_scalar(value) for key, value
                                     in _flow_mapping(pairs['env']).items()
                                     if key == 'PBZ_CI_CONTROLS'}
-                    steps.append(dict(job=job, env={**env, **flow_env},
-                                      run=_flow_scalar(pairs['run'])))
+                    flow_run = _flow_scalar(pairs['run'])
+                    if flow_run.startswith('*'):
+                        raise ValueError(f'unsupported alias run value: {flow_run[:60]}')
+                    steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run))
                 continue
-            step_fields = _workflow_fields([' ' * field_indent + header[2:], *body], field_indent)
+            dash_content = header[1:].lstrip()
+            step_indent = item_indent + len(header[1:]) - len(dash_content) + 1
+            for raw_line in [dash_content] + [line.strip() for line in body]:
+                node = _strip_properties(_flow_strip_comments(raw_line)).strip()
+                if node.startswith('<<') and (node[2:3] == ':' or node[2:].lstrip(' \t').startswith(':')):
+                    raise ValueError(f'unsupported merge key in step mapping: {node[:60]}')
+            if not dash_content:
+                substantive = next((line.strip() for line in body
+                                    if line.strip() and not line.lstrip().startswith('#')), '')
+                if substantive.startswith('*'):
+                    raise ValueError(f'unsupported alias step item: {substantive[:60]}')
+            step_fields = _workflow_fields([' ' * step_indent + dash_content, *body], step_indent)
+            alias_indents = {step_indent}
+            if 'run' not in step_fields:
+                deeper = [len(line) - len(line.lstrip()) for line in body
+                          if line.strip() and not line.lstrip().startswith('#')
+                          and not _is_property_only(line)]
+                if deeper and deeper[0] != step_indent:
+                    actual = deeper[0]
+                    alias_indents.add(actual)
+                    retried = _workflow_fields([' ' * actual + header[2:], *body], actual)
+                    if '<<' in retried:
+                        raise ValueError('unsupported merge key in step mapping: <<')
+                    if any(key.startswith('*') for key in retried):
+                        raise ValueError('unsupported alias key in step mapping')
+                    if 'run' in retried:
+                        step_fields = retried
+                        step_indent = actual
+            if '<<' in step_fields:
+                raise ValueError('unsupported merge key in step mapping: <<')
+            if any(key.startswith('*') for key in step_fields):
+                raise ValueError('unsupported alias key in step mapping')
+            for line in body:
+                if not line.strip() or len(line) - len(line.lstrip()) not in alias_indents:
+                    continue
+                node = _strip_properties(_flow_strip_comments(line.strip())).strip()
+                if re.match(r'\*\S+\s*:', node):
+                    raise ValueError(f'unsupported alias key in step mapping: {node[:60]}')
             if 'run' not in step_fields:
                 continue
             run, run_lines = step_fields['run']
-            header = re.split(r'[ \t]+#', run, maxsplit=1)[0].strip() if '#' in run else run.strip()
+            run = _strip_properties(run)
+            header = _strip_run_comment(run).strip()
+            next_line_quoted = False
+            scalar_lines = run_lines
+            if not header:
+                pool = run_lines
+                start = next((idx for idx, line in enumerate(pool)
+                              if line.strip() and not line.lstrip().startswith('#')
+                              and not _is_property_only(line)), None)
+                if start is None and '\n' in run:
+                    pool = run.split('\n')
+                    start = next((idx for idx, line in enumerate(pool)
+                                  if line.strip() and not line.lstrip().startswith('#')
+                                  and not _is_property_only(line)), None)
+                if start is not None:
+                    first = _strip_properties(_flow_strip_comments(pool[start]).strip())
+                    if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', first):
+                        header = first
+                        scalar_lines = pool[start + 1:]
+                    elif first[:1] in ('"', "'"):
+                        joined = '\n'.join([first] + [line.strip() for line in pool[start + 1:]])
+                        quote = joined[0]
+                        k = 1
+                        while k < len(joined):
+                            ch = joined[k]
+                            if quote == '"' and ch == '\\':
+                                k += 2
+                                continue
+                            if ch == quote:
+                                if quote == "'" and joined[k + 1:k + 2] == "'":
+                                    k += 2
+                                    continue
+                                break
+                            k += 1
+                        if k < len(joined):
+                            run = _flow_scalar(joined[:k + 1])
+                            next_line_quoted = True
+            if not next_line_quoted and header[:1] in ('"', "'"):
+                candidate = '\n'.join([run] + [line.strip() for line in run_lines])
+                quote = candidate[0]
+                k = 1
+                while k < len(candidate):
+                    ch = candidate[k]
+                    if quote == '"' and ch == '\\':
+                        k += 2
+                        continue
+                    if ch == quote:
+                        if quote == "'" and candidate[k + 1:k + 2] == "'":
+                            k += 2
+                            continue
+                        break
+                    k += 1
+                if k < len(candidate):
+                    run = _flow_scalar(candidate[:k + 1])
+                    next_line_quoted = True
             if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', header):
-                kept = [line for line in run_lines if not line.strip()
-                        or len(line) - len(line.lstrip()) > field_indent]
+                kept = [line for line in scalar_lines if not line.strip()
+                        or len(line) - len(line.lstrip()) > step_indent]
                 digit = next((ch for ch in header[1:] if ch in '123456789'), None)
                 if digit is not None:
-                    strip = field_indent + int(digit)
+                    strip = step_indent + int(digit)
                     body_lines = [line[strip:] if line.startswith(' ' * strip)
                                   else ('' if not line.lstrip(' ') else line)
                                   for line in kept]
@@ -565,8 +910,43 @@ def _workflow_steps(text):
                     run = folded.strip('\n')
                 else:
                     run = '\n'.join(body_lines).strip('\n')
+            elif not next_line_quoted and header[:1] not in ('"', "'"):
+                run = header
+                continuations = []
+                for line in run_lines:
+                    if line.lstrip().startswith('#'):
+                        continue
+                    if not line.strip():
+                        continuations.append('')
+                        continue
+                    if _is_property_only(line):
+                        continue
+                    text_line = _strip_run_comment(line)
+                    if not text_line.strip():
+                        continue
+                    if len(line) - len(line.lstrip()) > step_indent:
+                        if not header and not any(continuations):
+                            text_line = _strip_properties(text_line)
+                        continuations.append(text_line.strip())
+                    else:
+                        break
+                if any(continuations):
+                    folded = header
+                    blank_run = 0
+                    for line in continuations:
+                        if line == '':
+                            blank_run += 1
+                            continue
+                        if folded:
+                            folded += ('\n' * blank_run if blank_run else ' ') + line
+                        else:
+                            folded = line
+                        blank_run = 0
+                    run = folded
             if run:
-                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, field_indent + 2)}, run=run))
+                if run.startswith('*'):
+                    raise ValueError(f'unsupported alias run value: {run[:60]}')
+                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run))
     return steps
 
 
@@ -2438,6 +2818,737 @@ class CiRegistrationTests(unittest.TestCase):
         runners = [step for step in steps if _is_runner(step['run'])]
         self.assertEqual(len(runners), 2)
         self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_step_with_a_quoted_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - "run": python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_step_with_a_quoted_key_on_a_body_line(self):
+        for form in ('      - name: Run offline\n        "run": python tests/run_offline.py\n',
+                     '      -\n        "run": python tests/run_offline.py\n',
+                     '      - name: Run offline\n        "run" : python tests/run_offline.py\n',
+                     '      - name: Run offline\n        run : python tests/run_offline.py\n',
+                     '      -\n          "run": python tests/run_offline.py\n',
+                     '      -\n        # a comment\n          "run": python tests/run_offline.py\n'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"{form}")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_step_after_extra_dash_spacing(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      -   "run": python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_an_explicit_key_step(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env: {PBZ_CI_CONTROLS: fixture}
+      - ? run
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertIn('PBZ_CI_CONTROLS', runners[0]['env'])
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_decodes_same_line_quoted_run_values(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: "python tests/run_offline.py"
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+        multiline = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            '      - run: "python tests/run_offline.py\n'
+            '          --controls ci/alternate.json"\n'
+            "        env:\n"
+            "          PBZ_CI_CONTROLS: fixture\n")
+        self.assertEqual(multiline[0]['run'],
+                         'python tests/run_offline.py --controls ci/alternate.json')
+
+    def test_workflow_decodes_a_commented_next_line_indicator(self):
+        steps = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run:\n"
+            "          |- # run registration then offline\n"
+            "            echo registration\n"
+            "            python tests/run_offline.py\n")
+        self.assertEqual(steps[0]['run'],
+                         'echo registration\npython tests/run_offline.py')
+
+    def test_workflow_discovers_separated_explicit_key_steps(self):
+        base = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        env:\n"
+                "          PBZ_CI_CONTROLS: fixture\n")
+        for form in ('      - ? run # explicit key\n        : python tests/run_offline.py\n',
+                     '      - ? run\n        # value follows\n        : python tests/run_offline.py\n',
+                     '      - ?\n          run\n        : python tests/run_offline.py\n'):
+            steps = _workflow_steps(base + form)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_block_scalar_explicit_key_step(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ? |-
+          run
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+        commented = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run: python tests/run_offline.py\n"
+            "        env:\n"
+            "          PBZ_CI_CONTROLS: fixture\n"
+            "      - ? |-\n"
+            "          run\n"
+            "        # comment before colon\n"
+            "        : python tests/run_offline.py\n")
+        commented_runners = [step for step in commented if _is_runner(step['run'])]
+        self.assertEqual(len(commented_runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', commented_runners[1]['env'])
+
+    def test_workflow_discovers_a_block_key_with_a_shallow_comment(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ? |-
+          run
+         # nine-space comment
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_block_scalar_key_identity(self):
+        def env_of(indicator):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    f"          ? {indicator}\n"
+                    "            PBZ_CI_CONTROLS\n"
+                    "          : fixture\n")
+            return _workflow_steps(text)[0]['env']
+        self.assertEqual(env_of('|-').get('PBZ_CI_CONTROLS'), 'fixture')
+        self.assertNotIn('PBZ_CI_CONTROLS', env_of('|'))
+
+    def test_workflow_discovers_a_multiline_quoted_explicit_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ? "r\\
+          un"
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_explicit_key_identity_exact(self):
+        def env_of(key_lines):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n" + key_lines + "          : fixture\n")
+            return _workflow_steps(text)[0]['env']
+        for key_lines in ('          ? "PBZ_CI_CONTROLS "\n',
+                          '          ? |-\n            PBZ_CI_CONTROLS \n',
+                          '          ? |-\n            "PBZ_CI_CONTROLS"\n',
+                          '          ? "PBZ_CI_CONTROLS:foo"\n',
+                          '          ? >-\n\n            PBZ_CI_CONTROLS\n',
+                          '          ? |2-\n              PBZ_CI_CONTROLS\n'):
+            self.assertNotIn('PBZ_CI_CONTROLS', env_of(key_lines), key_lines)
+        self.assertEqual(env_of('          ? PBZ_CI_CONTROLS\n').get('PBZ_CI_CONTROLS'),
+                         'fixture')
+
+    def test_workflow_keeps_a_content_column_comment_in_a_block_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ? |-
+          run
+          # ten-space comment
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 1)
+        self.assertIn('PBZ_CI_CONTROLS', runners[0]['env'])
+
+    def test_workflow_discovers_an_anchored_quoted_key_step(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - &label "run": python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_reads_env_keys_at_their_actual_indent(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+         NOTE: |-
+          PBZ_CI_CONTROLS: fixture
+      - run: python tests/run_offline.py
+        env:
+         PBZ_CI_CONTROLS: fixture
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        self.assertEqual(steps[1]['env'].get('PBZ_CI_CONTROLS'), 'fixture')
+
+    def test_workflow_keeps_whitespace_only_block_key_lines(self):
+        def env_of(key_lines):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n" + key_lines + "          : fixture\n")
+            return _workflow_steps(text)[0]['env']
+        spaced = env_of('          ? |-\n            PBZ_CI_CONTROLS\n              \n')
+        self.assertNotIn('PBZ_CI_CONTROLS', spaced)
+        flush = env_of('          ? |-\n            PBZ_CI_CONTROLS\n            \n')
+        self.assertEqual(flush.get('PBZ_CI_CONTROLS'), 'fixture')
+        plain = env_of('          ? |-\n            PBZ_CI_CONTROLS\n')
+        self.assertEqual(plain.get('PBZ_CI_CONTROLS'), 'fixture')
+
+    def test_workflow_discovers_property_bearing_explicit_keys(self):
+        base = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        env:\n"
+                "          PBZ_CI_CONTROLS: fixture\n")
+        for form in ('      - ? &k run\n        : python tests/run_offline.py\n',
+                     '      - ? !!str run\n        : python tests/run_offline.py\n',
+                     '      - ? &k "run"\n        : python tests/run_offline.py\n'):
+            steps = _workflow_steps(base + form)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_decodes_a_property_bearing_run_value(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: &cmd "python tests/run_offline\\u002epy"
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_multiline_quoted_env_value_together(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          NOTE: "hello
+          PBZ_CI_CONTROLS: fixture"
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_keeps_steps_after_an_unclosed_quote_comment(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      # note: "unclosed
+      - run: python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_decodes_a_next_line_property_quoted_run(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run:
+          &cmd "python tests/run_offline\\u002epy"
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_property_and_next_line_quoted_env_values_together(self):
+        for form in ('          NOTE: &a "hello\n          PBZ_CI_CONTROLS: fixture"\n',
+                     '          NOTE:\n           "hello\n          PBZ_CI_CONTROLS: fixture"\n'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    f"{form}")
+            steps = _workflow_steps(text)
+            self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'], form)
+            self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_keeps_a_quoted_key_after_an_empty_value_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - name:
+        "run": python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+        quoted_job = _workflow_steps(
+            "jobs:\n"
+            '  "serial":\n'
+            "    runs-on: windows-latest\n"
+            "    steps:\n"
+            "      - run: python tests/run_offline.py\n")
+        self.assertEqual(len(quoted_job), 1)
+
+    def test_workflow_keeps_quoted_env_forms_from_leaking(self):
+        for form in ('          "NOTE": "hello\n          PBZ_CI_CONTROLS: fixture"\n',
+                     '          NOTE: # comment\n           "hello\n          PBZ_CI_CONTROLS: fixture"\n',
+                     '          NOTE:\n\n           "hello\n          PBZ_CI_CONTROLS: fixture"\n'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    f"{form}")
+            steps = _workflow_steps(text)
+            self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'], form)
+            self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_decodes_an_escaped_quote_next_line_run(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: # comment
+          "echo \\" # ; python tests/run_offline.py"
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[1]['run'], 'echo " # ; python tests/run_offline.py')
+
+    def test_workflow_keeps_a_property_line_quoted_env_value_together(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          NOTE:
+            &v
+            "hello
+          PBZ_CI_CONTROLS: fixture"
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_reads_an_anchored_flow_env_as_a_mapping(self):
+        negative = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run: python tests/run_offline.py\n"
+            '        env: &cfg {NOTE: "hello\n'
+            '          PBZ_CI_CONTROLS: fixture"}\n')
+        self.assertNotIn('PBZ_CI_CONTROLS', negative[0]['env'])
+        positive = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run: python tests/run_offline.py\n"
+            "        env: &cfg {PBZ_CI_CONTROLS: fixture}\n")
+        self.assertEqual(positive[0]['env'].get('PBZ_CI_CONTROLS'), 'fixture')
+
+    def test_workflow_discovers_a_property_separated_explicit_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ? &k
+          run
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_rejects_an_alias_run_value(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: &cmd python tests/run_offline.py
+        env: {PBZ_CI_CONTROLS: fixture}
+      - run: *cmd
+"""
+        with self.assertRaises(ValueError):
+            _workflow_steps(text)
+
+    def test_workflow_rejects_an_alias_step_item(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - &runner
+        run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - *runner
+"""
+        with self.assertRaises(ValueError):
+            _workflow_steps(text)
+        bare = text.replace('      - *runner\n', '      -\n        *runner\n')
+        with self.assertRaises(ValueError):
+            _workflow_steps(bare)
+        commented = text.replace('      - *runner\n', '      - # reuse runner\n        *runner\n')
+        with self.assertRaises(ValueError):
+            _workflow_steps(commented)
+
+    def test_workflow_keeps_a_property_line_flow_env_together(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          &cfg
+          {NOTE: "hello
+          PBZ_CI_CONTROLS: fixture"}
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_keeps_a_commented_property_line_env_value_together(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          NOTE:
+            &v # anchor
+            "hello
+          PBZ_CI_CONTROLS: fixture"
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_decodes_a_property_line_run_value(self):
+        base = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        env:\n"
+                "          PBZ_CI_CONTROLS: fixture\n")
+        for form in ('      - run:\n          &cmd\n          |-\n            python tests/run_offline.py\n',
+                     '      - run:\n          &cmd\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(base + form)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_bare_question_property_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - ?
+          &k
+          run
+        : python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_multiline_flow_env_values_together(self):
+        for form in ("          NOTE: {a: 1,\n          PBZ_CI_CONTROLS: fixture}\n",
+                     "          NOTE:\n            {a: 1,\n            PBZ_CI_CONTROLS: fixture}\n",
+                     "          NOTE: [a,\n          PBZ_CI_CONTROLS: fixture]\n"):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    f"{form}")
+            steps = _workflow_steps(text)
+            self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'], form)
+            self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_rejects_a_merge_key_in_a_step(self):
+        base = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - &base
+        run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+"""
+        for form in ('      - <<: *base\n        name: second\n',
+                     '      - {<<: *base, name: second}\n',
+                     '      - ? <<\n        : *base\n        name: second\n',
+                     '      - ?\n          <<\n        : *base\n',
+                     '      -\n          ? <<\n          : *base\n'):
+            with self.assertRaises(ValueError, msg=form):
+                _workflow_steps(base + form)
+
+    def test_workflow_keeps_shallower_continuations_out_of_env(self):
+        for form in ('          NOTE: {a: 1,\n         PBZ_CI_CONTROLS: fixture}\n',
+                     '          NOTE: "hello\n         PBZ_CI_CONTROLS: fixture"\n'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    f"{form}")
+            steps = _workflow_steps(text)
+            self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'], form)
+            self.assertIn('NOTE', steps[0]['env'])
+
+    def test_workflow_discovers_a_deep_step_with_a_shallower_continuation(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - &r
+        run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      -
+          name: "hello
+         world"
+          run: python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_rejects_an_alias_key_in_a_step(self):
+        base = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - name: &run_key run
+        run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+"""
+        for form in ('      - name: second\n        *run_key : python tests/run_offline.py\n',
+                     '      - {*run_key : python tests/run_offline.py}\n',
+                     '      - name: second\n        ? *run_key\n        : python tests/run_offline.py\n',
+                     '      - name: second\n        ?\n          *run_key\n        : python tests/run_offline.py\n'):
+            with self.assertRaises(ValueError, msg=form):
+                _workflow_steps(base + form)
+
+    def test_workflow_rejects_an_alias_key_in_a_deep_bare_dash_step(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - name: &run_key run
+        run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      -
+          name: second
+          *run_key : python tests/run_offline.py
+"""
+        with self.assertRaises(ValueError):
+            _workflow_steps(text)
+
+    def test_workflow_reads_a_flow_env_on_the_next_line(self):
+        for layout in ("        env:\n          {PBZ_CI_CONTROLS: fixture}\n",
+                       "        env: {PBZ_CI_CONTROLS: fixture}\n",
+                       "        env: # step env\n          {PBZ_CI_CONTROLS: fixture}\n"):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    f"{layout}")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0]['env'].get('PBZ_CI_CONTROLS'), 'fixture', layout)
+
+    def test_workflow_decodes_next_line_scalars(self):
+        blank_quoted = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run:\n"
+            '          "echo registration\n'
+            "\n"
+            '          python tests/run_offline.py"\n')
+        self.assertEqual(blank_quoted[0]['run'],
+                         'echo registration\npython tests/run_offline.py')
+        joined_quoted = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run:\n"
+            '          "echo registration\n'
+            '          python tests/run_offline.py"\n')
+        self.assertEqual(joined_quoted[0]['run'],
+                         'echo registration python tests/run_offline.py')
+        next_block = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run:\n"
+            "          |-\n"
+            "            echo registration\n"
+            "            python tests/run_offline.py\n"
+            "      - run: |-\n"
+            "          echo registration\n"
+            "          python tests/run_offline.py\n")
+        self.assertEqual(next_block[0]['run'], next_block[1]['run'])
+        self.assertEqual(next_block[0]['run'],
+                         'echo registration\npython tests/run_offline.py')
+
+    def test_workflow_discovers_a_flow_step_after_a_bare_dash(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      -
+        {run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_checks_the_complete_plain_run_value(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+          --controls ci/alternate.json
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: python tests/run_offline.py
+          --shards 2
+      - run: python tests/run_offline.py
+          --shards 2 # --controls is not used
+      - run: # the offline suite
+          python tests/run_offline.py
+      - run:
+          python tests/run_offline.py
+      - run:
+# a column-0 comment
+          python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        self.assertIn('--controls ci/alternate.json', steps[0]['run'])
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 6)
+        quoted = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run: python tests/run_offline.py\n"
+            "        env:\n"
+            "          PBZ_CI_CONTROLS: fixture\n"
+            '      - run:\n          "python tests/run_offline\\u002epy"\n')
+        quoted_runners = [step for step in quoted if _is_runner(step['run'])]
+        self.assertEqual(len(quoted_runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', quoted_runners[1]['env'])
+        commented = _workflow_steps(
+            "jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+            "      - run: python tests/run_offline.py # no --controls here\n"
+            "        env:\n"
+            "          PBZ_CI_CONTROLS: fixture\n")
+        self.assertEqual(commented[0]['run'], 'python tests/run_offline.py')
+        self.assertEqual(runners[1]['run'], 'python tests/run_offline.py --shards 2')
+        self.assertEqual(runners[2]['run'], 'python tests/run_offline.py --shards 2')
+        self.assertEqual(runners[3]['run'], 'python tests/run_offline.py')
+        self.assertEqual(runners[4]['run'], 'python tests/run_offline.py')
+        self.assertEqual(runners[5]['run'], 'python tests/run_offline.py')
 
     def test_executor_rejects_a_rollout_suffix_carrier(self):
         text = """jobs:
