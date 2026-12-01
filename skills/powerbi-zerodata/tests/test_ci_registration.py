@@ -68,11 +68,52 @@ def _workflow_steps(text):
             if 'run' not in step_fields:
                 continue
             run, run_lines = step_fields['run']
-            if re.fullmatch(r'[|>](?:[+-]\d?|\d[+-]?)?', run):
-                run = dedent('\n'.join(
-                    line for line in run_lines if not line.strip()
-                    or len(line) - len(line.lstrip()) > field_indent
-                )).strip('\n')
+            header = re.split(r'[ \t]+#', run, maxsplit=1)[0].strip() if '#' in run else run.strip()
+            if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', header):
+                kept = [line for line in run_lines if not line.strip()
+                        or len(line) - len(line.lstrip()) > field_indent]
+                digit = next((ch for ch in header[1:] if ch in '123456789'), None)
+                if digit is not None:
+                    strip = field_indent + int(digit)
+                    body_lines = [line[strip:] if line.startswith(' ' * strip)
+                                  else ('' if not line.lstrip(' ') else line)
+                                  for line in kept]
+                else:
+                    indent = None
+                    for line in kept:
+                        if line.lstrip(' '):
+                            indent = len(line) - len(line.lstrip(' '))
+                            break
+                    body_lines = []
+                    for line in kept:
+                        if indent is not None and line.startswith(' ' * indent):
+                            body_lines.append(line[indent:])
+                        elif not line.lstrip(' '):
+                            body_lines.append('')
+                        else:
+                            body_lines.append(line)
+                if header.startswith('>'):
+                    folded = ''
+                    previous_more_indented = False
+                    blank_run = 0
+                    for line in body_lines:
+                        if line == '':
+                            blank_run += 1
+                            continue
+                        more_indented = line[:1] in (' ', '\t')
+                        if not folded:
+                            folded = line
+                        elif blank_run:
+                            folded += '\n' * (blank_run + (1 if (more_indented or previous_more_indented) else 0)) + line
+                        elif more_indented or previous_more_indented:
+                            folded += '\n' + line
+                        else:
+                            folded += ' ' + line
+                        previous_more_indented = more_indented
+                        blank_run = 0
+                    run = folded.strip('\n')
+                else:
+                    run = '\n'.join(body_lines).strip('\n')
             if run:
                 steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, field_indent + 2)}, run=run))
     return steps
@@ -910,32 +951,12 @@ def _equivalence_suffix_problems(text, job, expected):
     for index, step in enumerate(_workflow_steps(text)):
         if step['job'] != job:
             continue
-        for line in _command_lines(step['run']):
-            command = _strip_run_comment(line)
-            try:
-                tokens = _run_tokens(command)
-            except ValueError:
+        for script, args in _invocations(step['run']):
+            if script not in _EQUIVALENCE_SCRIPTS:
                 continue
-            if len(tokens) < 2:
-                continue
-            executable = _unquote(tokens[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
-            script = _unquote(tokens[1]).replace('\\', '/')
-            if script.startswith('./'):
-                script = script[2:]
-            if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
-                continue
-            if script not in ('tests/ci_equivalence.py',
-                              'skills/powerbi-zerodata/tests/ci_equivalence.py'):
-                continue
-            for tok in tokens[2:]:
-                cut = _operator_cut(tok)
-                head = tok[:cut]
-                if len(head) >= 2 and head[0] == head[-1] and head[0] in ('"', "'"):
-                    head = head[1:-1]
-                if head.startswith('--') and head.endswith('-only'):
-                    carried.setdefault(head, set()).add(index)
-                if cut < len(tok):
-                    break
+            for arg in args:
+                if arg.startswith('--') and arg.endswith('-only'):
+                    carried.setdefault(arg, set()).add(index)
     problems = []
     if set(carried) != expected:
         problems.append(f'ci_equivalence suffixes in job {job}: {sorted(carried)} '
@@ -1238,6 +1259,152 @@ class CiRegistrationTests(unittest.TestCase):
 """
         self.assertTrue(any('unrecognised executor reference: ci_equivalence.py' in problem
                             for problem in _executor_problems(case_variant)))
+
+    def test_executor_rejects_a_folded_block_that_only_prints_the_runner(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - env:
+          PBZ_CI_CONTROLS: fixture
+        run: >-
+          Write-Output
+          python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        self.assertTrue(steps)
+        self.assertFalse(any(_is_runner(step['run']) for step in steps))
+
+    def test_executor_discovers_a_runner_on_a_more_indented_folded_line(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: >-
+          Write-Output status
+            python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_executor_discovers_a_runner_in_an_explicit_indent_folded_block(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: >2-
+            Write-Output status
+            python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        self.assertTrue(any(_is_runner(step['run']) for step in steps))
+
+    def test_workflow_steps_decodes_a_tab_commented_block_header(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n        env:\n"
+                "          PBZ_CI_CONTROLS: fixture\n"
+                "      - run: |\t# another runner\n"
+                "          python tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_steps_preserves_breaks_around_blank_and_more_indented_lines(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: >-\n"
+                "          Write-Output status\n"
+                "\n"
+                "            python tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'],
+                         'Write-Output status\n\n  python tests/run_offline.py')
+        reverse = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                   "      - run: >-\n"
+                   "          Write-Output a\n"
+                   "            Write-Output b\n"
+                   "\n"
+                   "          python tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(reverse)[0]['run'],
+                         'Write-Output a\n  Write-Output b\n\npython tests/run_offline.py')
+
+    def test_workflow_steps_keeps_whitespace_only_folded_lines_as_content(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: >-\n"
+                "          Write-Output a\n"
+                "          \u00a0\n"
+                "          python tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], 'Write-Output a \u00a0 python tests/run_offline.py')
+        self.assertFalse(_is_runner(steps[0]['run']))
+
+    def test_workflow_steps_keeps_residual_whitespace_lines(self):
+        folded = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                  "      - run: >-\n"
+                  "          Write-Output a\n"
+                  "            \n"
+                  "          python tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(folded)[0]['run'],
+                         'Write-Output a\n  \npython tests/run_offline.py')
+        literal = folded.replace('run: >-', 'run: |-')
+        self.assertEqual(_workflow_steps(literal)[0]['run'],
+                         'Write-Output a\n  \npython tests/run_offline.py')
+        explicit = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: >2-\n"
+                    "          Write-Output a\n"
+                    "        \n"
+                    "          python tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(explicit)[0]['run'],
+                         'Write-Output a\npython tests/run_offline.py')
+
+    def test_workflow_steps_rejects_a_zero_indentation_indicator(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: >0-\n"
+                "          python tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(any(_is_runner(step['run']) for step in steps))
+
+    def test_executor_discovers_a_runner_under_a_commented_block_header(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - run: | # another runner
+          python tests/run_offline.py
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_executor_counts_a_compound_suffix_carrier(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only evidence
+      - run: Write-Output start; python tests/ci_equivalence.py --inventory-only evidence
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+        duplicate = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only evidence
+      - run: python tests/ci_equivalence.py --inventory-only evidence
+      - run: Write-Output start; python tests/ci_equivalence.py --inventory-only evidence
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            duplicate, 'offline', {'--shards-only', '--inventory-only'}))
 
     def test_executor_reports_suffix_carried_only_by_a_comment(self):
         text = """jobs:
