@@ -236,7 +236,7 @@ def edit(path, old, new):
 def impact_problems(w):
     if "impact" in w:
         visuals = w["impact"].get("visuals")
-        if not (isinstance(visuals, int) and visuals == 0):
+        if not (type(visuals) is int and visuals == 0):
             return ["impact.visuals is not an integer zero"]
     return []
 
@@ -329,6 +329,8 @@ def main() -> int:
     check(not impact_problems(w), f"impact shape: {w}")
     w2 = {"impact": {"visuals": 5}}
     check(impact_problems(w2), "T44-12 witness: fabricated impact.visuals count must be flagged")
+    check(impact_problems({"impact": {"visuals": False}}),
+          "T44-12 witness: a boolean impact.visuals must be flagged")
     check(any(x["kind"] == "visual" and x["id"] == "card1" and x["status"] == "moved" for x in report),
           f"moved visual: {report}")
     check(any(x["kind"] == "page" and x["id"] == "Detail" and x["status"] == "added" for x in report),

@@ -78,8 +78,107 @@ def _workflow_steps(text):
     return steps
 
 
+def _command_segments(line):
+    segments = []
+    buf = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_double:
+            buf.append(ch)
+            if ch == '`' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '`' and i + 1 < len(line):
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ';|&':
+            segments.append(''.join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    segments.append(''.join(buf))
+    return segments
+
+
+def _invocations(run):
+    found = []
+    for line in _command_lines(run):
+        for segment in _command_segments(_strip_run_comment(line)):
+            found.extend(_segment_invocations(segment))
+    return found
+
+
+def _segment_invocations(segment):
+    found = []
+    for line in [segment]:
+        try:
+            tokens = _run_tokens(_strip_run_comment(line))
+        except ValueError:
+            continue
+        if len(tokens) < 2:
+            continue
+        executable = _unquote(tokens[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
+            continue
+        script = _unquote(tokens[1]).replace('\\', '/')
+        if script.startswith('./'):
+            script = script[2:]
+        args = []
+        for tok in tokens[2:]:
+            cut = _operator_cut(tok)
+            head = tok[:cut]
+            if len(head) >= 2 and head[0] == head[-1] and head[0] in ('"', "'"):
+                head = head[1:-1]
+            args.append(head)
+            if cut < len(tok):
+                break
+        found.append((script, args))
+    return found
+
+
+_RUNNER_SCRIPTS = ('tests/run_offline.py', 'skills/powerbi-zerodata/tests/run_offline.py')
+_EQUIVALENCE_SCRIPTS = ('tests/ci_equivalence.py',
+                        'skills/powerbi-zerodata/tests/ci_equivalence.py')
+
+
+def _is_runner(run):
+    return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run))
+
+
 def _is_executor(run):
-    return 'run_offline.py' in run or ('ci_equivalence.py' in run and '--rollout' not in run)
+    invocations = _invocations(run)
+    if any(script in _RUNNER_SCRIPTS for script, _ in invocations):
+        return True
+    return any(script in _EQUIVALENCE_SCRIPTS and '--rollout' not in args
+               for script, args in invocations)
 
 
 def _executor_problems(text):
@@ -89,6 +188,22 @@ def _executor_problems(text):
         job, run = step['job'], step['run']
         if _is_executor(run):
             executor_jobs.add(job)
+        for line in _command_lines(run):
+            for segment in _command_segments(_strip_run_comment(line)):
+                seg_invocations = _segment_invocations(segment)
+                seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
+                                  if script in _RUNNER_SCRIPTS or script in _EQUIVALENCE_SCRIPTS}
+                seg_unrecognised = {name for name in ('run_offline.py', 'ci_equivalence.py')
+                                    if any(script.rsplit('/', 1)[-1].lower() == name
+                                           and script not in _RUNNER_SCRIPTS
+                                           and script not in _EQUIVALENCE_SCRIPTS
+                                           for script, _ in seg_invocations)}
+                seg_mentioned = {name for name in ('run_offline.py', 'ci_equivalence.py')
+                                 if name in segment.lower()}
+                for name in sorted((seg_mentioned - seg_recognised) | seg_unrecognised):
+                    problem = f'{job}: unrecognised executor reference: {name}'
+                    if problem not in problems:
+                        problems.append(problem)
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
@@ -220,13 +335,16 @@ def _run_tokens(line):
     return tokens
 
 
-def _script_block_scan(raw, sb_block, in_single, in_double, here=None):
+def _script_block_scan(raw, sb_block, in_single, in_double, here=None, depth=0):
+    offset = 0
     if here is not None:
         if raw.startswith(here + '@'):
             raw = raw[2:]
+            offset = 2
         else:
-            return 0, sb_block, in_single, in_double, here
+            return 0, sb_block, in_single, in_double, here, None
     delta = 0
+    close_index = None
     i = 0
     while i < len(raw):
         if sb_block:
@@ -260,7 +378,8 @@ def _script_block_scan(raw, sb_block, in_single, in_double, here=None):
             i += 2
             continue
         if ch == '@' and i + 1 < len(raw) and raw[i + 1] in '"\'' and not raw[i + 2:].strip():
-            return delta, sb_block, in_single, in_double, raw[i + 1]
+            return delta, sb_block, in_single, in_double, raw[i + 1], \
+                None if close_index is None else close_index + offset
         if ch == '#' and (i == 0 or raw[i - 1] in ' \t'):
             break
         if ch == '`' and i + 1 < len(raw):
@@ -274,8 +393,11 @@ def _script_block_scan(raw, sb_block, in_single, in_double, here=None):
             delta += 1
         elif ch == '}':
             delta -= 1
+            if depth > 0 and depth + delta == 0:
+                return delta, sb_block, in_single, in_double, None, i + 1 + offset
         i += 1
-    return delta, sb_block, in_single, in_double, None
+    return delta, sb_block, in_single, in_double, None, \
+        None if close_index is None else close_index + offset
 
 
 def _last_significant(text):
@@ -391,7 +513,12 @@ def _header_scan(raw, depth, state):
     return depth, brace_at, first_token, (sb, in_single, in_double)
 
 
-def _command_lines(text):
+_CARRY_KEYS = ('block', 'here', 'script_block', 'in_single', 'in_double',
+               'sb_block', 'sb_single', 'sb_double', 'sb_here',
+               'pending_header', 'header_state', 'pending_assign', 'assign_state')
+
+
+def _command_lines(text, _carry=None):
     emitted = []
     block = 0
     here = None
@@ -406,12 +533,29 @@ def _command_lines(text):
     header_state = (0, False, False)
     pending_assign = False
     assign_state = (0, False, False)
+    if _carry:
+        block = _carry.get('block', block)
+        here = _carry.get('here', here)
+        script_block = _carry.get('script_block', script_block)
+        in_single = _carry.get('in_single', in_single)
+        in_double = _carry.get('in_double', in_double)
+        sb_block = _carry.get('sb_block', sb_block)
+        sb_single = _carry.get('sb_single', sb_single)
+        sb_double = _carry.get('sb_double', sb_double)
+        sb_here = _carry.get('sb_here', sb_here)
+        pending_header = _carry.get('pending_header', pending_header)
+        header_state = _carry.get('header_state', header_state)
+        pending_assign = _carry.get('pending_assign', pending_assign)
+        assign_state = _carry.get('assign_state', assign_state)
     for raw in text.splitlines():
         if script_block:
-            delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
-                raw, sb_block, sb_single, sb_double, sb_here)
+            delta, sb_block, sb_single, sb_double, sb_here, close_index = \
+                _script_block_scan(raw, sb_block, sb_single, sb_double, sb_here,
+                                   depth=script_block)
             script_block = max(0, script_block + delta)
-            continue
+            if script_block or close_index is None:
+                continue
+            raw = raw[close_index:]
         if here is not None:
             if raw.startswith(here + '@'):
                 here = None
@@ -438,18 +582,23 @@ def _command_lines(text):
             prev_block = assign_state[0]
             _, brace_at_a, first_a, assign_state = _header_scan(raw, 0, assign_state)
             if brace_at_a is not None and first_a == '{':
-                delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
-                    raw[brace_at_a + 1:], 0, False, False)
+                delta, sb_block, sb_single, sb_double, sb_here, close_index = \
+                    _script_block_scan(raw[brace_at_a + 1:], 0, False, False, depth=1)
                 if 1 + delta > 0:
                     script_block = 1 + delta
                     block = 0
                     here = None
                     in_single = False
                     in_double = False
+                    pending_assign = False
+                    assign_state = (0, False, False)
+                    continue
                 pending_assign = False
                 assign_state = (0, False, False)
-                continue
-            if first_a is not None:
+                if close_index is None:
+                    continue
+                raw = raw[brace_at_a + 1 + close_index:]
+            elif first_a is not None:
                 pending_assign = False
                 assign_state = (0, False, False)
                 block = prev_block
@@ -467,18 +616,23 @@ def _command_lines(text):
             end_depth, brace_at, first_token, header_state = _header_scan(
                 raw, start_depth, header_state)
             if brace_at is not None and (pending_header == 'brace' or end_depth == 0):
-                delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
-                    raw[brace_at + 1:], 0, False, False)
+                delta, sb_block, sb_single, sb_double, sb_here, close_index = \
+                    _script_block_scan(raw[brace_at + 1:], 0, False, False, depth=1)
                 if 1 + delta > 0:
                     script_block = 1 + delta
                     block = 0
                     here = None
                     in_single = False
                     in_double = False
+                    pending_header = None
+                    header_state = (0, False, False)
+                    continue
                 pending_header = None
                 header_state = (0, False, False)
-                continue
-            if pending_header == 'brace':
+                if close_index is None:
+                    continue
+                raw = raw[brace_at + 1 + close_index:]
+            elif pending_header == 'brace':
                 if first_token is not None and first_token != '{':
                     pending_header = None
                     header_state = (0, False, False)
@@ -492,6 +646,9 @@ def _command_lines(text):
         start_in_quote = in_single or in_double
         commented = False
         opener_rest = None
+        opener_cut = None
+        opener_accepted = False
+        opener_resume = None
         i = 0
         while i < len(raw):
             if block:
@@ -543,18 +700,24 @@ def _command_lines(text):
                 in_double = True
             elif ch == "'":
                 in_single = True
-            if ch == '{' and opener_rest is None:
+            if ch == '{' and opener_rest is None and not (
+                    (i >= 1 and raw[i - 1] == '$')
+                    or (i >= 2 and raw[i - 2:i] == '${')):
                 prefix = ''.join(out)
                 assign = re.search(r'(?<![=<>!])[+\-*/%]?=\s*$', prefix)
                 if prefix.strip() == '' or prefix.rstrip()[-1] in ';{}':
                     opener_rest = raw[i + 1:]
+                    opener_cut = len(out)
                 elif assign:
                     opener_rest = raw[i + 1:]
+                    opener_cut = len(out)
                 elif re.search(r'\bfunction\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*\s*(\([^)]*\))?\s*$', prefix, re.IGNORECASE):
                     opener_rest = raw[i + 1:]
+                    opener_cut = len(out)
                 elif re.match(r'\s*function\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*', prefix, re.IGNORECASE) and (
                         _header_scan(prefix, 0, (0, False, False))[0] == 0):
                     opener_rest = raw[i + 1:]
+                    opener_cut = len(out)
                 else:
                     stripped = prefix.rstrip()
                     last_word = re.search(r'[\w-]+$', stripped)
@@ -609,11 +772,15 @@ def _command_lines(text):
                         invoked = re.fullmatch(r'\s*[&.]\s*', statement) is not None
                         if not invoked:
                             opener_rest = raw[i + 1:]
+                            opener_cut = len(out)
             out.append(ch)
             i += 1
         if not script_block and opener_rest is not None:
-            delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
-                opener_rest, 0, False, False)
+            opener_accepted = True
+            delta, sb_block, sb_single, sb_double, sb_here, close_index = \
+                _script_block_scan(opener_rest, 0, False, False, depth=1)
+            if close_index is not None:
+                opener_resume = opener_rest[close_index:]
             if 1 + delta > 0:
                 script_block = 1 + delta
                 block = 0
@@ -639,7 +806,28 @@ def _command_lines(text):
                 pending_header = None
         clean_end = not in_single and not in_double and block == 0 and here is None
         raw_trailing = len(raw) - len(raw.rstrip('`'))
-        emitted.append((''.join(out), clean_end, not (start_in_quote and not clean_end),
+        line_text = ''.join(out)
+        if opener_accepted and opener_cut is not None:
+            if opener_resume:
+                carry = {}
+                resume = ' '.join(_command_lines(opener_resume, _carry=carry))
+                block = carry.get('block', block)
+                here = carry.get('here', here)
+                script_block = carry.get('script_block', script_block)
+                in_single = carry.get('in_single', in_single)
+                in_double = carry.get('in_double', in_double)
+                sb_block = carry.get('sb_block', sb_block)
+                sb_single = carry.get('sb_single', sb_single)
+                sb_double = carry.get('sb_double', sb_double)
+                sb_here = carry.get('sb_here', sb_here)
+                pending_header = carry.get('pending_header', pending_header)
+                header_state = carry.get('header_state', header_state)
+                pending_assign = carry.get('pending_assign', pending_assign)
+                assign_state = carry.get('assign_state', assign_state)
+            else:
+                resume = ''
+            line_text = line_text[:opener_cut] + '{' + resume
+        emitted.append((line_text, clean_end, not (start_in_quote and not clean_end),
                         raw_trailing % 2 == 1 and not commented))
     lines = []
     buf = None
@@ -665,6 +853,13 @@ def _command_lines(text):
         buf = None
     if buf is not None:
         lines.append(buf)
+    if _carry is not None:
+        _carry.update(block=block, here=here, script_block=script_block,
+                      in_single=in_single, in_double=in_double,
+                      sb_block=sb_block, sb_single=sb_single,
+                      sb_double=sb_double, sb_here=sb_here,
+                      pending_header=pending_header, header_state=header_state,
+                      pending_assign=pending_assign, assign_state=assign_state)
     return lines
 
 
@@ -828,10 +1023,221 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(_executor_problems(text), [], name)
             steps = _workflow_steps(text)
             for job in runner_jobs:
-                self.assertEqual(sum(step['job'] == job and 'run_offline.py' in step['run']
+                self.assertEqual(sum(step['job'] == job and _is_runner(step['run'])
                                      for step in steps), 1, (name, job))
             self.assertEqual(_equivalence_suffix_problems(text, equivalence_job, expected_suffixes),
                              [], (name, equivalence_job))
+
+    def test_executor_rejects_a_commented_runner_reference(self):
+        run = 'Write-Output "ok" # note; python tests/run_offline.py'
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: Write-Output "ok" # note; python tests/run_offline.py
+"""
+        self.assertFalse(any('unrecognised executor reference' in problem
+                             for problem in _executor_problems(text)))
+
+    def test_executor_rejects_a_runner_inside_an_uninvoked_script_block(self):
+        run = "$example = { 'preview'; python tests/run_offline.py; }"
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $example = { 'preview'; python tests/run_offline.py; }
+"""
+        self.assertTrue(any('missing executor invocation' in problem
+                            for problem in _executor_problems(text)))
+
+    def test_executor_rejects_a_runner_inside_a_nested_script_block(self):
+        run = "$example = { 'preview'; python tests/run_offline.py; $nested = {} }"
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $example = { 'preview'; python tests/run_offline.py; $nested = {} }
+"""
+        self.assertTrue(any('missing executor invocation' in problem
+                            for problem in _executor_problems(text)))
+
+    def test_executor_discovers_a_runner_after_a_closed_script_block(self):
+        for head in ("$example = { 'preview' }; ",
+                     "$x = {}; ",
+                     "$h = @{ a = 1 }; "):
+            run = head + 'python tests/run_offline.py --controls ci/x.json'
+            self.assertTrue(_is_runner(run), head)
+            self.assertTrue(_is_executor(run), head)
+
+    def test_executor_discovers_a_runner_after_a_multiline_block_closes(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $x = {
+              'preview'
+          }; python tests/run_offline.py --controls ci/x.json
+"""
+        steps = _workflow_steps(text)
+        self.assertTrue(any(_is_runner(step['run']) for step in steps))
+
+    def test_executor_rejects_a_runner_inside_a_second_same_line_block(self):
+        run = "$first = {}; $second = { 'preview'; python tests/run_offline.py; }"
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $first = {}; $second = { 'preview'; python tests/run_offline.py; }
+"""
+        self.assertTrue(any('missing executor invocation' in problem
+                            for problem in _executor_problems(text)))
+        after = "$first = {}; $second = { 'preview' }; python tests/run_offline.py"
+        self.assertTrue(_is_runner(after))
+
+    def test_executor_rejects_a_runner_inside_a_multiline_second_block(self):
+        run = "$first = {}; $second = {\n    'preview'; python tests/run_offline.py;\n}"
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          $first = {}; $second = {
+              'preview'; python tests/run_offline.py;
+          }
+"""
+        self.assertTrue(any('missing executor invocation' in problem
+                            for problem in _executor_problems(text)))
+        after = "$first = {}; $second = {\n    'preview'\n}; python tests/run_offline.py"
+        self.assertTrue(_is_runner(after))
+        self.assertTrue(_is_executor(after))
+
+    def test_executor_resumes_immediately_after_a_here_string_block_close(self):
+        run = ("$x = {\n$msg = @'\ntext\n'@ }; python tests/run_offline.py")
+        lines = _command_lines(run)
+        self.assertTrue(any(line.startswith("; python tests/run_offline.py")
+                            for line in lines), lines)
+        self.assertTrue(_is_runner(run))
+
+    def test_executor_discovers_a_runner_inside_an_if_with_a_github_expression(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          if (${{ inputs.run }}) {
+              python tests/run_offline.py --controls ci/x.json
+          }
+"""
+        steps = _workflow_steps(text)
+        self.assertTrue(any(_is_runner(step['run']) for step in steps))
+
+    def test_executor_discovers_a_runner_after_a_block_closes(self):
+        for body in ("$x = { 'preview' }; if ($true) {\n"
+                     "    python tests/run_offline.py --controls ci/x.json\n}",
+                     "$x = {\n    'preview'\n}; if ($true) {\n"
+                     "    python tests/run_offline.py --controls ci/x.json\n}",
+                     "$x =\n{ 'preview' }; python tests/run_offline.py --controls ci/x.json",
+                     "function f\n{ 'preview' }; python tests/run_offline.py --controls ci/x.json"):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: pwsh\n        run: |\n          "
+                    + body.replace("\n", "\n          ") + "\n")
+            steps = _workflow_steps(text)
+            self.assertTrue(any(_is_runner(step['run']) for step in steps), body)
+
+    def test_executor_keeps_suffixes_after_a_github_expression(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --dir ${{ github.workspace }}/e --shards-only evidence
+      - run: python tests/ci_equivalence.py --inventory-only evidence
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+        rollout = 'python tests/ci_equivalence.py --evidence ${{ github.workspace }}/e --rollout evidence.json'
+        self.assertFalse(_is_executor(rollout))
+
+    def test_executor_rejects_a_printed_runner_path(self):
+        run = 'Write-Output "tests/run_offline.py"'
+        self.assertFalse(_is_runner(run))
+        self.assertFalse(_is_executor(run))
+
+    def test_executor_counts_a_runner_with_a_commented_rollout_marker(self):
+        run = 'python tests/run_offline.py # --rollout'
+        self.assertTrue(_is_runner(run))
+        self.assertTrue(_is_executor(run))
+        self.assertTrue(_is_executor(
+            'python tests/ci_equivalence.py --shards-only evidence # --rollout'))
+
+    def test_executor_exempts_only_an_actual_rollout_invocation(self):
+        self.assertFalse(_is_executor(
+            'python tests/ci_equivalence.py --rollout .github/offline-rollout-evidence.json'))
+        self.assertTrue(_is_executor(
+            'python tests/ci_equivalence.py --shards-only evidence'))
+
+    def test_executor_reports_an_unrecognised_runner_reference(self):
+        compound = 'Write-Output start; python tests/run_offline.py --controls ci/x.json'
+        self.assertTrue(_is_executor(compound),
+                        'a compound step must be discovered through its second segment')
+        wrong_path = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - run: python other/run_offline.py --controls ci/x.json
+"""
+        self.assertTrue(any('unrecognised executor reference' in problem
+                            for problem in _executor_problems(wrong_path)))
+        mixed_step = """jobs:
+  rollout-gate:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          python tests/ci_equivalence.py --rollout evidence.json
+          python other/ci_equivalence.py --shards-only evidence --controls ci/x.json
+"""
+        self.assertTrue(any('unrecognised executor reference' in problem
+                            for problem in _executor_problems(mixed_step)))
+        masked = ('Write-Output start; python tests/ci_equivalence.py '
+                  '--shards-only evidence --controls ci/x.json')
+        self.assertTrue(_is_executor(masked),
+                        'a masked invocation must be discovered through its segment')
+        same_line = ('python tests/ci_equivalence.py --rollout evidence.json; '
+                     'python tests/ci_equivalence.py --shards-only evidence '
+                     '--controls ci/x.json')
+        self.assertTrue(_is_executor(same_line),
+                        'a second same-line invocation must be discovered')
+        unparseable_same_line = """jobs:
+  rollout-gate:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --rollout evidence.json; python -u tests/ci_equivalence.py --shards-only evidence --controls ci/x.json
+"""
+        self.assertTrue(any('unrecognised executor reference' in problem
+                            for problem in _executor_problems(unparseable_same_line)))
+        case_variant = """jobs:
+  rollout-gate:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --rollout evidence.json; python -u tests/CI_EQUIVALENCE.py --shards-only evidence --controls ci/x.json
+"""
+        self.assertTrue(any('unrecognised executor reference: ci_equivalence.py' in problem
+                            for problem in _executor_problems(case_variant)))
 
     def test_executor_reports_suffix_carried_only_by_a_comment(self):
         text = """jobs:
@@ -2467,7 +2873,7 @@ class CiRegistrationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         for name in ('tests.yml', 'offline-shadow.yml'):
             for step in _workflow_steps((root / '.github/workflows' / name).read_text()):
-                if not _is_executor(step['run']) or '--rollout' in step['run']:
+                if not _is_executor(step['run']):
                     continue
                 self.assertNotIn('--controls', step['run'])
                 self.assertNotIn('PBZ_CI_CONTROLS', step['run'])

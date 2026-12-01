@@ -262,6 +262,9 @@ def main() -> int:
     a = images.add(ws, project, logo)
     b = images.add(ws, project, bgp, name="Canvas Background")
     again = images.add(ws, project, bgp)
+    for added in (a, b, again):
+        for k in collect(added):
+            check(False, f"embedded image ({k}) visible in an add result")
     li, bi = a["item"], b["item"]
     check(a["result"] == "STAGED" and a["pixels"] == [400, 100] and a["kind"] == "png", f"add: {a}")
     check(li.startswith("Company_Logo") and li.endswith(".png") and images.display_name(li) == "Company_Logo.png", li)
@@ -273,6 +276,8 @@ def main() -> int:
           "custom theme registration must stay")
     lst = images.list_(ws, project)
     check([r["status"] for r in lst["images"]] == ["staged", "staged"], f"list: {lst}")
+    for k in collect(lst):
+        check(False, f"embedded image ({k}) visible in a list result")
 
     # ---------------------------------------------------------------- canvas
     pg = "Canary Page"
@@ -287,9 +292,16 @@ def main() -> int:
     check(objs["outspace"][0]["properties"]["color"]["solid"]["color"]["expr"]["Literal"]["Value"] == "'#1F2A44'", "wallpaper color")
     check(objs["outspace"][0]["properties"]["image"]["image"]["scaling"]["expr"]["Literal"]["Value"] == "'Fit'", "default fit")
     check(c.get("notes"), "transparency note")
-    shown = style.run_canvas(ws, project, pg, show=True)["formatting"][0]["properties"]
+    for k in collect(c):
+        check(False, f"embedded image ({k}) visible in a canvas result")
+    canvas_shown = style.run_canvas(ws, project, pg, show=True)
+    for k in collect(canvas_shown):
+        check(False, f"embedded image ({k}) visible in a canvas show result")
+    shown = canvas_shown["formatting"][0]["properties"]
     check(f"background.image = image:{bi} (fill)" in shown and "wallpaper.color = #1F2A44" in shown, f"show: {shown}")
-    style.run_canvas(ws, project, pg, unsets=["wallpaper.image", "background.scaling"])
+    canvas_unset = style.run_canvas(ws, project, pg, unsets=["wallpaper.image", "background.scaling"])
+    for k in collect(canvas_unset):
+        check(False, f"embedded image ({k}) visible in a canvas unset result")
     objs = load(pj)["objects"]
     check("image" not in objs["outspace"][0]["properties"] and "scaling" not in objs["background"][0]["properties"]["image"]["image"],
           "unset image / scaling")
@@ -302,6 +314,8 @@ def main() -> int:
     refused(style.run_canvas, ws, project, None, sets=["background.color=#fff"], code="BAD_REQUEST")
     allp = style.run_canvas(ws, project, None, sets=["background.color=theme:0"], all_=True)
     check(len(allp["changed"]) >= 1, "canvas --all")
+    for k in collect(allp):
+        check(False, f"embedded image ({k}) visible in a canvas all result")
 
     # ---------------------------------------------------------------- visuals
     refused(author.add_visual, ws, project, "image", pg, [], code="BAD_REQUEST")
@@ -309,6 +323,8 @@ def main() -> int:
     refused(author.add_visual, ws, project, "image", pg, [], image="nope.png", code="NOT_FOUND")
     refused(author.add_visual, ws, project, "image", pg, [], image=li, fit="tile", code="BAD_REQUEST")
     v = author.add_visual(ws, project, "image", pg, [], image=li, fit="fill", alt="Company logo")
+    for k in collect(v):
+        check(False, f"embedded image ({k}) visible in an add_visual result")
     vdoc = load(os.path.join(ws.mirror, v["files"][0]))
     vo = vdoc["visual"]
     check(vo["objects"]["general"][0]["properties"]["imageUrl"] == images.ref_expr(li)
@@ -319,14 +335,25 @@ def main() -> int:
     check(v["box"][2:] == [320, 80], f"image visual keeps the image's proportions: {v['box']}")
     bar = "8b3e2c7f1a9d4e6b0c52"
     refused(style.run, ws, project, pg, bar, sets=[f"plotArea.image={bi}"], code="UNSUPPORTED")  # plotArea.url clashes
-    style.run(ws, project, pg, v["id"], sets=["image.sourceUrl=https://example.com/logo.png"])
+    styled = style.run(ws, project, pg, v["id"], sets=["image.sourceUrl=https://example.com/logo.png"])
+    for k in collect(styled):
+        check(False, f"embedded image ({k}) visible in a style result")
     vdoc = load(os.path.join(ws.mirror, v["files"][0]))
     check(vdoc["visual"]["objects"]["image"][0]["properties"]["sourceUrl"]["expr"]["Literal"]["Value"]
           == "'https://example.com/logo.png'", "web image URL")
-    style.run(ws, project, pg, v["id"], unsets=["image.sourceUrl"])
+    styled = style.run(ws, project, pg, v["id"], unsets=["image.sourceUrl"])
+    for k in collect(styled):
+        check(False, f"embedded image ({k}) visible in a style unset result")
     btn = author.add_visual(ws, project, "actionButton", pg, [])
-    style.run(ws, project, pg, btn["id"], sets=[f"fill.image={li}"], state="default")
-    shown = style.run(ws, project, pg, btn["id"], show=True)["formatting"][0]["properties"]
+    for k in collect(btn):
+        check(False, f"embedded image ({k}) visible in an add_visual result")
+    styled = style.run(ws, project, pg, btn["id"], sets=[f"fill.image={li}"], state="default")
+    for k in collect(styled):
+        check(False, f"embedded image ({k}) visible in a style result")
+    button_shown = style.run(ws, project, pg, btn["id"], show=True)
+    for k in collect(button_shown):
+        check(False, f"embedded image ({k}) visible in a style show result")
+    shown = button_shown["formatting"][0]["properties"]
     check(any(r.startswith("fill.image [id=default] = image:" + li) for r in shown), f"button fill image: {shown}")
     used = images.uses(mrep)
     check(len(used.get(li, [])) == 2 and len(used.get(bi, [])) == 1, f"uses: {used}")
@@ -376,7 +403,10 @@ def main() -> int:
     rrd = os.path.join(rep, "StaticResources", "RegisteredResources")
     check(sha(os.path.join(rrd, li)) == sha(logo) and sha(os.path.join(rrd, bi)) == sha(bgp), "installed bytes differ")
     check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "pending files should be cleared")
-    check([x["status"] for x in images.list_(ws, project)["images"]] == ["present", "present"], "list after push")
+    listed_after_push = images.list_(ws, project)
+    for k in collect(listed_after_push):
+        check(False, f"embedded image ({k}) visible in a list result")
+    check([x["status"] for x in listed_after_push["images"]] == ["present", "present"], "list after push")
 
     # ---------------------------------------------------------------- remove
     refused(images.remove, ws, project, li, code="IN_USE")
@@ -384,7 +414,11 @@ def main() -> int:
     shutil.rmtree(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", btn["id"]))
     out = images.remove(ws, project, images.display_name(li))
     check(out["item"] == li and li not in images.registered(text_of(rjp)), f"remove: {out}")
+    for k in collect(out):
+        check(False, f"embedded image ({k}) visible in a remove result")
     listed = images.list_(ws, project)
+    for k in collect(listed):
+        check(False, f"embedded image ({k}) visible in a list result")
     check(all(row.get("item") != li for row in listed.get("images", [])), "removed image is not on the mirror list")
     check("removed_on_push" not in listed and "unregistered_files" not in listed, "list stays on the mirror")
     r = mirror.push(ws, project)
@@ -396,8 +430,31 @@ def main() -> int:
           "a deleted visual leaves no empty folder")
     backup = os.path.join(ws.private, "backups", r["backup"], "Canary.Report", "StaticResources", "RegisteredResources", li)
     check(os.path.isfile(backup) and sha(backup) == sha(logo), "removed image backed up")
-    staged_only = images.add(ws, project, asset("temp.gif", gif(10, 10)))
-    images.remove(ws, project, staged_only["item"])
+    def scan_live_staged_add(name, data):
+        result = images.add(ws, project, asset(name, data))
+        return result, collect(result)
+
+    staged_only, staged_scan = scan_live_staged_add("temp.gif", gif(10, 10))
+    for k in staged_scan:
+        check(False, f"embedded image ({k}) visible in a staged add result")
+    real_add = images.add
+
+    def add_double(ws_, project_, *args, **kwargs):
+        return {**real_add(ws_, project_, *args, **kwargs), "detail": MARKS["dax"]}
+
+    images.add = add_double
+    try:
+        doubled_add, add_probe = scan_live_staged_add("temp2.gif", gif(12, 12))
+    finally:
+        images.add = real_add
+        outputs.pop()
+    check(add_probe == ["dax"], "T51-4 witness: MARKS in an add result must be flagged")
+    removed = images.remove(ws, project, doubled_add["item"])
+    for k in collect(removed):
+        check(False, f"embedded image ({k}) visible in a remove result")
+    removed = images.remove(ws, project, staged_only["item"])
+    for k in collect(removed):
+        check(False, f"embedded image ({k}) visible in a remove result")
     check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "removing a staged image drops the file")
     def scan_live_final_push():
         result = mirror.push(ws, project)
@@ -415,7 +472,10 @@ def main() -> int:
         mirror.push = real_push
         outputs.pop()
     check(push_probe == ["dax"], "T51-4 witness: MARKS in the final push result must be flagged")
-    check(not validate_problems(validate.run_mirror(ws, project)), "validate")
+    validation = validate.run_mirror(ws, project)
+    check(not validate_problems(validation), "validate")
+    for k in collect(validation):
+        check(False, f"embedded image ({k}) visible in the validate result")
     check(validate_problems([{"severity": "error", "code": "X"}]),
           "T51-2 witness: validation errors must be flagged")
     check(final_push_problems("PUSHED"), "T51-2 witness: a final PUSHED result must be flagged")
