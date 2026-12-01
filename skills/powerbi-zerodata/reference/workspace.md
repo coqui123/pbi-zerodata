@@ -1,4 +1,4 @@
-# Workspace verbs: status, init, describe, admin, handoff
+# Workspace verbs: status, init, describe, admin, handoff, zip
 
 Day-one and administrative commands. All print metadata or closed messages; none return company
 cell values.
@@ -75,6 +75,37 @@ Agents prepare the checklist; humans confirm visuals. A page id that is not one 
 is skipped and is not read. `--apply` and `--show` refuse non-human terminals. A missing
 private index still scrubs with the pattern rules and reports `name_detection` as
 `none (run pbz index first)`. `applied` is whether `--apply` was passed.
+
+## Zip
+
+```
+pbz zip                      # mirror archive, written into the workspace root
+pbz zip mirror [--out <dir>] [--force]
+pbz zip main --out <dir> [--force]    # real dashboard project; contains real dashboard data
+pbz zip both --out <dir> [--force]    # main, then mirror
+```
+
+The default target is `mirror`. `main` and `both` require `--out`. `--out` resolves against the
+process working directory, unlike pbz path flags that resolve inside the workspace. Archives are
+named `<project>-main.zip` and `<project>-mirror.zip`.
+
+- `main` holds the project files: the `.pbip`, and every file under the `.SemanticModel` and
+  `.Report` folders, including `.pbi`. It contains real dashboard data.
+- `mirror` holds the whole mirror tree (`pbz-workspace/`, every project in it). It is a faithful
+  copy of the current mirror tree, not a sanitization attestation and not a restorable backup:
+  the private manifest is never archived.
+- `.pbz` state and the private store are never archived. The destination may not sit inside a
+  project folder, the mirror, `.pbz`, or the private store.
+
+An existing archive is refused with `BAD_REQUEST` unless `--force` replaces it. A link or a
+non-regular file at the archive path is refused even with `--force`. `both` builds both archives
+before publishing either; if the second publish fails after the first succeeded, the run reports
+`FAILED` and names the archive that was written.
+
+When cleanup cannot be verified, a hidden `.<name>.tmp-*.zip` file may remain in the destination.
+An archive or residue outside any workspace is not covered by workspace deny globs. Each member is
+read whole into memory before it is written. Publication without `--force` uses a hard link, so a
+destination filesystem without hard links fails with `FAILED`.
 
 ## Admin (human-only)
 

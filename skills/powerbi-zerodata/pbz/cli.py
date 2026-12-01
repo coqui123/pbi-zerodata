@@ -430,6 +430,11 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     p.add_argument("--interactions-spec", help="bind a static interaction contract to this spec's digest")
     p = sub.add_parser("handoff")
     p.add_argument("--all", action="store_true")
+    p = sub.add_parser("zip", help="write a zip archive of the mirror clone (a faithful copy of the current mirror tree), or of the real dashboard, or both; main and both contain real dashboard data")
+    p.add_argument("target", nargs="?", default="mirror", choices=["main", "mirror", "both"],
+                   help="what to archive: mirror (default; a faithful copy of the current mirror tree), main (the real dashboard project, including .pbi; contains real dashboard data), or both (also contains real dashboard data)")
+    p.add_argument("--out", help="destination directory for the archive file(s); required for main and both")
+    p.add_argument("--force", action="store_true", help="replace an existing archive")
     p = sub.add_parser("memscrub")
     p.add_argument("--dir", required=True, help="memory folder to scrub")
     p.add_argument("--apply", action="store_true")
@@ -963,6 +968,9 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             out = smoke.run(ws, project, a.page)
         elif a.cmd == "handoff":
             out = handoff.build(ws, project, a.all)
+        elif a.cmd == "zip":
+            from pbz import zipdash
+            out = zipdash.run(ws, project, a.target, a.out, a.force)
         elif a.cmd == "review":
             from pbz import evidence
             digest = None
