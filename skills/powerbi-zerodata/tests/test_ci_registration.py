@@ -49,6 +49,429 @@ def _workflow_env(fields, indent):
     return {key: value for key, (value, _) in _workflow_fields(lines, indent).items()}
 
 
+def _is_property_position(text, i):
+    following = i
+    j = i - 1
+    while True:
+        while j >= 0 and text[j] in ' \t\n\r':
+            j -= 1
+        if j < 0:
+            return True
+        ch = text[j]
+        if ch in '{,[' or ch == '?':
+            return True
+        if ch == ':':
+            if j + 1 < following:
+                return True
+            k = j - 1
+            while k >= 0 and text[k] in ' \t':
+                k -= 1
+            return k < 0 or text[k] in '"\'}]'
+        if ch == '>':
+            lt = text.rfind('<', 0, j)
+            if lt > 0 and text[lt - 1] == '!' and '>' not in text[lt + 1:j]:
+                following = lt - 1
+                j = lt - 2
+                continue
+            return False
+        start = j
+        while j >= 0 and text[j] not in ' \t\n\r{,[?':
+            if text[j] == ':':
+                k = j - 1
+                while k >= 0 and text[k] in ' \t':
+                    k -= 1
+                if k < 0 or text[k] in '"\'}]':
+                    break
+            j -= 1
+        if not text[j + 1:start + 1].startswith(('!', '&')):
+            return False
+        following = j + 1
+
+
+def _flow_brace_depth(text):
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            if ch == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '!' and i + 1 < len(text) and text[i + 1] == '<' and _is_property_position(text, i):
+            end = text.find('>', i + 2)
+            i = len(text) if end == -1 else end + 1
+            continue
+        if ch == '"' and _quote_opens(text, i):
+            in_double = True
+        elif ch == "'" and _quote_opens(text, i):
+            in_single = True
+        elif ch in '{[':
+            depth += 1
+        elif ch in '}]':
+            depth -= 1
+        i += 1
+    return depth
+
+
+def _strip_properties(text):
+    text = text.strip()
+    while text[:1] in ('!', '&'):
+        parts = text.split(None, 1)
+        if len(parts) < 2:
+            return '' if len(text) > 1 else text
+        text = parts[1].lstrip()
+    return text
+
+
+def _flow_mapping(text):
+    text = _strip_properties(text)
+    if not (text.startswith('{') and text.endswith('}')):
+        return {}
+    inner = text[1:-1]
+    parts = []
+    depth = 0
+    in_single = False
+    in_double = False
+    buf = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_double:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < len(inner):
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '!' and i + 1 < len(inner) and inner[i + 1] == '<' and _is_property_position(inner, i):
+            end = inner.find('>', i + 2)
+            end = len(inner) if end == -1 else end + 1
+            buf.append(inner[i:end])
+            i = end
+            continue
+        if ch == '"' and _quote_opens(inner, i):
+            in_double = True
+        elif ch == "'" and _quote_opens(inner, i):
+            in_single = True
+        elif ch in '{[':
+            depth += 1
+        elif ch in '}]':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append(''.join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_single or in_double or depth != 0:
+        raise ValueError(f'unsupported flow mapping form: {text[:60]}')
+    if buf:
+        parts.append(''.join(buf))
+    pairs = {}
+    for part in parts:
+        split = _flow_entry_split(part)
+        if split is None:
+            continue
+        key, value = split
+        key = key.strip()
+        if key.startswith('?') and len(key) > 1 and key[1] in ' \t\n\r"\'!&':
+            key = key[1:].lstrip()
+        while key[:1] in ('!', '&'):
+            parts = key.split(None, 1)
+            if len(parts) < 2:
+                break
+            key = parts[1].lstrip()
+        pairs[_flow_scalar(key)] = value.strip()
+    return pairs
+
+
+def _flow_entry_split(part):
+    text = part.strip()
+    if not text:
+        return None
+    if text.startswith('?') and len(text) > 1 and text[1] in ' \t\n\r"\'!&':
+        text = text[1:].lstrip()
+        if not text:
+            return None
+    while text[:1] in ('!', '&'):
+        parts = text.split(None, 1)
+        if len(parts) < 2:
+            break
+        text = parts[1].lstrip()
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        i = 1
+        while i < len(text):
+            if quote == '"' and text[i] == '\\':
+                i += 2
+                continue
+            if text[i] == quote:
+                if quote == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        rest = text[i + 1:].lstrip()
+        if rest.startswith(':'):
+            return text[:i + 1], rest[1:]
+        return None
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '!' and i + 1 < len(text) and text[i + 1] == '<' and _is_property_position(text, i):
+            end = text.find('>', i + 2)
+            i = len(text) if end == -1 else end + 1
+            continue
+        if ch == '"' and _quote_opens(text, i):
+            in_double = True
+        elif ch == "'" and _quote_opens(text, i):
+            in_single = True
+        elif ch in '{[':
+            depth += 1
+        elif ch in '}]':
+            depth -= 1
+        elif ch == ':' and depth == 0:
+            nxt = text[i + 1] if i + 1 < len(text) else ''
+            if nxt == '' or nxt in ' \t\n,{}[]':
+                return text[:i], text[i + 1:]
+        i += 1
+    return None
+
+
+_YAML_DOUBLE_ESCAPES = {'0': '\0', 'a': '\a', 'b': '\b', 't': '\t', '\t': '\t',
+                        'n': '\n', 'v': '\v', 'f': '\f', 'r': '\r', 'e': '\x1b',
+                        '"': '"', '\\': '\\', '/': '/', ' ': ' ', 'N': '\x85',
+                        '_': '\xa0', 'L': '\u2028', 'P': '\u2029'}
+
+
+def _quote_opens(text, i):
+    j = i - 1
+    while j >= 0 and text[j] in ' \t\n\r':
+        j -= 1
+    if j < 0:
+        return True
+    if text[j] == ':' and j == i - 1:
+        k = j - 1
+        while k >= 0 and text[k] in ' \t':
+            k -= 1
+        return k < 0 or text[k] in '"\'}]'
+    if text[j] in '{,[:?':
+        return True
+    while True:
+        if text[j] == '>':
+            lt = text.rfind('<', 0, j)
+            if lt > 0 and text[lt - 1] == '!' and '>' not in text[lt + 1:j]:
+                j = lt - 1
+            else:
+                return False
+        else:
+            start = j
+            while j >= 0 and text[j] not in ' \t\n\r{,[?':
+                if text[j] == ':':
+                    k = j - 1
+                    while k >= 0 and text[k] in ' \t':
+                        k -= 1
+                    if k < 0 or text[k] in '"\'}]':
+                        break
+                j -= 1
+            if not text[j + 1:start + 1].startswith(('!', '&')):
+                return False
+        while j >= 0 and text[j] in ' \t\n\r':
+            j -= 1
+        if j < 0 or text[j] in '{,[:?':
+            return True
+
+
+def _flow_fold(inner, double_quoted):
+    if double_quoted:
+        inner = re.sub(r'\\\n[ \t]*', '', inner)
+    if '\n' not in inner:
+        return inner
+    parts = []
+    breaks = 0
+    seen = False
+    for line in inner.split('\n'):
+        stripped = line.strip(' \t')
+        if stripped == '':
+            breaks += 1
+            continue
+        if seen or breaks:
+            effective = breaks + (1 if seen else 0)
+            parts.append('\n' * (effective - 1) if effective > 1 else ' ')
+        parts.append(stripped)
+        seen = True
+        breaks = 0
+    if breaks and seen:
+        parts.append('\n' * (breaks - 1) if breaks > 1 else ' ')
+    return ''.join(parts)
+
+
+def _flow_scalar(value):
+    value = value.strip()
+    while value[:1] in ('!', '&'):
+        parts = value.split(None, 1)
+        if len(parts) < 2:
+            break
+        value = parts[1].lstrip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        inner = value[1:-1]
+        if value[0] == "'":
+            return _flow_fold(inner.replace("''", "'"), False)
+        out = []
+        last_literal_space = False
+
+        def append_literal(ch):
+            nonlocal last_literal_space
+            out.append(ch)
+            last_literal_space = ch == ' '
+
+        def append_decoded(text):
+            nonlocal last_literal_space
+            out.extend(text)
+            last_literal_space = False
+
+        def flush_breaks():
+            nonlocal breaks
+            if breaks:
+                append_decoded('\n' * (breaks - 1) if breaks > 1 else ' ')
+                breaks = 0
+
+        i = 0
+        breaks = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == '\\' and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt == '\n':
+                    flush_breaks()
+                    i += 2
+                    while i < len(inner) and inner[i] in ' \t':
+                        i += 1
+                    continue
+                flush_breaks()
+                if nxt in ('x', 'u', 'U'):
+                    count = {'x': 2, 'u': 4, 'U': 8}[nxt]
+                    digits = inner[i + 2:i + 2 + count]
+                    if len(digits) == count and all(
+                            c in '0123456789abcdefABCDEF' for c in digits):
+                        append_decoded(chr(int(digits, 16)))
+                        i += 2 + count
+                        continue
+                append_decoded(_YAML_DOUBLE_ESCAPES.get(nxt, nxt))
+                i += 2
+                continue
+            if ch == '\n':
+                if last_literal_space and out:
+                    out.pop()
+                last_literal_space = False
+                breaks += 1
+                i += 1
+                while i < len(inner) and inner[i] in ' \t':
+                    i += 1
+                continue
+            flush_breaks()
+            append_literal(ch)
+            i += 1
+        flush_breaks()
+        return ''.join(out)
+    if '\n' in value:
+        return _flow_fold(value, False)
+    return value
+
+
+def _flow_strip_comments(text):
+    out = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            out.append(ch)
+            if ch == '\\' and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '!' and i + 1 < len(text) and text[i + 1] == '<' and _is_property_position(''.join(out), len(''.join(out))):
+            end = text.find('>', i + 2)
+            end = len(text) if end == -1 else end + 1
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch == '#' and (i == 0 or text[i - 1] in ' \t\n,{}'):
+            while i < len(text) and text[i] != '\n':
+                i += 1
+            continue
+        if ch == '"' and _quote_opens(''.join(out), len(''.join(out))):
+            in_double = True
+        elif ch == "'" and _quote_opens(''.join(out), len(''.join(out))):
+            in_single = True
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def _workflow_steps(text):
     steps = []
     workflow = _workflow_fields(text.splitlines(), 0)
@@ -64,6 +487,34 @@ def _workflow_steps(text):
         item_indent = len(first_item) - len(first_item.lstrip())
         field_indent = item_indent + 2
         for header, body in _workflow_blocks(step_lines, ' ' * item_indent + '- '):
+            flow = _flow_strip_comments(_strip_properties(header[2:])).strip()
+            if not flow:
+                while body:
+                    candidate = _flow_strip_comments(_strip_properties(body[0])).strip()
+                    if candidate.startswith('{'):
+                        body.pop(0)
+                        flow = candidate
+                        break
+                    if candidate:
+                        break
+                    body.pop(0)
+            if flow.startswith('{'):
+                while _flow_brace_depth(_flow_strip_comments(flow)) > 0 and body:
+                    flow += '\n' + body.pop(0).strip()
+                if _flow_brace_depth(_flow_strip_comments(flow)) != 0:
+                    raise ValueError(f'unsupported flow step form: {flow[:60]}')
+                pairs = _flow_mapping(_flow_strip_comments(flow))
+                if not pairs:
+                    raise ValueError(f'unsupported flow step form: {flow[:60]}')
+                if 'run' in pairs:
+                    flow_env = {}
+                    if 'env' in pairs:
+                        flow_env = {key: _flow_scalar(value) for key, value
+                                    in _flow_mapping(pairs['env']).items()
+                                    if key == 'PBZ_CI_CONTROLS'}
+                    steps.append(dict(job=job, env={**env, **flow_env},
+                                      run=_flow_scalar(pairs['run'])))
+                continue
             step_fields = _workflow_fields([' ' * field_indent + header[2:], *body], field_indent)
             if 'run' not in step_fields:
                 continue
@@ -954,6 +1405,8 @@ def _equivalence_suffix_problems(text, job, expected):
         for script, args in _invocations(step['run']):
             if script not in _EQUIVALENCE_SCRIPTS:
                 continue
+            if '--rollout' in args:
+                continue
             for arg in args:
                 if arg.startswith('--') and arg.endswith('-only'):
                     carried.setdefault(arg, set()).add(index)
@@ -1405,6 +1858,599 @@ class CiRegistrationTests(unittest.TestCase):
 """
         self.assertTrue(_equivalence_suffix_problems(
             duplicate, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_workflow_discovers_a_flow_mapping_step(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertEqual(runners[0]['env'].get('PBZ_CI_CONTROLS'), 'fixture')
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_quoted_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {"run": python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_discovers_a_multiline_flow_step_with_a_quoted_brace(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: "literal }",
+         run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_discovers_a_flow_step_with_an_escaped_quote(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: "quote \\" here", run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+
+    def test_workflow_discovers_a_flow_step_with_a_comment_and_an_escaped_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: offline, # run the suite
+         run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+        escaped = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {"\\u0072un": python tests/run_offline.py}
+"""
+        steps = _workflow_steps(escaped)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+
+    def test_workflow_discovers_a_flow_step_with_a_standalone_comment_line(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: offline,
+         # run the suite
+         run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_discovers_a_flow_step_with_apostrophes_in_plain_scalars(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: team's checks, run: python tests/run_offline.py, working-directory: team's workspace}
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_decodes_a_multiline_flow_scalar(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - {run: \"python tests/run_\\\n"
+                "           offline.py\"}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], 'python tests/run_offline.py')
+        self.assertTrue(_is_runner(steps[0]['run']))
+        plain = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                 "      - {run: python\n"
+                 "           tests/run_offline.py}\n")
+        steps = _workflow_steps(plain)
+        self.assertEqual(steps[0]['run'], 'python tests/run_offline.py')
+
+    def test_workflow_decodes_an_escaped_newline_in_a_flow_scalar(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - {run: \"echo ok\\npython tests/run_offline.py\"}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], 'echo ok\npython tests/run_offline.py')
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_discovers_a_flow_step_with_a_quoted_scalar_on_a_new_line(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name:
+          "a # b", run: python tests/run_offline.py
+        }
+"""
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+        self.assertTrue(any('PBZ_CI_CONTROLS' not in step['env']
+                            for step in steps if _is_runner(step['run'])))
+
+    def test_workflow_decodes_a_flow_scalar_with_a_leading_break(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - {run: \"\n"
+                "           python tests/run_offline.py\"}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], ' python tests/run_offline.py')
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_decodes_a_break_before_an_escaped_break(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - {run: \"python\n"
+                "           \\\n"
+                "           tests/run_offline.py\"}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], 'python tests/run_offline.py')
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_discovers_a_flow_step_with_an_explicit_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: offline, ? run : python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_rejects_a_trailing_space_environment_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - {run: python tests/run_offline.py, env: {'PBZ_CI_CONTROLS ': fixture}}
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'])
+        exact = text.replace("'PBZ_CI_CONTROLS '", "'PBZ_CI_CONTROLS'")
+        steps = _workflow_steps(exact)
+        self.assertEqual(steps[0]['env'].get('PBZ_CI_CONTROLS'), 'fixture')
+
+    def test_workflow_discovers_a_flow_step_with_a_multiline_explicit_key(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        env:\n"
+                "          PBZ_CI_CONTROLS: fixture\n"
+                "      - {?\n"
+                "          run\n"
+                "        : python tests/run_offline.py}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2)
+
+    def test_workflow_discovers_a_flow_step_with_a_quoted_key_after_an_explicit_indicator(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {? "a # b": 1,
+         run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_rejects_folded_edge_whitespace_environment_keys(self):
+        for spelling in ("'PBZ_CI_CONTROLS\\n  '", "'\\n  PBZ_CI_CONTROLS'"):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - {run: python tests/run_offline.py, env: {? " + spelling + " : fixture}}\n")
+            steps = _workflow_steps(text)
+            self.assertNotIn('PBZ_CI_CONTROLS', steps[0]['env'], spelling)
+
+    def test_workflow_decodes_an_interior_blank_line_in_a_flow_scalar(self):
+        text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                "      - {run: 'echo ok\n"
+                "\n"
+                "           python tests/run_offline.py'}\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0]['run'], 'echo ok\npython tests/run_offline.py')
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_keeps_colons_inside_plain_flow_values(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+      - {run: python tests/run_offline.py, env: {PBZ_CI_CONTROLS:extra: fixture}}
+"""
+        steps = _workflow_steps(text)
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[1]['env'])
+        overwritten = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - {run: python tests/run_offline.py, run:extra: value}
+"""
+        steps = _workflow_steps(overwritten)
+        self.assertTrue(any(_is_runner(step['run']) for step in steps))
+
+    def test_workflow_discovers_a_flow_step_with_a_quoted_explicit_key(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {?"run": python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_quoted_explicit_key_without_space(self):
+        for form in ('{name: offline, ?"run":"python tests/run_offline.py"}',
+                     '{name: offline, ? "run":python tests/run_offline.py}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2, form)
+
+    def test_workflow_keeps_a_literal_colon_quote_in_a_plain_scalar(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: a:"b, run: python tests/run_offline.py, note: "end"}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_key_property(self):
+        for form in ('{name: offline, !!str run: python tests/run_offline.py}',
+                     '{name: offline, &key run: python tests/run_offline.py}',
+                     '{name: offline, !!str "run":python tests/run_offline.py}',
+                     '{name: offline, &key "run":python tests/run_offline.py}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_property_before_a_quoted_key(self):
+        for form in ('{name: offline, !!str "a # b": 1,\n         run: python tests/run_offline.py}',
+                     '{name: offline, &k "a # b": 1,\n         run: python tests/run_offline.py}',
+                     '{name: !!str "a # b",\n         run: python tests/run_offline.py}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(sum(1 for step in steps if _is_runner(step['run'])), 2, form)
+
+    def test_workflow_discovers_a_flow_step_with_properties_on_keys_and_values(self):
+        for form in ('{name: offline, ?!!str "run": python tests/run_offline.py}',
+                     '{name: offline, ?&key "run": python tests/run_offline.py}',
+                     '{name: offline, run: !!str "python tests/run_offline.py"}',
+                     '{name: offline, run: &cmd python tests/run_offline.py}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_applies_an_environment_mapping_with_a_property(self):
+        for form in ('&settings {PBZ_CI_CONTROLS: wrong}', '!!map {PBZ_CI_CONTROLS: wrong}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n"
+                    "    env:\n"
+                    "      PBZ_CI_CONTROLS: fixture\n"
+                    "    steps:\n"
+                    f"      - {{run: python tests/run_offline.py, env: {form}}}\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0]['env'].get('PBZ_CI_CONTROLS'), 'wrong', form)
+
+    def test_workflow_discovers_a_flow_step_with_a_step_level_property(self):
+        for form in ('&step {run: python tests/run_offline.py}',
+                     '!!map {run: python tests/run_offline.py}',
+                     '&step\n          {run: python tests/run_offline.py}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_commented_property_header(self):
+        for form in ('&step # step anchor', '!!map # map tag'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n"
+                    "          {run: python tests/run_offline.py}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_after_a_comment_between_header_and_mapping(self):
+        for form in ('&step # step anchor', '!!map # map tag'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n"
+                    "          # explanatory comment\n"
+                    "          {run: python tests/run_offline.py}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_continued_properties(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - &step # anchor
+          # explanatory comment
+          !!map
+          {run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_discovers_a_flow_step_with_a_property_on_the_mapping_line(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - &step # anchor
+          !!map {run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_property_looking_word_inside_a_plain_scalar(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: say &word "hello, run: python tests/run_offline.py, note: end"}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_quoted_value_after_chained_properties(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {run: python tests/run_offline.py, name: &label !!str "hello, run: echo ok"}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_verbatim_tag_as_one_flow_token(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {run: python tests/run_offline.py, name: !<tag:yaml.org,2002:str> "hello, run: echo ok"}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_quoted_value_after_chained_verbatim_tag_properties(self):
+        for form in ('{run: python tests/run_offline.py, name: &label !<tag:yaml.org,2002:str> "hello, run: echo ok"}',
+                     '{run: python tests/run_offline.py, name: !<tag:yaml.org,2002:str> &label "hello, run: echo ok"}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_quoted_value_after_a_colon_adjacent_property(self):
+        for form in ('{run: python tests/run_offline.py, "name":!!str "hello, run: echo ok"}',
+                     '{run: python tests/run_offline.py, "name":&a "hello, run: echo ok"}',
+                     '{run: python tests/run_offline.py, "name":!<tag:yaml.org,2002:str> "hello, run: echo ok"}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_tag_looking_word_inside_a_plain_scalar(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: say !<hello, run: python tests/run_offline.py, note: end>}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_tagged_run_value(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {run: &cmd !<tag:yaml.org,2002:str> "python tests/run_offline.py"}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_colon_tag_word_inside_a_plain_scalar(self):
+        for form in ('{name: foo:!<hello, run: python tests/run_offline.py, note: end>}',
+                     '{name: foo:&a !<hello, run: python tests/run_offline.py, note: end>}',
+                     '{name: foo:!<x> !<hello, run: python tests/run_offline.py, note: end>}'):
+            text = ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    f"      - {form}\n")
+            steps = _workflow_steps(text)
+            runners = [step for step in steps if _is_runner(step['run'])]
+            self.assertEqual(len(runners), 2, form)
+            self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_keeps_a_verbatim_tag_after_a_comment_line(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: # comment
+          !<tag:example.com,'a> "ok", # not a comment
+          run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_workflow_strips_a_comment_after_a_tag_and_an_apostrophe(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/run_offline.py
+        env:
+          PBZ_CI_CONTROLS: fixture
+      - {name: !<tag:yaml.org,2002:str> ok, note: aaaaaaaateam's checks, # comment
+         run: python tests/run_offline.py}
+"""
+        steps = _workflow_steps(text)
+        runners = [step for step in steps if _is_runner(step['run'])]
+        self.assertEqual(len(runners), 2)
+        self.assertNotIn('PBZ_CI_CONTROLS', runners[1]['env'])
+
+    def test_executor_rejects_a_rollout_suffix_carrier(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only evidence
+      - run: python tests/ci_equivalence.py --rollout evidence.json --inventory-only evidence
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems),
+                        problems)
 
     def test_executor_reports_suffix_carried_only_by_a_comment(self):
         text = """jobs:
