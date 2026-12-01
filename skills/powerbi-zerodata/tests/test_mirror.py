@@ -5,12 +5,16 @@ Run: python tests/test_mirror.py
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
+import hashlib
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import time
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -280,6 +284,7 @@ def main() -> int:
     shutil.rmtree(tmp, ignore_errors=True)
     scoped_visual_scenarios(check)
     diff_observed_scenarios(check)
+    zip_scenarios(check)
     unsupported_schema_scenarios(check)
     scan_disclosure(check)
     for f in fails:
@@ -1406,6 +1411,967 @@ def diff_observed_scenarios(check):
         plain = mirror.diff(ws, project)
         check(plain == {"verb": "diff", "project": project.name, "changed": [rel], "added": [], "deleted": []},
               f"diff _UNREAD: patch=False output changed: {plain}")
+
+
+ZIP_MAIN13 = ["Mini.Report/.DS_Store", "Mini.Report/definition.pbir", "Mini.Report/definition/pages/p1/page.json",
+              "Mini.Report/definition/pages/p1/visuals/card1/visual.json",
+              "Mini.Report/definition/pages/p1/visuals/tb1/visual.json", "Mini.Report/local-notes.txt",
+              "Mini.SemanticModel/.pbi/cache.abf", "Mini.SemanticModel/definition.pbism",
+              "Mini.SemanticModel/definition/model.tmdl", "Mini.SemanticModel/definition/tables/Person.tmdl",
+              "Mini.SemanticModel/definition/tables/Project.tmdl", "Mini.SemanticModel/pbz-project-id.json",
+              "Mini.pbip"]
+ZIP_MIRROR10 = ["pbz-workspace/MIRROR.md", "pbz-workspace/Mini.Report/definition.pbir",
+                "pbz-workspace/Mini.Report/definition/pages/p1/page.json",
+                "pbz-workspace/Mini.Report/definition/pages/p1/visuals/card1/visual.json",
+                "pbz-workspace/Mini.Report/definition/pages/p1/visuals/tb1/visual.json",
+                "pbz-workspace/Mini.SemanticModel/definition.pbism",
+                "pbz-workspace/Mini.SemanticModel/definition/model.tmdl",
+                "pbz-workspace/Mini.SemanticModel/definition/tables/Person.tmdl",
+                "pbz-workspace/Mini.SemanticModel/definition/tables/Project.tmdl",
+                "pbz-workspace/handoffs/packet.md"]
+ZIP_OTHER_SOURCES = ["Mini.pbip", "Mini.SemanticModel/definition.pbism", "Mini.SemanticModel/definition/model.tmdl",
+                     "Mini.SemanticModel/definition/tables/Person.tmdl",
+                     "Mini.SemanticModel/definition/tables/Project.tmdl", "Mini.Report/definition.pbir",
+                     "Mini.Report/definition/pages/p1/page.json",
+                     "Mini.Report/definition/pages/p1/visuals/card1/visual.json",
+                     "Mini.Report/definition/pages/p1/visuals/tb1/visual.json"]
+
+
+def zip_scenarios(check):
+    """pbz zip: archive the real dashboard tree or the mirror, never pbz state or the private store."""
+    try:
+        from pbz import cli, mcp, zipdash
+    except ImportError as e:
+        check(False, f"zip: pbz.zipdash must exist ({e})")
+        return
+
+    MAIN13, MIRROR10 = list(ZIP_MAIN13), list(ZIP_MIRROR10)
+    MAIN_ZIP, MIRROR_ZIP = "Mini-main.zip", "Mini-mirror.zip"
+    PARTIAL = ("FAILED", "zip incomplete: main archive written (Mini-main.zip); mirror archive failed")
+    LINK_ERR = ("UNSAFE_PATH", "refusing to write through a link")
+    PROTECTED = ("REFUSED", "zip destination is inside a protected tree")
+    NO_MIRROR = ("NO_MIRROR", "no mirror for project Mini; run pbz pull first")
+    MIRROR_FAILED = ("FAILED", "zip failed for target mirror")
+    MAIN_FAILED = ("FAILED", "zip failed for target main")
+
+    tmp = tempfile.mkdtemp(prefix="pbzzip-")
+    root = os.path.join(tmp, "ws")
+    build(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "private")
+    project = ws.project()
+    mirror.pull(ws, project)
+    write(os.path.join(root, "Mini.SemanticModel", "pbz-project-id.json"),
+          json.dumps({"project": "11111111-2222-3333-4444-555555555555"}))
+    write(os.path.join(root, "Mini.Report", "local-notes.txt"), "local notes\n")
+    write(os.path.join(root, "Mini.Report", ".DS_Store"), "junk")
+    write(os.path.join(root, "pbz-workspace", "handoffs", "packet.md"), "packet\n")
+    write(os.path.join(root, ".pbz", "push-log.jsonl"), "STATE_CANARY")
+    write(os.path.join(root, ".pbz", "handoff.json"), "STATE_CANARY")
+    write(os.path.join(ws.private, "canary.txt"), "PRIVATE_CANARY")
+
+    def symlinks_work():
+        probe = os.path.join(tmp, "symlink-probe")
+        try:
+            os.symlink(tmp, probe)
+        except (OSError, NotImplementedError):
+            return False
+        os.remove(probe)
+        return True
+
+    SYMLINKS = symlinks_work()
+    FIFOS = hasattr(os, "mkfifo")
+    LOCKABLE = os.name == "posix" and os.geteuid() != 0
+
+    def err_of(fn):
+        try:
+            fn()
+        except common.PbzError as e:
+            return (e.code, e.detail)
+        return None
+
+    def snap_all():
+        return read_tree(root), read_tree(ws.private)
+
+    def disk(base, name):
+        return os.path.join(base, *name.split("/"))
+
+    def member_bytes(names):
+        out = {}
+        for name in names:
+            with open(disk(root, name), "rb") as f:
+                out[name] = f.read()
+        return out
+
+    def read_bytes(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def dos_time(path):
+        exp = list(time.localtime(os.path.getmtime(path))[:6])
+        exp[5] -= exp[5] % 2
+        return tuple(exp)
+
+    def check_archive(path, expected_names, expected_bytes, label):
+        try:
+            zf = zipfile.ZipFile(path)
+        except (OSError, zipfile.BadZipFile) as e:
+            check(False, f"{label}: archive is not a readable zip ({e})")
+            return
+        with zf:
+            names = zf.namelist()
+            check(names == expected_names, f"{label}: members {names}, expected {expected_names}")
+            for name in expected_names:
+                if name not in names:
+                    continue
+                info = zf.getinfo(name)
+                check(zf.read(name) == expected_bytes[name], f"{label}: bytes of {name} differ")
+                check(info.compress_type == zipfile.ZIP_DEFLATED, f"{label}: {name} is not deflated")
+                check(info.date_time == dos_time(disk(root, name)),
+                      f"{label}: {name} date_time {info.date_time}, expected {dos_time(disk(root, name))}")
+
+    def check_no_canary(path, label):
+        try:
+            with zipfile.ZipFile(path) as zf:
+                blob = b"".join(zf.read(n) for n in zf.namelist())
+        except (OSError, zipfile.BadZipFile) as e:
+            check(False, f"{label}: archive is not a readable zip ({e})")
+            return
+        check(b"STATE_CANARY" not in blob and b"PRIVATE_CANARY" not in blob,
+              f"{label}: archive holds pbz state or private store bytes")
+
+    def check_record(rec, target, dest, archive_name, expected_names, expected_bytes, label):
+        check(rec.get("target") == target, f"{label}: record target {rec.get('target')!r}")
+        check(rec.get("file") == os.path.join(dest, archive_name), f"{label}: record file {rec.get('file')!r}")
+        check(rec.get("files") == len(expected_names), f"{label}: record files {rec.get('files')!r}")
+        check(rec.get("bytes") == sum(len(b) for b in expected_bytes.values()),
+              f"{label}: record bytes {rec.get('bytes')!r}")
+        path = rec.get("file")
+        digest = hashlib.sha256(read_bytes(path)).hexdigest() if isinstance(path, str) and os.path.isfile(path) else None
+        check(digest is not None and rec.get("sha256") == digest, f"{label}: record sha256 {rec.get('sha256')!r}")
+
+    def dest_for(name):
+        return tempfile.mkdtemp(prefix=name + "-", dir=tmp)
+
+    def run(target, out, force=False, w=None, p=None):
+        return zipdash.run(w or ws, p or project, target, out, force)
+
+    def zipped(label, target, out, force=False, w=None, p=None, count=1):
+        """A run expected to succeed: a PbzError is recorded as a failure instead of aborting the suite."""
+        try:
+            r = run(target, out, force, w, p)
+        except common.PbzError as e:
+            check(False, f"{label}: unexpected error {e.code}: {e.detail}")
+            return None
+        ok = (isinstance(r, dict) and r.get("verb") == "zip" and r.get("project") == "Mini"
+              and r.get("result") == "ZIPPED" and isinstance(r.get("archives"), list)
+              and len(r["archives"]) == count)
+        check(ok, f"{label}: result {r}")
+        return r if ok else None
+
+    def temps(d):
+        return [n for n in os.listdir(d) if ".tmp-" in n]
+
+    def mirror_temps(d):
+        return [n for n in os.listdir(d) if n.startswith(".Mini-mirror.zip.tmp-") and n.endswith(".zip")]
+
+    @contextmanager
+    def patched(name, value):
+        orig = getattr(zipdash, name)
+        setattr(zipdash, name, value)
+        try:
+            yield orig
+        finally:
+            setattr(zipdash, name, orig)
+
+    def make_ws(pull=True):
+        base = tempfile.mkdtemp(prefix="ws-", dir=tmp)
+        r2 = os.path.join(base, "ws")
+        build(r2)
+        w2 = common.Workspace(r2)
+        w2.private = os.path.join(base, "private")
+        p2 = w2.project()
+        if pull:
+            mirror.pull(w2, p2)
+        return base, r2, w2, p2
+
+    main_bytes = member_bytes(MAIN13)
+    mirror_bytes = member_bytes(MIRROR10)
+    try:
+        # Case 1: main archive.
+        dest = os.path.join(tmp, "out")
+        os.makedirs(dest)
+        r = zipped("zip case1", "main", dest)
+        final = os.path.join(dest, MAIN_ZIP)
+        check_archive(final, MAIN13, main_bytes, "zip case1")
+        if r:
+            check_record(r["archives"][0], "main", dest, MAIN_ZIP, MAIN13, main_bytes, "zip case1")
+        check_no_canary(final, "zip case1")
+
+        # Case 2: mirror archive.
+        d2 = dest_for("case2")
+        r = zipped("zip case2", "mirror", d2)
+        final = os.path.join(d2, MIRROR_ZIP)
+        check_archive(final, MIRROR10, mirror_bytes, "zip case2")
+        if r:
+            check_record(r["archives"][0], "mirror", d2, MIRROR_ZIP, MIRROR10, mirror_bytes, "zip case2")
+        check_no_canary(final, "zip case2")
+
+        # Case 3: both, main then mirror.
+        d3 = dest_for("case3")
+        r = zipped("zip case3", "both", d3, count=2)
+        check_archive(os.path.join(d3, MAIN_ZIP), MAIN13, main_bytes, "zip case3 main")
+        check_archive(os.path.join(d3, MIRROR_ZIP), MIRROR10, mirror_bytes, "zip case3 mirror")
+        if r:
+            check_record(r["archives"][0], "main", d3, MAIN_ZIP, MAIN13, main_bytes, "zip case3 main")
+            check_record(r["archives"][1], "mirror", d3, MIRROR_ZIP, MIRROR10, mirror_bytes, "zip case3 mirror")
+        check_no_canary(os.path.join(d3, MAIN_ZIP), "zip case3 main")
+        check_no_canary(os.path.join(d3, MIRROR_ZIP), "zip case3 mirror")
+
+        # Case 4: a second project in the same root.
+        for name in ZIP_OTHER_SOURCES:
+            parts = ["Other." + c[len("Mini."):] if c.startswith("Mini.") else c for c in name.split("/")]
+            target = os.path.join(root, *parts)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(disk(root, name), target)
+        other = ws.project("Other")
+        mirror.pull(ws, other)
+        OTHER8 = [n.replace("/Mini.", "/Other.") for n in MIRROR10 if "/Mini." in n]
+        mirror_all = sorted(MIRROR10 + OTHER8)
+        mirror_all_bytes = member_bytes(mirror_all)
+        d4 = dest_for("case4")
+        zipped("zip case4 mirror", "mirror", d4)
+        check_archive(os.path.join(d4, MIRROR_ZIP), mirror_all, mirror_all_bytes, "zip case4 mirror")
+        d4m = dest_for("case4main")
+        zipped("zip case4 main", "main", d4m)
+        check_archive(os.path.join(d4m, MAIN_ZIP), MAIN13, main_bytes, "zip case4 main")
+
+        # Case 5: overwrite needs --force.
+        d5 = dest_for("case5")
+        zipped("zip case5 first", "main", d5)
+        final = os.path.join(d5, MAIN_ZIP)
+        first = read_bytes(final) if os.path.isfile(final) else None
+        notes = os.path.join(root, "Mini.Report", "local-notes.txt")
+        write(notes, "local notes v2\n")
+        try:
+            before = snap_all()
+            err = err_of(lambda: run("main", d5))
+            check(snap_all() == before, "zip case5 no-force: workspace or private store changed")
+            check(err == ("BAD_REQUEST", "archive already exists: Mini-main.zip"), f"zip case5: no-force {err}")
+            check(first is not None and read_bytes(final) == first, "zip case5: refused overwrite changed the archive")
+            zipped("zip case5 force", "main", d5, force=True)
+            try:
+                with zipfile.ZipFile(final) as zf:
+                    got = zf.read("Mini.Report/local-notes.txt")
+            except (OSError, KeyError, zipfile.BadZipFile) as e:
+                got = repr(e)
+            check(got == b"local notes v2\n", f"zip case5: forced archive holds {got!r}")
+        finally:
+            write(notes, "local notes\n")
+
+        # Case 6: the mirror target needs a pulled mirror with a valid manifest.
+        for label, mutate in (("never pulled", None), ("manifest removed", "remove")):
+            _b, _r2, w2, p2 = make_ws(pull=mutate is not None)
+            if mutate:
+                os.remove(os.path.join(w2.private, "manifest-Mini.json"))
+            d = dest_for("case6")
+            err = err_of(lambda: run("mirror", d, w=w2, p=p2))
+            check(err == NO_MIRROR, f"zip case6 {label}: {err}")
+            check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), f"zip case6 {label}: an archive was created")
+        man = os.path.join(ws.private, "manifest-Mini.json")
+        os.rename(man, man + ".aside")
+        try:
+            check(os.path.isfile(os.path.join(ws.private, "manifest-Other.json")),
+                  "zip case6 other manifest: Other's manifest exists")
+            d = dest_for("case6c")
+            err = err_of(lambda: run("mirror", d))
+            check(err == NO_MIRROR, f"zip case6 other manifest: {err}")
+            check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case6 other manifest: an archive was created")
+        finally:
+            os.rename(man + ".aside", man)
+        original_manifest = read_bytes(man)
+        for text, expected in (("{not json", MIRROR_FAILED), ("[1, 2]", MIRROR_FAILED), ("{}", NO_MIRROR)):
+            try:
+                with open(man, "wb") as f:
+                    f.write(text.encode())
+                d = dest_for("case6m")
+                err = err_of(lambda: run("mirror", d))
+                check(err == expected, f"zip case6 manifest {text!r}: {err}")
+                check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), f"zip case6 manifest {text!r}: an archive was created")
+            finally:
+                with open(man, "wb") as f:
+                    f.write(original_manifest)
+
+        # Case 7: missing project files.
+        for label, rel in (("report removed", "Mini.Report"), ("pbip removed", "Mini.pbip")):
+            _b, r2, w2, p2 = make_ws(pull=False)
+            gone = os.path.join(r2, rel)
+            if os.path.isdir(gone):
+                shutil.rmtree(gone)
+            else:
+                os.remove(gone)
+            d = dest_for("case7")
+            err = err_of(lambda: run("main", d, w=w2, p=p2))
+            check(err == ("NOT_FOUND", "project file not found: Mini"), f"zip case7 {label}: {err}")
+            check(not os.path.lexists(os.path.join(d, MAIN_ZIP)), f"zip case7 {label}: an archive was created")
+
+        # Case 8: destination matrix.
+        def attempt(out, target="main"):
+            return err_of(lambda: zipdash.run(ws, project, target, out, False))
+
+        for target in ("main", "both"):
+            err = attempt(None, target)
+            check(err == ("BAD_REQUEST", f"zip target {target} requires --out"), f"zip case8 no out {target}: {err}")
+        missing = os.path.join(tmp, "no-such-dir")
+        err = attempt(missing)
+        check(err == ("NOT_FOUND", f"zip destination not found: {missing}"), f"zip case8 missing dest: {err}")
+        plain = os.path.join(tmp, "plain-file")
+        write(plain, "x")
+        err = attempt(plain)
+        check(err == ("BAD_REQUEST", f"zip destination is not a directory: {plain}"), f"zip case8 file dest: {err}")
+        protected_subdirs = (os.path.join(root, ".pbz", "sub"), os.path.join(ws.private, "sub"))
+        for sub in protected_subdirs:
+            os.makedirs(sub, exist_ok=True)
+        for out in (os.path.join(root, "Mini.SemanticModel", "definition"), os.path.join(root, "Mini.Report", "definition"),
+                    os.path.join(root, "pbz-workspace", "Mini.Report"), os.path.join(root, ".pbz"), ws.private,
+                    os.path.join(root, "Other.SemanticModel", "definition"),
+                    os.path.join(root, "Other.Report", "definition"), os.path.join(root, "Mini.SemanticModel"),
+                    os.path.join(root, "pbz-workspace")) + protected_subdirs:
+            before = set(os.listdir(out))
+            err = attempt(out)
+            check(err == PROTECTED, f"zip case8 protected {out}: {err}")
+            check(set(os.listdir(out)) == before, f"zip case8 protected {out}: something was written")
+        if SYMLINKS:
+            link = os.path.join(root, "linkdir")
+            os.symlink(dest_for("case8ext"), link)
+            try:
+                err = attempt(os.path.join(link, "sub"))
+                check(err == LINK_ERR, f"zip case8 symlink below root: {err}")
+            finally:
+                os.remove(link)
+            dangling = os.path.join(tmp, "dangling")
+            os.symlink(os.path.join(tmp, "nowhere"), dangling)
+            err = attempt(dangling)
+            check(err == LINK_ERR, f"zip case8 dangling dest: {err}")
+            ext = dest_for("case8anc")
+            os.symlink(ws.mirror, os.path.join(ext, "m"))
+            err = attempt(os.path.join(ext, "m", "handoffs"))
+            check(err == PROTECTED, f"zip case8 symlinked ancestor into mirror: {err}")
+        leaf_err = ("REFUSED", "refusing to overwrite a linked or non-regular archive: Mini-main.zip")
+        leaves = []
+        if SYMLINKS:
+            leaves += ["symlink", "dangling"]
+        leaves.append("directory")
+        if FIFOS:
+            leaves.append("fifo")
+        for kind in leaves:
+            d = dest_for("case8leaf")
+            leaf = os.path.join(d, MAIN_ZIP)
+            pointee = None
+            if kind == "symlink":
+                pointee = os.path.join(dest_for("case8pointee"), "known.bin")
+                with open(pointee, "wb") as f:
+                    f.write(b"KNOWN")
+                os.symlink(pointee, leaf)
+            elif kind == "dangling":
+                os.symlink(os.path.join(d, "nowhere"), leaf)
+            elif kind == "directory":
+                os.mkdir(leaf)
+            else:
+                os.mkfifo(leaf)
+            st = os.lstat(leaf)
+            link_to = os.readlink(leaf) if os.path.islink(leaf) else None
+            for force in (False, True):
+                err = err_of(lambda: run("main", d, force))
+                check(err == leaf_err, f"zip case8 leaf {kind} force={force}: {err}")
+            now = os.lstat(leaf) if os.path.lexists(leaf) else None
+            check(now is not None and (now.st_mode, now.st_ino) == (st.st_mode, st.st_ino),
+                  f"zip case8 leaf {kind}: leaf object changed")
+            if link_to is not None:
+                check(os.path.islink(leaf) and os.readlink(leaf) == link_to, f"zip case8 leaf {kind}: link target changed")
+            if pointee:
+                check(read_bytes(pointee) == b"KNOWN", f"zip case8 leaf {kind}: pointee bytes changed")
+            if kind == "directory":
+                check(os.path.isdir(leaf) and not os.path.islink(leaf), "zip case8 leaf directory: no longer a directory")
+
+        # Case 9: source links and non-regular files, each in a fresh workspace.
+        def expect_unsafe(label, w2, p2, target="main"):
+            d = dest_for("case9")
+            err = err_of(lambda: run(target, d, w=w2, p=p2))
+            check(err == LINK_ERR, f"zip case9 {label}: {err}")
+            check(not os.path.lexists(os.path.join(d, MAIN_ZIP if target == "main" else MIRROR_ZIP)),
+                  f"zip case9 {label}: an archive was published")
+
+        if SYMLINKS:
+            base, r2, w2, p2 = make_ws(pull=False)
+            pbip = os.path.join(r2, "Mini.pbip")
+            copy = os.path.join(base, "copy-of.pbip")
+            shutil.copyfile(pbip, copy)
+            os.remove(pbip)
+            os.symlink(copy, pbip)
+            expect_unsafe("pbip symlink", w2, p2)
+
+            base, r2, w2, p2 = make_ws(pull=False)
+            pbip = os.path.join(r2, "Mini.pbip")
+            os.remove(pbip)
+            os.symlink(os.path.join(base, "missing.pbip"), pbip)
+            expect_unsafe("pbip dangling symlink", w2, p2)
+
+            _b, r2, w2, p2 = make_ws(pull=False)
+            os.symlink(os.path.join(r2, "Mini.SemanticModel", "definition", "model.tmdl"),
+                       os.path.join(r2, "Mini.Report", "definition", "extra.tmdl"))
+            expect_unsafe("symlink in report tree", w2, p2)
+
+            _b, r2, w2, p2 = make_ws()
+            mdef = os.path.join(w2.mirror, "Mini.SemanticModel", "definition")
+            os.symlink(os.path.join(mdef, "model.tmdl"), os.path.join(mdef, "link.tmdl"))
+            expect_unsafe("symlink in mirror tree", w2, p2, "mirror")
+
+            base, r2, w2, p2 = make_ws()
+            os.rename(w2.mirror, os.path.join(base, "mirror-aside"))
+            shutil.copytree(os.path.join(base, "mirror-aside"), os.path.join(base, "mirror-copy"))
+            os.symlink(os.path.join(base, "mirror-copy"), w2.mirror)
+            expect_unsafe("mirror root symlink", w2, p2, "mirror")
+
+        _b, r2, w2, p2 = make_ws()
+        mdef = os.path.join(w2.mirror, "Mini.SemanticModel", "definition")
+        try:
+            os.link(os.path.join(mdef, "model.tmdl"), os.path.join(mdef, "model-hard.tmdl"))
+            hardlinked = True
+        except (OSError, AttributeError, NotImplementedError):
+            hardlinked = False
+        if hardlinked:
+            expect_unsafe("hard link in mirror tree", w2, p2, "mirror")
+
+        if FIFOS:
+            _b, r2, w2, p2 = make_ws(pull=False)
+            os.mkfifo(os.path.join(r2, "Mini.Report", "definition", "pipe.json"))
+            expect_unsafe("fifo in report tree", w2, p2)
+
+        if LOCKABLE:
+            _b, r2, w2, p2 = make_ws(pull=False)
+            locked = os.path.join(r2, "Mini.Report", "definition", "locked")
+            write(os.path.join(locked, "inner.json"), "{}")
+            os.chmod(locked, 0)
+            try:
+                d = dest_for("case9")
+                err = err_of(lambda: run("main", d, w=w2, p=p2))
+                check(err == ("REFUSED", "a directory could not be listed"), f"zip case9 unlistable dir: {err}")
+                check(not os.path.lexists(os.path.join(d, MAIN_ZIP)), "zip case9 unlistable dir: archive published")
+            finally:
+                os.chmod(locked, 0o755)
+
+            _b, r2, w2, p2 = make_ws(pull=False)
+            unreadable = os.path.join(r2, "Mini.Report", "definition", "pages", "p1", "page.json")
+            os.chmod(unreadable, 0)
+            try:
+                d = dest_for("case9")
+                err = err_of(lambda: run("main", d, w=w2, p=p2))
+                check(err == MAIN_FAILED, f"zip case9 unreadable member: {err}")
+                check(not os.path.lexists(os.path.join(d, MAIN_ZIP)), "zip case9 unreadable member: archive published")
+            finally:
+                os.chmod(unreadable, 0o644)
+
+        def date_case(label, rel, year, out_of_range):
+            """An out-of-range member mtime is refused in preflight: no temp, no archive, no overwrite."""
+            _b, r2, w2, p2 = make_ws(pull=False)
+            existing = dest_for("case9existing")
+            if not zipped(f"zip case9 {label} existing archive", "main", existing, w=w2, p=p2):
+                return
+            existing_zip = os.path.join(existing, MAIN_ZIP)
+            prior = read_bytes(existing_zip)
+            src = os.path.join(r2, *rel.split("/"))
+            st = os.stat(src)
+            try:
+                os.utime(src, (st.st_atime, time.mktime((year, 1, 1, 0, 0, 0, 0, 0, -1))))
+            except (OverflowError, OSError, ValueError):
+                return
+            try:
+                try:
+                    kept = time.localtime(os.stat(src).st_mtime).tm_year
+                except (OverflowError, OSError, ValueError):
+                    return
+                if not out_of_range(kept):
+                    return
+                d = dest_for("case9date")
+                orig_mkstemp = zipdash.mkstemp
+                temps_made = [0]
+
+                def counting_mkstemp(*a, **k):
+                    temps_made[0] += 1
+                    return orig_mkstemp(*a, **k)
+
+                with patched("mkstemp", counting_mkstemp):
+                    err = err_of(lambda: run("main", d, w=w2, p=p2))
+                check(err == MAIN_FAILED, f"zip case9 {label} mtime: {err}")
+                check(temps_made[0] == 0, f"zip case9 {label} mtime: {temps_made[0]} temp(s) created before refusal")
+                check(os.listdir(d) == [], f"zip case9 {label} mtime: dest holds {os.listdir(d)}")
+                err = err_of(lambda: run("main", existing, True, w=w2, p=p2))
+                check(err == MAIN_FAILED, f"zip case9 {label} mtime force: {err}")
+                check(read_bytes(existing_zip) == prior, f"zip case9 {label} mtime force: existing archive changed")
+                check(os.listdir(existing) == [MAIN_ZIP],
+                      f"zip case9 {label} mtime force: dest holds {os.listdir(existing)}")
+            finally:
+                os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        date_case("1975", "Mini.Report/definition.pbir", 1975, lambda y: y < 1980)
+        date_case("2108", "Mini.pbip", 2108, lambda y: y > 2107)
+
+        # Case 10: swaps between phases.
+        orig_build = zipdash._build_one
+        if SYMLINKS:
+            d = dest_for("case10a")
+            aside = d + "-aside"
+            mirror_before = read_tree(ws.mirror)
+
+            def swap_dest(target, *a, **k):
+                if not os.path.islink(d):
+                    os.rename(d, aside)
+                    os.symlink(ws.mirror, d)
+                return orig_build(target, *a, **k)
+
+            try:
+                with patched("_build_one", swap_dest):
+                    err = err_of(lambda: run("mirror", d))
+                check(err == LINK_ERR, f"zip case10a destination swap: {err}")
+                check(read_tree(ws.mirror) == mirror_before, "zip case10a: the mirror tree changed")
+                left = read_tree(aside) if os.path.isdir(aside) else {}
+                check(left == {}, f"zip case10a: aside dir holds {sorted(left)}")
+            finally:
+                if os.path.islink(d):
+                    os.remove(d)
+                if os.path.isdir(aside):
+                    os.rename(aside, d)
+
+            d = dest_for("case10b")
+            mirror_aside = ws.mirror + "-aside"
+            decoy = dest_for("case10decoy")
+
+            def swap_mirror(target, *a, **k):
+                if not os.path.islink(ws.mirror):
+                    os.rename(ws.mirror, mirror_aside)
+                    os.symlink(decoy, ws.mirror)
+                return orig_build(target, *a, **k)
+
+            try:
+                with patched("_build_one", swap_mirror):
+                    err = err_of(lambda: run("mirror", d))
+                check(err == LINK_ERR, f"zip case10b mirror-root swap: {err}")
+                check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case10b: an archive was published")
+            finally:
+                if os.path.islink(ws.mirror):
+                    os.remove(ws.mirror)
+                if os.path.isdir(mirror_aside):
+                    os.rename(mirror_aside, ws.mirror)
+
+            d = dest_for("case10c")
+            aside = d + "-aside"
+            orig_sha = zipdash._sha256_of
+            sentinel = []
+
+            def swap_at_publish(path, *a, **k):
+                if sentinel:
+                    return orig_sha(path, *a, **k)
+                digest = orig_sha(path, *a, **k)
+                os.rename(d, aside)
+                os.symlink(ws.mirror, d)
+                planted = os.path.join(ws.mirror, os.path.basename(path))
+                with open(planted, "wb") as f:
+                    f.write(b"UNOWNED")
+                sentinel.append(planted)
+                return digest
+
+            mirror_before = read_tree(ws.mirror)
+            try:
+                with patched("_sha256_of", swap_at_publish):
+                    err = err_of(lambda: run("mirror", d))
+                check(err == LINK_ERR, f"zip case10c publish-time swap: {err}")
+                expected_mirror = dict(mirror_before)
+                if sentinel:
+                    expected_mirror[os.path.relpath(sentinel[0], ws.mirror)] = b"UNOWNED"
+                mirror_after = read_tree(ws.mirror)
+                check(bool(sentinel) and mirror_after == expected_mirror,
+                      f"zip case10c: mirror changed beyond the sentinel: "
+                      f"{sorted(set(mirror_after) ^ set(expected_mirror))}")
+                left = mirror_temps(aside) if os.path.isdir(aside) else []
+                check(len(left) == 1, f"zip case10c: aside temps {left}")
+                if len(left) == 1:
+                    try:
+                        with zipfile.ZipFile(os.path.join(aside, left[0])) as zf:
+                            names = zf.namelist()
+                            got = {n: zf.read(n) for n in names}
+                    except (OSError, zipfile.BadZipFile) as e:
+                        names, got = repr(e), {}
+                    # Case 4 added Other to the same mirror, so the mirror archive now holds both projects.
+                    check(names == mirror_all, f"zip case10c: temp members {names}")
+                    bad = [n for n in mirror_all if got.get(n) != mirror_all_bytes[n]]
+                    check(bad == [], f"zip case10c: temp member bytes differ for {bad}")
+                check(bool(sentinel) and os.path.isfile(sentinel[0]) and read_bytes(sentinel[0]) == b"UNOWNED",
+                      "zip case10c: cleanup removed an unowned file in the mirror")
+            finally:
+                for planted in sentinel:
+                    if os.path.lexists(planted):
+                        os.remove(planted)
+                if os.path.islink(d):
+                    os.remove(d)
+                if os.path.isdir(aside):
+                    for n in os.listdir(aside):
+                        os.remove(os.path.join(aside, n))
+                    os.rename(aside, d)
+
+            d = dest_for("case10d")
+            report = os.path.join(root, "Mini.Report")
+            report_aside = report + "-aside"
+            decoy = dest_for("case10decoy")
+
+            def swap_report(target, *a, **k):
+                if not os.path.islink(report):
+                    os.rename(report, report_aside)
+                    os.symlink(decoy, report)
+                return orig_build(target, *a, **k)
+
+            try:
+                with patched("_build_one", swap_report):
+                    err = err_of(lambda: run("main", d))
+                check(err == LINK_ERR, f"zip case10d report-root swap: {err}")
+                check(os.listdir(d) == [], f"zip case10d: dest holds {os.listdir(d)}")
+            finally:
+                if os.path.islink(report):
+                    os.remove(report)
+                if os.path.isdir(report_aside):
+                    os.rename(report_aside, report)
+
+        # Case 11: build and publish boundaries.
+        orig_link = zipdash.link
+        orig_replace = zipdash.replace
+        orig_read = zipdash.read_checked
+        orig_fstat = zipdash.fstat
+
+        d = dest_for("case11a")
+
+        def competitor_link(src, dst):
+            with open(dst, "wb") as f:
+                f.write(b"COMPETITOR")
+            return orig_link(src, dst)
+
+        with patched("link", competitor_link):
+            err = err_of(lambda: run("mirror", d))
+        check(err == ("BAD_REQUEST", "archive already exists: Mini-mirror.zip"), f"zip case11a link collision: {err}")
+        final = os.path.join(d, MIRROR_ZIP)
+        check(os.path.isfile(final) and read_bytes(final) == b"COMPETITOR", "zip case11a: competitor file replaced")
+        check(temps(d) == [], f"zip case11a: temp left {temps(d)}")
+
+        d = dest_for("case11b")
+        finals = [os.path.join(d, MAIN_ZIP), os.path.join(d, MIRROR_ZIP)]
+        prior = [b"PRIOR MAIN SENTINEL", b"PRIOR MIRROR SENTINEL"]
+        for f, data in zip(finals, prior):
+            with open(f, "wb") as fh:
+                fh.write(data)
+        mirror_prefix = os.path.abspath(ws.mirror) + os.sep
+        publish_calls = [0]
+
+        def fail_mirror_read(path, *a, **k):
+            if os.path.abspath(path).startswith(mirror_prefix):
+                raise OSError("injected")
+            return orig_read(path, *a, **k)
+
+        def counting_link(*a, **k):
+            publish_calls[0] += 1
+            return orig_link(*a, **k)
+
+        def counting_replace(*a, **k):
+            publish_calls[0] += 1
+            return orig_replace(*a, **k)
+
+        with patched("read_checked", fail_mirror_read), patched("link", counting_link), \
+                patched("replace", counting_replace):
+            before = snap_all()
+            err = err_of(lambda: run("both", d, True))
+            check(snap_all() == before, "zip case11b: workspace or private store changed")
+        check(err == MIRROR_FAILED, f"zip case11b second-build failure: {err}")
+        check(publish_calls[0] == 0, "zip case11b: a publish seam was called before both builds finished")
+        check(None not in prior and [read_bytes(f) for f in finals] == prior, "zip case11b: an existing archive changed")
+        check(temps(d) == [], f"zip case11b: temp left {temps(d)}")
+
+        def raise_oserror(*a, **k):
+            raise OSError("injected")
+
+        d = dest_for("case11c")
+        with patched("fsync", raise_oserror):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case11c fsync failure: {err}")
+        check(os.listdir(d) == [], f"zip case11c: dest holds {os.listdir(d)}")
+
+        d = dest_for("case11d")
+        zipped("zip case11d first", "mirror", d)
+        final = os.path.join(d, MIRROR_ZIP)
+        prior = read_bytes(final) if os.path.isfile(final) else None
+        with patched("replace", raise_oserror):
+            err = err_of(lambda: run("mirror", d, True))
+        check(err == MIRROR_FAILED, f"zip case11d force-publish failure: {err}")
+        check(prior is not None and read_bytes(final) == prior, "zip case11d: existing archive changed")
+
+        class BrokenZip:
+            def __init__(self, *a, **k):
+                pass
+
+            def writestr(self, *a, **k):
+                raise OSError("injected")
+
+            def open(self, *a, **k):
+                raise OSError("injected")
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        d = dest_for("case11e")
+        with patched("ZipFile", BrokenZip):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case11e write failure: {err}")
+        check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case11e: an archive was published")
+
+        d = dest_for("case11f")
+        fstat_calls = []
+
+        def fstat_fails_once(*a, **k):
+            fstat_calls.append(a)
+            if len(fstat_calls) == 1:
+                raise OSError("injected")
+            return orig_fstat(*a, **k)
+
+        with patched("fstat", fstat_fails_once):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case11f temp-identity failure: {err}")
+        check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case11f: an archive was published")
+        # On Linux the discard's fallback identity matches lstat, so the temp must be removed;
+        # elsewhere an empty temp may remain.
+        expect_no_residue = os.path.isdir("/proc/self/fd")
+        residue = os.listdir(d)
+        if expect_no_residue:
+            check(residue == [], f"zip case11f: residue {residue}")
+        else:
+            allowed = [n for n in residue if n in mirror_temps(d) and os.path.getsize(os.path.join(d, n)) == 0]
+            check(residue == allowed, f"zip case11f: non-empty or non-temp residue {residue}")
+            for n in allowed:
+                os.remove(os.path.join(d, n))
+
+        d = dest_for("case11g")
+
+        def read_refused(*a, **k):
+            raise common.PbzError("UNSAFE_PATH", "refusing to write through a link")
+
+        with patched("read_checked", read_refused):
+            err = err_of(lambda: run("mirror", d))
+        check(err == LINK_ERR, f"zip case11g helper error propagation: {err}")
+        check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case11g: an archive was published")
+
+        d = dest_for("case11h")
+
+        def no_hard_links(*a, **k):
+            raise OSError("no hard links")
+
+        with patched("link", no_hard_links):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case11h no-hardlink filesystem: {err}")
+        check(not os.path.lexists(os.path.join(d, MIRROR_ZIP)), "zip case11h: an archive was published")
+        check(temps(d) == [], f"zip case11h: temp left {temps(d)}")
+
+        d = dest_for("case11i")
+        with patched("mkstemp", raise_oserror):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case11i temp-creation failure: {err}")
+        check(os.listdir(d) == [], f"zip case11i: dest holds {os.listdir(d)}")
+
+        d = dest_for("case11j")
+        link_calls = []
+
+        def link_fails_once(src, dst):
+            link_calls.append(dst)
+            if len(link_calls) == 1:
+                raise OSError("injected")
+            return orig_link(src, dst)
+
+        with patched("link", link_fails_once):
+            err = err_of(lambda: run("both", d))
+        check(err == ("FAILED", "zip failed for target main"), f"zip case11j first-publish failure: {err}")
+        check(not os.path.lexists(os.path.join(d, MAIN_ZIP)) and not os.path.lexists(os.path.join(d, MIRROR_ZIP)),
+              f"zip case11j: something was published: {os.listdir(d)}")
+        check(temps(d) == [], f"zip case11j: temp left {temps(d)}")
+
+        # Case 12: partial completion of "both".
+        d = dest_for("case12a")
+        zipped("zip case12a first", "mirror", d)
+        final = os.path.join(d, MIRROR_ZIP)
+        prior = read_bytes(final) if os.path.isfile(final) else None
+        replace_calls = []
+
+        def replace_fails_second(*a, **k):
+            replace_calls.append(a)
+            if len(replace_calls) == 2:
+                raise OSError("injected")
+            return orig_replace(*a, **k)
+
+        before = snap_all()
+        with patched("replace", replace_fails_second):
+            err = err_of(lambda: run("both", d, True))
+        check(snap_all() == before, "zip case12a: workspace or private store changed")
+        check(err == PARTIAL, f"zip case12a partial: {err}")
+        check_archive(os.path.join(d, MAIN_ZIP), MAIN13, main_bytes, "zip case12a main")
+        check(prior is not None and read_bytes(final) == prior, "zip case12a: the old mirror archive changed")
+
+        d = dest_for("case12b")
+        blocker = os.path.join(d, MIRROR_ZIP)
+        blocked = []
+
+        def block_then(orig):
+            def seam(*a, **k):
+                if not blocked:
+                    os.mkdir(blocker)
+                    blocked.append(blocker)
+                return orig(*a, **k)
+            return seam
+
+        try:
+            with patched("link", block_then(orig_link)), patched("replace", block_then(orig_replace)):
+                err = err_of(lambda: run("both", d))
+            check(err == PARTIAL, f"zip case12b partial: {err}")
+            check_archive(os.path.join(d, MAIN_ZIP), MAIN13, main_bytes, "zip case12b main")
+        finally:
+            if os.path.isdir(blocker) and not os.path.islink(blocker):
+                os.rmdir(blocker)
+
+        d = dest_for("case12c")
+
+        def compete_on_mirror(src, dst):
+            if str(dst).endswith(MIRROR_ZIP):
+                with open(dst, "wb") as f:
+                    f.write(b"COMPETITOR2")
+            return orig_link(src, dst)
+
+        with patched("link", compete_on_mirror):
+            err = err_of(lambda: run("both", d))
+        check(err == PARTIAL, f"zip case12c partial: {err}")
+        final = os.path.join(d, MIRROR_ZIP)
+        check(os.path.isfile(final) and read_bytes(final) == b"COMPETITOR2", "zip case12c: competitor file replaced")
+        check_archive(os.path.join(d, MAIN_ZIP), MAIN13, main_bytes, "zip case12c main")
+
+        # Case 13: CLI surface, with the private store placed by construction.
+        old_private = os.environ.get("PBZ_PRIVATE_ROOT")
+        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(tmp, "privroot")
+        try:
+            def make_cli_ws():
+                root2 = os.path.join(tempfile.mkdtemp(prefix="cli-", dir=tmp), "ws")
+                build(root2)
+                ws2 = common.Workspace(root2)
+                mirror.pull(ws2, ws2.project())
+                return root2, ws2
+
+            def cli_run(argv):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    try:
+                        rc = cli.main(argv)
+                    except SystemExit as e:
+                        rc = e.code
+                return rc, buf.getvalue()
+
+            root2, ws2 = make_cli_ws()
+            write(os.path.join(root2, ".pbz", "push-log.jsonl"), "STATE_CANARY")
+            write(os.path.join(root2, ".pbz", "handoff.json"), "STATE_CANARY")
+            write(os.path.join(ws2.private, "canary.txt"), "PRIVATE_CANARY")
+            rc, out = cli_run(["--workspace", root2, "zip"])
+            check(rc == 0, f"zip case13 default: rc {rc}: {out}")
+            check(os.path.exists(os.path.join(root2, MIRROR_ZIP)), "zip case13 default: no mirror archive")
+            check(not os.path.exists(os.path.join(root2, MAIN_ZIP)), "zip case13 default: main archive written")
+            check("STATE_CANARY" not in out and "PRIVATE_CANARY" not in out,
+                  f"zip case13 default: output discloses pbz state or private store content: {out}")
+            for name in ZIP_MIRROR10:
+                check(name not in out, f"zip case13 default: output discloses member name {name}: {out}")
+            for target in ("main", "both"):
+                root2, _ws2 = make_cli_ws()
+                rc, out = cli_run(["--workspace", root2, "zip", target])
+                check(rc == 2 and "BAD_REQUEST" in out, f"zip case13 {target} without --out: rc {rc}: {out}")
+                check(not os.path.exists(os.path.join(root2, MAIN_ZIP)),
+                      f"zip case13 {target} without --out: main archive written")
+                check(not os.path.exists(os.path.join(root2, MIRROR_ZIP)),
+                      f"zip case13 {target} without --out: mirror archive written")
+                tmp_names = [f for _cur, _d, files in os.walk(root2) for f in files if ".tmp-" in f]
+                check(tmp_names == [], f"zip case13 {target} without --out: temp files {tmp_names}")
+            root2, _ws2 = make_cli_ws()
+            ext = dest_for("case13ext")
+            rc, out = cli_run(["--workspace", root2, "zip", "main", "--out", ext])
+            check(rc == 0 and os.path.exists(os.path.join(ext, MAIN_ZIP)), f"zip case13 main --out: rc {rc}: {out}")
+            root2, _ws2 = make_cli_ws()
+            rc, out = cli_run(["--workspace", root2, "zip", "mirror"])
+            check(rc == 0 and not os.path.exists(os.path.join(root2, MAIN_ZIP))
+                  and os.path.exists(os.path.join(root2, MIRROR_ZIP)), f"zip case13 mirror: rc {rc}: {out}")
+            parser = cli.argument_parser()
+            subs = [a for a in parser._actions if isinstance(getattr(a, "choices", None), dict) and "zip" in a.choices]
+            help_text = subs[0].choices["zip"].format_help() if subs else ""
+            check("real dashboard data" in help_text, f"zip case13 help: {help_text!r}")
+        finally:
+            if old_private is None:
+                os.environ.pop("PBZ_PRIVATE_ROOT", None)
+            else:
+                os.environ["PBZ_PRIVATE_ROOT"] = old_private
+
+        # Case 14: MCP surface is mirror-only.
+        tool = mcp.BY_NAME.get("zip")
+        check(tool is not None, "zip case14: no zip tool")
+        if tool is not None:
+            check(tool.verb == ["zip", "mirror"], f"zip case14: verb {tool.verb}")
+            check("target" not in [p[0] for p in tool.pos], f"zip case14: pos {tool.pos}")
+            check("out" not in tool.opts and "force" in tool.opts, f"zip case14: opts {sorted(tool.opts)}")
+            argv, cwd = mcp.build_argv(tool, {}, root, None)
+            check(argv == ["--workspace", os.path.abspath(root), "zip", "mirror"] and cwd == os.path.abspath(root),
+                  f"zip case14: argv {argv} cwd {cwd}")
+            argv2, _ = mcp.build_argv(tool, {"force": True}, root, None)
+            check(argv2[-3:] == ["zip", "mirror", "--force"], f"zip case14: force argv {argv2}")
+            for bad in ({"target": "main"}, {"out": "x"}):
+                try:
+                    mcp.build_argv(tool, bad, root, None)
+                    raised = False
+                except mcp.ToolError:
+                    raised = True
+                check(raised, f"zip case14: {bad} accepted")
+
+        # Case 15: immutability and cleanup failure.
+        for target, count in (("main", 1), ("mirror", 1), ("both", 2)):
+            d = dest_for("case15")
+            before = snap_all()
+            zipped(f"zip case15 {target}", target, d, count=count)
+            check(snap_all() == before, f"zip case15 {target}: workspace or private store changed")
+        d = dest_for("case15force")
+        zipped("zip case15 force setup", "main", d)
+        before = snap_all()
+        zipped("zip case15 force", "main", d, force=True)
+        check(snap_all() == before, "zip case15 force: workspace or private store changed")
+
+        d = dest_for("case15dropfail")
+        with patched("_drop_owned", lambda *a, **k: None), patched("fsync", raise_oserror):
+            err = err_of(lambda: run("mirror", d))
+        check(err == MIRROR_FAILED, f"zip case15 cleanup failure on failing run: {err}")
+        left = temps(d)
+        check(bool(left), "zip case15 cleanup failure on failing run: temp not left behind")
+        for n in left:
+            os.remove(os.path.join(d, n))
+
+        d = dest_for("case15dropok")
+        with patched("_drop_owned", lambda *a, **k: None):
+            zipped("zip case15 cleanup failure on success", "mirror", d)
+        check_archive(os.path.join(d, MIRROR_ZIP), mirror_all, mirror_all_bytes, "zip case15 cleanup failure on success")
+        left = temps(d)
+        check(bool(left), "zip case15 cleanup failure on success: temp not left behind")
+        for n in left:
+            os.remove(os.path.join(d, n))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_diff_observed_scenarios():

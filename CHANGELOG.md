@@ -6,6 +6,8 @@ honesty and atomicity notes.
 
 ## Unreleased
 
+- New `pbz zip` verb writes a zip archive of the mirror clone, the real dashboard project, or both, with the real-data targets requiring an explicit `--out` destination; the MCP twin archives the mirror only.
+
 - A check row with status `INVALID` now fails the envelope (`FAILED`, exit 1) instead of reporting success, matching evidence.
 
 - Snapshot compare with an explicit empty queries list now reports every saved query as `MISSING` instead of refusing. Snapshot names are refused in Python when they contain characters outside `[A-Za-z0-9._-]` or exceed 64 characters.

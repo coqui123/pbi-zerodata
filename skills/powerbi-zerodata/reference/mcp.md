@@ -102,6 +102,7 @@ A star marks a required argument. Names are the tool fields, not the CLI flags.
 | `perf` | `dax*`, `runs`, `baseline`, `action` |
 | `perf_import` | `file*` |
 | `handoff` | `all` |
+| `zip` | `force` |
 | `evidence` | none (this is the `pbz review` packet; acceptance stays on the CLI) |
 | `set_props` | `items*`, `kind`, `table`, `match`, `folder`, `unset`, `dry_run` |
 | `get_props` | `items`, `kind`, `table`, `match`, `folder` |
@@ -124,6 +125,8 @@ A star marks a required argument. Names are the tool fields, not the CLI flags.
 | `memscrub` | `dir*` |
 
 `memscrub` returns replacement counts only. `--show` and `--apply` are not MCP arguments.
+`zip` is mirror-only: it runs `pbz zip mirror` into the workspace root. The `main` and `both` targets
+and `--out` are not MCP arguments, so the real dashboard is never archived through MCP.
 Listing stored cross-filter modes is `pbz interaction <page> --show` on the CLI, not an MCP argument.
 
 Each call runs `python -I pbz/cli.py --workspace <ws> <verb> ...` in a child process. `<ws>` is

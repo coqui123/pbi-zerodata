@@ -607,6 +607,9 @@ TOOLS = [
          pos=[("file", D(S, "analyzer export"), True)]),
     Tool("handoff", "Visual review checklist for the human (names only).", ["handoff"],
          opts={"all": ("--all", D(B, "include every pushed change, not just new ones"), "flag")}, read_only=False),
+    Tool("zip", "Write a zip archive of the pbz mirror clone (a faithful copy of the current mirror tree) into the workspace root. The real dashboard is never archived through MCP.",
+         ["zip", "mirror"],
+         opts={"force": ("--force", D(B, "replace an existing archive"), "flag")}, read_only=False),
     Tool("evidence", "The `pbz review` packet: pending changes by release class (security, refresh, recalc, logic, metadata, report, unknown), "
                    "impact, revision-bound evidence (CURRENT / PARTIAL / STALE / NOT_RUN per stage) and coverage; writes "
                    "pbz-workspace/REVIEW.md. Acceptance is the human's (terminal only).", ["review"], read_only=False),
