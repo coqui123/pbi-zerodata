@@ -850,6 +850,41 @@ KNOWN_PBIR_SCHEMA = {
 # table that follows and keeps everything else opaque.
 SCOPED_PBIR_SCHEMA = ("visualContainer", "2.13.0")
 SCOPED_LIT_SUFFIX = "@2130"
+
+
+def visual_schema_state(schema_value) -> tuple[str, str | None]:
+    """Classify a visual.json $schema value: (state, version).
+
+    The value is stripped, then must full-match PBIR_SCHEMA_RE with kind "visualContainer"
+    (the same parsing rule as _pbir_declared_schema). A matching
+    version in KNOWN_PBIR_SCHEMA["visualContainer"] is "known"; the SCOPED_PBIR_SCHEMA
+    version is "scoped"; any other matching version is "unsupported" (version returned).
+    Anything else (missing, not a string, not a full Fabric definition URL, or naming
+    another file kind) is "unrecognized" (version None). Pure; never raises.
+    """
+    if isinstance(schema_value, pbir.JStr):
+        schema_value = schema_value.value
+    if not isinstance(schema_value, str):
+        return "unrecognized", None
+    match = PBIR_SCHEMA_RE.fullmatch(schema_value.strip())
+    if match is None or match.group(1) != "visualContainer":
+        return "unrecognized", None
+    kind, version = match.groups()
+    if (kind, version) == SCOPED_PBIR_SCHEMA:
+        return "scoped", version
+    if version in KNOWN_PBIR_SCHEMA["visualContainer"]:
+        return "known", version
+    return "unsupported", version
+
+
+def visual_masked(state: str, keys) -> bool:
+    """True when a document with this declared state is in whole-object masked form:
+    state is "unsupported" or "unrecognized" and none of the structural keys
+    ("name", "position", "visual", "visualGroup") is among the document's readable keys."""
+    return state in ("unsupported", "unrecognized") and not any(
+        key in keys for key in ("name", "position", "visual", "visualGroup"))
+
+
 # Exposure table (default deny). Per level, member name -> rule: "opaque" (the value is one token, the name
 # stays readable), "string" / "bool" (a scalar slot of that literal kind, else the value is opaque),
 # "number" (a finite ASCII JSON number within the bound, else name and value are tokenized), "whole" (the

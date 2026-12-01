@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 
-from . import mirror, rename as rename_mod, tmdl
+from . import mirror, pbir, rename as rename_mod, tmdl, tokens
 from .common import PbzError, anchor_mirror, commit_bytes
 from .mirror_txn import transaction
 from .tokens import TOKEN_RE
@@ -175,9 +175,23 @@ def find(ws, project, pattern: str, kind: str = "any") -> dict:
     model = _model(project)
     name_hits = [{"kind": k, "name": name, "table": table}
                  for k, name, table in _names(model, kind) if rx.search(name)]
+    texts = sorted(mirror.mirror_texts(ws, project).items())
+    opaque_files = []
+    for rel, text in texts:
+        if not re.search(r"pages/[^/]+/visuals/[^/]+/visual\.json$", rel):
+            continue
+        try:
+            doc = pbir.parse_json(text)
+        except ValueError:
+            continue
+        if not isinstance(doc, pbir.JObj):
+            continue
+        state, version = tokens.visual_schema_state(doc.get("$schema"))
+        if tokens.visual_masked(state, [k.value for k, _ in doc.pairs]):
+            opaque_files.append({"file": rel, "schema": version})
     snippets = []
     snippet_total = 0
-    for rel, text in sorted(mirror.mirror_texts(ws, project).items()):
+    for rel, text in texts:
         for i, line in enumerate(text.split("\n"), 1):
             if not rx.search(line):
                 continue
@@ -186,7 +200,8 @@ def find(ws, project, pattern: str, kind: str = "any") -> dict:
                 snippets.append({"file": rel, "line": i, "text": _snippet(line)})
     return {"verb": "find", "project": project.name, "names": name_hits[:100],
             "name_count": len(name_hits), "snippets": snippets, "snippet_count": len(snippets),
-            "snippet_total": snippet_total, "snippets_truncated": snippet_total > 50}
+            "snippet_total": snippet_total, "snippets_truncated": snippet_total > 50,
+            "opaque_files": opaque_files}
 
 
 def _outside_count(texts, rx) -> int:
