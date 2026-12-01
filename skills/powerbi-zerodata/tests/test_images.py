@@ -151,20 +151,31 @@ def main() -> int:
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
-    pull = mirror.pull(ws, project)
+
+    # ---------------------------------------------------------------- embedded images are hidden
+    def scan_marks(outputs):
+        blob = ""
+        for cur, _dirs, files in os.walk(ws.mirror):
+            for f in files:
+                blob += text_of(os.path.join(cur, f))
+        return marks_problems(blob, outputs)
+
+    outputs = []
+
+    def collect(result):
+        outputs.append(result)
+        return scan_marks(outputs)
+
+    def scan_live_pull():
+        result = mirror.pull(ws, project)
+        return result, collect(result)
+
+    pull, pull_problems = scan_live_pull()
     check(not pull.get("lossy_files"), f"lossy files after pull: {pull.get('lossy_files')}")
     rep = os.path.join(root, "Canary.Report")
     mrep = project.mirror_report
-
-    # ---------------------------------------------------------------- embedded images are hidden
-    blob = ""
-    for cur, _dirs, files in os.walk(ws.mirror):
-        for f in files:
-            blob += text_of(os.path.join(cur, f))
-    for k in marks_problems(blob, [pull]):
+    for k in pull_problems:
         check(False, f"embedded image ({k}) visible in the mirror")
-    check(marks_problems("", [{"value": MARKS["theme"]}]),
-          "T51-4 witness: MARKS in command outputs must be flagged")
     mtheme = text_of(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"))
     check(mtheme.count("«payload:image#") == 2, f"theme images not tokenized: {mtheme[:300]}")
     check('"#1F4E79"' in mtheme and '"scaling": "Fit"' in mtheme, "theme colors / scaling should stay readable")
@@ -188,6 +199,16 @@ def main() -> int:
                                "\t\tdisplayFolder: Images\n\t\tlineageTag: 5d1c2a77-0b8e-4c7e-9a3f-2f6f1c0e9b11"))
     r = mirror.push(ws, project)
     check(r.get("result") == "PUSHED", f"push of edits next to payload tokens: {r.get('result')} {r.get('findings')}")
+    for k in collect(r):
+        check(False, f"embedded image ({k}) visible after push")
+    real_pull = mirror.pull
+    mirror.pull = lambda ws_, project_: {"value": MARKS["dax"]}
+    try:
+        _, probe = scan_live_pull()
+    finally:
+        mirror.pull = real_pull
+        outputs.pop()
+    check(probe == ["dax"], "T51-4 witness: MARKS in a command result must be flagged")
     rt = load(os.path.join(rep, "StaticResources", "RegisteredResources", "Corp.json"))
     check(rt["visualStyles"]["page"]["*"]["background"][0]["image"]["url"] == f"data:image/png;base64,{MARKS['theme']}{B64}"
           and MARKS["svg"] in rt["visualStyles"]["actionButton"]["*"]["icon"][0]["image"]["url"]
@@ -213,13 +234,14 @@ def main() -> int:
     bgp = asset("bg.png", png(64, 36, (240, 240, 240)))
     for name, kind, data, w, h in (("photo.jpg", "jpeg", jpeg(800, 600), 800, 600),
                                    ("anim.gif", "gif", gif(48, 24), 48, 24),
-                                   ("old.bmp", "bmp", bmp(30, 20), 30, 20)):
+                                   ("old.bmp", "bmp", bmp(30, 20), 30, 20),
+                                   ("logo.png", "png", png(400, 100), 400, 100)):
         k, iw, ih = images.sniff(data)
         check(k == kind, f"{name}: kind {k} (want {kind})")
         check((iw, ih) == (w, h), f"{name}: pixels {(iw, ih)} (want {(w, h)})")
-    check(images.sniff(b'<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40"/>'.replace(b"/>", b"></svg>"))[1:] == (120, 40),
+    check(images.sniff(b'<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40"/>'.replace(b"/>", b"></svg>")) == ("svg", 120, 40),
           "svg width/height")
-    check(images.sniff(b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"></svg>')[1:] == (300, 150),
+    check(images.sniff(b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"></svg>') == ("svg", 300, 150),
           "svg viewBox")
     refused(images.add, ws, project, asset("data.png", "Name,Amount\nx,1\n"), code="BAD_IMAGE")
     refused(images.add, ws, project, asset("wrong.jpg", png(4, 4)), code="BAD_IMAGE")

@@ -230,8 +230,13 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_recover_problems_detects_failed_outcome(self):
         out = {"verb": "recover", "result": "NOT_FOUND"}
-        env = {"outcome": {"status": "FAILED", "code": "NOTHING_TO_RECOVER"}}
-        self.assertTrue(recover_problems(out, env, 0))
+        valid = {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 0}
+        bad_status = {"outcome": dict(valid, status="FAILED")}
+        self.assertTrue(any("outcome status:" in p
+                            for p in recover_problems(out, bad_status, 0)))
+        bad_code = {"outcome": dict(valid, code="NOTHING_TO_RECOVER")}
+        self.assertTrue(any("outcome code:" in p
+                            for p in recover_problems(out, bad_code, 0)))
 
     def test_recover_problems_pins_envelope_exit_code(self):
         out = {"verb": "recover", "result": "NOT_FOUND"}

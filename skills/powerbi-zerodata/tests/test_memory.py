@@ -317,11 +317,21 @@ def test_detector_census(tmp: Path) -> None:
     originals = {name: namespace[name] for name in (*node_detectors, *sorting_detectors)}
     calls = []
 
+    dirty_inputs = {
+        "name_sorted": [{"name": "Zeta"}, {"name": "Alpha"}],
+        "all_sorted": {"tables": [{"name": "Zeta", "columns": [], "hierarchies": []},
+                                  {"name": "Alpha", "columns": [], "hierarchies": []}],
+                       "relationships": []},
+    }
+
     def record(name, detector):
         def delegate(node, *args, **kwargs):
             outcome = detector(node, *args, **kwargs)
-            input_is_fake = node is FAKE if name in node_detectors else None
-            calls.append((name, input_is_fake, outcome))
+            if name in node_detectors:
+                marker = node is FAKE
+            else:
+                marker = node == dirty_inputs[name]
+            calls.append((name, marker, outcome))
             return outcome
 
         return delegate
@@ -339,8 +349,9 @@ def test_detector_census(tmp: Path) -> None:
         expect(f"detector census: {name} flags FAKE",
                any(called == name and input_is_fake and outcome for called, input_is_fake, outcome in calls))
     for name in sorting_detectors:
-        expect(f"detector census: {name} flags unsorted input",
-               any(called == name and outcome is False for called, _, outcome in calls))
+        expect(f"detector census: {name} flags the designated unsorted input",
+               any(called == name and marker and outcome is False
+                   for called, marker, outcome in calls))
 
 
 # --------------------------------------------------------------------------- live

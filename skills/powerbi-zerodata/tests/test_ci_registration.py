@@ -121,6 +121,640 @@ def _executor_problems(text):
     return problems
 
 
+def _strip_run_comment(line):
+    out = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_double:
+            out.append(ch)
+            if ch == '`' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '`' and i + 1 < len(line):
+            out.append(ch)
+            out.append(line[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '#' and (i == 0 or line[i - 1] in ' \t'):
+            break
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _run_tokens(line):
+    tokens = []
+    buf = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if in_double:
+            buf.append(ch)
+            if ch == '`' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ' \t':
+            if buf:
+                tokens.append(''.join(buf))
+                buf = []
+            i += 1
+            continue
+        if ch == '`' and i + 1 < len(line):
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append(''.join(buf))
+    if in_single or in_double:
+        raise ValueError('unbalanced quotes')
+    return tokens
+
+
+def _script_block_scan(raw, sb_block, in_single, in_double, here=None):
+    if here is not None:
+        if raw.startswith(here + '@'):
+            raw = raw[2:]
+        else:
+            return 0, sb_block, in_single, in_double, here
+    delta = 0
+    i = 0
+    while i < len(raw):
+        if sb_block:
+            open_at = raw.find('<#', i)
+            close_at = raw.find('#>', i)
+            if close_at == -1 and open_at == -1:
+                i = len(raw)
+            elif open_at != -1 and (close_at == -1 or open_at < close_at):
+                sb_block += 1
+                i = open_at + 2
+            else:
+                sb_block -= 1
+                i = close_at + 2
+            continue
+        ch = raw[i]
+        if in_double:
+            if ch == '`' and i + 1 < len(raw):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if raw.startswith('<#', i):
+            sb_block += 1
+            i += 2
+            continue
+        if ch == '@' and i + 1 < len(raw) and raw[i + 1] in '"\'' and not raw[i + 2:].strip():
+            return delta, sb_block, in_single, in_double, raw[i + 1]
+        if ch == '#' and (i == 0 or raw[i - 1] in ' \t'):
+            break
+        if ch == '`' and i + 1 < len(raw):
+            i += 2
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '{':
+            delta += 1
+        elif ch == '}':
+            delta -= 1
+        i += 1
+    return delta, sb_block, in_single, in_double, None
+
+
+def _last_significant(text):
+    last = ''
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '`' and i + 1 < len(text):
+            last = '\x00'
+            i += 2
+            continue
+        if ch not in ' \t':
+            last = ch
+        i += 1
+    return last
+
+
+def _matching_open(text):
+    stack = []
+    match = None
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            if ch == '`' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '`' and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '(':
+            stack.append(i)
+        elif ch == ')':
+            match = stack.pop() if stack else None
+        i += 1
+    return match
+
+
+def _header_scan(raw, depth, state):
+    sb, in_single, in_double = state
+    i = 0
+    brace_at = None
+    first_token = None
+    while i < len(raw):
+        if sb:
+            open_at = raw.find('<#', i)
+            close_at = raw.find('#>', i)
+            if close_at == -1 and open_at == -1:
+                i = len(raw)
+            elif open_at != -1 and (close_at == -1 or open_at < close_at):
+                sb += 1
+                i = open_at + 2
+            else:
+                sb -= 1
+                i = close_at + 2
+            continue
+        ch = raw[i]
+        if in_double:
+            if ch == '`' and i + 1 < len(raw):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if raw.startswith('<#', i):
+            sb += 1
+            i += 2
+            continue
+        if ch == '#' and (i == 0 or raw[i - 1] in ' \t'):
+            break
+        if ch == '`' and i + 1 < len(raw):
+            i += 2
+            continue
+        if ch == '"':
+            in_double = True
+            if first_token is None:
+                first_token = ch
+        elif ch == "'":
+            in_single = True
+            if first_token is None:
+                first_token = ch
+        else:
+            if first_token is None and ch not in ' \t':
+                first_token = ch
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+            elif ch == '{' and depth == 0 and brace_at is None:
+                brace_at = i
+        i += 1
+    return depth, brace_at, first_token, (sb, in_single, in_double)
+
+
+def _command_lines(text):
+    emitted = []
+    block = 0
+    here = None
+    script_block = 0
+    in_single = False
+    in_double = False
+    sb_block = 0
+    sb_single = False
+    sb_double = False
+    sb_here = None
+    pending_header = None
+    header_state = (0, False, False)
+    pending_assign = False
+    assign_state = (0, False, False)
+    for raw in text.splitlines():
+        if script_block:
+            delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
+                raw, sb_block, sb_single, sb_double, sb_here)
+            script_block = max(0, script_block + delta)
+            continue
+        if here is not None:
+            if raw.startswith(here + '@'):
+                here = None
+                raw = raw[2:]
+            else:
+                continue
+        while block:
+            open_at = raw.find('<#')
+            close_at = raw.find('#>')
+            if close_at == -1 and open_at == -1:
+                raw = None
+                break
+            if open_at != -1 and (close_at == -1 or open_at < close_at):
+                block += 1
+                raw = raw[:open_at] + raw[open_at + 2:]
+                continue
+            block -= 1
+            raw = raw[close_at + 2:]
+            if not block:
+                break
+        if raw is None:
+            continue
+        if pending_assign and pending_header is None and here is None and block == 0:
+            prev_block = assign_state[0]
+            _, brace_at_a, first_a, assign_state = _header_scan(raw, 0, assign_state)
+            if brace_at_a is not None and first_a == '{':
+                delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
+                    raw[brace_at_a + 1:], 0, False, False)
+                if 1 + delta > 0:
+                    script_block = 1 + delta
+                    block = 0
+                    here = None
+                    in_single = False
+                    in_double = False
+                pending_assign = False
+                assign_state = (0, False, False)
+                continue
+            if first_a is not None:
+                pending_assign = False
+                assign_state = (0, False, False)
+                block = prev_block
+            elif assign_state[0] > 0:
+                continue
+            elif assign_state[1] or assign_state[2]:
+                pending_assign = False
+                assign_state = (0, False, False)
+                block = prev_block
+            else:
+                continue
+        if pending_header is not None and here is None and block == 0:
+            start_depth = pending_header if isinstance(pending_header, int) else 0
+            prev_block_h = header_state[0]
+            end_depth, brace_at, first_token, header_state = _header_scan(
+                raw, start_depth, header_state)
+            if brace_at is not None and (pending_header == 'brace' or end_depth == 0):
+                delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
+                    raw[brace_at + 1:], 0, False, False)
+                if 1 + delta > 0:
+                    script_block = 1 + delta
+                    block = 0
+                    here = None
+                    in_single = False
+                    in_double = False
+                pending_header = None
+                header_state = (0, False, False)
+                continue
+            if pending_header == 'brace':
+                if first_token is not None and first_token != '{':
+                    pending_header = None
+                    header_state = (0, False, False)
+                    block = prev_block_h
+                else:
+                    continue
+            else:
+                pending_header = end_depth if end_depth > 0 else 'brace'
+                continue
+        out = []
+        start_in_quote = in_single or in_double
+        commented = False
+        opener_rest = None
+        i = 0
+        while i < len(raw):
+            if block:
+                open_at = raw.find('<#', i)
+                close_at = raw.find('#>', i)
+                if close_at == -1 and open_at == -1:
+                    i = len(raw)
+                elif open_at != -1 and (close_at == -1 or open_at < close_at):
+                    block += 1
+                    i = open_at + 2
+                else:
+                    block -= 1
+                    i = close_at + 2
+                continue
+            ch = raw[i]
+            if in_double:
+                out.append(ch)
+                if ch == '`' and i + 1 < len(raw):
+                    out.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                i += 1
+                continue
+            if in_single:
+                out.append(ch)
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if ch == '`' and i + 1 < len(raw):
+                out.append(ch)
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if raw.startswith('<#', i):
+                block += 1
+                i += 2
+                continue
+            if ch == '@' and i + 1 < len(raw) and raw[i + 1] in '"\'' and not raw[i + 2:].strip():
+                here = raw[i + 1]
+                out.append("''")
+                break
+            if ch == '#' and (not out or out[-1] in ' \t'):
+                commented = True
+                break
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            if ch == '{' and opener_rest is None:
+                prefix = ''.join(out)
+                assign = re.search(r'(?<![=<>!])[+\-*/%]?=\s*$', prefix)
+                if prefix.strip() == '' or prefix.rstrip()[-1] in ';{}':
+                    opener_rest = raw[i + 1:]
+                elif assign:
+                    opener_rest = raw[i + 1:]
+                elif re.search(r'\bfunction\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*\s*(\([^)]*\))?\s*$', prefix, re.IGNORECASE):
+                    opener_rest = raw[i + 1:]
+                elif re.match(r'\s*function\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*', prefix, re.IGNORECASE) and (
+                        _header_scan(prefix, 0, (0, False, False))[0] == 0):
+                    opener_rest = raw[i + 1:]
+                else:
+                    stripped = prefix.rstrip()
+                    last_word = re.search(r'[\w-]+$', stripped)
+                    control = {'if', 'elseif', 'else', 'while', 'do', 'until', 'for',
+                               'foreach', 'switch', 'try', 'catch', 'finally',
+                               'begin', 'process', 'end', 'trap'}
+                    is_control = False
+                    if last_word and last_word.group(0).lower() in control:
+                        before_word = stripped[:last_word.start()].rstrip()
+                        is_control = before_word == '' or _last_significant(before_word) in (';', '{', '}')
+                    if stripped.endswith(')'):
+                        open_at = _matching_open(stripped)
+                        if open_at is not None:
+                            head = stripped[:open_at].rstrip()
+                            head_word = re.search(r'[\w-]+$', head)
+                            condition = {'if', 'elseif', 'while', 'for', 'foreach',
+                                         'switch', 'catch'}
+                            if head_word and head_word.group(0).lower() in condition:
+                                before_head = head[:head_word.start()].rstrip()
+                                is_control = before_head == '' or _last_significant(before_head) in (';', '{', '}')
+                    if not is_control:
+                        stmt_start = 0
+                        in_s = False
+                        in_d = False
+                        j = 0
+                        while j < len(prefix):
+                            cj = prefix[j]
+                            if in_d:
+                                if cj == '`' and j + 1 < len(prefix):
+                                    j += 2
+                                    continue
+                                if cj == '"':
+                                    in_d = False
+                                j += 1
+                                continue
+                            if in_s:
+                                if cj == "'":
+                                    in_s = False
+                                j += 1
+                                continue
+                            if cj == '`' and j + 1 < len(prefix):
+                                j += 2
+                                continue
+                            if cj == '"':
+                                in_d = True
+                            elif cj == "'":
+                                in_s = True
+                            elif cj in ';{}':
+                                stmt_start = j + 1
+                            j += 1
+                        statement = prefix[stmt_start:]
+                        invoked = re.fullmatch(r'\s*[&.]\s*', statement) is not None
+                        if not invoked:
+                            opener_rest = raw[i + 1:]
+            out.append(ch)
+            i += 1
+        if not script_block and opener_rest is not None:
+            delta, sb_block, sb_single, sb_double, sb_here = _script_block_scan(
+                opener_rest, 0, False, False)
+            if 1 + delta > 0:
+                script_block = 1 + delta
+                block = 0
+                here = None
+                in_single = False
+                in_double = False
+        if not script_block and ''.join(out).strip():
+            stripped_out = ''.join(out).strip()
+            assign_end = re.search(r'(?<![=<>!])[+\-*/%]?=\s*$', stripped_out)
+            pending_assign = bool(assign_end)
+            header = ''.join(out).strip()
+            if re.fullmatch(
+                    r'function\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*\s*(\([^)]*\))?',
+                    header, re.IGNORECASE):
+                pending_header = 'brace'
+            elif re.match(
+                    r'function\s+(?:[A-Za-z_]\w*:)?[A-Za-z_][\w-]*\s*\(',
+                    header, re.IGNORECASE):
+                end_depth, _, _, header_state = _header_scan(
+                    ''.join(out), 0, (0, False, False))
+                pending_header = end_depth if end_depth > 0 else None
+            else:
+                pending_header = None
+        clean_end = not in_single and not in_double and block == 0 and here is None
+        raw_trailing = len(raw) - len(raw.rstrip('`'))
+        emitted.append((''.join(out), clean_end, not (start_in_quote and not clean_end),
+                        raw_trailing % 2 == 1 and not commented))
+    lines = []
+    buf = None
+    continuing = False
+    for line_text, clean_end, is_command, raw_continuation in emitted:
+        if not is_command:
+            continue
+        if buf is None:
+            buf = line_text
+        elif continuing:
+            buf = buf + line_text
+        else:
+            buf = buf + ' ' + line_text.strip()
+        continuing = False
+        stripped = buf.rstrip()
+        if clean_end and raw_continuation:
+            buf = stripped[:-1] if stripped.endswith('`') else stripped
+            continuing = True
+            continue
+        if not clean_end:
+            continue
+        lines.append(buf)
+        buf = None
+    if buf is not None:
+        lines.append(buf)
+    return lines
+
+
+def _operator_cut(tok):
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(tok):
+        ch = tok[i]
+        if not in_single and not in_double and ch == '`':
+            i += 2
+            continue
+        if in_double:
+            if ch == '`':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch in ';|><&':
+            return i
+        i += 1
+    return len(tok)
+
+
+def _unquote(tok):
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+        return tok[1:-1]
+    return tok
+
+
+def _equivalence_suffix_problems(text, job, expected):
+    carried = {}
+    for index, step in enumerate(_workflow_steps(text)):
+        if step['job'] != job:
+            continue
+        for line in _command_lines(step['run']):
+            command = _strip_run_comment(line)
+            try:
+                tokens = _run_tokens(command)
+            except ValueError:
+                continue
+            if len(tokens) < 2:
+                continue
+            executable = _unquote(tokens[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
+            script = _unquote(tokens[1]).replace('\\', '/')
+            if script.startswith('./'):
+                script = script[2:]
+            if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
+                continue
+            if script not in ('tests/ci_equivalence.py',
+                              'skills/powerbi-zerodata/tests/ci_equivalence.py'):
+                continue
+            for tok in tokens[2:]:
+                cut = _operator_cut(tok)
+                head = tok[:cut]
+                if len(head) >= 2 and head[0] == head[-1] and head[0] in ('"', "'"):
+                    head = head[1:-1]
+                if head.startswith('--') and head.endswith('-only'):
+                    carried.setdefault(head, set()).add(index)
+                if cut < len(tok):
+                    break
+    problems = []
+    if set(carried) != expected:
+        problems.append(f'ci_equivalence suffixes in job {job}: {sorted(carried)} '
+                        f'(want {sorted(expected)})')
+    for suffix, carriers in carried.items():
+        if len(carriers) != 1:
+            problems.append(f'ci_equivalence suffix {suffix} in job {job} is carried by '
+                            f'{len(carriers)} steps (want exactly one)')
+    if carried and len(set().union(*carried.values())) != sum(len(c) for c in carried.values()):
+        problems.append(f'ci_equivalence suffixes in job {job} share a step '
+                        f'(want a separate invocation per suffix)')
+    return problems
+
+
 class CiRegistrationTests(unittest.TestCase):
     def setUp(self):
         self.entries = load()
@@ -196,11 +830,1363 @@ class CiRegistrationTests(unittest.TestCase):
             for job in runner_jobs:
                 self.assertEqual(sum(step['job'] == job and 'run_offline.py' in step['run']
                                      for step in steps), 1, (name, job))
-            suffixes = {token for step in steps
-                        if step['job'] == equivalence_job and 'ci_equivalence.py' in step['run']
-                        for token in step['run'].split()
-                        if token.startswith('--') and token.endswith('-only')}
-            self.assertEqual(suffixes, expected_suffixes, (name, equivalence_job))
+            self.assertEqual(_equivalence_suffix_problems(text, equivalence_job, expected_suffixes),
+                             [], (name, equivalence_job))
+
+    def test_executor_reports_suffix_carried_only_by_a_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only # --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_two_suffixes_on_one_step(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_suffix_after_a_command_boundary(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python tests/ci_equivalence.py evidence ; echo --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_suffix_inside_a_quoted_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python tests/ci_equivalence.py "sample --inventory-only file"
+      - run: python tests/ci_equivalence.py "sample --inventory-only file # tag"
+      - run: python tests/ci_equivalence.py evidence="sample --inventory-only file"
+      - run: python tests/ci_equivalence.py evidence > --inventory-only
+      - run: python tests/ci_equivalence.py evidence & echo --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_counts_suffix_after_a_quoted_operator(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only "sample&tag" --inventory-only
+      - run: python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_accepts_quoted_operator_as_argument_data(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py "sample&tag" --shards-only
+      - run: python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_block_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          <#
+          python tests/ci_equivalence.py --inventory-only
+          #>
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_accepts_suffix_split_by_a_spaced_continuation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python tests/ci_equivalence.py `
+          --inventory-only evidence
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_joined_by_a_continuation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python tests/ci_equivalence.py --inventory-only`
+          -typo
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_from_a_literally_quoted_path(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: python "'tests/ci_equivalence.py'" --inventory-only
+      - run: python "tests/ci_equivalence.py" --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_accepts_a_quoted_executor_path(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python "tests/ci_equivalence.py" --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_from_a_same_named_script_elsewhere(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python scratch/ci_equivalence.py --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_nested_block_comments(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          <# outer
+          <# inner #>
+          python tests/ci_equivalence.py --inventory-only
+          #>
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_block_comment_after_an_apostrophe(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          # Don't run the example
+          <#
+          python tests/ci_equivalence.py --inventory-only
+          #>
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_here_string(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output @"
+          python tests/ci_equivalence.py --inventory-only
+          "@
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_backtick_escaped_quotes(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: python tests/ci_equivalence.py "sample `" --inventory-only `" text"
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_an_escaped_space(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: python tests/ci_equivalence.py sample` --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_quoted_hash(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: python tests/ci_equivalence.py "sample `" # tag" --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_after_a_commented_backtick(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python tests/ci_equivalence.py evidence # note `
+          Write-Output --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_a_backtick_escaped_space(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python tests/ci_equivalence.py sample`  # note
+          Write-Output --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_an_escaped_backtick(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python tests/ci_equivalence.py sample``
+          Write-Output --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_an_escaped_quote_boundary(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: python tests/ci_equivalence.py sample`"; Write-Output --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_continued_from_a_here_string_closing_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output @"
+          first
+          "@ `
+          python tests/ci_equivalence.py --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_continued_from_a_block_comment_closing_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output <#
+          first
+          #> `
+          python tests/ci_equivalence.py --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_a_here_string_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          python @'
+          scratch.py
+          '@ tests/ci_equivalence.py --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_an_uninvoked_script_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_with_a_commented_brace(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = {
+              # }
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_with_a_block_commented_brace(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = {
+              <#
+              }
+              #>
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_script_block_with_a_mid_token_hash(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = {
+              Write-Output foo#bar }
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_script_block_opened_with_a_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { <# explanation
+          }
+          #>
+          python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_opened_mid_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { Write-Output example
+          python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_opened_with_a_string(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { "start
+          }
+          "
+          python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_script_block_opened_with_a_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { <# explanation
+          }
+          #>
+          python tests/ci_equivalence.py --inventory-only
+          }
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_accepts_suffix_after_a_quoted_assignment_brace(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output "x = {"
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_script_block_with_a_nested_brace(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { if ($true) { <# note
+          #>
+          }
+          python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_string_containing_an_assignment_brace(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output "first line
+          x = {"
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_script_block_after_an_escaped_quote(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output `" ; $example = {
+          python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_here_string_in_a_script_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = {
+          $msg = @'
+          '
+          }
+          python tests/ci_equivalence.py --inventory-only
+          '@
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_script_block_with_a_here_string_opener(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $example = { $msg = @'
+          '@
+          }
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_an_uncalled_function(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_with_a_brace_on_the_next_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_scope_qualified_function(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function global:Invoke-Inventory {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_after_a_blank_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory
+
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_after_a_comment_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function global:Invoke-Inventory
+          # documentation
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_mixed_case_function(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Function Invoke-Inventory {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_an_uppercase_scope_qualified_function(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          FUNCTION global:Invoke-Inventory
+
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_with_multiline_parameters(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory(
+              $Unused
+          ) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_with_a_quoted_paren(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory($Unused = ")"
+          ) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_with_a_commented_paren(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory(
+              <#
+              )
+              #>
+              $Unused
+          ) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_function_with_a_quoted_paren_on_one_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory($Unused = ")") {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_function_with_a_quoted_paren(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory($Unused = ")") {
+              python tests/ci_equivalence.py --inventory-only
+          }
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_script_block_split_from_its_assignment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_split_assignment_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_block_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          <#
+          comment
+          #>
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_block_comment_after_an_assignment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          <#
+          python tests/ci_equivalence.py --inventory-only
+          #>
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_quoted_string_after_an_assignment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          "
+          python tests/ci_equivalence.py --inventory-only
+          "
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_opening_before_a_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          { <#
+          comment
+          #>
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_string_after_an_assignment_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory =
+          <#
+          comment
+          #> "
+          python tests/ci_equivalence.py --inventory-only
+          "
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_string_after_a_function_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          function Invoke-Inventory
+          <#
+          comment
+          #> "
+          python tests/ci_equivalence.py --inventory-only
+          "
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_commented_assignment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory = <#
+          note
+          #> {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_standalone_script_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_compound_assignment_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          $inventory += {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_statement(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output ok; {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_keyword_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output if {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_parenthesized_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output (1) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_quoted_fake_header(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output ("; if (" ) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_an_escaped_semicolon(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output `; if ($true) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_an_escaped_token(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output ok; `g`c`i if ($true) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_an_escaped_semicolon_only(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          `; if ($true) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_path_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output ./ {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_value_parameter(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Set-Variable sb -Value:{
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_after_a_dot_argument(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output . {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_script_block_argument_of_an_invoked_command(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          & Write-Output {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_inside_an_invoked_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          & {
+              python tests/ci_equivalence.py --inventory-only
+          }
+          . {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_accepts_suffix_inside_a_control_block(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          if ($true) {
+              python tests/ci_equivalence.py --inventory-only
+          }
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_accepts_suffix_after_a_block_comment(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output <#
+          first
+          #>
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_accepts_suffix_after_a_here_string(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output @"
+          first
+          "@
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_continued_from_a_string_closing_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output "first
+          second" `
+          python tests/ci_equivalence.py --inventory-only
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_accepts_suffix_after_a_string_closing_line(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output "first
+          second"
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}), [])
+
+    def test_executor_reports_suffix_after_an_escaped_quote(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output `"
+          Write-Output "Example:
+          python tests/ci_equivalence.py --inventory-only
+          "
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_inside_a_multiline_string(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output "Example:
+          python tests/ci_equivalence.py --inventory-only
+          "
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+
+    def test_executor_reports_suffix_after_a_backtick_continuation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - shell: pwsh
+        run: |
+          Write-Output `
+          python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_suffix_after_an_attached_operator(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python tests/ci_equivalence.py evidence|echo --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_suffix_on_an_unrelated_command(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: |
+          python tests/ci_equivalence.py evidence
+          echo --inventory-only
+      - run: echo python tests/ci_equivalence.py --inventory-only
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
+
+    def test_executor_reports_commented_out_invocation(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          python tests/ci_equivalence.py --shards-only evidence
+          # python tests/ci_equivalence.py --inventory-only evidence
+"""
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'}))
 
     def test_executor_reports_eight_space_direct_suite_invocation(self):
         text = """jobs:

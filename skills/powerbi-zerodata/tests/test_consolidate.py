@@ -86,6 +86,14 @@ def main() -> int:
                                               {"code": "UNRELATED", "severity": "error"}]}
     check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
           "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
