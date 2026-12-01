@@ -331,6 +331,10 @@ def targets(project, page: str | None, visual: str | None, vtype: str | None, al
             label = LABELS[i] if i < len(LABELS) else "#"
             if visual and visual not in (v["id"], label):
                 continue
+            if visual and v.get("opaque"):
+                if v.get("schema"):
+                    raise PbzError("UNSUPPORTED_SCHEMA", f"visual {v['id']} on page {pid} declares visualContainer schema {v['schema']}, which this build does not support")
+                raise PbzError("UNSUPPORTED_SCHEMA", f"visual {v['id']} on page {pid} whose $schema declaration is missing or unusable")
             if vtype and v["type"].lower() != vtype.lower():
                 continue
             if v["type"] in ("group", "?"):

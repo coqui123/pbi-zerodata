@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 
-from . import pbir
+from . import pbir, tokens
 from .common import PbzError, read_definition_text, list_names, refuse_below
 
 
@@ -149,10 +149,13 @@ def _formatting(add, items: list) -> None:
                                 f"({code if isinstance(code, str) else 'one of the listed values'})")
 
 
-def run(report_dir: str, prefix: str = "", has_package=None, has_image=None) -> list[dict]:
+def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, masked_input: bool = False) -> list[dict]:
     """`has_package(name)`: is the private visual package present? Defaults to the report's own
     CustomVisuals folder when it has one (staged real files); None skips the check. `has_image(item)`:
-    is the registered image file present (in the report or staged)? None skips that check."""
+    is the registered image file present (in the report or staged)? None skips that check.
+    `masked_input`: the input documents are mirror documents in sanitized form, so a visual whose
+    properties are masked by an unsupported schema is reported once as UNSUPPORTED_SCHEMA instead
+    of the derived findings its masked properties would otherwise produce."""
     out: list[dict] = []
     if has_package is None and os.path.isdir(os.path.join(report_dir, "CustomVisuals")):
         def has_package(n: str) -> bool:  # noqa: F811
@@ -215,16 +218,28 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None) -> 
                 if not os.path.exists(os.path.join(vdir, vid, "visual.json")):
                     add("error", "VISUAL_JSON_MISSING", f"definition/pages/{pid}/visuals/{vid}", "visual folder without visual.json")
                 continue
-            if v.get("name") != vid:
+            state, version = tokens.visual_schema_state(v.get("$schema"))
+            masked = masked_input and tokens.visual_masked(state, v.keys())
+            if masked:
+                if state == "unsupported":
+                    msg = (f"visual {vid} on page {pid} declares visualContainer schema {version}, "
+                           "which this build does not support; its properties are masked in the mirror "
+                           "and were not checked")
+                else:
+                    msg = (f"visual {vid} on page {pid} whose $schema declaration is missing or unusable; "
+                           "its properties are masked in the mirror and were not checked")
+                add("warning", "UNSUPPORTED_SCHEMA", vrel, msg)
+            if not masked and v.get("name") != vid:
                 add("error", "VISUAL_NAME_MISMATCH", vrel, f"visual name must equal its folder name ({vid})")
             pos = v.get("position")
-            if not isinstance(pos, dict) or not all(_num(pos.get(k)) for k in ("x", "y", "width", "height")):
-                add("error", "VISUAL_POSITION", vrel, "position needs numeric x, y, width and height")
-            elif pos["width"] <= 0 or pos["height"] <= 0:
-                add("warning", "VISUAL_ZERO_SIZE", vrel, "visual has zero width or height")
+            if not masked:
+                if not isinstance(pos, dict) or not all(_num(pos.get(k)) for k in ("x", "y", "width", "height")):
+                    add("error", "VISUAL_POSITION", vrel, "position needs numeric x, y, width and height")
+                elif pos["width"] <= 0 or pos["height"] <= 0:
+                    add("warning", "VISUAL_ZERO_SIZE", vrel, "visual has zero width or height")
             if "visualGroup" in v:
                 groups.add(vid)
-            elif not isinstance(v.get("visual"), dict):
+            elif not masked and not isinstance(v.get("visual"), dict):
                 add("error", "VISUAL_EMPTY", vrel, "visual.json needs a visual or a visualGroup")
             for misplaced in ("visualContainerObjects", "objects", "query", "visualType"):
                 if misplaced in v:

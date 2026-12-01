@@ -18,7 +18,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import author, common, mirror, pbircheck, style, validate  # noqa: E402
+from pbz import author, common, layout, mirror, pbircheck, style, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
@@ -168,6 +168,44 @@ def main() -> int:
     res = mirror.push(ws, project)
     errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
     check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
+
+
+    # ---------------------------------------------------------------- PKG-N-02: opaque visual distinction
+    tmp2 = tempfile.mkdtemp(prefix="pbzstyle-n02-")
+    root2 = os.path.join(tmp2, "ws")
+    test_parity.build(root2)
+    schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+    vdir = os.path.join(root2, "Parity.Report", "definition", "pages", "p1", "visuals")
+
+    def put(vid, doc):
+        d = os.path.join(vdir, vid)
+        os.makedirs(d, exist_ok=True)
+        if doc is not None:
+            with open(os.path.join(d, "visual.json"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(doc, indent=2))
+
+    put("v_opaque", {"$schema": f"{schema}/visualContainer/2.99.0/schema.json", "name": "v_opaque",
+                     "position": {"x": 10, "y": 20, "z": 0, "width": 300, "height": 200},
+                     "visual": {"visualType": "table", "objects": {}}})
+    put("v_broken", {"$schema": f"{schema}/visualContainer/2.4.0/schema.json", "name": "wrongname"})
+    put("v_missing", None)
+    ws2 = common.Workspace(root2)
+    ws2.private = os.path.join(tmp2, "private")
+    project2 = ws2.project()
+    mirror.pull(ws2, project2)
+    refused(style.run, ws2, project2, "p1", "v_opaque", show=True, code="UNSUPPORTED_SCHEMA")
+    lab = {v["id"]: v["label"] for v in layout.run(ws2, project2, page="p1")["pages"][0]["visuals"]}
+    refused(style.run, ws2, project2, "p1", lab["v_opaque"], show=True, code="UNSUPPORTED_SCHEMA")
+    mpath = os.path.join(project2.mirror_report, "definition", "pages", "p1", "visuals", "v_opaque", "visual.json")
+    before_bytes = open(mpath, "rb").read()
+    refused(style.run, ws2, project2, "p1", "v_opaque", sets=["labels.show=true"], code="UNSUPPORTED_SCHEMA")
+    check(open(mpath, "rb").read() == before_bytes, "N-02 style: a refused set wrote to the opaque visual")
+    r = style.run(ws2, project2, "p1", None, sets=["container.border.show=true"], all_=True)
+    check(bool(r["changed"]), f"N-02 style: the page sweep changed nothing readable: {r}")
+    check(open(mpath, "rb").read() == before_bytes, "N-02 style: the page sweep wrote to the opaque visual")
+    refused(style.run, ws2, project2, "p1", "v_broken", show=True, code="NOT_FOUND")
+    refused(style.run, ws2, project2, "p1", "v_missing", show=True, code="NOT_FOUND")
+    refused(style.run, ws2, project2, "p1", "zz-absent", show=True, code="NOT_FOUND")
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))
