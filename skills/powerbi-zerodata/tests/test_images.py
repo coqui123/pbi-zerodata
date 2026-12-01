@@ -362,12 +362,16 @@ def main() -> int:
     check(set(images.staged(ws, project, text_of(rjp))) == {li, bi}, "staged() must ignore unsafe names")
     r = mirror.push(ws, project)
     check(r.get("result") == "INVALID", f"push with a bad image registration: {r.get('result')}")
+    for k in collect(r):
+        check(False, f"embedded image ({k}) visible after bad-registration push")
     with open(rjp, "w", encoding="utf-8") as f:
         f.write(good_rj)
 
     # ---------------------------------------------------------------- push installs
     r = mirror.push(ws, project)
     check(r.get("result") == "PUSHED", f"push: {r.get('result')} {[f for f in r.get('findings', []) if f['severity'] == 'error']}")
+    for k in collect(r):
+        check(False, f"embedded image ({k}) visible after install push")
     check(sorted(r.get("images_installed") or []) == sorted([li, bi]), f"installed: {r.get('images_installed')}")
     rrd = os.path.join(rep, "StaticResources", "RegisteredResources")
     check(sha(os.path.join(rrd, li)) == sha(logo) and sha(os.path.join(rrd, bi)) == sha(bgp), "installed bytes differ")
@@ -385,6 +389,8 @@ def main() -> int:
     check("removed_on_push" not in listed and "unregistered_files" not in listed, "list stays on the mirror")
     r = mirror.push(ws, project)
     check(r.get("result") == "PUSHED" and r.get("images_removed") == [li], f"push remove: {r.get('result')} {r.get('images_removed')}")
+    for k in collect(r):
+        check(False, f"embedded image ({k}) visible after remove push")
     check(not os.path.exists(os.path.join(rrd, li)) and os.path.exists(os.path.join(rrd, bi)), "real image files after remove")
     check(not os.path.exists(os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", v["id"])),
           "a deleted visual leaves no empty folder")
@@ -393,7 +399,22 @@ def main() -> int:
     staged_only = images.add(ws, project, asset("temp.gif", gif(10, 10)))
     images.remove(ws, project, staged_only["item"])
     check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "removing a staged image drops the file")
-    check(not final_push_problems(mirror.push(ws, project).get("result")), "nothing left to push")
+    def scan_live_final_push():
+        result = mirror.push(ws, project)
+        return result, collect(result)
+
+    final, final_scan = scan_live_final_push()
+    for k in final_scan:
+        check(False, f"embedded image ({k}) visible after final push")
+    check(not final_push_problems(final.get("result")), "nothing left to push")
+    real_push = mirror.push
+    mirror.push = lambda ws_, project_: {"result": "NOTHING_TO_PUSH", "detail": MARKS["dax"]}
+    try:
+        _, push_probe = scan_live_final_push()
+    finally:
+        mirror.push = real_push
+        outputs.pop()
+    check(push_probe == ["dax"], "T51-4 witness: MARKS in the final push result must be flagged")
     check(not validate_problems(validate.run_mirror(ws, project)), "validate")
     check(validate_problems([{"severity": "error", "code": "X"}]),
           "T51-2 witness: validation errors must be flagged")
