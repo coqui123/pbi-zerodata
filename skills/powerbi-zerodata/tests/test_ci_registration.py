@@ -510,7 +510,36 @@ def _boundary_feed(state, line, item_indent, is_header):
 
 def _workflow_jobs(text):
     workflow = _workflow_fields(text.split('\n'), 0)
-    _, jobs = workflow.get('jobs', ('', []))
+    jobs_value, jobs = workflow.get('jobs', ('', []))
+    _jobs_value = _strip_properties(_flow_strip_comments(jobs_value)).strip()
+    _flow_start = None
+    if _jobs_value.startswith('{'):
+        _flow_start = -1
+    else:
+        for _li, _line in enumerate(jobs):
+            if _line.strip() and not _line.lstrip().startswith('#') \
+                    and not _is_property_only(_line):
+                if _strip_properties(_line.strip()).startswith('{'):
+                    _flow_start = _li
+                break
+    if _flow_start is not None:
+        if _flow_start == -1:
+            _joined = _jobs_value
+            _idx = 0
+        else:
+            _joined = _strip_properties(jobs[_flow_start].strip())
+            _idx = _flow_start + 1
+        while _flow_brace_depth(_flow_strip_comments(_joined)) > 0 \
+                and _idx < len(jobs):
+            _joined += '\n' + jobs[_idx].strip()
+            _idx += 1
+        for job, val in _flow_mapping(
+                _flow_strip_comments(_joined)).items():
+            yield job, (val, [])
+        if any(line.strip() and not line.lstrip().startswith('#')
+               for line in jobs[_idx:]):
+            raise ValueError('unsupported content after flow jobs mapping')
+        return
     yield from _workflow_fields(jobs, 2).items()
 
 
@@ -1353,23 +1382,53 @@ def _workflow_steps(text):
     steps = []
     workflow = _workflow_fields(text.split('\n'), 0)
     workflow_env = _workflow_env(workflow, 2)
-    for job, (_, job_lines) in _workflow_jobs(text):
-        _field_lines = [line for line in job_lines
-                        if line.strip() and not line.lstrip().startswith('#')
-                        and not _is_property_only(line)]
+    for job, (job_value, job_lines) in _workflow_jobs(text):
         _field_indent = 4
         fields = {}
-        if _field_lines:
-            _first = len(_field_lines[0]) - len(_field_lines[0].lstrip())
-            fields = _workflow_fields(job_lines, _first)
-            if fields:
-                _field_indent = _first
-        if not fields:
-            for _candidate in sorted({len(line) - len(line.lstrip()) for line in _field_lines}):
-                fields = _workflow_fields(job_lines, _candidate)
-                if fields:
-                    _field_indent = _candidate
+        _job_value = _strip_properties(
+            _flow_strip_comments(job_value)).strip()
+        _flow_start = None
+        if _job_value.startswith('{'):
+            _flow_start = -1
+        else:
+            for _li, _line in enumerate(job_lines):
+                if _line.strip() and not _line.lstrip().startswith('#') \
+                        and not _is_property_only(_line):
+                    if _strip_properties(_line.strip()).startswith('{'):
+                        _flow_start = _li
                     break
+        if _flow_start is not None:
+            if _flow_start == -1:
+                _joined = _job_value
+                _idx = 0
+            else:
+                _joined = _strip_properties(job_lines[_flow_start].strip())
+                _idx = _flow_start + 1
+            while _flow_brace_depth(_flow_strip_comments(_joined)) > 0 \
+                    and _idx < len(job_lines):
+                _joined += '\n' + job_lines[_idx].strip()
+                _idx += 1
+            fields = {key: (val, []) for key, val in _flow_mapping(
+                _flow_strip_comments(_joined)).items()}
+            if any(line.strip() and not line.lstrip().startswith('#')
+                   for line in job_lines[_idx:]):
+                raise ValueError(
+                    f'unsupported content after flow job mapping: {job}')
+        else:
+            _field_lines = [line for line in job_lines
+                            if line.strip() and not line.lstrip().startswith('#')
+                            and not _is_property_only(line)]
+            if _field_lines:
+                _first = len(_field_lines[0]) - len(_field_lines[0].lstrip())
+                fields = _workflow_fields(job_lines, _first)
+                if fields:
+                    _field_indent = _first
+            if not fields:
+                for _candidate in sorted({len(line) - len(line.lstrip()) for line in _field_lines}):
+                    fields = _workflow_fields(job_lines, _candidate)
+                    if fields:
+                        _field_indent = _candidate
+                        break
         inherited = {**workflow_env, **_workflow_env(fields, _field_indent + 2)}
         env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
         steps_value, step_lines = fields.get('steps', ('', []))
@@ -12074,6 +12133,39 @@ class CiRegistrationTests(unittest.TestCase):
                      "        env: *controls\n"):
             with self.assertRaisesRegex(ValueError, 'unsupported alias env value'):
                 _workflow_steps(form)
+        steps = _workflow_steps("jobs:\n  offline:\n"
+                                "    steps:\n"
+                                "      - env:\n"
+                                "          PBZ_CI_CONTROLS: fixture\n"
+                                "        run: python tests/ci_equivalence.py --shards-only\n"
+                                "  other: {runs-on: ubuntu-latest, steps: [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]}\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/ci_equivalence.py --shards-only'),
+                          ('other', 'python tests/run_offline.py --controls ci/alternate.json')])
+        self.assertEqual(steps[0]['env'], {'PBZ_CI_CONTROLS': 'fixture'})
+        self.assertEqual(steps[1]['env'], {})
+        steps = _workflow_steps("jobs:\n  offline:\n"
+                                "    steps:\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "  other:\n"
+                                "    {runs-on: ubuntu-latest, steps: [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]}\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/ci_equivalence.py --shards-only'),
+                          ('other', 'python tests/run_offline.py --controls ci/alternate.json')])
+        steps = _workflow_steps("jobs:\n"
+                                "  {offline: {steps: [{run: 'python tests/ci_equivalence.py --shards-only'}]}, other: {steps: [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]}}\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/ci_equivalence.py --shards-only'),
+                          ('other', 'python tests/run_offline.py --controls ci/alternate.json')])
+        with self.assertRaisesRegex(ValueError, 'unsupported content after flow jobs mapping'):
+            _workflow_steps("jobs: {offline: {steps: [{run: 'echo ok'}]}}\n"
+                            "  extra: 1\n")
+        steps = _workflow_steps("jobs:\n  other: {steps: [{run: 'python tests/run_offline.py'}]}\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('other', 'python tests/run_offline.py')])
+        steps = _workflow_steps("jobs: {offline: {steps: [{run: 'python tests/run_offline.py'}]}}\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/run_offline.py')])
         steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
                                 "      - name: &label label\n"
                                 "        run: echo first\n"
