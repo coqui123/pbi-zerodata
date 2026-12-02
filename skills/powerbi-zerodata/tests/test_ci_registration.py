@@ -512,6 +512,16 @@ def _workflow_jobs(text):
     workflow = _workflow_fields(text.split('\n'), 0)
     jobs_value, jobs = workflow.get('jobs', ('', []))
     _jobs_value = _strip_properties(_flow_strip_comments(jobs_value)).strip()
+    if _jobs_value.startswith('*'):
+        raise ValueError(f'unsupported alias jobs value: {_jobs_value[:60]}')
+    if not _jobs_value:
+        for _line in jobs:
+            if _line.strip() and not _line.lstrip().startswith('#') \
+                    and not _is_property_only(_line):
+                if _line.strip().startswith('*'):
+                    raise ValueError(
+                        f'unsupported alias jobs value: {_line.strip()[:60]}')
+                break
     _flow_start = None
     if _jobs_value.startswith('{'):
         _flow_start = -1
@@ -1387,6 +1397,16 @@ def _workflow_steps(text):
         fields = {}
         _job_value = _strip_properties(
             _flow_strip_comments(job_value)).strip()
+        if _job_value.startswith('*'):
+            raise ValueError(f'unsupported alias job value: {job}')
+        if not _job_value:
+            for _line in job_lines:
+                if _line.strip() and not _line.lstrip().startswith('#') \
+                        and not _is_property_only(_line):
+                    if _line.strip().startswith('*'):
+                        raise ValueError(
+                            f'unsupported alias job value: {job}')
+                    break
         _flow_start = None
         if _job_value.startswith('{'):
             _flow_start = -1
@@ -12160,6 +12180,21 @@ class CiRegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unsupported content after flow jobs mapping'):
             _workflow_steps("jobs: {offline: {steps: [{run: 'echo ok'}]}}\n"
                             "  extra: 1\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job value'):
+            _workflow_steps("jobs:\n  serial:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  vendor-validator: &template\n"
+                            "    steps:\n"
+                            "      - \"run\": python tests/test_engine.py\n"
+                            "  other: *template\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job value'):
+            _workflow_steps("jobs: {serial: {steps: [{run: 'python tests/run_offline.py'}]}, other: *template}\n")
+        steps = _workflow_steps("jobs:\n  vendor-validator: &template\n"
+                                "    steps:\n"
+                                "      - \"run\": python tests/test_engine.py\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('vendor-validator', 'python tests/test_engine.py')])
         steps = _workflow_steps("jobs:\n  other: {steps: [{run: 'python tests/run_offline.py'}]}\n")
         self.assertEqual([(step['job'], step['run']) for step in steps],
                          [('other', 'python tests/run_offline.py')])
