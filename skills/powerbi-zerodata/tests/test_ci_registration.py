@@ -31,7 +31,7 @@ def _workflow_blocks(lines, pattern):
 
 
 def _workflow_jobs(text):
-    workflow = _workflow_fields(text.splitlines(), 0)
+    workflow = _workflow_fields(text.split('\n'), 0)
     _, jobs = workflow.get('jobs', ('', []))
     yield from _workflow_fields(jobs, 2).items()
 
@@ -717,7 +717,7 @@ def _flow_strip_comments(text):
 
 def _workflow_steps(text):
     steps = []
-    workflow = _workflow_fields(text.splitlines(), 0)
+    workflow = _workflow_fields(text.split('\n'), 0)
     workflow_env = _workflow_env(workflow, 2)
     for job, (_, job_lines) in _workflow_jobs(text):
         fields = _workflow_fields(job_lines, 4)
@@ -1045,11 +1045,15 @@ def _is_runner(run):
     return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run))
 
 
+def _has_rollout(args):
+    return any(arg == '--rollout' or arg.startswith('--rollout=') for arg in args)
+
+
 def _is_executor(run):
     invocations = _invocations(run)
     if any(script in _RUNNER_SCRIPTS for script, _ in invocations):
         return True
-    return any(script in _EQUIVALENCE_SCRIPTS and '--rollout' not in args
+    return any(script in _EQUIVALENCE_SCRIPTS and not _has_rollout(args)
                for script, args in invocations)
 
 
@@ -1079,7 +1083,7 @@ def _executor_problems(text):
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
-        for line in run.splitlines():
+        for line in run.split('\n'):
             if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
     for job, _ in _workflow_jobs(text):
@@ -1091,7 +1095,7 @@ def _executor_problems(text):
     # line.
     job = None
     in_run = False
-    for line in text.splitlines():
+    for line in text.split('\n'):
         if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
             job = line.strip().rstrip(':')
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
@@ -1387,7 +1391,2429 @@ def _header_scan(raw, depth, state):
 
 _CARRY_KEYS = ('block', 'here', 'script_block', 'in_single', 'in_double',
                'sb_block', 'sb_single', 'sb_double', 'sb_here',
-               'pending_header', 'header_state', 'pending_assign', 'assign_state')
+               'pending_header', 'header_state', 'pending_assign', 'assign_state',
+               'bash_here', 'bash_pending', 'bash_word', 'in_ansi',
+               'bash_arm', 'prev_continued', 'arith_depth', 'prev_split',
+               'frames', 'arm_next', 'class_frames',
+               'bash_pending_unescaped', 'bash_word_bt_depth',
+               'bash_word_frame_depth')
+
+
+def _utf8_classic(value):
+    if value < 0x80:
+        return bytes([value])
+    if value < 0x800:
+        return bytes([0xC0 | (value >> 6), 0x80 | (value & 0x3F)])
+    if value < 0x10000:
+        return bytes([0xE0 | (value >> 12), 0x80 | ((value >> 6) & 0x3F),
+                      0x80 | (value & 0x3F)])
+    if value < 0x200000:
+        return bytes([0xF0 | (value >> 18), 0x80 | ((value >> 12) & 0x3F),
+                      0x80 | ((value >> 6) & 0x3F), 0x80 | (value & 0x3F)])
+    if value < 0x4000000:
+        return bytes([0xF8 | (value >> 24), 0x80 | ((value >> 18) & 0x3F),
+                      0x80 | ((value >> 12) & 0x3F), 0x80 | ((value >> 6) & 0x3F),
+                      0x80 | (value & 0x3F)])
+    if value <= 0x7FFFFFFF:
+        return bytes([0xFC | (value >> 30), 0x80 | ((value >> 24) & 0x3F),
+                      0x80 | ((value >> 18) & 0x3F), 0x80 | ((value >> 12) & 0x3F),
+                      0x80 | ((value >> 6) & 0x3F), 0x80 | (value & 0x3F)])
+    return b''
+
+
+def _extract_span_in(text, j, kind):
+    # Returns the index just past the matching closer for the span
+    # starting at text[j] ('$' or a backtick), or -1 when unclosed.
+    if kind == 'backtick':
+        k = j + 1
+        while k < len(text):
+            if text[k] == '\\' and k + 1 < len(text):
+                k += 2
+                continue
+            if text[k] == '`':
+                return k + 1
+            k += 1
+        return -1
+    opener = '(' if kind == 'paren' else '{'
+    closer = ')' if kind == 'paren' else '}'
+    depth = 0
+    k = j + 1
+    state = 'code'
+    ansi = False
+    in_word = False
+    while k < len(text):
+        ck = text[k]
+        if state == 'sq':
+            if ansi and ck == '\\' and k + 1 < len(text):
+                k += 2
+                continue
+            if ck == "'":
+                state = 'code'
+                ansi = False
+            k += 1
+            continue
+        if state == 'dquote':
+            if ck == '\\' and k + 1 < len(text) and text[k + 1] in '$`"\\\n':
+                k += 2
+                continue
+            if ck == '$' and k + 1 < len(text) and text[k + 1] in '({':
+                sub = _extract_span_in(text, k, 'paren' if text[k + 1] == '(' else 'brace')
+                if sub == -1:
+                    return -1
+                k = sub
+                continue
+            if ck == '`':
+                sub = _extract_span_in(text, k, 'backtick')
+                if sub == -1:
+                    return -1
+                k = sub
+                continue
+            if ck == '"':
+                state = 'code'
+            k += 1
+            continue
+        if ck == '#' and not in_word and kind != 'brace':
+            while k < len(text) and text[k] != '\n':
+                k += 1
+            continue
+        if ck == '\\' and k + 1 < len(text):
+            if text[k + 1] != '\n':
+                in_word = True
+            k += 2
+            continue
+        if ck == "'":
+            state = 'sq'
+            ansi = k > 0 and text[k - 1] == '$' and not _is_escaped(text, k - 1)
+            in_word = True
+            k += 1
+            continue
+        if ck == '"':
+            state = 'dquote'
+            in_word = True
+            k += 1
+            continue
+        if ck == '$' and k + 1 < len(text) and text[k + 1] in '({':
+            sub = _extract_span_in(text, k, 'paren' if text[k + 1] == '(' else 'brace')
+            if sub == -1:
+                return -1
+            in_word = True
+            k = sub
+            continue
+        if ck == '`':
+            sub = _extract_span_in(text, k, 'backtick')
+            if sub == -1:
+                return -1
+            in_word = True
+            k = sub
+            continue
+        if ck == opener:
+            depth += 1
+        elif ck == closer:
+            depth -= 1
+            if depth == 0:
+                return k + 1
+            in_word = True
+        elif ck in ' \t;|&<>\n':
+            in_word = False
+        else:
+            in_word = True
+        k += 1
+    return -1
+
+
+def _bash_here_delimiter(raw, j, marker_done=False):
+    op_end = j
+    while j < len(raw) and raw[j] in ' \t':
+        j += 1
+    out = bytearray()
+    mask = bytearray()
+    quoted = False
+    parsed = False
+
+    def emit(data, is_quoted):
+        out.extend(data)
+        mask.extend(b'\x01' * len(data) if is_quoted else b'\x00' * len(data))
+
+    def ansi_span(j):
+        # raw[j] is the opening quote of an ANSI-C $'...' span; returns
+        # (decoded_bytes, end, complete, nul_truncated).
+        buf = bytearray()
+        k = j + 1
+        simple = {'a': 7, 'b': 8, 'e': 27, 'E': 27, 'f': 12,
+                  'n': 10, 'r': 13, 't': 9, 'v': 11}
+        while k < len(raw):
+            if raw[k] == "'":
+                nul = b'\x00' in buf
+                if nul:
+                    buf = buf[:buf.index(b'\x00')]
+                return bytes(buf), k + 1, True, nul
+            if raw[k] == '\\' and k + 1 < len(raw):
+                esc = raw[k + 1]
+                if esc in simple:
+                    buf.append(simple[esc])
+                    k += 2
+                    continue
+                if esc in '\\\'"?':
+                    buf += esc.encode('utf-8')
+                    k += 2
+                    continue
+                if esc == 'x':
+                    digits = ''
+                    m = k + 2
+                    while m < len(raw) and len(digits) < 2 and raw[m] in '0123456789abcdefABCDEF':
+                        digits += raw[m]
+                        m += 1
+                    if digits:
+                        buf.append(int(digits, 16))
+                        k = m
+                        continue
+                if esc in 'uU':
+                    width = 4 if esc == 'u' else 8
+                    digits = ''
+                    m = k + 2
+                    while m < len(raw) and len(digits) < width and raw[m] in '0123456789abcdefABCDEF':
+                        digits += raw[m]
+                        m += 1
+                    if digits:
+                        buf += _utf8_classic(int(digits, 16))
+                        k = m
+                        continue
+                if esc in '01234567':
+                    digits = ''
+                    m = k + 1
+                    while m < len(raw) and len(digits) < 3 and raw[m] in '01234567':
+                        digits += raw[m]
+                        m += 1
+                    buf.append(int(digits, 8) % 256)
+                    k = m
+                    continue
+                if esc == 'c':
+                    if k + 2 >= len(raw):
+                        return b'', k, False, False
+                    operand = raw[k + 2]
+                    if operand == "'":
+                        buf += b'\\c'
+                        k += 2
+                        continue
+                    if operand == '\\' and raw[k + 3:k + 4] == "'":
+                        buf += b"\x1c'"
+                        k += 4
+                        continue
+                    if operand == '\\' and raw[k + 3:k + 4] == '\\':
+                        buf.append(0x1C)
+                        k += 4
+                        continue
+                    if operand == '?':
+                        buf.append(0x7F)
+                    else:
+                        operand_bytes = operand.encode('utf-8')
+                        buf.append(operand_bytes[0] & 0x1F)
+                        buf += operand_bytes[1:]
+                    k += 3
+                    continue
+                buf += b'\\'
+                buf += esc.encode('utf-8')
+                k += 2
+                continue
+            buf += raw[k].encode('utf-8')
+            k += 1
+        return b'', k, False, False
+
+    def extract_span(j, kind):
+        return _extract_span_in(raw, j, kind)
+
+    def removal_walk(k, end, state, top=False, in_brace=False, lex=None, spans=None):
+        # Processes raw[k:end] under quote removal, starting in state;
+        # returns (end, state) with the state at the end of the walk.
+        in_word = False
+        literal_quote = False
+        if lex is None:
+            lex = state
+        if spans is None:
+            spans = []
+        while k < end:
+            ck = raw[k]
+            if state == 'sq':
+                if ck == "'":
+                    state = 'code'
+                    if lex == 'sq':
+                        lex = 'code'
+                    elif lex == 'code':
+                        lex = 'sq'
+                else:
+                    emit(ck.encode('utf-8'), True)
+                k += 1
+                continue
+            if state == 'dquote':
+                if ck == '#' and lex == 'code' and not in_word and spans and spans[-1] == 'paren' and 'backtick' not in spans:
+                    while out and out[-1:] in (b' ', b'\t'):
+                        out.pop()
+                        mask.pop()
+                    while k < end and raw[k] != '\n':
+                        k += 1
+                    continue
+                if ck == '"':
+                    state = 'code'
+                    if lex == 'dquote':
+                        lex = 'code'
+                    elif lex == 'code':
+                        lex = 'dquote'
+                    k += 1
+                    continue
+                if ck == '\\' and k + 1 < end:
+                    nxt = raw[k + 1]
+                    if lex == 'sq' and nxt == "'":
+                        # Inside a nested single-quoted segment the
+                        # backslash is literal: emit it alone so the
+                        # closing quote is processed next and ends
+                        # the segment.
+                        emit(b'\\', True)
+                        k += 1
+                        continue
+                    if nxt in '$`"\\':
+                        emit(nxt.encode('utf-8'), True)
+                    elif nxt != '\n':
+                        emit(b'\\', True)
+                        emit(nxt.encode('utf-8'), True)
+                    k += 2
+                    continue
+                if ck == '$' and k + 1 < end and raw[k + 1] == '"' and lex == 'code' and spans and spans[-1] in ('paren', 'brace') and 'backtick' not in spans and _ansi_dollar(raw, k + 1):
+                    state = 'code'
+                    lex = 'dquote'
+                    in_word = True
+                    k += 2
+                    continue
+                if ck == '$' and k + 1 < end and raw[k + 1] == "'" and lex == 'code' and spans and spans[-1] == 'paren' and 'backtick' not in spans and _ansi_dollar(raw, k + 1):
+                    text, k2, complete, nul = ansi_span(k + 1)
+                    if not complete or k2 > end:
+                        return end, state, False
+                    if b'\x01' in text or b'\x7f' in text:
+                        raise ValueError('unsupported control byte in ANSI-C segment in here-document delimiter')
+                    if nul:
+                        raise ValueError('unsupported decoded NUL in ANSI-C segment in here-document delimiter')
+                    if text == b"'":
+                        emit(b"\\'", True)
+                    else:
+                        emit(b"'", True)
+                        emit(text.replace(b"'", b"'\\''"), True)
+                        emit(b"'", True)
+                    in_word = True
+                    k = k2
+                    continue
+                if ck == '$' and k + 1 < end and raw[k + 1] == "'" and lex == 'code' and spans and spans[-1] == 'brace' and 'backtick' not in spans and _ansi_dollar(raw, k + 1):
+                    text, k2, complete, nul = ansi_span(k + 1)
+                    if not complete or k2 > end:
+                        return end, state, False
+                    if b'\x01' in text or b'\x7f' in text:
+                        raise ValueError('unsupported control byte in ANSI-C segment in here-document delimiter')
+                    if nul:
+                        raise ValueError('unsupported decoded NUL in ANSI-C segment in here-document delimiter')
+                    if b'\\' in text or b'"' in text:
+                        raise ValueError('unsupported decoded escape in ANSI-C segment in here-document delimiter')
+                    emit(text, True)
+                    in_word = True
+                    k = k2
+                    continue
+                if ck == '$' and k + 1 < end and raw[k + 1] == '{' and spans and 'backtick' not in spans and not _ansi_dollar(raw, k + 1):
+                    raise ValueError('unsupported dollar pair before a brace in here-document delimiter')
+                if ck == '$' and k + 1 < end and raw[k + 1] in '({' and 'backtick' not in spans and lex != 'sq':
+                    k, state, complete = consume_substitution_qr(
+                        k, 'paren' if raw[k + 1] == '(' else 'brace', state, spans)
+                    if not complete:
+                        return end, state, False
+                    continue
+                if ck == '`' and lex != 'sq':
+                    k, state, complete = consume_substitution_qr(k, 'backtick', state, spans)
+                    if not complete:
+                        return end, state, False
+                    continue
+                if ck == "'" and spans and spans[-1] in ('paren', 'brace') and 'backtick' not in spans:
+                    if lex == 'code':
+                        lex = 'sq'
+                    elif lex == 'sq':
+                        lex = 'code'
+                emit(ck.encode('utf-8'), True)
+                if ck in ' \t;|&<>\n':
+                    in_word = False
+                else:
+                    in_word = True
+                k += 1
+                continue
+            # code state
+            if literal_quote and ck == "'":
+                emit(b"'", True)
+                literal_quote = False
+                in_word = True
+                k += 1
+                continue
+            if ck == '#' and not in_word and not in_brace and lex == 'code' and 'backtick' not in spans:
+                while out and out[-1:] in (b' ', b'\t'):
+                    out.pop()
+                    mask.pop()
+                while k < end and raw[k] != '\n':
+                    k += 1
+                continue
+            if ck == '\\' and k + 1 < end:
+                nxt = raw[k + 1]
+                if nxt != '\n':
+                    emit(nxt.encode('utf-8'), False)
+                    in_word = True
+                k += 2
+                continue
+            if ck == "'":
+                state = 'sq'
+                if lex == 'sq':
+                    lex = 'code'
+                elif lex == 'code':
+                    lex = 'sq'
+                in_word = True
+                k += 1
+                continue
+            if ck == '"':
+                state = 'dquote'
+                if lex == 'dquote':
+                    lex = 'code'
+                elif lex == 'code':
+                    lex = 'dquote'
+                in_word = True
+                k += 1
+                continue
+            if ck == '$' and k + 1 < end and raw[k + 1] == "'" and lex != 'code':
+                emit(b'$', False)
+                in_word = True
+                k += 1
+                continue
+            if ck == '$' and k + 1 < end and raw[k + 1] == "'" and lex == 'code' and 'backtick' not in spans and _ansi_dollar(raw, k + 1):
+                text, k2, complete, _nul = ansi_span(k + 1)
+                if not complete or k2 > end:
+                    return end, state, False
+                if spans and (b'\x01' in text or b'\x7f' in text):
+                    raise ValueError('unsupported control byte in ANSI-C segment in here-document delimiter')
+                emit(text, True)
+                in_word = True
+                k = k2
+                continue
+            if ck == '$' and k + 1 < end and raw[k + 1] == '"' and lex == 'code' and 'backtick' not in spans and _ansi_dollar(raw, k + 1):
+                state = 'dquote'
+                lex = 'dquote'
+                in_word = True
+                k += 2
+                continue
+            if ck == '$' and k + 1 < end and raw[k + 1] == '{' and spans and 'backtick' not in spans and not _ansi_dollar(raw, k + 1):
+                raise ValueError('unsupported dollar pair before a brace in here-document delimiter')
+            if ck == '$' and k + 1 < end and raw[k + 1] in '({' and 'backtick' not in spans and lex != 'sq':
+                k, state, complete = consume_substitution_qr(
+                    k, 'paren' if raw[k + 1] == '(' else 'brace', state, spans)
+                if not complete:
+                    return end, state, False
+                in_word = True
+                continue
+            if ck == '`' and lex != 'sq':
+                k, state, complete = consume_substitution_qr(k, 'backtick', state, spans)
+                if not complete:
+                    return end, state, False
+                in_word = True
+                continue
+            emit(ck.encode('utf-8'), True)
+            if ck in ' \t;|&<>\n':
+                in_word = False
+            else:
+                in_word = True
+            k += 1
+        return k, state, True
+
+    def consume_substitution_qr(j, kind, state, spans=None):
+        if spans is None:
+            spans = []
+        # Quote-removal processing for a substitution span in a word that
+        # undergoes quote removal; the removal state flows into and out
+        # of the interior. Returns (end, state) or (index, state) with
+        # the end at the failure point when the span is unclosed.
+        end = extract_span(j, kind)
+        if kind == 'paren' and raw[j + 1:j + 3] != '((' and 'backtick' not in spans:
+            if end != -1 and _span_has_subshell(raw, j + 2, end - 1):
+                raise ValueError('unsupported subshell substitution in here-document delimiter')
+            if end != -1 and _span_has_case(raw, j + 2, end - 1):
+                raise ValueError('unsupported case substitution in here-document delimiter')
+            raise ValueError('unsupported command substitution in here-document delimiter')
+        if end == -1:
+            return len(raw), state, False
+        if kind == 'backtick':
+            emit(b'`', True)
+            inner_end = end - 1
+            spans.append(kind)
+            _, state, _complete = removal_walk(j + 1, inner_end, state, in_brace=kind == 'brace', lex='code', spans=spans)
+            spans.pop()
+            emit(b'`', True)
+            return end, state, _complete
+        emit(b'$', True)
+        emit(raw[j + 1].encode('utf-8'), True)
+        spans.append(kind)
+        _, state, _complete = removal_walk(j + 2, end - 1, state, in_brace=kind == 'brace', lex='code', spans=spans)
+        spans.pop()
+        if not _complete:
+            return end, state, False
+        if kind == 'paren':
+            while out and out[-1:] == b'\n':
+                out.pop()
+                mask.pop()
+        emit(raw[end - 1].encode('utf-8'), True)
+        return end, state, True
+
+    def word_has_quoted_segment(j):
+        depth = 0
+        k = j
+        in_bt = False
+        t_single = False
+        t_ansi = False
+        t_double = False
+        in_word = False
+        stack = []
+        while k < len(raw) and (raw[k] in ' \t' or raw[k:k + 2] == '\\\n'):
+            k += 2 if raw[k] == '\\' else 1
+        while k < len(raw):
+            ch = raw[k]
+            if in_bt:
+                if ch == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                if ch == '`':
+                    in_bt = False
+                k += 1
+                continue
+            if t_single:
+                if t_ansi and ch == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                if ch == "'":
+                    t_single = False
+                    t_ansi = False
+                k += 1
+                continue
+            if t_double:
+                if ch == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                if ch == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+                    sub = extract_span(k, 'paren' if raw[k + 1] == '(' else 'brace')
+                    if sub == -1:
+                        return False
+                    k = sub
+                    continue
+                if ch == '`':
+                    sub = extract_span(k, 'backtick')
+                    if sub == -1:
+                        return False
+                    k = sub
+                    continue
+                if ch == '"':
+                    t_double = False
+                k += 1
+                continue
+            if ch == '\\' and k + 1 < len(raw):
+                if raw[k + 1] == '\n' and k + 2 < len(raw) \
+                        and raw[k + 2] in '\'"' and k > 0 \
+                        and raw[k - 1] == '$' \
+                        and _ansi_dollar(raw, k + 2):
+                    raise ValueError(
+                        'unsupported continued span opener in '
+                        'here-document delimiter')
+                if depth == 0 and raw[k + 1] != '\n':
+                    return True
+                if raw[k + 1] != '\n':
+                    in_word = True
+                k += 2
+                continue
+            if ch == '#' and not in_word and (not stack or stack[-1] != '{'):
+                while k < len(raw) and raw[k] != '\n':
+                    k += 1
+                continue
+            if ch == '`':
+                in_bt = True
+                in_word = True
+                k += 1
+                continue
+            if ch == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+                if depth == 0 and raw[k + 1] == '{' \
+                        and _pair_consumed(raw, k):
+                    raise ValueError(
+                        'unsupported dollar pair before a brace in '
+                        'here-document delimiter')
+                depth += 1
+                stack.append(raw[k + 1])
+                in_word = False
+                k += 2
+                continue
+            if depth > 0 and ch == '}':
+                if stack and stack[-1] == 'B':
+                    raise ValueError(
+                        'unsupported literal brace in '
+                        'here-document delimiter')
+                for frame in reversed(stack):
+                    if frame == 'P':
+                        raise ValueError(
+                            'unsupported literal parenthesis in '
+                            'here-document delimiter')
+                    if frame == '{':
+                        break
+            if depth > 0 and ch in '({':
+                depth += 1
+                stack.append('P' if ch == '(' else 'B')
+                in_word = True
+                k += 1
+                continue
+            if depth > 0 and ch in ')}' and stack \
+                    and (stack[-1] in ('(', 'P')) == (ch == ')'):
+                depth -= 1
+                stack.pop()
+                in_word = True
+                k += 1
+                continue
+            if ch == "'":
+                if depth == 0:
+                    return True
+                t_single = True
+                t_ansi = k > 0 and raw[k - 1] == '$' and _ansi_dollar(raw, k)
+                in_word = True
+                k += 1
+                continue
+            if ch == '"':
+                if depth == 0:
+                    return True
+                t_double = True
+                in_word = True
+                k += 1
+                continue
+            if depth == 0 and ch in ' \t|&;<>()':
+                break
+            if ch in ' \t;|&<>\n':
+                in_word = False
+            else:
+                in_word = True
+            k += 1
+        return False
+
+    def consume_substitution(j, kind, remove_quotes=False, in_backtick=False, in_dquote=False):
+        if kind == 'paren' and raw[j + 1:j + 3] != '((':
+            span_end = extract_span(j, kind)
+            if span_end != -1 and _span_has_subshell(raw, j + 2, span_end - 1):
+                raise ValueError('unsupported subshell substitution in here-document delimiter')
+            if span_end != -1 and _span_has_case(raw, j + 2, span_end - 1):
+                raise ValueError('unsupported case substitution in here-document delimiter')
+            if not in_backtick:
+                raise ValueError('unsupported command substitution in here-document delimiter')
+        # raw[j] is '$' (for 'paren' and 'brace') or a backtick (for
+        # 'backtick'); appends the span text and returns (end, complete).
+        # In remove_quotes mode (a double-quoted context), inner double
+        # quotes are removed and every emitted byte counts as quoted for
+        # CTLESC masking; otherwise the span text is verbatim and unquoted.
+        qmask = True if remove_quotes else False
+        if kind == 'backtick':
+            emit(b'`', False)
+            k = j + 1
+            opener = closer = '`'
+            depth = 1
+        else:
+            emit(b'$', qmask)
+            k = j + 1
+            opener = '(' if kind == 'paren' else '{'
+            closer = ')' if kind == 'paren' else '}'
+            depth = 0
+        s_single = False
+        s_ansi = False
+        s_double = False
+        in_word = False
+        while k < len(raw):
+            ck = raw[k]
+            if not s_single and not s_double and ck == '#' and not in_word and kind not in ('brace', 'backtick') and not in_backtick:
+                while out and out[-1:] in (b' ', b'\t'):
+                    out.pop()
+                    mask.pop()
+                while k < len(raw) and raw[k] != '\n':
+                    k += 1
+                continue
+            if s_double:
+                if ck == '\\' and k + 1 < len(raw):
+                    nxt = raw[k + 1]
+                    if remove_quotes:
+                        if nxt != '\n':
+                            emit(nxt.encode('utf-8'), True)
+                    elif nxt == '\n':
+                        pass
+                    else:
+                        emit(b'\\', False)
+                        if nxt in '$`"\\':
+                            emit(nxt.encode('utf-8'), False)
+                        else:
+                            emit(nxt.encode('utf-8'), False)
+                    k += 2
+                    continue
+                if ck == '"':
+                    s_double = False
+                    if not remove_quotes:
+                        emit(b'"', False)
+                    k += 1
+                    continue
+                if ck == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+                    if raw[k + 1] == '{' and not in_backtick and not _ansi_dollar(raw, k + 1):
+                        raise ValueError('unsupported dollar pair before a brace in here-document delimiter')
+                    k, complete = consume_substitution(
+                        k, 'paren' if raw[k + 1] == '(' else 'brace', remove_quotes,
+                        in_backtick or kind == 'backtick', True)
+                    if not complete:
+                        return k, False
+                    continue
+                if ck == '`':
+                    k, complete = consume_substitution(
+                        k, 'backtick', remove_quotes, in_backtick or kind == 'backtick', False)
+                    if not complete:
+                        return k, False
+                    continue
+                emit(ck.encode('utf-8'), qmask)
+                k += 1
+                continue
+            if s_single:
+                if s_ansi and ck == '\\' and k + 1 < len(raw):
+                    emit(b'\\', qmask)
+                    emit(raw[k + 1].encode('utf-8'), qmask)
+                    k += 2
+                    continue
+                if ck == "'":
+                    s_single = False
+                    s_ansi = False
+                    emit(b"'", qmask)
+                    k += 1
+                    continue
+                emit(ck.encode('utf-8'), qmask)
+                k += 1
+                continue
+            if ck == '\\' and k + 1 < len(raw):
+                nxt = raw[k + 1]
+                if remove_quotes:
+                    if nxt in '$`"\\':
+                        emit(nxt.encode('utf-8'), True)
+                    elif nxt != '\n':
+                        emit(b'\\', True)
+                        emit(nxt.encode('utf-8'), True)
+                elif nxt != '\n':
+                    emit(b'\\', False)
+                    emit(nxt.encode('utf-8'), False)
+                if nxt != '\n':
+                    in_word = True
+                k += 2
+                continue
+            if ck == '"' and kind != 'backtick' and not in_backtick:
+                s_double = True
+                in_word = True
+                if not remove_quotes:
+                    emit(b'"', False)
+                k += 1
+                continue
+            if ck == "'" and kind != 'backtick' and not in_backtick:
+                s_single = True
+                s_ansi = k > 0 and raw[k - 1] == '$' and _ansi_dollar(raw, k)
+                in_word = True
+                emit(b"'", qmask)
+                k += 1
+                continue
+            if ck == '`':
+                if kind == 'backtick':
+                    emit(b'`', False)
+                    return k + 1, True
+                k, complete = consume_substitution(
+                    k, 'backtick', remove_quotes, in_backtick or kind == 'backtick', False)
+                if not complete:
+                    return k, False
+                in_word = True
+                continue
+            if kind == 'brace' and not in_backtick and ck == '$' and k + 1 < len(raw) and raw[k + 1] == '"' \
+                    and _ansi_dollar(raw, k + 1):
+                # A locale segment inside an unquoted parameter
+                # expansion loses its '$' when Bash forms the
+                # delimiter; its quotes stay as literal characters.
+                in_word = True
+                k += 1
+                continue
+            if kind == 'brace' and not in_backtick and ck == '$' and k + 1 < len(raw) and raw[k + 1] == "'" \
+                    and _ansi_dollar(raw, k + 1):
+                text, k2, complete, _nul = ansi_span(k + 1)
+                if not complete:
+                    return k, False
+                if b'\x01' in text or b'\x7f' in text:
+                    raise ValueError('unsupported control byte in ANSI-C segment in here-document delimiter')
+                if in_dquote:
+                    if _nul:
+                        raise ValueError('unsupported decoded NUL in ANSI-C segment in here-document delimiter')
+                    if b'\\' in text or b'"' in text:
+                        raise ValueError('unsupported decoded escape in ANSI-C segment in here-document delimiter')
+                    emit(text, True)
+                elif text == b"'":
+                    emit(b"\\'", True)
+                else:
+                    emit(b"'", True)
+                    emit(text.replace(b"'", b"'\\''"), True)
+                    emit(b"'", True)
+                in_word = True
+                k = k2
+                continue
+            if ck == '$' and k + 1 < len(raw) and raw[k + 1] in '({' and kind != 'backtick' and not in_backtick:
+                if raw[k + 1] == '{' and not _ansi_dollar(raw, k + 1):
+                    raise ValueError('unsupported dollar pair before a brace in here-document delimiter')
+                k, complete = consume_substitution(
+                    k, 'paren' if raw[k + 1] == '(' else 'brace', remove_quotes,
+                    in_backtick or kind == 'backtick', in_dquote)
+                if not complete:
+                    return k, False
+                in_word = True
+                continue
+            if kind != 'backtick' and ck == opener:
+                depth += 1
+                emit(ck.encode('utf-8'), qmask)
+                k += 1
+                continue
+            if kind != 'backtick' and ck == closer:
+                depth -= 1
+                if depth == 0 and kind == 'paren' and not in_backtick:
+                    while out and out[-1:] == b'\n':
+                        out.pop()
+                        mask.pop()
+                emit(ck.encode('utf-8'), qmask)
+                k += 1
+                if depth == 0:
+                    return k, True
+                continue
+            emit(ck.encode('utf-8'), qmask)
+            if ck in ' \t;|&<>\n':
+                in_word = False
+            else:
+                in_word = True
+            k += 1
+        return k, False
+
+    def word_complete(j):
+        state = 'code'
+        ansi = False
+        k = j
+        while k < len(raw):
+            ck = raw[k]
+            if state == 'sq':
+                if ansi and ck == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                if ck == "'":
+                    state = 'code'
+                    ansi = False
+                k += 1
+                continue
+            if state == 'dquote':
+                if ck == '\\' and k + 1 < len(raw) and raw[k + 1] in '$`"\\\n':
+                    k += 2
+                    continue
+                if ck == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+                    sub = extract_span(k, 'paren' if raw[k + 1] == '(' else 'brace')
+                    if sub == -1:
+                        return False, k
+                    k = sub
+                    continue
+                if ck == '`':
+                    sub = extract_span(k, 'backtick')
+                    if sub == -1:
+                        return False, k
+                    k = sub
+                    continue
+                if ck == '"':
+                    state = 'code'
+                k += 1
+                continue
+            if ck in ' \t|&;<>()':
+                break
+            if ck == '\\':
+                if k + 1 >= len(raw):
+                    return False, k
+                k += 2
+                continue
+            if ck == "'":
+                state = 'sq'
+                ansi = k > 0 and raw[k - 1] == '$' and not _is_escaped(raw, k - 1)
+                k += 1
+                continue
+            if ck == '"':
+                state = 'dquote'
+                k += 1
+                continue
+            if ck == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+                sub = extract_span(k, 'paren' if raw[k + 1] == '(' else 'brace')
+                if sub == -1:
+                    return False, k
+                k = sub
+                continue
+            if ck == '`':
+                sub = extract_span(k, 'backtick')
+                if sub == -1:
+                    return False, k
+                k = sub
+                continue
+            k += 1
+        return state == 'code', k
+
+    _reject_continued_span_openers(raw, j)
+    qr_word = word_has_quoted_segment(j)
+    word_start = j
+    while word_start < len(raw) and (raw[word_start] in ' \t' or raw[word_start:word_start + 2] == '\\\n'):
+        word_start += 2 if raw[word_start] == '\\' else 1
+    _marker = op_end
+    while raw[_marker:_marker + 2] == '\\\n':
+        _marker += 2
+    if not marker_done and _marker > op_end and _marker == word_start \
+            and raw[word_start] == '-':
+        # '<<' and '-' separated only by continuations: the '-'
+        # is the strip-tabs marker, not part of the word. A
+        # blank before the continuation makes the '-' word
+        # text instead, so the decision is taken from the
+        # position immediately after '<<', not from the
+        # blank-skipped word start.
+        word_start += 1
+        j = word_start
+    _complete, _word_end = word_complete(word_start) if qr_word else (False, word_start)
+    if qr_word and _complete and _word_end + 2 == len(raw) \
+            and raw[_word_end] in '<>' and raw[_word_end + 1] == '\\':
+        # The word stops at a '<' or '>' whose continuation
+        # backslash is the last character of the text: the word
+        # may continue as a process substitution on the next
+        # line, so the fragment is carried instead of completed
+        # (the plain walk's trailing check does not run on this
+        # fast path).
+        return None, True, False, _word_end
+    if qr_word and _complete:
+        walked_to, _word_state, walked = removal_walk(word_start, _word_end, 'code', top=True)
+        if walked:
+            encoded = bytearray()
+            for byte, was_quoted in zip(bytes(out), bytes(mask)):
+                if was_quoted and byte in (0x01, 0x7F):
+                    encoded.append(0x01)
+                encoded.append(byte)
+            return bytes(encoded).decode('utf-8', 'surrogateescape'), True, True, walked_to
+        out.clear()
+        mask.clear()
+    while j < len(raw):
+        ch = raw[j]
+        if ch in ' \t':
+            if parsed:
+                break
+            j += 1
+            continue
+        if ch in '|&;<>()':
+            if ch in '<>' and j + 2 == len(raw) and raw[j + 1] == '\\':
+                # A '<' or '>' whose continuation backslash is the
+                # last character of the text: the word may continue
+                # as a process substitution on the next line, so
+                # the fragment is carried instead of completed.
+                return None, quoted, False, j
+            break
+        if ch == '\\' and j + 1 < len(raw) and raw[j + 1] == '\n' and not parsed:
+            j += 2
+            continue
+        if ch == '$' and j + 1 < len(raw) and raw[j + 1] in '({':
+            if qr_word:
+                j, _qr_state, complete = consume_substitution_qr(j, 'paren' if raw[j + 1] == '(' else 'brace', 'code')
+            else:
+                j, complete = consume_substitution(j, 'paren' if raw[j + 1] == '(' else 'brace')
+            if not complete:
+                return None, quoted, False, j
+            parsed = True
+            continue
+        if ch == '`':
+            if qr_word:
+                j, _qr_state, complete = consume_substitution_qr(j, 'backtick', 'code')
+                if not complete:
+                    return None, quoted, False, j
+                parsed = True
+                continue
+            k = j + 1
+            end = -1
+            while k < len(raw):
+                if raw[k] == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                if raw[k] == '`':
+                    end = k
+                    break
+                k += 1
+            if end == -1:
+                return None, quoted, False, j
+            seg = raw[j:end + 1]
+            cleaned = []
+            s = 0
+            while s < len(seg):
+                if seg[s] == '\\' and s + 1 < len(seg):
+                    if seg[s + 1] != '\n':
+                        cleaned.append(seg[s:s + 2])
+                    s += 2
+                    continue
+                cleaned.append(seg[s])
+                s += 1
+            emit(''.join(cleaned).encode('utf-8'), False)
+            parsed = True
+            j = end + 1
+            continue
+        parsed = True
+        ansi = False
+        if ch == '$' and j + 1 < len(raw) and raw[j + 1] in '"\'' \
+                and _ansi_dollar(raw, j + 1):
+            quoted = True
+            ansi = raw[j + 1] == "'"
+            j += 1
+            ch = raw[j]
+        if ch == '\\':
+            if j + 1 >= len(raw):
+                return None, quoted, False, j
+            if raw[j + 1] == '\n':
+                j += 2
+                continue
+            quoted = True
+            emit(raw[j + 1].encode('utf-8'), False)
+            j += 2
+            continue
+        if ch == "'" and ansi:
+            quoted = True
+            span_start = len(out)
+            j += 1
+            closed = False
+            simple = {'a': 7, 'b': 8, 'e': 27, 'E': 27, 'f': 12,
+                      'n': 10, 'r': 13, 't': 9, 'v': 11}
+            while j < len(raw):
+                if raw[j] == "'":
+                    closed = True
+                    j += 1
+                    break
+                if raw[j] == '\\' and j + 1 < len(raw):
+                    esc = raw[j + 1]
+                    if esc in simple:
+                        emit(bytes([simple[esc]]), True)
+                        j += 2
+                        continue
+                    if esc in '\\\'"?':
+                        emit(esc.encode('utf-8'), True)
+                        j += 2
+                        continue
+                    if esc == 'x':
+                        digits = ''
+                        k = j + 2
+                        while k < len(raw) and len(digits) < 2 and raw[k] in '0123456789abcdefABCDEF':
+                            digits += raw[k]
+                            k += 1
+                        if digits:
+                            emit(bytes([int(digits, 16)]), True)
+                            j = k
+                            continue
+                    if esc in 'uU':
+                        width = 4 if esc == 'u' else 8
+                        digits = ''
+                        k = j + 2
+                        while k < len(raw) and len(digits) < width and raw[k] in '0123456789abcdefABCDEF':
+                            digits += raw[k]
+                            k += 1
+                        if digits:
+                            emit(_utf8_classic(int(digits, 16)), True)
+                            j = k
+                            continue
+                    if esc in '01234567':
+                        digits = ''
+                        k = j + 1
+                        while k < len(raw) and len(digits) < 3 and raw[k] in '01234567':
+                            digits += raw[k]
+                            k += 1
+                        emit(bytes([int(digits, 8) % 256]), True)
+                        j = k
+                        continue
+                    if esc == 'c':
+                        if j + 2 >= len(raw):
+                            return None, quoted, False, j
+                        operand = raw[j + 2]
+                        if operand == "'":
+                            emit(b'\\c', True)
+                            j += 2
+                            continue
+                        if operand == '\\' and raw[j + 3:j + 4] == "'":
+                            emit(b"\x1c'", True)
+                            j += 4
+                            continue
+                        if operand == '\\' and raw[j + 3:j + 4] == '\\':
+                            emit(b'\x1c', True)
+                            j += 4
+                            continue
+                        if operand == '?':
+                            emit(b'\x7f', True)
+                        else:
+                            operand_bytes = operand.encode('utf-8')
+                            emit(bytes([operand_bytes[0] & 0x1F]) + operand_bytes[1:], True)
+                        j += 3
+                        continue
+                    emit(b'\\', True)
+                    emit(esc.encode('utf-8'), True)
+                    j += 2
+                    continue
+                emit(raw[j].encode('utf-8'), True)
+                j += 1
+            if not closed:
+                return None, quoted, False, j
+            segment = bytes(out[span_start:])
+            if b'\x00' in segment:
+                cut = span_start + segment.index(b'\x00')
+                del out[cut:]
+                del mask[cut:]
+            continue
+        if ch == "'":
+            quoted = True
+            end = raw.find("'", j + 1)
+            if end == -1:
+                return None, quoted, False, j
+            emit(raw[j + 1:end].encode('utf-8'), True)
+            j = end + 1
+            continue
+        if ch == '"':
+            quoted = True
+            j += 1
+            segment_end = -1
+            scan = j
+            while scan < len(raw):
+                if raw[scan] == '\\' and scan + 1 < len(raw):
+                    scan += 2
+                    continue
+                if raw[scan] == '$' and scan + 1 < len(raw) and raw[scan + 1] in '({':
+                    sub = extract_span(scan, 'paren' if raw[scan + 1] == '(' else 'brace')
+                    if sub == -1:
+                        break
+                    scan = sub
+                    continue
+                if raw[scan] == '`':
+                    sub = extract_span(scan, 'backtick')
+                    if sub == -1:
+                        break
+                    scan = sub
+                    continue
+                if raw[scan] == '"':
+                    segment_end = scan
+                    break
+                scan += 1
+            if segment_end == -1:
+                return None, quoted, False, j
+            removal_walk(j, segment_end + 1, 'dquote')
+            j = segment_end + 1
+            continue
+        emit(ch.encode('utf-8'), False)
+        j += 1
+    if not parsed:
+        return None, False, True, j
+    encoded = bytearray()
+    for byte, was_quoted in zip(bytes(out), bytes(mask)):
+        if was_quoted and byte in (0x01, 0x7F):
+            encoded.append(0x01)
+        encoded.append(byte)
+    return bytes(encoded).decode('utf-8', 'surrogateescape'), quoted, True, j
+
+
+def _span_has_subshell(text, start, end):
+    k = start
+    state = 'code'
+    ansi = False
+    word = ''
+    prev_word = ''
+    prev_char = ''
+    reserved = {'if', 'then', 'else', 'elif', 'while', 'until', 'do',
+                'for', 'time', '!', '{', '}'}
+    while k < end:
+        ch = text[k]
+        if state == 'sq':
+            if ansi and ch == '\\' and k + 1 < end:
+                k += 2
+                continue
+            if ch == "'":
+                state = 'code'
+                ansi = False
+            k += 1
+            continue
+        if state == 'dquote':
+            if ch == '\\' and k + 1 < end and text[k + 1] in '$`"\\\n':
+                k += 2
+                continue
+            if ch == '"':
+                state = 'code'
+            k += 1
+            continue
+        if ch == '\\' and k + 1 < end:
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = text[k + 1]
+            k += 2
+            continue
+        if ch == "'":
+            state = 'sq'
+            ansi = k > 0 and text[k - 1] == '$'
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = "'"
+            k += 1
+            continue
+        if ch == '"':
+            state = 'dquote'
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = '"'
+            k += 1
+            continue
+        if ch == '$' and k + 1 < end and text[k + 1] in '({':
+            sub = _extract_span_in(text, k, 'paren' if text[k + 1] == '(' else 'brace')
+            if sub == -1:
+                return False
+            word = ''
+            prev_word = ''
+            prev_char = ')'
+            k = sub
+            continue
+        if ch == '`':
+            sub = _extract_span_in(text, k, 'backtick')
+            if sub == -1:
+                return False
+            word = ''
+            prev_word = ''
+            prev_char = '`'
+            k = sub
+            continue
+        if ch == '(' and text[k + 1:k + 2] != '(':
+            if prev_char in ('', ';', '&', '|', '(', '\n', '{', '}', '!') or prev_word in reserved:
+                return True
+        if ch.isalnum() or ch == '_':
+            word += ch
+        elif ch == '-' and not word and (k == start or text[k - 1] in ' \t;|&('):
+            word = '-'
+        else:
+            if word:
+                if not (prev_word == 'time' and word.startswith('-')):
+                    prev_word = word
+                word = ''
+            if ch not in ' \t':
+                prev_char = ch
+        k += 1
+    return False
+
+
+def _span_has_case(text, start, end):
+    k = start
+    state = 'code'
+    ansi = False
+    word = ''
+    prev_word = ''
+    prev_char = ''
+    ctx_char = ''
+    ctx_word = ''
+    reserved = {'if', 'then', 'else', 'elif', 'while', 'until', 'do',
+                'for', 'time', '!', '{', '}'}
+    def at_boundary():
+        return (ctx_word in reserved or ctx_char in (';', '&', '|', '(', '\n', '{', '}', '!')
+                or (ctx_char == '' and ctx_word == ''))
+    while k < end:
+        ch = text[k]
+        if state == 'sq':
+            if ansi and ch == '\\' and k + 1 < end:
+                k += 2
+                continue
+            if ch == "'":
+                state = 'code'
+                ansi = False
+            k += 1
+            continue
+        if state == 'dquote':
+            if ch == '\\' and k + 1 < end and text[k + 1] in '$`"\\\n':
+                k += 2
+                continue
+            if ch == '"':
+                state = 'code'
+            k += 1
+            continue
+        if ch == '\\' and k + 1 < end:
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = text[k + 1]
+            k += 2
+            continue
+        if ch == "'":
+            state = 'sq'
+            ansi = k > 0 and text[k - 1] == '$'
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = "'"
+            k += 1
+            continue
+        if ch == '"':
+            state = 'dquote'
+            if word:
+                prev_word = word
+                word = ''
+            prev_char = '"'
+            k += 1
+            continue
+        if ch == '$' and k + 1 < end and text[k + 1] in '({':
+            sub = _extract_span_in(text, k, 'paren' if text[k + 1] == '(' else 'brace')
+            if sub == -1:
+                return False
+            word = ''
+            prev_word = ''
+            prev_char = ')'
+            k = sub
+            continue
+        if ch == '`':
+            sub = _extract_span_in(text, k, 'backtick')
+            if sub == -1:
+                return False
+            word = ''
+            prev_word = ''
+            prev_char = '`'
+            k = sub
+            continue
+        if ch.isalnum() or ch == '_':
+            if not word:
+                ctx_char = prev_char
+                ctx_word = prev_word
+            word += ch
+        elif ch == '-' and not word and (k == start or text[k - 1] in ' \t;|&('):
+            ctx_char = prev_char
+            ctx_word = prev_word
+            word = '-'
+        else:
+            if word == 'case' and at_boundary():
+                return True
+            if word:
+                if not (prev_word == 'time' and word.startswith('-')):
+                    prev_word = word
+                word = ''
+            if ch not in ' \t':
+                prev_char = ch
+        k += 1
+    return word == 'case' and at_boundary()
+
+
+def _is_escaped(text, pos):
+    count = 0
+    j = pos - 1
+    while j >= 0 and text[j] == '\\':
+        count += 1
+        j -= 1
+    return count % 2 == 1
+
+
+def _ansi_dollar(text, k, live=None, literal=None):
+    # True when the '$' at k - 1 opens an ANSI-C or locale span for the
+    # quote at k: the run of unescaped '$' ending at k - 1 must be odd,
+    # so a '$' consumed as the second half of a '$$' pair never opens
+    # a span, while a lone or third '$' still does. A backslash-newline
+    # pair is removed before the word is read, so it does not break
+    # the run: a '$' before it and a '$' after it are adjacent.
+    run = 0
+    p = k - 1
+    while p >= 0:
+        if text[p] == '\n' and p - 1 >= 0 and text[p - 1] == '\\' \
+                and not _is_escaped(text, p - 1):
+            p -= 2
+            continue
+        if text[p] == '$':
+            if literal is not None and p in literal:
+                break
+            if (live is not None and p in live) or not _is_escaped(text, p):
+                run += 1
+                p -= 1
+                continue
+        break
+    return run % 2 == 1
+
+
+def _pair_consumed(text, k, live=None, literal=None):
+    # True when the '$' at k is consumed as the second half of a '$$'
+    # pair: the run of unescaped '$' ending at k is even, so that '$'
+    # opens nothing and a following '{' is literal text. The run is
+    # counted over the logical line, as in _ansi_dollar.
+    run = 0
+    p = k
+    while p >= 0:
+        if text[p] == '\n' and p - 1 >= 0 and text[p - 1] == '\\' \
+                and not _is_escaped(text, p - 1):
+            p -= 2
+            continue
+        if text[p] == '$':
+            if literal is not None and p in literal:
+                break
+            if (live is not None and p in live) or not _is_escaped(text, p):
+                run += 1
+                p -= 1
+                continue
+        break
+    return run % 2 == 0
+
+
+def _pattern_operator(raw, j):
+    # j indexes the '$' of a '${' expansion; scan its parameter
+    # part for the first operator and return True unless that
+    # operator is reached cleanly, with a balanced typed
+    # delimiter stack, and is unambiguously in the safe
+    # default-value or substring family (:-, -, :=, =, :?, ?,
+    # :+, +, or ':' alone), whose operands Bash serializes the
+    # way the walk does. The scan skips continuations and quoted
+    # segments (ANSI-C segments with escape awareness, plain
+    # single quotes without); an unmatched closer or the end of
+    # the text fails closed.
+    pairs = {'(': ')', '{': '}', '[': ']'}
+    k = j + 2
+    stack = []
+    while k < len(raw):
+        if raw[k:k + 2] == '\\\n':
+            k += 2
+            continue
+        ch = raw[k]
+        if not stack and ch in '%#/^,@':
+            return True
+        if not stack and ch in ':-=?+':
+            return False
+        if not stack and ch == '}':
+            return False
+        if ch == '\\' and k + 1 < len(raw):
+            k += 2
+            continue
+        if ch == "'":
+            ansi = _ansi_dollar(raw, k)
+            k += 1
+            while k < len(raw) and raw[k] != "'":
+                if ansi and raw[k] == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                k += 1
+            k += 1
+            continue
+        if ch in '"`':
+            quote = ch
+            k += 1
+            while k < len(raw) and raw[k] != quote:
+                if raw[k] == '\\' and k + 1 < len(raw):
+                    k += 2
+                    continue
+                k += 1
+            k += 1
+            continue
+        if ch == '$' and k + 1 < len(raw) and raw[k + 1] in '({':
+            stack.append(raw[k + 1])
+            k += 2
+            continue
+        if ch in '({[':
+            stack.append(ch)
+            k += 1
+            continue
+        if ch in ')}]':
+            if not stack or pairs[stack[-1]] != ch:
+                return True
+            stack.pop()
+            k += 1
+            continue
+        k += 1
+    return True
+
+
+def _reject_continued_span_openers(raw, j):
+    # Fail closed on an ANSI-C, locale, or expansion opener split by
+    # one or more backslash-newline continuations: Bash removes the
+    # continuations before recognizing the opener, but the delimiter
+    # dispatch sites require the '$' and its opener to be physically
+    # adjacent, so the continued form is modeled incorrectly. The scan
+    # walks the whole word, so an earlier quoted segment cannot hide
+    # a later continued opener. It tracks expansion nesting, so
+    # whitespace inside an expansion span does not end the scan
+    # early, and it tracks quote contexts, including expansions and
+    # backtick segments nested inside double quotes: a continued
+    # expansion opener is rejected in any unquoted or double-quoted
+    # context, and a continued span opener is rejected wherever the
+    # '$' would open the span, which inside double quotes means
+    # inside an expansion span (elsewhere in double quotes the '$'
+    # and the quote are literal text and the form stays modeled).
+    # Single-quoted and backtick interiors are literal and skipped.
+    # A '$' whose parity makes it part of a pair (see _ansi_dollar)
+    # is not an opener and stays modeled.
+    k = j
+    while k < len(raw) and (raw[k] in ' \t' or (raw[k] == '\\'
+                             and k + 1 < len(raw) and raw[k + 1] == '\n')):
+        k += 2 if raw[k] == '\\' else 1
+    # Quote contexts: ('sq', ansi), ('dq', expansion base), ('bt',).
+    ctx = []
+    # Expansion frames: (opener, quote-context depth at the opener).
+    stack = []
+
+    def in_dq_expansion():
+        return bool(ctx) and ctx[-1][0] == 'dq' \
+            and len(stack) > ctx[-1][1]
+
+    def span_flags():
+        for frame in reversed(stack):
+            if frame[0] == '{' and frame[1] == len(ctx):
+                return frame[3]
+        return None
+
+    while k < len(raw):
+        ch = raw[k]
+        top = ctx[-1][0] if ctx else None
+        if top == 'sq':
+            if ctx[-1][1] and ch == '\\' and k + 1 < len(raw):
+                k += 2
+                continue
+            if len(ctx[-1]) > 2 and ctx[-1][2] is not None \
+                    and not ctx[-1][1] and ch == '"':
+                raise ValueError(
+                    'unsupported mixed quotes in double-quoted '
+                    'expansion in here-document delimiter')
+            if len(ctx[-1]) > 2 and ch == '\\' and k + 1 < len(raw) \
+                    and raw[k + 1] == '\n':
+                # A continuation inside a single-quoted segment
+                # nested in a double-quoted expansion: Bash keeps
+                # the newline in the delimiter there, which the
+                # quote-removal walk does not reproduce.
+                raise ValueError(
+                    'unsupported continued single-quoted segment '
+                    'in double-quoted expansion in here-document '
+                    'delimiter')
+            if ch == "'":
+                ctx.pop()
+            k += 1
+            continue
+        if top == 'bt':
+            if ch == '\\' and k + 1 < len(raw):
+                k += 2
+                continue
+            if ch == '`':
+                ctx.pop()
+            k += 1
+            continue
+        if ch == '\\' and k + 1 < len(raw) and (
+                top != 'dq' or raw[k + 1] in '"\\$`\n'
+                or in_dq_expansion()):
+            k += 2
+            continue
+        if ch == '$':
+            q = k + 1
+            while q + 1 < len(raw) and raw[q] == '\\' and raw[q + 1] == '\n':
+                q += 2
+            if q > k + 1 and q < len(raw) \
+                    and not _pair_consumed(raw, k):
+                if raw[q] in '{(':
+                    raise ValueError(
+                        'unsupported continued expansion opener in '
+                        'here-document delimiter')
+                if raw[q] in '\'"' and _ansi_dollar(raw, q) \
+                        and (top != 'dq' or in_dq_expansion()):
+                    raise ValueError(
+                        'unsupported continued span opener in '
+                        'here-document delimiter')
+            if top == 'dq' and k + 1 < len(raw) \
+                    and raw[k + 1] in '\'"' \
+                    and _ansi_dollar(raw, k + 1):
+                brace = None
+                for frame in reversed(stack):
+                    if frame[0] == '{' and frame[1] == len(ctx):
+                        brace = frame
+                        break
+                if brace is not None \
+                        and _pattern_operator(raw, brace[2]):
+                    raise ValueError(
+                        'unsupported quoted segment in pattern '
+                        'operand in here-document delimiter')
+            if q < len(raw) and raw[q] == '[' \
+                    and not _pair_consumed(raw, k):
+                raise ValueError(
+                    'unsupported legacy arithmetic in '
+                    'here-document delimiter')
+            if k + 1 < len(raw) and raw[k + 1] in '\'"' \
+                    and _ansi_dollar(raw, k + 1) \
+                    and any(frame[0] == 'A' for frame in stack):
+                # Bash drops the '$' of an ANSI-C or locale
+                # segment inside an arithmetic span when
+                # forming the delimiter; the span is modeled
+                # as a verbatim unit, so the segment is
+                # rejected instead.
+                raise ValueError(
+                    'unsupported quoted segment in arithmetic '
+                    'span in here-document delimiter')
+            if k + 1 < len(raw) and raw[k + 1] in '({':
+                stack.append((raw[k + 1], len(ctx), k,
+                              {} if top == 'dq' and raw[k + 1] == '{' else None))
+                if raw[k + 1] == '(' and k + 2 < len(raw) \
+                        and raw[k + 2] == '(':
+                    stack.append(('A', len(ctx), k, None))
+                    k += 3
+                    continue
+                k += 2
+                continue
+            k += 1
+            continue
+        if ch == '}' and stack and stack[-1][0] == 'B' \
+                and (top != 'dq' or stack[-1][1] == len(ctx)):
+            # A bare '{' inside an expansion does not nest: Bash
+            # closes the expansion at this '}', so any framing
+            # that treats the brace as an opener mis-models the
+            # word (the quote classifier rejects the unquoted
+            # form; a quoted word never reaches it).
+            raise ValueError(
+                'unsupported literal brace in here-document '
+                'delimiter')
+        if ch in '<>' and stack \
+                and (top != 'dq' or stack[-1][1] == len(ctx)):
+            # A process substitution inside an expansion span:
+            # Bash normalizes its command text when forming the
+            # delimiter, which the verbatim span model cannot
+            # reproduce. Quoted and literal interiors are not
+            # inspected (their contexts consume these characters
+            # before this point, or fail the context test).
+            q = k + 1
+            while q + 1 < len(raw) and raw[q] == '\\' and raw[q + 1] == '\n':
+                q += 2
+            if q < len(raw) and raw[q] == '(':
+                raise ValueError(
+                    'unsupported process substitution in '
+                    'here-document delimiter')
+        if top == 'dq':
+            if len(ctx[-1]) > 2 and ctx[-1][2] is not None \
+                    and ch == "'":
+                raise ValueError(
+                    'unsupported mixed quotes in double-quoted '
+                    'expansion in here-document delimiter')
+            if ch == '"':
+                if len(stack) <= ctx[-1][1]:
+                    ctx.pop()
+                else:
+                    ctx.append(('dq', len(stack), span_flags()))
+                k += 1
+                continue
+            if ch == '`':
+                ctx.append(('bt',))
+                k += 1
+                continue
+            if ch == "'" and len(stack) > ctx[-1][1]:
+                ctx.append(('sq', _ansi_dollar(raw, k), span_flags()))
+                k += 1
+                continue
+            if stack and stack[-1][1] == len(ctx) and ch in '({':
+                stack.append(('P' if ch == '(' else 'B', len(ctx), k, None))
+                k += 1
+                continue
+            if stack and stack[-1][1] == len(ctx) and ch in ')}' \
+                    and (stack[-1][0] in ('(', 'P', 'A')) == (ch == ')'):
+                stack.pop()
+                k += 1
+                continue
+            k += 1
+            continue
+        if ch == "'":
+            ctx.append(('sq', _ansi_dollar(raw, k)))
+            k += 1
+            continue
+        if ch == '"':
+            ctx.append(('dq', len(stack)))
+            k += 1
+            continue
+        if ch == '`':
+            ctx.append(('bt',))
+            k += 1
+            continue
+        if stack and ch in '({':
+            stack.append(('P' if ch == '(' else 'B', len(ctx), k, None))
+            k += 1
+            continue
+        if stack and ch in ')}' \
+                and (stack[-1][0] in ('(', 'P', 'A')) == (ch == ')'):
+            stack.pop()
+            k += 1
+            continue
+        if not stack and ch in ' \t;|&<>\n':
+            if ch in '<>':
+                q = k + 1
+                while q + 1 < len(raw) and raw[q] == '\\' and raw[q + 1] == '\n':
+                    q += 2
+                if q < len(raw) and raw[q] == '(':
+                    raise ValueError(
+                        'unsupported process substitution in '
+                        'here-document delimiter')
+            break
+        k += 1
+
+
+def _bracket_closes(text, i):
+    balance = 1
+    parens = 0
+    j = i + 1
+    in_single = False
+    in_ansi = False
+    in_double = False
+    while j < len(text):
+        ch = text[j]
+        if in_double:
+            if ch == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if ch == '"':
+                in_double = False
+            j += 1
+            continue
+        if in_single:
+            if in_ansi and ch == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi = False
+            j += 1
+            continue
+        if ch == '#' and (j == 0 or text[j - 1] in ' \t;|&()<>'):
+            return -1
+        if ch == '\\' and j + 1 < len(text):
+            j += 2
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+            in_ansi = j > 0 and text[j - 1] == '$' and _ansi_dollar(text, j)
+        elif ch == '[':
+            balance += 1
+        elif ch == ']':
+            balance -= 1
+            if balance == 0:
+                return j if j > i + 1 else -1
+        elif ch == '(':
+            parens += 1
+        elif ch == ')':
+            if parens > 0:
+                parens -= 1
+        elif ch == ';' and parens == 0:
+            return -1
+        j += 1
+    return -1
+
+
+def _shell_words(text):
+    words = []
+    current = []
+    in_single = False
+    in_ansi = False
+    in_double = False
+    j = 0
+    while j < len(text):
+        ch = text[j]
+        if in_double:
+            current.append(ch)
+            if ch == '\\' and j + 1 < len(text):
+                current.append(text[j + 1])
+                j += 2
+                continue
+            if ch == '"':
+                in_double = False
+            j += 1
+            continue
+        if in_single:
+            current.append(ch)
+            if in_ansi and ch == '\\' and j + 1 < len(text):
+                current.append(text[j + 1])
+                j += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi = False
+            j += 1
+            continue
+        if ch == '\\' and j + 1 < len(text):
+            current.append(ch)
+            current.append(text[j + 1])
+            j += 2
+            continue
+        if ch == '"':
+            in_double = True
+            current.append(ch)
+        elif ch == "'":
+            in_single = True
+            in_ansi = j > 0 and text[j - 1] == '$' and _ansi_dollar(text, j)
+            current.append(ch)
+        elif ch in ' \t':
+            if current:
+                words.append(''.join(current))
+                current = []
+        else:
+            current.append(ch)
+        j += 1
+    if current:
+        words.append(''.join(current))
+    return words
+
+
+def _command_tail(text):
+    in_single = False
+    in_ansi = False
+    in_double = False
+    last = -1
+    j = 0
+    while j < len(text):
+        ch = text[j]
+        if in_double:
+            if ch == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if ch == '"':
+                in_double = False
+            j += 1
+            continue
+        if in_single:
+            if in_ansi and ch == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi = False
+            j += 1
+            continue
+        if ch == '\\' and j + 1 < len(text):
+            if text[j + 1] == '`':
+                last = j + 1
+            j += 2
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+            in_ansi = j > 0 and text[j - 1] == '$' and _ansi_dollar(text, j)
+        elif ch in ';&|()`':
+            last = j
+        j += 1
+    return text[last + 1:]
+
+
+def _subscript_context(text, i, close, depth, live=None, literal=None):
+    if depth > 0:
+        return True
+    expansion = re.search(r'\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*$', text[:i])
+    if expansion is not None and not _is_escaped(text, expansion.start()) and not _pair_consumed(text, expansion.start(), live, literal):
+        return True
+    if text[close + 1:close + 2] != '=' and text[close + 1:close + 3] != '+=':
+        return False
+    anchored = re.search(r'(?:^|[\s;&|()`])([A-Za-z_][A-Za-z0-9_]*)$', text[:i])
+    if anchored is None:
+        return False
+    prefix = text[:anchored.start(1)].rstrip()
+    if not prefix:
+        return True
+    if prefix[-1] == '`' or (prefix[-1] in ';&|(`' and not _is_escaped(prefix, len(prefix) - 1)):
+        return True
+    words = _shell_words(_command_tail(prefix))
+    introducers = {'if', 'while', 'until', 'then', 'do', 'else', 'elif',
+                   'time', '!', '{', '}'}
+    while words and words[0] in introducers:
+        words.pop(0)
+    return all(_is_assignment_word(word) for word in words)
+
+
+def _subscript_context_open(text, i, depth, live=None, literal=None):
+    # _subscript_context for a bracket whose closing bracket is not
+    # on this text (a multiline subscript): the expansion form and
+    # the anchored-assignment analysis apply, without the check on
+    # what follows the closing bracket.
+    if depth > 0:
+        return True
+    expansion = re.search(r'\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*$', text[:i])
+    if expansion is not None and not _is_escaped(text, expansion.start()) and not _pair_consumed(text, expansion.start(), live, literal):
+        return True
+    anchored = re.search(r'(?:^|[\s;&|()`])([A-Za-z_][A-Za-z0-9_]*)$', text[:i])
+    if anchored is None:
+        return False
+    prefix = text[:anchored.start(1)].rstrip()
+    if not prefix:
+        return True
+    if prefix[-1] == '`' or (prefix[-1] in ';&|(`' and not _is_escaped(prefix, len(prefix) - 1)):
+        return True
+    words = _shell_words(_command_tail(prefix))
+    introducers = {'if', 'while', 'until', 'then', 'do', 'else', 'elif',
+                   'time', '!', '{', '}'}
+    while words and words[0] in introducers:
+        words.pop(0)
+    return all(_is_assignment_word(word) for word in words)
+
+
+def _is_assignment_word(word):
+    match = re.match(r'[A-Za-z_][A-Za-z0-9_]*', word)
+    if match is None:
+        return False
+    pos = match.end()
+    if pos < len(word) and word[pos] == '[':
+        close = _bracket_closes(word, pos)
+        if close == -1:
+            return False
+        pos = close + 1
+    if pos < len(word) and word[pos] == '+':
+        pos += 1
+    return pos < len(word) and word[pos] == '='
+
+
+def _backtick_run(text, i, layers):
+    # Inside backtick frames, resolve the backslash run at
+    # text[i] by applying Bash's backtick unescaping pass once
+    # per open backtick frame (layers holds each open frame's
+    # opened-from-double-quotes flag, outermost first): a pass
+    # collapses backslash pairs, and removes a lone trailing
+    # backslash before a character that is special for that
+    # layer ($, `, \, plus " for a double-quoted layer).
+    # Returns (end, action, layer) with action 'dollar-live'
+    # or 'char-live' (end is the character's own index),
+    # 'literal', 'quote-toggle', 'tick-toggle', or 'tick-close'
+    # (layer says which open backtick frame, counting from the
+    # outermost, the backtick terminates), or None when the run
+    # is at the end of the text. The character is live in the
+    # innermost command when the backslash count before it is
+    # even after every pass.
+    j = i
+    while j < len(text) and text[j] == '\\':
+        j += 1
+    if j >= len(text):
+        return None
+    ch = text[j]
+    bs = j - i
+    if ch == '`':
+        rest = bs
+        for layer_idx in range(len(layers)):
+            if rest % 2 == 0:
+                return (j + 1, 'tick-close', layer_idx)
+            rest //= 2
+        return (j + 1, 'tick-toggle', None)
+    for from_dq in layers:
+        if ch in '$`\\' or (from_dq and ch == '"'):
+            bs //= 2
+        else:
+            bs = (bs + 1) // 2
+    if bs % 2 == 1:
+        return (j + 1, 'literal', None)
+    if ch == '$':
+        return (j, 'dollar-live', None)
+    if ch == '"':
+        return (j + 1, 'quote-toggle', None)
+    return (j, 'char-live', None)
+
+
+def _backtick_comment_close(text, i, layers):
+    # From a '#' inside a backtick body, find the backtick that
+    # closes a substitution before the end of the text: returns
+    # (end, layer, start) for a bare backtick (layer 0) or a
+    # layer-closing escaped backtick, else None.
+    j = i
+    while j < len(text):
+        if text[j] == '\\':
+            _run = _backtick_run(text, j, layers)
+            if _run is not None:
+                _end, _action, _layer = _run
+                if _action == 'tick-close':
+                    return _end, _layer, j
+                j = _end + 1 if _action in ('dollar-live', 'char-live') else _end
+                continue
+            j += 1
+            continue
+        if text[j] == '`':
+            return j + 1, 0, j
+        j += 1
+    return None
+
+
+def _backtick_unescape_slice(text, layers):
+    # Apply the backtick unescaping pass once per layer to
+    # text; returns (unescaped, mapping) where mapping[k] is
+    # the raw index just after the raw character that produced
+    # output character k.
+    pairs = [(c, k + 1) for k, c in enumerate(text)]
+    for from_dq in layers:
+        new_pairs = []
+        j = 0
+        while j < len(pairs):
+            if pairs[j][0] == '\\':
+                run = 0
+                while j + run < len(pairs) and pairs[j + run][0] == '\\':
+                    run += 1
+                if j + run >= len(pairs):
+                    # A trailing run still collapses its pairs.
+                    keep = (run + 1) // 2
+                    kept = list(pairs[j:j + keep])
+                    if kept:
+                        kept[-1] = (kept[-1][0], pairs[j + run - 1][1])
+                    new_pairs.extend(kept)
+                    break
+                ch = pairs[j + run][0]
+                if ch in '$`\\' or (from_dq and ch == '"'):
+                    keep = run // 2
+                else:
+                    keep = (run + 1) // 2
+                kept = list(pairs[j:j + keep])
+                if kept:
+                    kept[-1] = (kept[-1][0], pairs[j + run - 1][1])
+                new_pairs.extend(kept)
+                new_pairs.append(pairs[j + run])
+                j += run + 1
+            else:
+                new_pairs.append(pairs[j])
+                j += 1
+        pairs = new_pairs
+    return ''.join(c for c, _ in pairs), [e for _, e in pairs]
+
+
+def _delimiter_from_raw(raw_slice, layers, marker_done):
+    # Parse a here-document delimiter word from a raw slice,
+    # applying the backtick unescaping pass first when layers
+    # are open: the substitution's closing backtick is located
+    # on the raw slice (bare, or a layer-closing escaped run),
+    # the slice is truncated there, unescaped, and parsed, and
+    # the consumed end is mapped back to raw coordinates.
+    if layers:
+        _close = _backtick_comment_close(raw_slice, 0, layers)
+        if _close is not None:
+            raw_slice = raw_slice[:_close[2]]
+        _slice, _map = _backtick_unescape_slice(raw_slice, layers)
+        delimiter, quoted, complete, end = _bash_here_delimiter(_slice, 0, marker_done=marker_done)
+        if complete and delimiter is not None:
+            end = _map[end - 1] if end > 0 else 0
+        return delimiter, quoted, complete, end
+    return _bash_here_delimiter(raw_slice, 0, marker_done=marker_done)
+
+
+def _in_arith_dq_cmdsub(text, limit, depth=0):
+    # True when text[limit] sits inside a command substitution that
+    # opened inside a double-quoted segment: the substitution
+    # interior is a command context even though the surrounding
+    # segment is quoted. depth is arithmetic depth carried from a
+    # previous line.
+    i = 0
+    arith = depth
+    cmd = 0
+    case_depth = 0
+    in_single = False
+    in_ansi = False
+    in_double = False
+    dq_arith = False
+    while i < limit:
+        ch = text[i]
+        if in_single:
+            if in_ansi and ch == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                dq_arith = False
+                i += 1
+                continue
+            if cmd == 0 and ch == '$' and text.startswith('$((', i) and not _is_escaped(text, i) and not _pair_consumed(text, i):
+                if _is_arith_parens(text, i + 1):
+                    end = _extract_span_in(text, i, 'paren')
+                    if end == -1:
+                        arith += 2
+                        in_double = False
+                        i += 3
+                        continue
+                    i = end
+                    continue
+                cmd = 2
+                in_double = False
+                i += 3
+                continue
+            if cmd == 0 and ch == '$' and text.startswith('$(', i) \
+                    and not text.startswith('$((', i) and not _is_escaped(text, i) and not _pair_consumed(text, i):
+                cmd = 1
+                in_double = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == '\\' and i + 1 < len(text):
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            in_ansi = i > 0 and text[i - 1] == '$' and _ansi_dollar(text, i)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            dq_arith = arith > 0 and cmd == 0
+            i += 1
+            continue
+        if cmd > 0:
+            _prev = i - 1
+            while _prev >= 0 and text[_prev] in ' \t':
+                _prev -= 1
+            if ch in 'ce' and (_prev < 0 or text[_prev] in ';|&()'):
+                if text.startswith('case', i) and text[i + 4:i + 5] in (' ', '\t', ''):
+                    case_depth += 1
+                elif text.startswith('esac', i) and text[i + 4:i + 5] in (' ', '\t', ';', ')', '|', '&', '<', '>', ''):
+                    case_depth = max(0, case_depth - 1)
+            if ch == '(':
+                if case_depth == 0:
+                    cmd += 1
+            elif ch == ')':
+                if case_depth == 0:
+                    cmd -= 1
+                    if cmd == 0:
+                        in_double = True
+            i += 1
+            continue
+        if ch == '(' and text.startswith('((', i) and (i == 0 or text[i - 1] in ' \t;|&('):
+            arith += 2
+            i += 2
+            continue
+        if ch == '$' and text.startswith('$((', i) and not _pair_consumed(text, i):
+            if _is_arith_parens(text, i + 1):
+                arith += 2
+            else:
+                cmd = 2
+            i += 3
+            continue
+        if arith > 0:
+            if ch == '(':
+                arith += 1
+            elif ch == ')':
+                arith -= 1
+            i += 1
+            continue
+        i += 1
+    return cmd > 0 and not in_double and not in_single
+
+
+def _is_arith_parens(text, i):
+    # text[i] is the first '(' of a '((' pair; returns True when the
+    # pair opens an arithmetic context rather than a command
+    # substitution containing a subshell, per the balance scan:
+    # a ')' that closes only one level without a second ')' right
+    # after it, or a command separator at the outer level, means
+    # the pair is not arithmetic.
+    balance = 1
+    j = i + 1
+    arithmetic = True
+    ls_single = False
+    ls_ansi = False
+    ls_double = False
+    while j < len(text) and balance > 0:
+        cj = text[j]
+        if ls_double:
+            if cj == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if cj == '"':
+                ls_double = False
+            j += 1
+            continue
+        if ls_single:
+            if ls_ansi and cj == '\\' and j + 1 < len(text):
+                j += 2
+                continue
+            if cj == "'":
+                ls_single = False
+                ls_ansi = False
+            j += 1
+            continue
+        if cj == '#' and (j == 0 or text[j - 1] in ' \t;|&()<>'):
+            break
+        if cj == '\\' and j + 1 < len(text):
+            j += 2
+            continue
+        if cj == '"':
+            ls_double = True
+        elif cj == "'":
+            ls_single = True
+            ls_ansi = j > 0 and text[j - 1] == '$' and _ansi_dollar(text, j)
+        elif cj == '(':
+            balance += 1
+        elif cj == ')':
+            balance -= 1
+            if balance == 1 and text[j + 1:j + 2] != ')':
+                arithmetic = False
+                break
+        elif balance == 1 and cj in ';|&':
+            arithmetic = False
+            break
+        j += 1
+    return arithmetic
+
+
+def _in_arithmetic_walk(text, limit=None, quote=(False, False, False), stack=None):
+    # Classifies the position at limit: returns the enclosing
+    # arithmetic depth when the position is in an arithmetic
+    # context, else 0. Contexts are tracked on a frame stack
+    # aligned with _command_lines: each frame is
+    # [kind, count, saved_single, saved_ansi, saved_double, case]
+    # with kind 'arith', 'cmd', or 'param'; entering a frame
+    # saves the current quote state and leaving restores it.
+    if limit is None:
+        limit = len(text)
+    frames = [list(f) for f in stack] if stack else []
+    in_single, in_ansi, in_double = quote
+    live_dollars = set()
+    literal_dollars = set()
+    prev_significant = ''
+
+    def arith_sum():
+        return sum(f[1] for f in frames if f[0] == 'arith')
+
+    def classification():
+        if frames and frames[-1][0] in ('arith', 'sub'):
+            return arith_sum() + sum(f[1] for f in frames if f[0] == 'sub')
+        return 0
+
+    def push(kind, count):
+        frames.append([kind, count, in_single, in_ansi, in_double, 0])
+
+    i = 0
+    while i < limit:
+        ch = text[i]
+        if in_double:
+            if ch == '`' and any(f[0] == 'backtick' for f in frames):
+                _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                while len(frames) > _targets[0]:
+                    _frame = frames.pop()
+                in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                i += 1
+                continue
+            if any(f[0] == 'backtick' for f in frames) and ch == '\\':
+                _run = _backtick_run(text, i, [f[4] for f in frames if f[0] == 'backtick'])
+                if _run is not None:
+                    _end, _action, _layer = _run
+                    if _action == 'dollar-live':
+                        live_dollars.add(_end)
+                    elif _action == 'literal' and text[_end - 1] == '$':
+                        literal_dollars.add(_end - 1)
+                    elif _action == 'quote-toggle':
+                        in_double = False
+                    elif _action == 'tick-close':
+                        _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                        while len(frames) > _targets[_layer]:
+                            _frame = frames.pop()
+                        in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    elif _action == 'tick-toggle':
+                        push('backtick', 2)
+                        in_single = in_ansi = in_double = False
+                    i = _end
+                    continue
+            if ch == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == '$' and (i in live_dollars or (not _pair_consumed(text, i, live_dollars, literal_dollars) and not _is_escaped(text, i))):
+                if text.startswith('$((', i):
+                    push('arith' if _is_arith_parens(text, i + 1) else 'cmd', 2)
+                    in_single = in_ansi = in_double = False
+                    i += 3
+                    prev_significant = '('
+                    continue
+                if text.startswith('$(', i):
+                    push('cmd', 1)
+                    in_single = in_ansi = in_double = False
+                    i += 2
+                    prev_significant = '('
+                    continue
+                if text.startswith('${', i):
+                    push('param', 1)
+                    in_single = in_ansi = in_double = False
+                    i += 2
+                    prev_significant = '{'
+                    continue
+            if ch == '`' and not (frames and frames[-1][0] == 'backtick'):
+                push('backtick', 1)
+                in_single = in_ansi = in_double = False
+                i += 1
+                prev_significant = '('
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == '`' and any(f[0] == 'backtick' for f in frames):
+                _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                while len(frames) > _targets[0]:
+                    _frame = frames.pop()
+                in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                i += 1
+                continue
+            if ch == '\\' and any(f[0] == 'backtick' for f in frames):
+                _run = _backtick_run(text, i, [f[4] for f in frames if f[0] == 'backtick'])
+                if _run is not None:
+                    _end, _action, _layer = _run
+                    if not in_ansi and _action in ('literal', 'char-live'):
+                        _follow = _end if _action == 'char-live' else _end - 1
+                        if text[_follow] == "'":
+                            in_single = False
+                            in_ansi = False
+                            i = _follow + 1
+                            continue
+                    if _action == 'tick-close':
+                        _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                        while len(frames) > _targets[_layer]:
+                            _frame = frames.pop()
+                        in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    elif _action == 'char-live' and text[_end] == "'":
+                        in_single = False
+                        in_ansi = False
+                        i = _end + 1
+                        continue
+                    i = _end
+                    continue
+            if in_ansi and ch == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi = False
+            i += 1
+            continue
+        if ch == '#' and any(f[0] == 'backtick' for f in frames) \
+                and (i == 0 or text[i - 1] in ' \t;|&()<>'):
+            _close = _backtick_comment_close(text, i, [f[4] for f in frames if f[0] == 'backtick'])
+            if _close is not None:
+                _end, _layer, _start = _close
+                _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                while len(frames) > _targets[_layer]:
+                    _frame = frames.pop()
+                in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                i = _end
+                continue
+        if ch == '#' and not (frames and frames[-1][0] in ('arith', 'param')) \
+                and (i == 0 or text[i - 1] in ' \t;|&()<>'):
+            return classification(), frames
+        if ch == '\\' and any(f[0] == 'backtick' for f in frames):
+            _run = _backtick_run(text, i, [f[4] for f in frames if f[0] == 'backtick'])
+            if _run is not None:
+                _end, _action, _layer = _run
+                if _action == 'dollar-live':
+                    live_dollars.add(_end)
+                elif _action == 'literal' and text[_end - 1] == '$':
+                    literal_dollars.add(_end - 1)
+                elif _action == 'quote-toggle':
+                    in_double = True
+                elif _action == 'tick-close':
+                    _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                    while len(frames) > _targets[_layer]:
+                        _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                elif _action == 'tick-toggle':
+                    push('backtick', 2)
+                    in_single = in_ansi = in_double = False
+                i = _end
+                if _action == 'tick-toggle':
+                    prev_significant = '('
+                elif _action == 'literal':
+                    prev_significant = text[_end - 1]
+                elif _action == 'quote-toggle':
+                    prev_significant = '"'
+                continue
+        if ch == '\\' and i + 1 < len(text):
+            i += 2
+            continue
+        top = frames[-1] if frames else None
+        if top is not None and top[0] == 'cmd' and ch in 'ce' \
+                and (prev_significant in ('', ';', '&', '|', '{', '}', '(', ')')
+                     or re.search(r'(?:^|[;&|{}\s])(?:if|while|until|then|do|else|elif|for|!)\s*$', text[:i])):
+            if text.startswith('case', i) and text[i + 4:i + 5] in (' ', '\t', ''):
+                top[5] += 1
+            elif text.startswith('esac', i) and text[i + 4:i + 5] in (' ', '\t', ';', ')', '|', '&', '<', '>', ''):
+                top[5] = max(0, top[5] - 1)
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+            in_ansi = i > 0 and text[i - 1] == '$' and (i - 1 in live_dollars or (i - 1 not in literal_dollars and _ansi_dollar(text, i, live_dollars, literal_dollars)))
+        elif ch == '`' and any(f[0] == 'backtick' for f in frames):
+            _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+            while len(frames) > _targets[0]:
+                _frame = frames.pop()
+            in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+            i += 1
+            prev_significant = ')'
+            continue
+        elif ch == '`':
+            push('backtick', 1)
+            in_single = in_ansi = in_double = False
+            i += 1
+            prev_significant = '('
+            continue
+        elif ch == '$' and (i in live_dollars or (not _pair_consumed(text, i, live_dollars, literal_dollars) and not _is_escaped(text, i))):
+            if text.startswith('$((', i):
+                push('arith' if _is_arith_parens(text, i + 1) else 'cmd', 2)
+                in_single = in_ansi = in_double = False
+                i += 3
+                prev_significant = '('
+                continue
+            if text.startswith('$(', i):
+                push('cmd', 1)
+                in_single = in_ansi = in_double = False
+                i += 2
+                prev_significant = '('
+                continue
+            if text.startswith('${', i):
+                push('param', 1)
+                in_single = in_ansi = in_double = False
+                i += 2
+                prev_significant = '{'
+                continue
+        elif ch == '[' and i > 0 and (text[i - 1].isalnum() or text[i - 1] in '_])'):
+            close = _bracket_closes(text, i)
+            _exp = re.search(r'\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*$', text[:i])
+            if _exp is not None and _exp.start() in live_dollars:
+                push('sub', 1)
+            elif close != -1 and _subscript_context(text, i, close, classification(), live_dollars, literal_dollars):
+                push('sub', 1)
+            elif close == -1 and _subscript_context_open(text, i, classification(), live_dollars, literal_dollars):
+                push('sub', 1)
+        elif ch == ']' and frames and frames[-1][0] == 'sub':
+            _frame = frames.pop()
+            in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+        elif ch == '(' and text.startswith('((', i) and not (frames and frames[-1][0] == 'param') and (
+                prev_significant in ('', ';', '&', '|', '{', '}', '(', ')')
+                or re.search(r'(?:^|[;&|{}\s])(?:if|while|until|then|do|else|elif|for|!)\s*$', text[:i])):
+            if _is_arith_parens(text, i):
+                push('arith', 2)
+                i += 2
+                prev_significant = '('
+                continue
+            if top is not None and top[0] in ('arith', 'cmd') and top[5] == 0:
+                top[1] += 1
+        elif top is not None and top[0] == 'backtick' and ch == '`':
+            frames.pop()
+            in_single, in_ansi, in_double = top[2], top[3], top[4]
+        elif top is not None and top[0] == 'param' and ch == '}':
+            frames.pop()
+            in_single, in_ansi, in_double = top[2], top[3], top[4]
+        elif top is not None and top[0] in ('arith', 'cmd'):
+            if ch == '(':
+                if top[5] == 0:
+                    top[1] += 1
+            elif ch == ')':
+                if top[5] == 0:
+                    top[1] -= 1
+                    if top[1] == 0:
+                        frames.pop()
+                        in_single, in_ansi, in_double = top[2], top[3], top[4]
+        if ch not in ' \t':
+            prev_significant = ch
+        i += 1
+    return classification(), frames
+
+
+def _in_arithmetic(text, limit=None, quote=(False, False, False), stack=None):
+    return _in_arithmetic_walk(text, limit, quote, stack)[0]
 
 
 def _command_lines(text, _carry=None):
@@ -1397,6 +3823,7 @@ def _command_lines(text, _carry=None):
     script_block = 0
     in_single = False
     in_double = False
+    in_ansi = False
     sb_block = 0
     sb_single = False
     sb_double = False
@@ -1405,11 +3832,39 @@ def _command_lines(text, _carry=None):
     header_state = (0, False, False)
     pending_assign = False
     assign_state = (0, False, False)
+    bash_here = []
+    bash_pending = ''
+    bash_pending_unescaped = False
+    bash_word = None
+    bash_word_bt_depth = 0
+    bash_word_frame_depth = 0
+    word_start_len = None
+    bash_arm = []
+    arm_next = False
+    frames = []
+    class_frames = []
+    prev_continued = False
+    prev_split = False
+    arith_depth = 0
     if _carry:
+        bash_here = _carry.get('bash_here', bash_here)
+        bash_pending = _carry.get('bash_pending', bash_pending)
+        bash_pending_unescaped = _carry.get('bash_pending_unescaped', bash_pending_unescaped)
+        bash_word = _carry.get('bash_word', bash_word)
+        bash_word_bt_depth = _carry.get('bash_word_bt_depth', bash_word_bt_depth)
+        bash_word_frame_depth = _carry.get('bash_word_frame_depth', bash_word_frame_depth)
+        bash_arm = _carry.get('bash_arm', bash_arm)
+        arm_next = _carry.get('arm_next', arm_next)
+        frames = _carry.get('frames', frames)
+        class_frames = _carry.get('class_frames', class_frames)
+        prev_continued = _carry.get('prev_continued', prev_continued)
+        prev_split = _carry.get('prev_split', prev_split)
+        arith_depth = _carry.get('arith_depth', arith_depth)
         block = _carry.get('block', block)
         here = _carry.get('here', here)
         script_block = _carry.get('script_block', script_block)
         in_single = _carry.get('in_single', in_single)
+        in_ansi = _carry.get('in_ansi', in_ansi)
         in_double = _carry.get('in_double', in_double)
         sb_block = _carry.get('sb_block', sb_block)
         sb_single = _carry.get('sb_single', sb_single)
@@ -1419,7 +3874,12 @@ def _command_lines(text, _carry=None):
         header_state = _carry.get('header_state', header_state)
         pending_assign = _carry.get('pending_assign', pending_assign)
         assign_state = _carry.get('assign_state', assign_state)
-    for raw in text.splitlines():
+    def _prune_pending():
+        _surviving = sum(1 for f in frames if f[0] == 'backtick')
+        line_heredocs[:] = [entry for entry in line_heredocs if entry[3] <= _surviving]
+        bash_arm[:] = [entry for entry in bash_arm if entry[3] <= _surviving]
+
+    for raw in text.split('\n'):
         if script_block:
             delta, sb_block, sb_single, sb_double, sb_here, close_index = \
                 _script_block_scan(raw, sb_block, sb_single, sb_double, sb_here,
@@ -1434,6 +3894,120 @@ def _command_lines(text, _carry=None):
                 raw = raw[2:]
             else:
                 continue
+        if bash_arm and not prev_continued and not in_single and (not in_double or arm_next):
+            _ready = [entry for entry in bash_arm if entry[4] == len(frames)]
+            if _ready:
+                bash_here.extend(_ready)
+                bash_arm = [entry for entry in bash_arm if entry[4] != len(frames)]
+        arm_next = False
+        hash_comment = False
+        bt_pair_closed = False
+        live_dollars = set()
+        literal_dollars = set()
+        word_consumed = 0
+        word_end_max = 0
+        if bash_word is not None:
+            fragment = bash_word + '\n' + raw
+            j = 2
+            while fragment[j:j + 2] == '\\\n':
+                j += 2
+            strip_tabs = fragment[j:j + 1] == '-'
+            if strip_tabs:
+                j += 1
+            _layers = [f[4] for f in frames if f[0] == 'backtick'][:bash_word_bt_depth]
+            word, word_quoted, complete, _end = _delimiter_from_raw(fragment[j:], _layers, True)
+            _end = j + _end
+            if complete:
+                if word is not None:
+                    bash_arm.append((word, strip_tabs, word_quoted, bash_word_bt_depth, bash_word_frame_depth))
+                word_consumed = max(0, _end - (len(bash_word) + 1))
+                bash_word = None
+            else:
+                bash_word = fragment
+                continue
+        elif bash_here:
+            delimiter, strip_tabs, quoted, _doc_bt_depth, _doc_frame_depth = bash_here[0]
+            logical = bash_pending + raw
+            _bt_layers = [f[4] for f in frames if f[0] == 'backtick'] if _doc_bt_depth else []
+            _pending_save = bash_pending
+            _pending_unescaped_save = bash_pending_unescaped
+            if bash_pending_unescaped:
+                _logical_cmp = bash_pending + (_backtick_unescape_slice(raw, _bt_layers)[0] if _bt_layers else raw)
+            elif _bt_layers:
+                _logical_cmp = _backtick_unescape_slice(logical, _bt_layers)[0]
+            else:
+                _logical_cmp = logical
+            _close_scan = None
+            if _bt_layers:
+                _j = 0
+                while _j < len(raw):
+                    if raw[_j] == '\\':
+                        _run = _backtick_run(raw, _j, _bt_layers)
+                        if _run is not None and _run[1] == 'tick-close':
+                            _close_scan = (_run[0], _run[2], _j)
+                            break
+                        if _run is not None:
+                            _j = _run[0] + 1 if _run[1] in ('dollar-live', 'char-live') else _run[0]
+                        else:
+                            _j += 1
+                        continue
+                    if raw[_j] == '`':
+                        _close_scan = (_j + 1, 0, _j)
+                        break
+                    _j += 1
+            if _close_scan is None and not quoted and (len(_logical_cmp) - len(_logical_cmp.rstrip('\\'))) % 2 == 1:
+                if _bt_layers:
+                    bash_pending = _logical_cmp[:-1]
+                    bash_pending_unescaped = True
+                else:
+                    bash_pending = logical[:-1]
+                continue
+            bash_pending = ''
+            bash_pending_unescaped = False
+            if _bt_layers:
+                # Inside a backtick body the inner shell
+                # receives only the unescaped text, so the
+                # raw line is never compared directly.
+                _matched = _logical_cmp == delimiter or (strip_tabs and _logical_cmp.lstrip('\t') == delimiter)
+            else:
+                _matched = logical == delimiter or (strip_tabs and logical.lstrip('\t') == delimiter)
+            _remainder = None
+            if _close_scan is not None:
+                _cend, _clayer, _cstart = _close_scan
+                _bs = 0
+                while _cstart - _bs > 0 and raw[_cstart - _bs - 1] == '\\':
+                    _bs += 1
+                _surv = _bs
+                for _fdq in _bt_layers:
+                    _surv //= 2
+                _prefix = _backtick_unescape_slice(raw[:_cstart - _bs], _bt_layers)[0] + '\\' * _surv
+                if _pending_save:
+                    _prefix = (_pending_save if _pending_unescaped_save
+                               else _backtick_unescape_slice(_pending_save, _bt_layers)[0]) + _prefix
+                _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                while len(frames) > _targets[_clayer]:
+                    _frame = frames.pop()
+                in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                _prune_pending()
+                _ctargets = [k for k, f in enumerate(class_frames) if f[0] == 'backtick']
+                if _ctargets:
+                    while len(class_frames) > _ctargets[_clayer]:
+                        class_frames.pop()
+                if (_prefix.lstrip('\t') if strip_tabs else _prefix) == delimiter:
+                    _matched = True
+                if _matched:
+                    bash_here.pop(0)
+                # Dispose of every remaining document owned by
+                # the closed frames (documents of surviving
+                # enclosing contexts are preserved).
+                while bash_here and bash_here[0][3] > _clayer:
+                    bash_here.pop(0)
+                _remainder = raw[_cend:]
+            elif _matched:
+                bash_here.pop(0)
+            if _remainder is None:
+                continue
+            raw = _remainder
         while block:
             open_at = raw.find('<#')
             close_at = raw.find('#>')
@@ -1514,14 +4088,40 @@ def _command_lines(text, _carry=None):
             else:
                 pending_header = end_depth if end_depth > 0 else 'brace'
                 continue
-        out = []
+        split_string = False
+        if prev_split and arith_depth == 0 and bash_word is None and raw.startswith('<'):
+            if raw.startswith('<<'):
+                split_string = True
+            else:
+                j = 1
+                strip_tabs = raw[j:j + 1] == '-'
+                if strip_tabs:
+                    j += 1
+                _layers = [f[4] for f in frames if f[0] == 'backtick']
+                word, word_quoted, complete, _end = _delimiter_from_raw(raw[j:], _layers, strip_tabs)
+                _end = j + _end
+                if not complete:
+                    bash_word = '<' + raw
+                    word_start_len = len(frames)
+                elif word is not None:
+                    bash_arm.append((word, strip_tabs, word_quoted, sum(1 for f in frames if f[0] == 'backtick'), len(frames)))
+                    word_consumed = _end
+            prev_split = False
+        if word_consumed:
+            in_single = False
+            in_ansi = False
+            in_double = False
+        out = list(raw[:word_consumed])
+        line_heredocs = []
+        line_quote = (in_single, in_ansi, in_double)
+        line_stack = [list(f) for f in class_frames]
         start_in_quote = in_single or in_double
         commented = False
         opener_rest = None
         opener_cut = None
         opener_accepted = False
         opener_resume = None
-        i = 0
+        i = word_consumed
         while i < len(raw):
             if block:
                 open_at = raw.find('<#', i)
@@ -1537,19 +4137,181 @@ def _command_lines(text, _carry=None):
                 continue
             ch = raw[i]
             if in_double:
-                out.append(ch)
-                if ch == '`' and i + 1 < len(raw):
+                if ch == '`' and any(f[0] == 'backtick' for f in frames):
+                    out.append(ch)
+                    _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                    while len(frames) > _targets[0]:
+                        _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    _prune_pending()
+                    i += 1
+                    continue
+                if any(f[0] == 'backtick' for f in frames) and ch == '\\':
+                    _run = _backtick_run(raw, i, [f[4] for f in frames if f[0] == 'backtick'])
+                    if _run is not None:
+                        _end, _action, _layer = _run
+                        out.extend(raw[i:_end])
+                        if _action == 'dollar-live':
+                            live_dollars.add(_end)
+                        elif _action == 'literal' and raw[_end - 1] == '$':
+                            literal_dollars.add(_end - 1)
+                        elif _action == 'quote-toggle':
+                            in_double = False
+                        elif _action == 'tick-close':
+                            _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                            while len(frames) > _targets[_layer]:
+                                _frame = frames.pop()
+                            in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                            _prune_pending()
+                        elif _action == 'tick-toggle':
+                            frames.append(['backtick', 2, in_single, in_ansi, in_double, 0])
+                            in_single = False
+                            in_ansi = False
+                            in_double = False
+                        i = _end
+                        continue
+                if ch == '$' and not hash_comment and raw.startswith('$(', i) and (i in live_dollars or (not _pair_consumed(raw, i, live_dollars, literal_dollars) and not _is_escaped(raw, i))):
+                    if raw.startswith('$((', i) and _is_arith_parens(raw, i + 1):
+                        frames.append(['arith', 2, in_single, in_ansi, in_double, 0])
+                        out.extend('$((')
+                        i += 3
+                    elif raw.startswith('$((', i):
+                        frames.append(['cmd', 2, in_single, in_ansi, in_double, 0])
+                        out.extend('$((')
+                        i += 3
+                    else:
+                        frames.append(['cmd', 1, in_single, in_ansi, in_double, 0])
+                        out.extend('$(')
+                        i += 2
+                    in_single = False
+                    in_ansi = False
+                    in_double = False
+                    continue
+                if ch == '$' and raw.startswith('${', i) and (i in live_dollars or (not _pair_consumed(raw, i, live_dollars, literal_dollars) and not _is_escaped(raw, i))):
+                    frames.append(['param', 1, in_single, in_ansi, in_double, 0])
+                    out.extend('${')
+                    i += 2
+                    in_single = False
+                    in_ansi = False
+                    in_double = False
+                    continue
+                if ch == '\\' and i + 1 < len(raw) and raw[i + 1] in '"\\`':
+                    out.append(ch)
                     out.append(raw[i + 1])
                     i += 2
                     continue
+                if ch == '`' and not (frames and frames[-1][0] == 'backtick'):
+                    frames.append(['backtick', 1, in_single, in_ansi, in_double, 0])
+                    out.append(ch)
+                    in_single = False
+                    in_ansi = False
+                    in_double = False
+                    i += 1
+                    continue
+                out.append(ch)
                 if ch == '"':
                     in_double = False
                 i += 1
                 continue
             if in_single:
+                if ch == '`' and any(f[0] == 'backtick' for f in frames):
+                    out.append(ch)
+                    _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                    while len(frames) > _targets[0]:
+                        _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    _prune_pending()
+                    i += 1
+                    continue
+                if ch == '\\' and any(f[0] == 'backtick' for f in frames):
+                    _run = _backtick_run(raw, i, [f[4] for f in frames if f[0] == 'backtick'])
+                    if _run is not None:
+                        _end, _action, _layer = _run
+                        out.extend(raw[i:_end])
+                        if not in_ansi and _action in ('literal', 'char-live'):
+                            _follow = _end if _action == 'char-live' else _end - 1
+                            if raw[_follow] == "'":
+                                # A plain single quote closes on
+                                # any quote, escaped or not.
+                                if _action == 'char-live':
+                                    out.append(raw[_end])
+                                    i = _end + 1
+                                else:
+                                    i = _end
+                                in_single = False
+                                in_ansi = False
+                                continue
+                        if _action == 'tick-close':
+                            _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                            while len(frames) > _targets[_layer]:
+                                _frame = frames.pop()
+                            in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                            _prune_pending()
+                        elif _action == 'char-live' and raw[_end] == "'":
+                            out.append(raw[_end])
+                            in_single = False
+                            in_ansi = False
+                            i = _end + 1
+                            continue
+                        i = _end
+                        continue
                 out.append(ch)
+                if in_ansi and ch == '\\' and i + 1 < len(raw):
+                    out.append(raw[i + 1])
+                    i += 2
+                    continue
                 if ch == "'":
                     in_single = False
+                    in_ansi = False
+                i += 1
+                continue
+            if ch == '`' and any(f[0] == 'backtick' for f in frames):
+                _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                while len(frames) > _targets[0]:
+                    _frame = frames.pop()
+                in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                bt_pair_closed = True
+                _prune_pending()
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '\\' and any(f[0] == 'backtick' for f in frames):
+                _run = _backtick_run(raw, i, [f[4] for f in frames if f[0] == 'backtick'])
+                if _run is not None:
+                    _end, _action, _layer = _run
+                    out.extend(raw[i:_end])
+                    if _action == 'dollar-live':
+                        live_dollars.add(_end)
+                    elif _action == 'literal' and raw[_end - 1] == '$':
+                        literal_dollars.add(_end - 1)
+                    elif _action == 'quote-toggle':
+                        in_double = True
+                    elif _action == 'tick-close':
+                        _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                        while len(frames) > _targets[_layer]:
+                            _frame = frames.pop()
+                        in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                        _prune_pending()
+                    elif _action == 'tick-toggle':
+                        frames.append(['backtick', 2, in_single, in_ansi, in_double, 0])
+                        in_single = False
+                        in_ansi = False
+                        in_double = False
+                    i = _end
+                    continue
+            if ch == '`' and not (i + 1 < len(raw) and raw[i + 1] in '"\''
+                                  and (len(raw) - len(raw.rstrip('\\'))) % 2 == 0
+                                  and not any(raw[k] == raw[i + 1] and not _is_escaped(raw, k)
+                                              for k in range(i + 2, len(raw)))):
+                # An unquoted backtick substitution. A backtick
+                # before a quote that never closes on this line
+                # is the PowerShell escape idiom and keeps the
+                # pair consumption below.
+                frames.append(['backtick', 1, in_single, in_ansi, in_double, 0])
+                out.append(ch)
+                in_single = False
+                in_ansi = False
+                in_double = False
                 i += 1
                 continue
             if ch == '`' and i + 1 < len(raw):
@@ -1557,21 +4319,142 @@ def _command_lines(text, _carry=None):
                 out.append(raw[i + 1])
                 i += 2
                 continue
+            if ch == '\\' and i + 1 < len(raw):
+                out.append(ch)
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '#' and any(f[0] == 'backtick' for f in frames) \
+                    and (i == 0 or raw[i - 1] in ' \t;|&()<>'):
+                _close = _backtick_comment_close(raw, i, [f[4] for f in frames if f[0] == 'backtick'])
+                if _close is not None:
+                    _end, _layer, _start = _close
+                    out.extend(raw[i:_end])
+                    _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                    while len(frames) > _targets[_layer]:
+                        _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    _prune_pending()
+                    i = _end
+                    continue
+            if ch == '#' and not (frames and frames[-1][0] == 'param') \
+                    and (i == 0 or raw[i - 1] in ' \t;|&()<>'):
+                # A comment after a separator: the rest of the
+                # line is comment text, so no quote, frame, or
+                # case state may change after this point.
+                hash_comment = True
+                commented = True
+                break
+            if ch == '$' and not hash_comment and raw.startswith('$(', i) and (i in live_dollars or (not _pair_consumed(raw, i, live_dollars, literal_dollars) and not _is_escaped(raw, i))):
+                if raw.startswith('$((', i) and _is_arith_parens(raw, i + 1):
+                    frames.append(['arith', 2, in_single, in_ansi, in_double, 0])
+                    out.extend('$((')
+                    i += 3
+                elif raw.startswith('$((', i):
+                    frames.append(['cmd', 2, in_single, in_ansi, in_double, 0])
+                    out.extend('$((')
+                    i += 3
+                else:
+                    frames.append(['cmd', 1, in_single, in_ansi, in_double, 0])
+                    out.extend('$(')
+                    i += 2
+                in_single = False
+                in_ansi = False
+                in_double = False
+                continue
+            if ch == '$' and not hash_comment and raw.startswith('${', i) and (i in live_dollars or (not _pair_consumed(raw, i, live_dollars, literal_dollars) and not _is_escaped(raw, i))):
+                frames.append(['param', 1, in_single, in_ansi, in_double, 0])
+                out.extend('${')
+                i += 2
+                in_single = False
+                in_ansi = False
+                in_double = False
+                continue
+            if ch == '(' and not hash_comment and not (frames and frames[-1][0] == 'param') \
+                    and raw.startswith('((', i) and not _is_escaped(raw, i) \
+                    and _is_arith_parens(raw, i) and (
+                    ''.join(out).rstrip() == '' or ''.join(out).rstrip()[-1] in ';&|({})'
+                    or re.search(r'(?:^|[;&|{}\s])(?:if|while|until|then|do|else|elif|for|!)\s*$', ''.join(out))):
+                frames.append(['arith', 2, in_single, in_ansi, in_double, 0])
+                out.extend('((')
+                i += 2
+                continue
             if raw.startswith('<#', i):
                 block += 1
                 i += 2
                 continue
+            if ch == '<' and not hash_comment and not (frames and frames[-1][0] == 'param') \
+                    and not _in_arithmetic(raw, i, quote=line_quote, stack=line_stack) and raw.startswith('<<', i) \
+                    and not raw.startswith('<<<', i) \
+                    and (i == 0 or raw[i - 1] != '<' or _is_escaped(raw, i - 1)) \
+                    and not (split_string and i == 0):
+                j = i + 2
+                strip_tabs = j < len(raw) and raw[j] == '-'
+                if strip_tabs:
+                    j += 1
+                _layers = [f[4] for f in frames if f[0] == 'backtick']
+                delimiter, quoted, complete, end = _delimiter_from_raw(raw[j:], _layers, strip_tabs)
+                end = j + end
+                if not complete:
+                    bash_word = raw[i:]
+                    word_start_len = len(frames)
+                    bash_word_bt_depth = sum(1 for f in frames if f[0] == 'backtick')
+                    bash_word_frame_depth = len(frames)
+                elif delimiter is not None:
+                    line_heredocs.append((delimiter, strip_tabs, quoted, sum(1 for f in frames if f[0] == 'backtick'), len(frames)))
+                    out.extend(raw[i:end])
+                    word_end_max = max(word_end_max, end)
+                    i = end
+                    continue
             if ch == '@' and i + 1 < len(raw) and raw[i + 1] in '"\'' and not raw[i + 2:].strip():
                 here = raw[i + 1]
                 out.append("''")
                 break
-            if ch == '#' and (not out or out[-1] in ' \t'):
+            if ch == '#' and any(f[0] == 'backtick' for f in frames) \
+                    and (not out or out[-1] in ' \t'):
+                _close = _backtick_comment_close(raw, i, [f[4] for f in frames if f[0] == 'backtick'])
+                if _close is not None:
+                    _end, _layer, _start = _close
+                    out.extend(raw[i:_end])
+                    _targets = [k for k, f in enumerate(frames) if f[0] == 'backtick']
+                    while len(frames) > _targets[_layer]:
+                        _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    _prune_pending()
+                    i = _end
+                    continue
+            if ch == '#' and not (frames and frames[-1][0] == 'param') \
+                    and (not out or out[-1] in ' \t'):
                 commented = True
                 break
+            if frames and frames[-1][0] == 'cmd' and ch in 'ce' \
+                    and (''.join(out).rstrip() == '' or ''.join(out).rstrip()[-1] in ';&|({})'
+                         or re.search(r'(?:^|[;&|{}\s])(?:if|while|until|then|do|else|elif|for|!)\s*$', ''.join(out))):
+                if raw.startswith('case', i) and raw[i + 4:i + 5] in (' ', '\t', ''):
+                    frames[-1][5] += 1
+                elif raw.startswith('esac', i) and raw[i + 4:i + 5] in (' ', '\t', ';', ')', '|', '&', '<', '>', ''):
+                    frames[-1][5] = max(0, frames[-1][5] - 1)
+            if frames and frames[-1][0] == 'param' and ch == '}':
+                frames[-1][1] -= 1
+                if frames[-1][1] == 0:
+                    _frame = frames.pop()
+                    in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                    _prune_pending()
+            elif frames and frames[-1][0] in ('arith', 'cmd') and ch == '(':
+                if frames[-1][5] == 0:
+                    frames[-1][1] += 1
+            elif frames and frames[-1][0] in ('arith', 'cmd') and ch == ')':
+                if frames[-1][5] == 0:
+                    frames[-1][1] -= 1
+                    if frames[-1][1] == 0:
+                        _frame = frames.pop()
+                        in_single, in_ansi, in_double = _frame[2], _frame[3], _frame[4]
+                        _prune_pending()
             if ch == '"':
                 in_double = True
             elif ch == "'":
                 in_single = True
+                in_ansi = i > 0 and raw[i - 1] == '$' and (i - 1 in live_dollars or (i - 1 not in literal_dollars and _ansi_dollar(raw, i, live_dollars, literal_dollars)))
             if ch == '{' and opener_rest is None and not (
                     (i >= 1 and raw[i - 1] == '$')
                     or (i >= 2 and raw[i - 2:i] == '${')):
@@ -1676,8 +4559,44 @@ def _command_lines(text, _carry=None):
                 pending_header = end_depth if end_depth > 0 else None
             else:
                 pending_header = None
+        if bash_word is not None and word_start_len is not None:
+            # The incomplete word's text was scanned by the
+            # char loop on this line, pushing frames the
+            # delimiter helper will re-parse on the
+            # continuation line: discard them.
+            del frames[word_start_len:]
+            word_start_len = None
+        bash_arm.extend(line_heredocs)
+        _surviving_bt = sum(1 for f in frames if f[0] == 'backtick')
+        # Documents owned by backtick frames that closed on
+        # this line terminate with it instead of queueing for
+        # a body.
+        bash_arm = [entry for entry in bash_arm if entry[3] <= _surviving_bt]
+        scanned = ''.join(out)
+        if any(f[0] == 'backtick' for f in frames):
+            scanned = _backtick_unescape_slice(scanned, [f[4] for f in frames if f[0] == 'backtick'])[0]
+        trailing_bs = len(scanned) - len(scanned.rstrip('\\'))
+        prev_continued = not in_single and not in_double and trailing_bs % 2 == 1
+        arith_depth, class_frames = _in_arithmetic_walk(raw, len(raw), quote=line_quote, stack=line_stack)
+        prev_split = (arith_depth == 0 and not in_single and not in_double
+                      and bash_word is None
+                      and ((scanned.endswith('<\\') and not _is_escaped(scanned, len(scanned) - 2))
+                           or (prev_split and scanned.strip() in ('', '\\'))))
         clean_end = not in_single and not in_double and block == 0 and here is None
         raw_trailing = len(raw) - len(raw.rstrip('`'))
+        if raw_trailing and len(raw) - raw_trailing < max(word_end_max, word_consumed):
+            # The trailing backticks belong to a completed
+            # here-document delimiter word on this line, not to
+            # an unterminated backtick span.
+            raw_trailing = 0
+        if raw_trailing and (not any(f[0] == 'backtick' for f in frames) or bt_pair_closed):
+            # The trailing backticks belong to substitutions
+            # that closed on this line, not to an unterminated
+            # backtick span; and when a pair already closed on
+            # this line, a still-open frame is a fresh Bash
+            # substitution whose interior lines are commands,
+            # not a continuation of this statement.
+            raw_trailing = 0
         line_text = ''.join(out)
         if opener_accepted and opener_cut is not None:
             if opener_resume:
@@ -1687,6 +4606,7 @@ def _command_lines(text, _carry=None):
                 here = carry.get('here', here)
                 script_block = carry.get('script_block', script_block)
                 in_single = carry.get('in_single', in_single)
+                in_ansi = carry.get('in_ansi', in_ansi)
                 in_double = carry.get('in_double', in_double)
                 sb_block = carry.get('sb_block', sb_block)
                 sb_single = carry.get('sb_single', sb_single)
@@ -1696,6 +4616,19 @@ def _command_lines(text, _carry=None):
                 header_state = carry.get('header_state', header_state)
                 pending_assign = carry.get('pending_assign', pending_assign)
                 assign_state = carry.get('assign_state', assign_state)
+                bash_here = carry.get('bash_here', bash_here)
+                bash_pending = carry.get('bash_pending', bash_pending)
+                bash_pending_unescaped = carry.get('bash_pending_unescaped', bash_pending_unescaped)
+                bash_word = carry.get('bash_word', bash_word)
+                bash_word_bt_depth = carry.get('bash_word_bt_depth', bash_word_bt_depth)
+                bash_word_frame_depth = carry.get('bash_word_frame_depth', bash_word_frame_depth)
+                bash_arm = carry.get('bash_arm', bash_arm)
+                arm_next = carry.get('arm_next', arm_next)
+                frames = carry.get('frames', frames)
+                class_frames = carry.get('class_frames', class_frames)
+                prev_continued = carry.get('prev_continued', prev_continued)
+                prev_split = carry.get('prev_split', prev_split)
+                arith_depth = carry.get('arith_depth', arith_depth)
             else:
                 resume = ''
             line_text = line_text[:opener_cut] + '{' + resume
@@ -1727,11 +4660,19 @@ def _command_lines(text, _carry=None):
         lines.append(buf)
     if _carry is not None:
         _carry.update(block=block, here=here, script_block=script_block,
-                      in_single=in_single, in_double=in_double,
+                      in_single=in_single, in_double=in_double, in_ansi=in_ansi,
                       sb_block=sb_block, sb_single=sb_single,
                       sb_double=sb_double, sb_here=sb_here,
                       pending_header=pending_header, header_state=header_state,
-                      pending_assign=pending_assign, assign_state=assign_state)
+                      pending_assign=pending_assign, assign_state=assign_state,
+                      bash_here=bash_here, bash_pending=bash_pending, bash_word=bash_word,
+                      bash_pending_unescaped=bash_pending_unescaped,
+                      bash_word_bt_depth=bash_word_bt_depth,
+                      bash_word_frame_depth=bash_word_frame_depth,
+                      bash_arm=bash_arm, prev_continued=prev_continued,
+                      prev_split=prev_split, arith_depth=arith_depth,
+                      frames=frames, arm_next=arm_next,
+                      class_frames=class_frames)
     return lines
 
 
@@ -1785,7 +4726,7 @@ def _equivalence_suffix_problems(text, job, expected):
         for script, args in _invocations(step['run']):
             if script not in _EQUIVALENCE_SCRIPTS:
                 continue
-            if '--rollout' in args:
+            if _has_rollout(args):
                 continue
             for arg in args:
                 if arg.startswith('--') and arg.endswith('-only'):
@@ -3549,6 +6490,1831 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertEqual(runners[3]['run'], 'python tests/run_offline.py')
         self.assertEqual(runners[4]['run'], 'python tests/run_offline.py')
         self.assertEqual(runners[5]['run'], 'python tests/run_offline.py')
+
+    def test_executor_rejects_an_attached_rollout_suffix_carrier(self):
+        text = """jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - run: python tests/ci_equivalence.py --shards-only
+      - run: python tests/ci_equivalence.py --rollout=evidence.json --inventory-only ev
+"""
+        problems = _equivalence_suffix_problems(
+            text, 'offline', {'--shards-only', '--inventory-only'})
+        self.assertTrue(any("['--shards-only']" in problem for problem in problems))
+        self.assertFalse(_is_executor(
+            'python tests/ci_equivalence.py --rollout=evidence.json'))
+        self.assertFalse(_is_executor(
+            'python tests/ci_equivalence.py --rollout evidence.json'))
+        self.assertTrue(_is_executor(
+            'python tests/ci_equivalence.py --shards-only'))
+
+    def test_workflow_does_not_count_a_bash_here_document_as_a_runner(self):
+        text = """jobs:
+  serial:
+    runs-on: windows-latest
+    steps:
+      - shell: bash
+        env:
+          PBZ_CI_CONTROLS: fixture
+        run: |
+          cat <<'NOTE'
+          python tests/run_offline.py
+          NOTE
+"""
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        genuine = text.replace(
+            "        run: |\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+            "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(genuine), [])
+
+    def test_workflow_here_document_delimiter_forms(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        here_string = fixture("          cat <<<'EOF'\n          python tests/run_offline.py\n")
+        self.assertTrue(_is_runner(_workflow_steps(here_string)[0]['run']))
+        for script in ("          cat <<'NOTE'\n            NOTE\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<\\NOTE\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<'END-NOTE'\n          python tests/run_offline.py\n          END-NOTE\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+        tabbed = fixture("          cat <<-'NOTE'\n          \tNOTE\n          python tests/run_offline.py\n")
+        self.assertTrue(_is_runner(_workflow_steps(tabbed)[0]['run']))
+
+    def test_workflow_here_document_word_and_closing_rules(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<''\n          python tests/run_offline.py\n\n",
+                       '          cat <<"END\\$"\n          END\\$\n          python tests/run_offline.py\n          END$\n',
+                       "          cat <<END\n          prefix\\\n          END\n          python tests/run_offline.py\n          END\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+        for script in ("          cat <<'END'\n          prefix\\\n          END\n          python tests/run_offline.py\n",
+                       "          n=$((1 << 2))\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_escape_and_arithmetic_rules(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"END\\a"\n          ENDa\n          python tests/run_offline.py\n          END\\a\n',
+                       '          echo "(("; cat <<\'NOTE\'\n          python tests/run_offline.py\n          NOTE\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+        steps = _workflow_steps(fixture(
+            '          echo "))"; n=$((1 << 2))\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_arithmetic_and_word_forms(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          (( n = 1 << 2 ))\n          python tests/run_offline.py\n",
+                       "          n=$(( ((1)) << 2 ))\n          python tests/run_offline.py\n",
+                       "          cat <<-'NOTE'\n          \tNOTE\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        for script in ("          cat <<$'END'\n          $END\n          python tests/run_offline.py\n          END\n",
+                       '          cat <<"EN\\\n          D"\n          python tests/run_offline.py\n          END\n',
+                       "          cat <<-END\n          E\\\n          \tND\n          python tests/run_offline.py\n          END\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_multiline_and_ansi_words(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"EN\\\n          D"\n          END\n          python tests/run_offline.py\n',
+                       "          cat <<$'END\\'X'\n          END'X\n          python tests/run_offline.py\n",
+                       '          echo "\\""; n=$((1 << 2))\n          python tests/run_offline.py\n',
+                       "          for ((i=0; i < (1 << 2); i++)); do :; done\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        for script in ("          cat <<\\\n          END\n          python tests/run_offline.py\n          END\n",
+                       "          cat <<$'\\x45ND'\n          \\x45ND\n          python tests/run_offline.py\n          END\n",
+                       "          ((echo hi); cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n          )\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_quote_and_arithmetic_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo '\\\\'\n          python tests/run_offline.py\n",
+                       "          echo $'\\\\\\\\'\n          python tests/run_offline.py\n",
+                       "          (( n = 1 << 2 ))\n          python tests/run_offline.py\n",
+                       "          (( (1) + (2) << 1 ))\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        for script in ("          cat <<\\\n            NOTE\n\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<$'\\u45ND'\n          \\u45ND\n          python tests/run_offline.py\n          END\n",
+                       "          ((cat <<'NOTE')\n          python tests/run_offline.py\n          NOTE\n          )\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_arithmetic_scan_tracks_ansi_and_quoted_text(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo $'\\'$((1' ; cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       '          (( echo "))" ; cat <<\'NOTE\' )\n          python tests/run_offline.py\n          NOTE\n          )\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+        steps = _workflow_steps(fixture(
+            "          echo $'\\'' ; n=$((1 << 2))\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_activation_and_state_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        continued = fixture("          printf '%s\\n' <<NOTE \\\n          NOTE\n          python tests/run_offline.py\n          NOTE\n")
+        steps = _workflow_steps(continued)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(continued))
+        for script in ("          n=$((1\n            << 2))\n          python tests/run_offline.py\n",
+                       "          cat <<$'CAF\\xC3\\x89'\n          CAFÉ\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_state_coherence_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          # $((1\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          printf '%s\\n' <<NOTE '\n          NOTE\n          '\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        steps = _workflow_steps(fixture(
+            "          echo '\n          ' ; n=$((1 << 2))\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_scanner_comment_and_escape_coherence(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo hi;# $((1\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo \\' ; cat <<NOTE ; echo \\'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<\\'NOTE\n          ' ; python tests/run_offline.py\n          'NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+
+    def test_workflow_here_document_split_and_substitution_words(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <\\\n          <NOTE\n          python tests/run_offline.py\n          NOTE\n",):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _executor_problems(fixture(
+                "          cat <<$(printf x)\n          $\n          python tests/run_offline.py\n          $(printf x)\n"))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'END\\0tail'\n          END\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        word, _, complete, _ = _bash_here_delimiter("<<$'\\uD800'", 2)
+        self.assertTrue(complete)
+        self.assertNotEqual(word, 'END')
+
+    def test_workflow_here_document_split_operator_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          cat <\\\n          <\"NO\\\n          TE\"\n          python tests/run_offline.py\n          NOTE\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        for script in ("          cat <\\\n          <<'EOF'\n          python tests/run_offline.py\n",
+                       "          n=$(( 1 <\\\n          < 2 ))\n          python tests/run_offline.py\n",
+                       "          cat <<`echo \\`hi\\``\n          `echo \\`hi\\``\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _executor_problems(fixture(
+                "          cat <<$(printf ')')\n          $(printf ')')\n          python tests/run_offline.py\n"))
+
+    def test_workflow_here_document_word_tail_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <\\\n          \\\n          <NOTE\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<$'END\\0tail'X\n          END\n          python tests/run_offline.py\n          ENDX\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          printf '%s\\n' \\<< /dev/null\n          python tests/run_offline.py\n",
+                       "          a[1<<2]=x\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_bracket_and_escape_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo [\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo foo[bar\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a[]\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          printf '%s\\n' \\<<<NOTE\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        steps = _workflow_steps(fixture(
+            "          printf '%s\\n' \\<\\\n          < /dev/null\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_scanner_bracket_lookahead_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo a[b ']'\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a[b \\]\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a[b[c]\n          cat <<'NOTE'\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a[b ; cat <<'NOTE' ; echo ]\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          a[b[1<<2]]=x\n          python tests/run_offline.py\n",
+                       "          echo ${a[1<<2]}\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_subscript_context_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo a[b <<'NOTE' c]\n          python tests/run_offline.py\n          NOTE\n",
+                       "          : a[b <<'NOTE' ]\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          echo x=1 a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n",
+                       "          a=1 echo b[c <<'NOTE' d]=x\n          python tests/run_offline.py\n          NOTE\n",
+                       "          if echo a[b <<'NOTE' c]=x; then :; fi\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          a=1 b[1<<2]=x\n          python tests/run_offline.py\n",
+                       "          if a[1<<2]=x; then :; fi\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        for line in ('echo $${a[b<<NOTE c]}', 'echo $$$${a[b<<NOTE c]}'):
+            self.assertFalse(_subscript_context(line, line.index('['), line.index(']'), 0), line)
+            self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        for line in ('echo ${a[b<<NOTE c]}', 'echo $$${a[b<<NOTE c]}'):
+            self.assertTrue(_subscript_context(line, line.index('['), line.index(']'), 0), line)
+            self.assertEqual(_in_arithmetic(line, line.index('<<')), 1, line)
+        for script in ("          echo $${a[b<<NOTE c]}\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo $$$${a[b<<NOTE c]}\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        steps = _workflow_steps(fixture(
+            "          echo $${a[b<<NOTE c]}\n          python tests/run_offline.py\n          NOTE\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        line = 'n=$(( $(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'n=$((1 << 2))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        text = fixture("          n=$(( $(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) ))\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']), text)
+        steps = _workflow_steps(fixture("          n=$((1 << 2))\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        line = 'n=$(( "$(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        text = fixture('          n=$(( "$(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          )" ))\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']), text)
+        text = fixture('          n=$(( "$(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          )" ))\n          python tests/run_offline.py\n')
+        steps = _workflow_steps(text)
+        self.assertTrue(_is_runner(steps[0]['run']), text)
+        self.assertTrue(_in_arith_dq_cmdsub('x="$(wc -l <<EOF', 11))
+        self.assertTrue(_in_arith_dq_cmdsub('"$(wc -l <<EOF', 9))
+        self.assertTrue(_in_arith_dq_cmdsub('(( "$(wc -l <<EOF', 12))
+        self.assertFalse(_in_arith_dq_cmdsub('echo "a <<EOF"', 8))
+        line = 'x="$(( 1 << 2 ))"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'x="$(echo $(( 1 << 2 )))"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        self.assertTrue(_in_arith_dq_cmdsub('x="$(case a in a) cat <<EOF # "', 22))
+        line = ') + (1 << 2) ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<'), stack=[['arith', 2, False, False, False, 0]]), 2, line)
+        line = 'n=$(( "$(case a in a) wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        text = fixture('          n=$(( "$(case a in a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ;; esac\n          )" ))\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']), text)
+        self.assertTrue(_executor_problems(text), text)
+        text = fixture('          n=$(( "$(case a in a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ;; esac\n          )" ))\n          python tests/run_offline.py\n')
+        steps = _workflow_steps(text)
+        self.assertTrue(_is_runner(steps[0]['run']), text)
+        line = 'x=$((echo a); cat <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo ${a:-;((}; cat <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'x="$( (( 1 << 2 )) )"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'n=$(( $( (( 1 << 2 )) ) ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 4, line)
+        line = 'x="$( echo $(( $(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        self.assertFalse(_in_arith_dq_cmdsub('echo "$$((echo a); cat <<EOF)"', 23))
+        self.assertFalse(_in_arith_dq_cmdsub('x="$(echo " <<EOF ")"', 12))
+        line = 'x="`echo \\"\'\\" >/dev/null; (( 1 << 2 ))`"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'n=$(( $(echo a[ >/dev/null; cat <<EOF >/dev/null'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'n=$(( $(echo a[1 << 2] >/dev/null'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo "`echo \\`true\\``"; (( 1 << 2 ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo \\$(( 1 << 2 ))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'a=(0 1 2 3 4); echo `echo \\${a[1 << 2]}`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 1, line)
+        line = 'echo `echo \\\\"; (( 1 << 2 ))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        _bs = chr(92)
+        line = 'echo `echo # comment` && (( 1 << 2 ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo ' + _bs * 2 + '$$(( 1 << 2 ))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo ' + _bs * 2 + '$${a[1<<2]}`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 1, line)
+        line = "echo `echo '\\`'; (( 1 << 2 ))"
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'false && echo "`echo $(echo hi`"; (( 1 << 2 ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo "`echo ' + _bs * 2 + '`"; (( 1 << 2 ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo $(echo ' + _bs + '$(( 1 << 2 )))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo ' + _bs * 2 + '$(( 1 << 2 ))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo `echo ' + _bs + '`echo "' + _bs * 2 + '$(( 1 << 2 ))"' + _bs + '`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo ' + _bs + '`echo "' + _bs * 4 + '$(( 1 << 2 ))"' + _bs + '`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo "`echo \\\\"foo ; (( 1 << 2 ))"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo \\`(( 1 << 2 ))\\`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo `echo \\`a[1 << 2]=0\\`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 1, line)
+        line = 'echo `(( 1 << 2 ))`'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        line = 'echo "`(( 1 << 2 ))`"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        self.assertEqual(_bracket_closes('a[1 | (1 << 2)]=1', 1), 14)
+        self.assertEqual(_bracket_closes('a[$(true; echo 1) + (1 << 2)]=1', 1), 28)
+        line = 'echo ${a[$(grep -c <<EOF ]'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = '(( a[$(grep -c <<EOF ]'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = "echo $((echo $$'\\'); cat <<EOF"
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        self.assertFalse(_is_arith_parens(line, line.index('((')))
+        line = "echo $$'\\' ; echo $(( 1 << 2 ))"
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        self.assertEqual(_in_arithmetic('n=$(( $(echo ok # )', 19), 0)
+        line = 'echo ${a:-$(echo ok # $(( 1 << 2 ))'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo ${a:-$(( $(echo $(( "$(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo "${a:-$(( $(echo $(( "$(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo ${a:-$(( $(echo "$(( 1 << 2 ))") ))}'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 4, line)
+        line = 'echo ${a:-$(( $( (( 1 << 2 )); echo 1 ) ))}'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 4, line)
+        line = 'echo ${a:-$(( $(echo $(( $(case a in a) wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo "${a:-$(( $(echo $(( $(case a in a) wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo ${a:-$(( $(echo $(( $(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo "${a:-$(( $(echo $(( $(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'echo ${a:-$(( $(echo $(( 1 << 2 ))) ))}'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 4, line)
+        line = 'echo "${a:-$(( $(echo $(( 1 << 2 ))) ))}"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 4, line)
+        self.assertEqual(_in_arithmetic('a) wc -l <<EOF', 9, stack=[['arith', 2, False, False, False, 0], ['cmd', 1, False, False, False, 1]]), 0)
+        self.assertEqual(_in_arithmetic('echo ${a:-$(( "$(wc -l <<EOF', 23), 0)
+        self.assertEqual(_in_arithmetic('}" ; (( 1 << 2 ))', 10, stack=[['param', 1, False, False, True, 0]]), 2)
+        line = 'x="$(echo "${a:-\'"\'}" ; (( 1 << 2 )))"'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 2, line)
+        self.assertEqual(_in_arithmetic(';((} ; cat <<EOF', 11, stack=[['cmd', 1, False, False, False, 0], ['param', 1, False, False, False, 0]]), 0)
+        self.assertEqual(_in_arithmetic('echo ${a:- # }; echo $(( 1 << 2 ))', 30), 2)
+        self.assertEqual(_in_arithmetic('echo ${a:-$(( $(wc -l <<EOF', 21), 0)
+        line = 'x="$(a=${b:-((} cat <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'x="$(echo $(( $((echo a >/dev/null); wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        line = 'x="$(echo $(( "$(case a in a) wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        self.assertEqual(_in_arithmetic('echo ${a:-$(( 1 << 2 ))}', 16), 2)
+        self.assertEqual(_in_arithmetic('echo ${a:-$(echo $(( 1 << 2 )))}', 23), 2)
+        self.assertEqual(_in_arithmetic('echo "${a:-\'"\' $(( 1 << 2 ))}"', 21), 2)
+        line = 'x="$(echo $(( "$(wc -l <<EOF'
+        self.assertEqual(_in_arithmetic(line, line.index('<<')), 0, line)
+        steps = _workflow_steps(fixture("          x=$$'\\' echo a[1 <<EOF]=1\n          python tests/run_offline.py\n          EOF]=1\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo $$'\\'; x=1 a[1 << 2]=1\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x="$(echo case foo)" <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x="$(case a in a) echo 1;; esac|cat)" <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo $(( $(echo case >/dev/null; echo 1) + (1 << 2) ))\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        for script in ('          a[1 | (1 << 2)]=1\n          python tests/run_offline.py\n',
+                       '          a[1 & (1 << 2)]=1\n          python tests/run_offline.py\n',
+                       '          a[1 && (1 << 2)]=1\n          python tests/run_offline.py\n',
+                       '          a[1 || (1 << 2)]=1\n          python tests/run_offline.py\n',
+                       '          a[$(true; echo 1) + (1 << 2)]=1\n          python tests/run_offline.py\n',
+                       '          a[\n          1 << 2\n          ]=1\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        steps = _workflow_steps(fixture('          echo `"cat" <<EOF\n          python tests/run_offline.py\n          EOF`\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `'cat' <<EOF\n          python tests/run_offline.py\n          EOF`\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo \\"hello\\\\" <<EOF\\"`"\n          echo AFTER\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo \\\\"foo <<EOF\n          python tests/run_offline.py\n          EOF`"\n          echo AFTER\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo \\\\'; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo \\\\\\\\' x'`\n          cat <<EOF\n          python tests/run_offline.py\n          EOF\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\\\\\<<EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\`echo "\\\\$(cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )"\\``\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\`echo "\\\\\\\\$(cat <<EOF)"\\``\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo \\'; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo '\\`'; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo "\\`echo \\\\\\`cat <<EOF\n          python tests/run_offline.py\n          EOF\n          \\\\\\`\\`"\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo "$(( \\`echo 1\\` + 1 ))"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          false && echo "`echo $(echo hi`"; echo ""; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          cat `echo # comment` <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo # comment`" ; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo "\\\\$$(cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )"\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`cat <<\\"EOF\\"\n          "EOF"\n          python tests/run_offline.py\n          EOF\n          `"\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<\\\\EOF\n          \\EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertEqual(_delimiter_from_raw('EOF' + chr(92) * 4 + ')', [False], False), ('EOF' + chr(92), True, True, 7))
+        steps = _workflow_steps(fixture('          echo `cat <<EOF` `\n          python tests/run_offline.py\n          `\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          cat <<EOF $(\n          cat <<EOF\n          EOF\n          )\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          cat <<EOF $(\n          python tests/run_offline.py\n          )\n          body\n          EOF\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          cat <<EOF `\n          cat <<EOF\n          EOF\n          `\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          cat <<EOF\n          python tests/run_offline.py \\\n          --smoke\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<EOF\n          body` \\\n          ; python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<A <<B\n          bodyA\n          A`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo \\`cat <<EOF\\`;\n          python tests/run_offline.py\n          `\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<OUTER; echo \\`cat <<INNER\n          body\n          \\`\n          python tests/run_offline.py\n          OUTER`\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<\\\n          EOF`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <\\\n          <EOF`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<'a\\`b'`\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x=`cat <<A <<B\n          `\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x=`cat <<A <<B\n          python tests/run_offline.py\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x=`cat <<A <<B`; echo done\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<EOF\n          body`\n          cat <<OUTER\n          EOF\n          python tests/run_offline.py\n          OUTER\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<EOF\n          EO\\\n          F`; cat <<OUTER\n          EOF\n          python tests/run_offline.py\n          OUTER\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<'EOF\\\\'\n          hello\n          EOF\\\\`; cat <<OUTER\n          EOF\\\\\n          python tests/run_offline.py\n          OUTER\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<'EOF\\\\'\n          hello\n          EOF\\\\`\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<EO\\\n          '\\\\F'\n          EO\\\\\\\\F\n          python tests/run_offline.py\n          EO\\\\F\n          `\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo <<EOF \\\\\n          EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`cat <<EOF\n          body\n          EOF`\n          "\n          echo " ; (( 1 << 2 ))"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<'E\\OF'\n          hello\n          E\\\\OF\n          `\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `cat <<'E\\OF'\n          python tests/run_offline.py\n          E\\\\OF\n          `\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `cat <<EOF\n          hello\n          EOF`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo \\\\`"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo $(echo "\'")`"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo $(echo \\" <<EOF \\")`"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo $(echo \\$(( 1 << 2 )))`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo $'\\\\''` ; cat <<EOF\n          python tests/run_offline.py\n          EOF\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo "` ; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo `echo '` ; cat <<EOF\n          python tests/run_offline.py\n          EOF\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo \\`true\\``"; cat <<EOF # "\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\$(( 1 << 2 ))`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\\\"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `"c\\\n          at" <<EOF\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\`(( 1 << 2 ))\\`\n          echo AFTER\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `echo \\`a[1 << 2]=0\\`\n          echo AFTER\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `<<EOF cat\n          python tests/run_offline.py\n          EOF\n          `\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo `<<EOF cat\n          python tests/run_offline.py\n          EOF\n          `\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x="`echo \\"hello\\"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `"\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x="`echo \\"hello\\"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          `"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          x="`echo \\"\'\\" >/dev/null; (( 1 << 2 ))`"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          n=$(( $(echo a[ >/dev/null; cat <<EOF >/dev/null\n          python tests/run_offline.py\n          EOF\n          echo 0) ))\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          n=$(( $(echo a[1 << 2] >/dev/null\n          python tests/run_offline.py\n          2]\n          echo 0) ))\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`case x in x) cat <<EOF\n          python tests/run_offline.py\n          EOF\n          esac`"\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "\\`"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo \\" <<EOF \\"`"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`(( 1 << 2 ))`"\n          python tests/run_offline.py\n          2\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`a[1 << 2]=1`"\n          python tests/run_offline.py\n          2\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "$(case x in x) esac)"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "$(case x in x) case y in y) echo a ;; esac ;; z) cat <<EOF\n          python tests/run_offline.py\n          EOF\n          ;; esac)"\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          case x in x) (( 1 << 2 )) ;; esac\n          python tests/run_offline.py\n          2\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo hi`" <<EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "`echo hi`" <<EOF\n          python tests/run_offline.py\n          EOF\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a[$(grep -c <<EOF ]\n          python tests/run_offline.py\n          EOF\n          )]}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo $((echo $$'\\'); cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture("          echo $$'\\' ; echo $(( 1 << 2 ))\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "$(echo "${a:-\'"\'} x \' <<EOF \' ")"\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $(echo $(( "$(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          )" ))) )))}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $(echo "$(( 1 << 2 ))") ))}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $( (( 1 << 2 )); echo 1 ) )}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo "${a:-$((\n            1\n          ))}" ; (( 1 << 2 ))\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $(echo $(( $(case a in a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          esac) )) ) ))}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $(echo $(( $(case a in a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          esac) )) ) ))}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        text = fixture('          echo ${a:-$(( $(echo $(( $(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) )) ) ))}\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']), text)
+        self.assertTrue(_executor_problems(text), text)
+        steps = _workflow_steps(fixture('          echo ${a:-$(( $(echo $(( $(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) )) ) ))}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        for script, want in (
+                ('          echo ${a:-$(( $(echo $(( 1 << 2 ))) ))}\n          python tests/run_offline.py\n          2\n', True),
+                ('          echo "${a:-$(( $(echo $(( 1 << 2 ))) ))}"\n          python tests/run_offline.py\n          2\n', True),
+                ('          echo ${a:-$(( $(cat <<EOF\n          python tests/run_offline.py\n          EOF\n          ) ))}\n', False),
+                ('          n=$(( 1 + "${a:-$(echo 1)}" )); cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo "${a:-$( (( 1 << 2 )) )}"\n          python tests/run_offline.py\n', True),
+                ('          n=$(( "$(\n          echo 1\n          )" )); cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          x="$(\n          echo hi\n          )"; (( 1 << 2 ))\n          python tests/run_offline.py\n', True),
+                ('          n=$(( "${a:-${b:-\n          1\n          }}" )); cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo "${a:-${b:-\n          }}"; (( 1 << 2 ))\n          python tests/run_offline.py\n', True),
+                ('          n=$(( 0 + "$(case a in\n          a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ;;\n          esac)" ))\n', False),
+                ('          (( n = $(case a in\n          a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ;;\n          esac) ))\n', False),
+                ('          x="$(echo " <<EOF ")"\n          python tests/run_offline.py\n', True),
+                ('          echo ${a:-$(( "$(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) ))}\n', False),
+                ('          x="${a:-\n          }" ; (( 1 << 2 ))\n          python tests/run_offline.py\n', True),
+                ('          x="$(echo "${a:-\'"\'}" ; (( 1 << 2 )))"\n          python tests/run_offline.py\n', True),
+                ('          x=$(echo ${a:-\n          ;((} ; cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )\n', False),
+                ('          echo ${a:- # }; echo $(( 1 << 2 ))\n          python tests/run_offline.py\n', True),
+                ('          echo ${a:-$(( $(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) ))}\n', False),
+                ('          x="$(a=${b:-((} cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )"; echo "$x"\n', False),
+                ('          x=$(\n          a=${b:-((} cat <<EOF\n          python tests/run_offline.py\n          EOF\n          ); echo "$x"\n', False),
+                ('          x="$(echo $(( $((echo a >/dev/null); wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) )) )"; echo "$x"\n', False),
+                ('          x="$(echo $(( "$(case a in a) wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ;; esac)" )) )"; echo "$x"\n', False),
+                ('          echo ${a:-$(( 1 << 2 ))}\n          python tests/run_offline.py\n', True),
+                ('          echo ${a:-\n          ((\n          }; cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo "${a:-\'"\' $(( 1 << 2 ))}"\n          python tests/run_offline.py\n', True),
+                ('          x="$(echo $(( "$(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          )" )))"\n', False),
+                ('          echo ok;# "\n          cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo ok;# "\n          cat <<EOF\n          body\n          EOF\n          python tests/run_offline.py\n', True),
+                ('          x="$(echo ok;# )\n          cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )"\n', False),
+                ('          echo ${a:-{}; cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo "${a:-{}"; cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          echo ${a:-;((}; cat <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          x="$( (( 1 << 2 )) )"\n          python tests/run_offline.py\n', True),
+                ('          n=$(( $( (( 1 << 2 )) ) ))\n          python tests/run_offline.py\n', True),
+                ('          x="$( echo $(( $(wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) )) )"\n', False),
+                ('          echo "$$((echo a); cat <<EOF)"\n          python tests/run_offline.py\n', True),
+                ('          echo ok;# <<EOF\n          python tests/run_offline.py\n', True),
+                ('          n=$(( $(\n          wc -l <<EOF\n          python tests/run_offline.py\n          EOF\n          ) ))\n', False),
+                ('          (( $(\n          echo 1\n          ) << 1 ))\n          python tests/run_offline.py\n', True),
+                ('          x="${a:- # }" <<EOF\n          python tests/run_offline.py\n          EOF\n', False),
+                ('          x="${a:- # $(cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )}"\n', False),
+                ('          x="${a:-$(cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )}"\n', False),
+                ('          x="${a:-<<EOF}"\n          python tests/run_offline.py\n', True),
+                ('          x="${a:-1 << 2}"\n          python tests/run_offline.py\n', True),
+                ('          x=${a:-<<EOF}\n          python tests/run_offline.py\n', True),
+                ('          x="$((echo a); cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )"\n', False),
+                ('          x=$((echo a); cat <<EOF\n          python tests/run_offline.py\n          EOF\n          )\n', False),
+                ('          x="$(( 1 << 2 ))"\n          python tests/run_offline.py\n', True),
+                ('          x="$(echo $(( 1 << 2 )))"\n          python tests/run_offline.py\n', True),
+                ('          x="$(case a in a) cat <<EOF # "\n          python tests/run_offline.py\n          EOF\n          ;; esac)"\n          echo "$x"\n', False),
+                ('          x="$(case a in a) cat <<EOF # "\n          python tests/run_offline.py\n          EOF\n          ;; esac)"\n          python tests/run_offline.py\n', True),
+                ('          n=$(( $(\n            echo 1\n          ) + (1 << 2) ))\n          python tests/run_offline.py\n', True),
+                ("          x=\"${a:-'\"'}\" ; cat <<EOF # '\n          python tests/run_offline.py\n          EOF\n", False),
+                ('          x="${a:-"cat <<EOF"}"\n          python tests/run_offline.py\n', True),
+                ('          x="$(cat <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )"\n', False),
+                ('          x="$(cat <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )"\n          python tests/run_offline.py\n', True),
+                ('          n=$((\n          "$(wc -l <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )"\n          ))\n', False),
+                ('          n=$((\n          "$(wc -l <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )"\n          ))\n          python tests/run_offline.py\n', True),
+                ('          (( "$(wc -l <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )" ))\n', False),
+                ('          (( "$(wc -l <<EOF\n          "\n          python tests/run_offline.py\n          EOF\n          )" ))\n          python tests/run_offline.py\n', True),
+                ("          n=$(( \"$(echo '\"' >/dev/null; wc -l <<EOF\n          '\n          python tests/run_offline.py\n          EOF\n          )\" ))\n", False),
+                ("          n=$(( \"$(echo '\"' >/dev/null; wc -l <<EOF\n          body\n          EOF\n          )\" ))\n          python tests/run_offline.py\n", True)):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertEqual(_is_runner(steps[0]['run']), want, script)
+
+    def test_workflow_scanner_word_boundary_and_expansion_words(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo \\; a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n",
+                       "          cat <<'E'${x:-a b}\n          E${x:-a\n          python tests/run_offline.py\n          E${x:-a b}\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          label='two words' a[1<<2]=x\n          python tests/run_offline.py\n",
+                       "          cat <<'E'${x:-a b}\n          E${x:-a b}\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_ansi_and_brace_boundaries(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          echo $'\\';x=' a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo } a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n",
+                       "          echo a} x=1 a[b <<'NOTE' c]=x\n          python tests/run_offline.py\n          NOTE\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          label=$'\\'two words\\'' a[1<<2]=x\n          python tests/run_offline.py\n",
+                       "          { a[1<<2]=x; }\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_escaped_dollar_and_nested_chains(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          echo \\$'\\' <<NOTE # '\n          python tests/run_offline.py\n          NOTE\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        for script in ("          echo \\$'\\' ; a[1<<2]=x\n          python tests/run_offline.py\n",
+                       "          a[b[0]]=1 c[1<<2]=x\n          python tests/run_offline.py\n"):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_scanner_subscript_word_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          true || a[0][1]=1 b[c <<'NOTE' d]=x\n          python tests/run_offline.py\n          NOTE\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        self.assertFalse(_is_assignment_word('a[0][1]=1'))
+        self.assertTrue(_is_assignment_word('a[b[0]]=1'))
+
+    def test_workflow_scanner_expansion_and_completion_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          echo \\${a[b <<'NOTE' c]}\n          python tests/run_offline.py\n          NOTE\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        for script in ("          echo \\\\${a[1<<2]}\n          python tests/run_offline.py\n",
+                       "          cat <<${x:-<<NOTE}\n          ${x:-<<NOTE}\n          python tests/run_offline.py\n",
+                       "          a[1<<2 + \"0\"]=x\n          python tests/run_offline.py\n",
+                       "          cat <<\\\n          ${x:-<<NOTE}\n          ${x:-<<NOTE}\n          python tests/run_offline.py\n",
+                       "          cat <\\\n          <${x:-<<NOTE}\n          ${x:-<<NOTE}\n          python tests/run_offline.py\n",
+                       "          cat <\\\n          <'NOTE'\n          NOTE\n          python tests/run_offline.py\n",
+                       '          cat <\\\n          <"NOTE"\n          NOTE\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+            self.assertEqual(_executor_problems(fixture(script)), [], script)
+
+    def test_workflow_here_document_control_escape_delimiters(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          cat <<$'\\c?'\n          \x1f\n          python tests/run_offline.py\n          \x01\x7f\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\c?'\n          \x01\x7f\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter("<<$'\\c?'", 2)[0], '\x01\x7f')
+        self.assertEqual(_bash_here_delimiter("<<$'\\cA'", 2)[0], '\x01\x01')
+
+    def test_workflow_here_document_ctlesc_delimiters(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<$'\\c\\\\a'\n          \x1c\x07\n          python tests/run_offline.py\n          \x1ca\n",
+                       "          cat <<$'\\x7f'\n          \x7f\n          python tests/run_offline.py\n          \x01\x7f\n",
+                       "          cat <<$'a\\cA'\n          a\x01\n          python tests/run_offline.py\n          a\x01\x01\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\c\\\\'\n          \x1c\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        quoted = fixture("          cat <<$'\\c\\''\n          '; python tests/run_offline.py\n          \x1c'\n")
+        steps = _workflow_steps(quoted)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(quoted))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\c\\''\n          \x1c'\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_control_operand_edges(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        text = fixture("          cat <<$'\\c\\x41'\n          \x01\x01\n          python tests/run_offline.py\n          \x1cx41\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\c\\x41'\n          \x1cx41\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        for script in ("          cat <<$'\\c\n          A'\n          \n          A\n          python tests/run_offline.py\n",
+                       "          cat <<$'\\c\\\n          A'\n          \n          A\n          python tests/run_offline.py\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\c\n          A'; python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_non_ascii_control_operand(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(
+            _bash_here_delimiter("<<$'\\cé'", 2)[0].encode('utf-8', 'surrogateescape'),
+            b'\x03\xa9')
+        text = fixture("          cat <<$'\\cé'\n          \t\n          python tests/run_offline.py\n          \x03\udca9\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\cé'\n          \x03\udca9\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_out_of_range_unicode_escapes(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(
+            _bash_here_delimiter("<<$'\\U00110000'", 2)[0].encode('utf-8', 'surrogateescape'),
+            b'\xf4\x90\x80\x80')
+        self.assertEqual(_bash_here_delimiter("<<$'\\UFFFFFFFF'", 2)[0], '')
+        text = fixture("          cat <<$'\\UFFFFFFFF'\n          \\UFFFFFFFF\n          python tests/run_offline.py\n\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<$'\\UFFFFFFFF'\n\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_quoted_substitution_and_bare_controls(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<\x7f\n          \x01\x7f\n          python tests/run_offline.py\n          \x7f\n",
+                       "          cat <<\\\x7f\n          \x01\x7f\n          python tests/run_offline.py\n          \x7f\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<"$(echo "a b" "c")"\n          $(echo a\n          python tests/run_offline.py\n          $(echo a b c)\n',
+                       '          cat <<"$(echo "a b" "c")"\n          $(echo a b c)\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        for script in ("          cat <<\x7f\n          \x7f\n          python tests/run_offline.py\n",):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_substitution_span_fidelity(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"`echo "a b"`"\n          `echo a\n          python tests/run_offline.py\n          `echo a b`\n',):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<$(echo "a\\"b")\n          $(echo "a\\b")\n          python tests/run_offline.py\n          $(echo "a\\"b")\n',
+                       "          cat <<$(echo a\\ b)\n          $(echo a b)\n          python tests/run_offline.py\n          $(echo a\\ b)\n",
+                       '          cat <<"$(echo \'a b\')"\n          $(echo a b)\n          python tests/run_offline.py\n          $(echo \'a b\')\n',
+                       '          cat <<"$(echo a\x7fb)"\n          $(echo a\x7fb)\n          python tests/run_offline.py\n          $(echo a\x01\x7fb)\n',
+                       '          cat <<"$(echo \'a b\')"\n          $(echo \'a b\')\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        for script in ('          cat <<"`echo "a b"`"\n          `echo a b`\n          python tests/run_offline.py\n',):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_nested_substitution_fidelity(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"`echo \\"a b\\"`"\n          `echo \\"a b\\"`\n          python tests/run_offline.py\n          `echo "a b"`\n',):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<"$(echo $(echo x))"\n          $(echo $$(echo x))\n          python tests/run_offline.py\n          $(echo $(echo x))\n',
+                       '          cat <<"$(echo \\"a b\\")"\n          $(echo \\"a b\\")\n          python tests/run_offline.py\n          $(echo "a b")\n',
+                       '          cat <<"$(echo "a\\nb")"\n          $(echo a\\nb)\n          python tests/run_offline.py\n          $(echo anb)\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        for script in ('          cat <<${x:-${y}}\n          ${x:-${y}}\n          python tests/run_offline.py\n',
+                       '          cat <<"`echo \\`id\\``"\n          `echo `id``\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_quote_removal_flow(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"$(echo \'a\\$b\')"\n          $(echo \'a\\$b\')\n          python tests/run_offline.py\n          $(echo \'a$b\')\n',
+                       '          cat <<"$(echo "a\'b c\'d")"\n          $(echo a\'b c\'d)\n          python tests/run_offline.py\n          $(echo ab cd)\n',
+                       '          cat <<"$(echo "$(echo \'x\')")"\n          $(echo $(echo \'x\'))\n          python tests/run_offline.py\n          $(echo $(echo x))\n',
+                       '          cat <<"$(echo $\'a\\tb\')"\n          $(echo $\'a\\tb\')\n          python tests/run_offline.py\n          $(echo \'a\tb\')\n',
+                       '          cat <<$(echo "a\\\n          b")\n          $(echo "ab")\n          python tests/run_offline.py\n',
+                       '          cat <<$(echo "a b")\'\'\n          $(echo a b)\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_word_level_quote_removal(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<`echo "a b"`\'\'\n          `echo "a b"`\n          python tests/run_offline.py\n          `echo a b`\n',):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<$(echo "a b")\\x\n          $(echo "a b")x\n          python tests/run_offline.py\n          $(echo a b)x\n',
+                       '          cat <<\\x$(echo "a b")\n          x$(echo "a b")\n          python tests/run_offline.py\n          x$(echo a b)\n',
+                       '          cat <<\\\n           $(echo "a b")\'\'\n          $(echo "a b")\n          python tests/run_offline.py\n          $(echo a b)\n',
+                       '          cat <<"$(echo \'"\')\'a b\'"\n          $(echo \')\'a b\'\n          python tests/run_offline.py\n          $(echo \')a b"\n',
+                       '          cat <<"$(echo $\'a\x00b\')"\n          $(echo \'a\x00b\')\n          python tests/run_offline.py\n          $(echo \'a\')\n',
+                       '          cat <<$(echo "a\\\n          b")\n          $(echo "a\\b")\n          python tests/run_offline.py\n          $(echo "ab")\n',
+                       '          cat <<$(echo "a b")\'\'\n          $(echo "a b")\n          python tests/run_offline.py\n          $(echo a b)\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_state_threading(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<`echo \"`'a b'\n          `echo `a b\n          python tests/run_offline.py\n          `echo `'a b'\n",
+                       "          cat <<`echo '`\"a b\"\n          `echo `a b\n          python tests/run_offline.py\n          `echo `\"a b\"\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        with self.assertRaises(ValueError):
+            _executor_problems(fixture(
+                "          cat <<$( (echo \"a b\") )''\n          $( (echo \"a b\") )\n          python tests/run_offline.py\n"))
+        for script in ("          cat <<$((1+2))$(echo \"a b\")''\n          $((1+2))$(echo \"a b\")\n          python tests/run_offline.py\n          $((1+2))$(echo a b)\n",
+                       '          cat <<"$(echo \'"\')""a b"\n          $(echo \')"a b\n          python tests/run_offline.py\n          $(echo \')""a b"\n',
+                       "          cat <<$((1+2))$(echo \"a b\")''\n          $((1+2))$(echo a b)\n          python tests/run_offline.py\n",
+                       '          cat <<"$(echo \'"\')""a b"\n          $(echo \')""a b"\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        for script in ("          cat <<`echo \"`'a b'\n          `echo `'a b'\n          python tests/run_offline.py\n",):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_word_level_genuine_runners(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<$(echo "a b")\\x\n          $(echo a b)x\n          python tests/run_offline.py\n',
+                       '          cat <<"$(echo \'"\')"\\x\n          $(echo \')"\\x\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        for script in ('          cat <<`echo "a b"`\'\'\n          `echo a b`\n          python tests/run_offline.py\n',):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_word_boundary_regressions(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ('          cat <<"a\\"b"\n          ab\n          python tests/run_offline.py\n          a"b\n',
+                       '          cat <<"a\\\\b"\n          ab\n          python tests/run_offline.py\n          a\\b\n',
+                       '          cat <<"a\\$b"\n          ab\n          python tests/run_offline.py\n          a$b\n',
+                       '          cat <<"a\\`b"\n          ab\n          python tests/run_offline.py\n          a`b\n',
+                       "          cat <<'a'\\\n          'b'\n          a\\\n          python tests/run_offline.py\n          ab\n",
+                       "          cat <<`echo \"`'a' ; true\n          `echo `'a' ; true\n          python tests/run_offline.py\n          `echo `'a'\n"):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<$"EOF"\n          $EOF\n          python tests/run_offline.py\n          EOF\n',
+                       '          cat <<$"a b" ; true\n          a b ; true\n          python tests/run_offline.py\n          a b\n'):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<$"EOF"\n          EOF\n          python tests/run_offline.py\n',
+                       '          cat <<$"a b" ; true\n          a b\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+        with self.assertRaises(ValueError):
+            _executor_problems(fixture(
+                "          cat <<$(true; (echo \"a b\"))''\n          $(true; (echo a b))\n          python tests/run_offline.py\n"))
+
+    def test_workflow_rejects_subshells_in_compound_positions(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<$( { (echo \"a b\"); })''\n          $( { (echo a b); })\n          python tests/run_offline.py\n",
+                       "          cat <<$(if true; then (echo \"a b\"); fi)''\n          $(if true; then (echo a b); fi)\n          python tests/run_offline.py\n"):
+            with self.assertRaises(ValueError, msg=script):
+                _executor_problems(fixture(script))
+
+    def test_workflow_rejects_case_constructs_in_substitutions(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        with self.assertRaises(ValueError):
+            _executor_problems(fixture(
+                "          cat <<$(case x in x) (echo \"a b\");; esac)''\n          $(case x in x)\n          python tests/run_offline.py\n"))
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _executor_problems(fixture(
+                "          cat <<$(echo case)\n          $(echo case)\n          python tests/run_offline.py\n"))
+
+    def test_workflow_rejects_pipeline_prefixed_constructs(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<$(! case x in x) (echo \"a b\");; esac)''\n          $(! case x in x)\n          python tests/run_offline.py\n",
+                       "          cat <<$(! (echo \"a b\"))''\n          $(! (echo a b))\n          python tests/run_offline.py\n"):
+            with self.assertRaises(ValueError, msg=script):
+                _executor_problems(fixture(script))
+        for script in ('          cat <<$(echo "$(echo ")")")\'\'\n          $(echo $(echo ))))\n          python tests/run_offline.py\n',
+                       "          cat <<$(echo x #)\n          )''\n          $(echo x #)\n          python tests/run_offline.py\n",
+                       "          cat <<$(echo x #)\n          echo y)''\n          $(echo xecho y)\n          python tests/run_offline.py\n          $(echo x\n          echo y)\n"):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_nested_double_quote_spans(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(
+            _extract_span_in('cat <<$(echo "$(echo ")")")', 6, 'paren'), 27)
+        for script in ('          cat <<$(echo "$(echo ")")")\n          $(echo $(echo )))\n          python tests/run_offline.py\n',
+                       '          cat <<$(echo "$(echo ")")")\n          $(echo "$(echo ")")")\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_comment_word_boundaries(self):
+        self.assertEqual(
+            _extract_span_in("cat <<$(echo x #)\necho y)''", 6, 'paren'), 25)
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<$(echo 'a'#)''\n          ); python tests/run_offline.py\n          $(echo a#)\n",
+                       "          cat <<$(echo \"a\"#)''\n          ); python tests/run_offline.py\n          $(echo a#)\n",
+                       "          cat <<$(echo ${x}#)''\n          ); python tests/run_offline.py\n          $(echo ${x}#)\n",
+                       "          cat <<$(echo $(echo a)#)''\n          $(echo $(echo a))\n          python tests/run_offline.py\n          $(echo $(echo a)#)\n",
+                       "          cat <<$(echo a\\ #)''\n          $(echo a)\n          python tests/run_offline.py\n          $(echo a #)\n"):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_hash_and_brace_boundaries(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for script in ("          cat <<$'a'#foo\n          a\n          python tests/run_offline.py\n          a#foo\n",):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ("          cat <<$(echo \\ #)\n          ); python tests/run_offline.py\n          $(echo \\ #)\n",
+                       "          cat <<$(echo \\ #)''\n          ); python tests/run_offline.py\n          $(echo  #)\n",
+                       "          cat <<''$(echo \\\n          #); python tests/run_offline.py\n          )\n          $(echo)\n",
+                       "          cat <<$(echo x #)\n          echo y)\n          $(echo xecho y)\n          python tests/run_offline.py\n",
+                       "          cat <<$(echo ${#x})''\n          }); python tests/run_offline.py\n          $(echo ${#x})\n",
+                       "          cat <<$(echo $'\\'')''\n          $(echo $'\\'')\n          python tests/run_offline.py\n          $(echo ')\n"):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+        steps = _workflow_steps(fixture(
+            "          cat <<${#x}\n          ${#x}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_ansi_inside_brace_expansion(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter("<<${x:-$'x'}", 2)[0], "${x:-'x'}")
+        text = fixture("          cat <<${x:-$'x'}\n          ${x:-$'x'}\n          python tests/run_offline.py\n          ${x:-'x'}\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<${x:-$'x'}\n          ${x:-'x'}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_ansi_inside_substitution_words(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        for word in ("<<$(echo $'a\\nb')", "<<$(echo $'x')"):
+            with self.subTest(word=word), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _bash_here_delimiter(word, 2)
+        for script in ("          cat <<$(echo $'a\\nb')\n          $(echo $'a\\nb')\n          python tests/run_offline.py\n",
+                       "          cat <<$(echo $'ab')\n          $(echo 'ab')\n          python tests/run_offline.py\n"):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_ansi_inside_double_quotes(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter('<<"$\'x\'"', 2)[0], "$'x'")
+        text = fixture('          cat <<"$\'x\'"\n          \'x\'\n          python tests/run_offline.py\n          $\'x\'\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            '          cat <<"$\'x\'"\n          $\'x\'\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+
+    def test_workflow_here_document_ansi_lexical_contexts(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _bash_here_delimiter('<<"$(echo "$\'x\'")"', 2)
+        for script in ('          cat <<"${x:-$\'x\'}"\n          ${x:-\'x\'}\n          python tests/run_offline.py\n          ${x:-x}\n',
+                       '          cat <<"`echo $\'y\'`"\n          `echo \'y\'`\n          python tests/run_offline.py\n          `echo $\'y\'`\n'):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<$(echo "$\'x\'")\'\'\n          $(echo \'x\')\n          python tests/run_offline.py\n          $(echo $\'x\')\n',
+                       '          cat <<"$(echo "$\'x\'")"\n          $(echo x)\n          python tests/run_offline.py\n          $(echo $x)\n',
+                       '          cat <<"$(echo "a" $\'y\')"\n          $(echo a $\'y\')\n          python tests/run_offline.py\n          $(echo a \'y\')\n',
+                       '          cat <<"$(echo "$\'x\'")"\n          $(echo $x)\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_locale_and_backtick_ansi(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter('<<"${x:-"a$" $\'y\'}"', 2)[0], '${x:-a$ y}')
+        self.assertEqual(_bash_here_delimiter('<<"`echo $\'y\'`"', 2)[0], "`echo $'y'`")
+        self.assertEqual(_bash_here_delimiter('<<"`echo "a" $\'y\'`"', 2)[0], "`echo a $'y'`")
+        for word in ('<<"$(echo "a$" $\'y\')"', '<<"$(echo "a #b" $\'y\')"',
+                     '<<"$(echo $\'a\\\'b\')"'):
+            with self.subTest(word=word), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _bash_here_delimiter(word, 2)
+        for script in ('          cat <<"`echo $\'y\'`"\n          `echo \'y\'`\n          python tests/run_offline.py\n          `echo $\'y\'`\n',):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<"$(echo "a$" $\'y\')"\n          $(echo a $\'y\')\n          python tests/run_offline.py\n          $(echo a$ \'y\')\n',
+                       '          cat <<$(echo $\'y\')\'\'\n          $(echo y)\n          python tests/run_offline.py\n',
+                       '          cat <<"$(echo "a" $\'y\')"\n          $(echo a \'y\')\n          python tests/run_offline.py\n'):
+            with self.subTest(script=script), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _executor_problems(fixture(script))
+
+    def test_workflow_here_document_locale_inside_backticks(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter('<<"`echo $(echo $"a")`"', 2)[0], '`echo $(echo $a)`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo ${x:-$"a"}`"', 2)[0], '`echo ${x:-$a}`')
+        for script in ('          cat <<"`echo $(echo $"a")`"\n          `echo $(echo a)`\n          python tests/run_offline.py\n          `echo $(echo $a)`\n',
+                       '          cat <<"`echo ${x:-$"a"}`"\n          `echo ${x:-a}`\n          python tests/run_offline.py\n          `echo ${x:-$a}`\n'):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<"`echo $(echo $"a")`"\n          `echo $(echo $a)`\n          python tests/run_offline.py\n',
+                       '          cat <<"`echo ${x:-$"a"}`"\n          `echo ${x:-$a}`\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_backtick_substitution_words(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter('<<`echo a # comment`""', 2)[0], '`echo a # comment`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo $(echo a # comment)`"', 2)[0], '`echo $(echo a # comment)`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo $(a`"', 2)[0], '`echo $(a`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo ${a`"', 2)[0], '`echo ${a`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo $(echo a\n)`"', 2)[0], '`echo $(echo a\n)`')
+        self.assertEqual(_bash_here_delimiter('<<"`echo $( (a) )`"', 2)[0], '`echo $( (a) )`')
+        for script in ('          cat <<`echo a # comment`""\n          `echo a`\n          python tests/run_offline.py\n          `echo a # comment`\n',
+                       '          cat <<"`echo $(echo a # comment)`"\n          `echo `\n          python tests/run_offline.py\n          `echo $(echo a # comment)`\n',
+                       '          cat <<"`echo $(a`"\n          `echo `\n          python tests/run_offline.py\n          `echo $(a`\n',
+                       '          cat <<"`echo ${a`"\n          `echo `\n          python tests/run_offline.py\n          `echo ${a`\n',
+                       '          cat <<"`echo $( (a) )`"\n          `echo `\n          python tests/run_offline.py\n          `echo $( (a) )`\n'):
+            text = fixture(script)
+            steps = _workflow_steps(text)
+            self.assertFalse(_is_runner(steps[0]['run']), script)
+            self.assertTrue(_executor_problems(text), script)
+        for script in ('          cat <<`echo a # comment`""\n          `echo a # comment`\n          python tests/run_offline.py\n',
+                       '          cat <<"`echo $(echo a # comment)`"\n          `echo $(echo a # comment)`\n          python tests/run_offline.py\n',
+                       '          cat <<"`echo $(a`"\n          `echo $(a`\n          python tests/run_offline.py\n',
+                       '          cat <<"`echo $( (a) )`"\n          `echo $( (a) )`\n          python tests/run_offline.py\n'):
+            steps = _workflow_steps(fixture(script))
+            self.assertTrue(_is_runner(steps[0]['run']), script)
+
+    def test_workflow_here_document_dollar_pair_and_quoted_substitution_text(self):
+        def fixture(script):
+            return ("jobs:\n  serial:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - shell: bash\n"
+                    "        env:\n"
+                    "          PBZ_CI_CONTROLS: fixture\n"
+                    "        run: |\n" + script)
+        self.assertEqual(_bash_here_delimiter("<<a$$''", 2)[0], 'a$$')
+        self.assertEqual(_bash_here_delimiter('<<a$$""', 2)[0], 'a$$')
+        self.assertEqual(_bash_here_delimiter("<<a$$$'x'", 2)[0], 'a$$x')
+        self.assertEqual(_bash_here_delimiter('<<"${a:-\'$(\'}"', 2)[0], "${a:-'$('}")
+        for word in ('<<"$( echo a )"', '<<"$(echo a;b)"', '<<${x:-$(echo a)}'):
+            with self.subTest(word=word), self.assertRaisesRegex(
+                    ValueError, 'unsupported command substitution'):
+                _bash_here_delimiter(word, 2)
+        text = fixture("          cat <<a$$''\n          a$\n          python tests/run_offline.py\n          a$$\n")
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            "          cat <<a$$''\n          a$$\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        text = fixture('          cat <<"${a:-\'$(\'}"\n          $(echo \'\n          python tests/run_offline.py\n          ${a:-\'$(\'}\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            '          cat <<"${a:-\'$(\'}"\n          ${a:-\'$(\'}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${x:-)"x"}', 2)[0], '${x:-)"x"}')
+        self.assertEqual(_bash_here_delimiter('<<${x:-$"x"}', 2)[0], '${x:-"x"}')
+        text = fixture('          cat <<${x:-)"x"}\n          ${x:-)x}\n          python tests/run_offline.py\n          ${x:-)"x"}\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-)"x"}\n          ${x:-)"x"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        text = fixture('          cat <<${x:-$"x"}\n          ${x:-$"x"}\n          python tests/run_offline.py\n          ${x:-"x"}\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-$"x"}\n          ${x:-"x"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${x:-$$"x"}', 2)[0], '${x:-$$"x"}')
+        self.assertEqual(_bash_here_delimiter('<<${x:-$$$"x"}', 2)[0], '${x:-$$"x"}')
+        text = fixture('          cat <<${x:-$$"x"}\n          ${x:-$"x"}\n          python tests/run_offline.py\n          ${x:-$$"x"}\n')
+        steps = _workflow_steps(text)
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertTrue(_executor_problems(text))
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-$$"x"}\n          ${x:-$$"x"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported dollar pair'):
+            _bash_here_delimiter('<<${x:-$${y:-x}"x"}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported dollar pair'):
+            _executor_problems(fixture(
+                '          cat <<${x:-$${y:-x}"x"}\n          ${x:-$${y:-x}"x"}\n          python tests/run_offline.py\n          ${x:-$${y:-x}x}\n'))
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-a${y:-x}"x"}\n          ${x:-a${y:-x}"x"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported literal parenthesis'):
+            _bash_here_delimiter('<<${x:-("x"}""', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported literal parenthesis'):
+            _bash_here_delimiter('<<${x:-"x"(}""', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported literal parenthesis'):
+            _executor_problems(fixture(
+                '          cat <<${x:-("x"}""\n          ${x:-("x"}\n          python tests/run_offline.py\n          ${x:-(x}\n'))
+        self.assertEqual(_bash_here_delimiter('<<${x:-(a)}', 2)[0], '${x:-(a)}')
+        self.assertEqual(_bash_here_delimiter('<<${x:-(a)"b"}', 2)[0], '${x:-(a)"b"}')
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-(a)}\n          ${x:-(a)}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported literal brace'):
+            _bash_here_delimiter('<<${x:-{}"x"}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported literal brace'):
+            _executor_problems(fixture(
+                '          cat <<${x:-{}"x"}\n          ${x:-{}"x"}\n          python tests/run_offline.py\n          ${x:-{}x}\n'))
+        self.assertEqual(_bash_here_delimiter('<<${x:-${y:-x}"x"}', 2)[0], '${x:-${y:-x}"x"}')
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-${y:-x}"x"}\n          ${x:-${y:-x}"x"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported dollar pair'):
+            _bash_here_delimiter('<<$${a:-"x"}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported dollar pair'):
+            _executor_problems(fixture(
+                '          cat <<$${a:-"x"}\n          $${a:-"x"}\n          python tests/run_offline.py\n          $${a:-x}\n'))
+        self.assertEqual(_bash_here_delimiter('<<${a:-"x"}', 2)[0], '${a:-"x"}')
+        self.assertEqual(_bash_here_delimiter('<<$$${a:-"x"}', 2)[0], '$$${a:-"x"}')
+        self.assertEqual(_bash_here_delimiter('<<a$\\' + '\n' + "$'x'", 2)[0], 'a$$x')
+        self.assertEqual(_bash_here_delimiter("<<a$$'x'", 2)[0], 'a$$x')
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter("<<a$\\\n'x'", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<a$\\\n"x"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _executor_problems(fixture(
+                '          cat <<a$\\\n          \'x\'\n          a$x\n          python tests/run_offline.py\n          ax\n'))
+        self.assertEqual(_bash_here_delimiter('<<a$$\\' + '\n' + "'x'", 2)[0], 'a$$x')
+        self.assertEqual(_bash_here_delimiter("<<a$'x'", 2)[0], 'ax')
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<""a$\\\n\'x\'', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter("<<a$\\\n\\\n'x'", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _executor_problems(fixture(
+                '          cat <<""a$\\\n          \'x\'\n          a$x\n          python tests/run_offline.py\n          ax\n'))
+        self.assertEqual(_bash_here_delimiter('<<a$$\\' + '\n' + '\\' + '\n' + "'x'", 2)[0], 'a$$x')
+        steps = _workflow_steps(fixture(
+            '          cat <<a$$\\\n          \'x\'\n          a$$x\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<a$\\\n{x:-"x"}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<a$\\\n(echo a)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<a$\\\n((1))', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<""a$\\\n{x:-"x"}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter("<<a$\\\n\\\n{x:-\"x\"}", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _executor_problems(fixture(
+                '          cat <<a$\\\n          {x:-"x"}\n          a${x:-x}\n          python tests/run_offline.py\n          a${x:-"x"}\n'))
+        self.assertEqual(_bash_here_delimiter('<<a$$\\' + '\n' + '{x:-"x"}', 2)[0], 'a$${x:-x}')
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<""${x:-a $\\\n\'x\'}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _executor_problems(fixture(
+                '          cat <<""${x:-a $\\\n          \'x\'}\n          ${x:-a $x}\n          python tests/run_offline.py\n          ${x:-a x}\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<${x:-a $\\\n{y}}', 2)
+        steps = _workflow_steps(fixture(
+            '          cat <<${x:-a b}\n          body\n          ${x:-a b}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<"a$\\\n( echo a )"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<"a$\\\n{x:-$\'y\'}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<"${x:-a $\\\n\'x\'}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter("<<\"${x:-a $\\\n\"x\"}\"", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<"${x:-"a b"}"$\\\n\'x\'', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _bash_here_delimiter('<<"${x:-"a b"}"$\\\n( echo a )', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _bash_here_delimiter('<<"`echo "a b"`"$\\\n\'x\'', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued expansion opener'):
+            _executor_problems(fixture(
+                '          cat <<"a$\\\n          ( echo a )"\n          a$( echo a )\n          python tests/run_offline.py\n          a$(echo a)\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported continued span opener'):
+            _executor_problems(fixture(
+                '          cat <<"${x:-"a b"}"$\\\n          \'x\'\n          ${x:-a b}$x\n          python tests/run_offline.py\n          ${x:-a b}x\n'))
+        self.assertEqual(_bash_here_delimiter('<<"a$\\\n\'x\'"', 2)[0], "a$'x'")
+        self.assertEqual(_bash_here_delimiter('<<"a$$\\\n( echo a )"', 2)[0], 'a$$( echo a )')
+        with self.assertRaisesRegex(ValueError, 'unsupported literal brace'):
+            _bash_here_delimiter('<<"${x:-{}$"x"}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported literal brace'):
+            _executor_problems(fixture(
+                '          cat <<"${x:-{}$"x"}"\n          ${x:-{}x}\n          python tests/run_offline.py\n          ${x:-{}$x}\n'))
+        self.assertEqual(_bash_here_delimiter('<<"${x:-("x"}"', 2)[0], '${x:-(x}')
+        self.assertEqual(_bash_here_delimiter('<<"${x:-($"x"}"', 2)[0], '${x:-(x}')
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in arithmetic span'):
+            _bash_here_delimiter("<<${z:-$(($'x'))}", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in arithmetic span'):
+            _bash_here_delimiter('<<${z:-$(($"x"))}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in arithmetic span'):
+            _executor_problems(fixture(
+                "          z=SAFE\n          cat <<${z:-$(($'x'))}\n          ${z:-$(($'x'))}\n          python tests/run_offline.py\n          ${z:-$(('x'))}\n"))
+        steps = _workflow_steps(fixture(
+            '          cat <<a$((1))\n          body\n          a$((1))\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-x\\\n}', 2)[0], _bash_here_delimiter('<<${z:-x}', 2)[0])
+        self.assertEqual(_bash_here_delimiter('<<a$((x\\\n + 1))', 2)[0], 'a$((x + 1))')
+        self.assertEqual(_bash_here_delimiter('<<${z:-"x\\\ny"}', 2)[0], '${z:-"xy"}')
+        self.assertEqual(_bash_here_delimiter("<<${z:-'x\\\ny'}", 2)[0], "${z:-'x\\\ny'}")
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-x\\\n          }\n          body\n          ${z:-x}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<a<(echo x)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<a>(echo x)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                '          cat <<a<(echo x)\n          a\n          python tests/run_offline.py\n          a<(echo x)\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported legacy arithmetic'):
+            _bash_here_delimiter("<<'a'$[1 + 2]", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported legacy arithmetic'):
+            _executor_problems(fixture(
+                "          cat <<'a'$[1 + 2]\n          a$[1\n          python tests/run_offline.py\n          a$[1 + 2]\n"))
+        self.assertEqual(_bash_here_delimiter('<<`a\\\nb`', 2)[0], '`ab`')
+        steps = _workflow_steps(fixture(
+            '          cat <<`a\\\n          b`\n          `ab`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<`ab`\n          `ab`\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported legacy arithmetic'):
+            _bash_here_delimiter("<<'a'$\\\n[1 + 2]", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported legacy arithmetic'):
+            _executor_problems(fixture(
+                "          cat <<'a'$\\\n          [1 + 2]\n          a$[1\n          python tests/run_offline.py\n          a$[1 + 2]\n"))
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<a<\\\n(echo x)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<a>\\\n(echo x)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<< <\\\n(echo x)', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                '          cat <<a<\\\n          (echo x)\n          a\n          python tests/run_offline.py\n          a<(echo x)\n'))
+        for fragment in ('<<""a<\\', "<<'a'>\\", '<<""<\\'):
+            _word, _quoted, _complete, _end = _bash_here_delimiter(fragment, 2)
+            self.assertIsNone(_word)
+            self.assertFalse(_complete)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                '          cat <<""a<\\\n          (echo x)\n          a\n          python tests/run_offline.py\n          a<(echo x)\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                "          cat <<'a'>\\\n          (echo x)\n          a\n          python tests/run_offline.py\n          a>(echo x)\n"))
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<"${x:-<(echo  x)}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<"${x:->(echo  x)}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _bash_here_delimiter('<<${x:-<(echo  x)}', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                '          cat <<"${x:-<(echo  x)}"\n          ${x:-<(echo  x)}\n          python tests/run_offline.py\n          ${x:-<(echo x)}\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported process substitution'):
+            _executor_problems(fixture(
+                '          cat <<"${x:->(echo  x)}"\n          ${x:->(echo  x)}\n          python tests/run_offline.py\n          ${x:->(echo x)}\n'))
+        self.assertEqual(_bash_here_delimiter('<<"${x:-"<(echo  x)"}"', 2)[0], '${x:-<(echo  x)}')
+        self.assertEqual(_bash_here_delimiter("<<${x:-'<(echo  x)'}", 2)[0], "${x:-'<(echo  x)'}")
+        steps = _workflow_steps(fixture(
+            '          cat <<\\\n          -EOF\n          -EOF\n          python tests/run_offline.py\n          EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<\\\n          -EOF\n          -EOF\n          python tests/run_offline.py\n          EOF\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<"${x:-\'<(echo  x)\'}"', 2)[0], "${x:-'<(echo  x)'}")
+        self.assertEqual(_bash_here_delimiter('<<a$$[x]', 2)[0], 'a$$[x]')
+        self.assertEqual(_bash_here_delimiter('<<a$$[1 + 2]', 2)[0], 'a$$[1')
+        with self.assertRaisesRegex(ValueError, 'unsupported continued single-quoted segment'):
+            _bash_here_delimiter('<<"${z:-\'x\\\n\'}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported continued single-quoted segment'):
+            _executor_problems(fixture(
+                '          cat <<"${z:-\'x\\\n          \'}"\n          ${z:-\'x\'}\n          python tests/run_offline.py\n'))
+        self.assertEqual(_bash_here_delimiter("<<${z:-$'a\\'b'}", 2)[0], "${z:-'a'\\''b'}")
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-$'a\\'b'}\n          ${z:-'a'\\''b'}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported control byte in ANSI-C segment'):
+            _bash_here_delimiter("<<${z:-$'\\x01'}", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported control byte in ANSI-C segment'):
+            _bash_here_delimiter("<<${z:-$'\\x7f'}", 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported control byte in ANSI-C segment'):
+            _executor_problems(fixture(
+                "          cat <<${z:-$'\\x01'}\n          ${z:-'\x01\x01'}\n          python tests/run_offline.py\n          ${z:-'\x01'}\n          python tests/run_offline.py\n"))
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${z%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${z%%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${z%$"x"}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _executor_problems(fixture(
+                '          cat <<"${z%$' + "'x'" + '}"\n          ${z%x}\n          python tests/run_offline.py\n          ${z%\'x\'}\n'))
+        self.assertEqual(_bash_here_delimiter('<<"${z:-$' + "'x'" + '}"', 2)[0], '${z:-x}')
+        self.assertEqual(_bash_here_delimiter('<<${z%$' + "'x'" + '}', 2)[0], "${z%'x'}")
+        steps = _workflow_steps(fixture(
+            '          cat <<"${z:-$' + "'x'" + '}"\n          body\n          ${z:-x}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${!a%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[0]%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${z\\\n%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${z%($' + "'x'" + ')}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _executor_problems(fixture(
+                '          cat <<"${a[0]%$' + "'x'" + '}"\n          ${a[0]%x}\n          python tests/run_offline.py\n          ${a[0]%\'x\'}\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded escape in ANSI-C segment'):
+            _bash_here_delimiter('<<"${z:-$' + "'a\"b'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded escape in ANSI-C segment'):
+            _bash_here_delimiter('<<"${z:-$' + "'a\\\\b'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded escape in ANSI-C segment'):
+            _executor_problems(fixture(
+                '          cat <<"${z:-$' + "'a\"b'" + '}"\n          ${z:-a"b}\n          python tests/run_offline.py\n          ${z:-ab}\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[' + "'\]'" + ']%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a["]"]%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[\\]]%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${!%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _executor_problems(fixture(
+                '          cat <<"${!%$' + "'x'" + '}"\n          ${!%x}\n          python tests/run_offline.py\n          ${!%\'x\'}\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _bash_here_delimiter('<<"${z:-' + "'\\'" + '$( echo a )}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported command substitution'):
+            _executor_problems(fixture(
+                '          cat <<"${z:-' + "'\\'" + '$( echo a )}"\n          ${z:-\'\\\'$( echo a )}\n          python tests/run_offline.py\n          ${z:-\'\\\'$(echo a)}\n'))
+        self.assertEqual(_bash_here_delimiter('<<"${z:-' + "'\\'" + "$'x'}" + '"', 2)[0], "${z:-'\\'x}")
+        self.assertEqual(_bash_here_delimiter("<<\"${z:-\\'$'x'}\"", 2)[0], "${z:-\\'x}")
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${!#$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[' + "'\\'" + ']%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[' + '${b:-}' + ']%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[`echo ]`]%$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${$$#$' + "'x'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported mixed quotes'):
+            _bash_here_delimiter('<<"${z:-"\'"$( echo a )}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported mixed quotes'):
+            _bash_here_delimiter('<<"${z:-\'"\'$( echo a )}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported mixed quotes'):
+            _bash_here_delimiter('<<"${z:-\'"\'$\'x\'}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported mixed quotes'):
+            _bash_here_delimiter('<<"${z:-\'"\'$"x"}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported mixed quotes'):
+            _executor_problems(fixture(
+                '          cat <<"${z:-"\'"$( echo a )}"\n          ${z:-"$( echo a )}"\n          python tests/run_offline.py\n          ${z:-"$(echo a)}"\n'))
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[$' + "'\\''" + ']%$' + "'y'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[)]%$' + "'y'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[(]%$' + "'y'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported quoted segment in pattern operand'):
+            _bash_here_delimiter('<<"${a[[]%$' + "'y'" + '}"', 2)
+        self.assertEqual(_bash_here_delimiter('<<"${a[$' + "'x'" + ']}"', 2)[0], '${a[x]}')
+        self.assertEqual(_bash_here_delimiter('<<"${a[0]:-$' + "'x'" + '}"', 2)[0], '${a[0]:-x}')
+        self.assertEqual(_bash_here_delimiter("<<${z:-$'\\''}", 2)[0], "${z:-\\'}")
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-$'\\''}\n          ${z:-''\\'''}\n          python tests/run_offline.py\n          ${z:-\\'}\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-$'\\''}\n          body\n          ${z:-\\'}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded NUL'):
+            _bash_here_delimiter('<<"${z:-$' + "'\\0'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded NUL'):
+            _bash_here_delimiter('<<"${z:-$' + "'\\x0'" + '}"', 2)
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded NUL'):
+            _executor_problems(fixture(
+                '          cat <<"${z:-$' + "'\\0'" + '}"\n          ${z:-}\n          python tests/run_offline.py\n          ${z:-\n          python tests/run_offline.py\n'))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`# x\\\n`}', 2)[0], '${z:-`# x`}')
+        self.assertEqual(_bash_here_delimiter('<<${z:-`echo x`}', 2)[0], '${z:-`echo x`}')
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`# x\\\n          `}\n          python tests/run_offline.py\n          ${z:-`# x`}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`# x\\\n          `}\n          BODY\n          ${z:-`# x`}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-"${w:-$' + "'x'" + '}"}', 2)[0], '${z:-"${w:-x}"}')
+        self.assertEqual(_bash_here_delimiter('<<${a:-"${b:-${c:-$' + "'x'" + '}}"}', 2)[0], '${a:-"${b:-${c:-x}}"}')
+        self.assertEqual(_bash_here_delimiter('<<${z:-"${w:-$' + "'\\''" + '}"}', 2)[0], '${z:-"${w:-\'}"}')
+        self.assertEqual(_bash_here_delimiter('<<${z:-"${w:-$' + "'a\\'b'" + '}"}', 2)[0], '${z:-"${w:-a\'b}"}')
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded NUL'):
+            _bash_here_delimiter('<<${z:-"${w:-$' + "'\\0'" + '}"}', 2)
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-"${w:-$' + "'x'" + '}"}\n          ${z:-"${w:-\'x\'}"}\n          python tests/run_offline.py\n          ${z:-"${w:-x}"}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-"${w:-$' + "'x'" + '}"}\n          BODY\n          ${z:-"${w:-x}"}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        with self.assertRaisesRegex(ValueError, 'unsupported decoded NUL'):
+            _executor_problems(fixture(
+                '          cat <<${z:-"${w:-$' + "'\\0'" + '}"}\n          ${z:-"${w:-\'\'}"}\n          python tests/run_offline.py\n          ${z:-"${w:-\n          python tests/run_offline.py\n'))
+        self.assertEqual(_bash_here_delimiter('<< \\\n-EOF', 2)[0], '-EOF')
+        self.assertEqual(_bash_here_delimiter('<<\\\n-EOF', 2)[0], 'EOF')
+        steps = _workflow_steps(fixture(
+            '          cat << \\\n          -EOF\n          EOF\n          python tests/run_offline.py\n          -EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat << \\\n          -EOF\n          EOF\n          python tests/run_offline.py\n          -EOF\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`${z:-$' + "'x'" + '}`}', 2)[0], '${z:-`${z:-$\'x\'}`}')
+        self.assertEqual(_bash_here_delimiter('<<${z:-$' + "'x'" + '}', 2)[0], "${z:-'x'}")
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`${z:-$' + "'x'" + '}`}\n          ${z:-`${z:-\'x\'}`}\n          python tests/run_offline.py\n          ${z:-`${z:-$\'x\'}`}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`${z:-$' + "'x'" + '}`}\n          BODY\n          ${z:-`${z:-$\'x\'}`}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`$(echo a # x\\\n)`}', 2)[0], '${z:-`$(echo a # x)`}')
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`$(echo a # x\\\n          )`}\n          ${z:-`$(echo a)`}\n          python tests/run_offline.py\n          ${z:-`$(echo a # x)`}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`$(echo a # x\\\n          )`}\n          BODY\n          ${z:-`$(echo a # x)`}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`$(echo a\n)`}', 2)[0], '${z:-`$(echo a\n)`}')
+        self.assertEqual(_bash_here_delimiter('<<${z:-`$(echo a\n\n)`}', 2)[0], '${z:-`$(echo a\n\n)`}')
+        self.assertEqual(_bash_here_delimiter('<<$((1\n))', 2)[0], '$((1\n))')
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`$(echo a\n          )`}\n          ${z:-`$(echo a)`}\n          python tests/run_offline.py\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter("<<${z:-`'`}", 2), ("${z:-`'`}", False, True, 11))
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-`'`}\n          ${z:-`'`}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            "          cat <<-$'\\tEND'\n          \tEND\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            "          cat <<-$'\\tEND'\n          \t\tEND\n          python tests/run_offline.py\n          \tEND\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            "          cat <<-$'\\tEND'\n          END\n          python tests/run_offline.py\n          \tEND\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter("<<${z:-`${z:-'}`}", 2), ("${z:-`${z:-'}`}", False, True, 17))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`${z:-"}`}', 2), ('${z:-`${z:-"}`}', False, True, 17))
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-`${z:-'}`}\n          python tests/run_offline.py\n          ${z:-`${z:-'}`}\n"))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            "          cat <<${z:-`${z:-'}`}\n          ${z:-`${z:-'}`}\n          python tests/run_offline.py\n"))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`${`}', 2), ('${z:-`${`}', False, True, 12))
+        self.assertEqual(_bash_here_delimiter('<<${z:-`$(`}', 2), ('${z:-`$(`}', False, True, 12))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`${`}\n          python tests/run_offline.py\n          ${z:-`${`}\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<${z:-`${`}\n          ${z:-`${`}\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<-\\\n          -EOF\n          EOF\n          python tests/run_offline.py\n          -EOF\n'))
+        self.assertFalse(_is_runner(steps[0]['run']))
+        steps = _workflow_steps(fixture(
+            '          cat <<-\\\n          -EOF\n          EOF\n          python tests/run_offline.py\n          -EOF\n          python tests/run_offline.py\n'))
+        self.assertTrue(_is_runner(steps[0]['run']))
 
     def test_executor_rejects_a_rollout_suffix_carrier(self):
         text = """jobs:
