@@ -27,7 +27,485 @@ import run_offline
 def _workflow_blocks(lines, pattern):
     starts = [i for i, line in enumerate(lines) if re.match(pattern, line)]
     for start, end in zip(starts, starts[1:] + [len(lines)]):
-        yield lines[start].strip(), lines[start + 1:end]
+        yield lines[start], lines[start + 1:end]
+
+
+def _compact_value(text, p):
+    key_col = p
+    i = _after_properties(text, p)
+    if i >= len(text):
+        return None
+    if text[i] in '"\'':
+        q = text[i]
+        i += 1
+        while i < len(text):
+            if q == '"' and text[i] == '\\':
+                i += 2
+                continue
+            if text[i] == q:
+                if q == "'" and text[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                break
+            i += 1
+        i += 1
+        while i < len(text) and text[i] in ' \t':
+            i += 1
+        if i >= len(text) or text[i] != ':':
+            return None
+        colon = i
+    else:
+        depth = 0
+        colon = -1
+        j = i
+        _flow_key = text[i] in '{['
+        _in_s = False
+        _in_d = False
+        _flow_plain = False
+        _closed = set()
+        while j < len(text):
+            ch = text[j]
+            if _in_d:
+                if ch == '\\':
+                    j += 2
+                    continue
+                if ch == '"':
+                    _in_d = False
+                    _closed.add(j)
+                j += 1
+                continue
+            if _in_s:
+                if ch == "'" and text[j + 1:j + 2] == "'":
+                    j += 2
+                    continue
+                if ch == "'":
+                    _in_s = False
+                    _closed.add(j)
+                j += 1
+                continue
+            if _flow_key and not _flow_plain and ch == '!' \
+                    and text[j + 1:j + 2] == '<' \
+                    and _is_property_position(text, j):
+                end = text.find('>', j + 2)
+                j = len(text) if end == -1 else end + 1
+                continue
+            if _flow_key and not _flow_plain and ch in '!&*' \
+                    and _is_property_position(text, j) \
+                    and not (ch == '!' and text[j + 1:j + 2] == '<'):
+                while j < len(text) and text[j] not in ' \t[]{},:':
+                    j += 1
+                continue
+            if _flow_key and not _flow_plain and ch == '"':
+                _in_d = True
+                j += 1
+                continue
+            if _flow_key and not _flow_plain and ch == "'":
+                _in_s = True
+                j += 1
+                continue
+            if ch == '#' and (j == 0 or text[j - 1] in ' \t'
+                              or (j - 1) in _closed
+                              or (_flow_key and text[j - 1] in ',{}[]')):
+                break
+            if _flow_key and ch in '{[':
+                depth += 1
+                _flow_plain = False
+            elif _flow_key and ch in '}]':
+                depth -= 1
+                _flow_plain = False
+            elif ch == ':' and depth == 0 \
+                    and text[j + 1:j + 2] in ('', ' ', '\t'):
+                colon = j
+                break
+            elif _flow_key and ch == ',' and depth == 0:
+                break
+            elif ch == ',':
+                _flow_plain = False
+            elif ch == ':' and (not _flow_plain
+                                or text[j + 1:j + 2] in ('', ' ', '\t')):
+                _flow_plain = False
+            elif ch == '?' and not _flow_plain \
+                    and text[j + 1:j + 2] in ('', ' ', '\t'):
+                _flow_plain = False
+            elif ch not in ' \t':
+                _flow_plain = True
+            j += 1
+        if colon == -1:
+            return None
+    _vs = colon + 1
+    while _vs < len(text) and text[_vs] in ' \t':
+        _vs += 1
+    _vs = _after_properties(text, _vs)
+    value = _strip_properties(_flow_strip_comments(text[colon + 1:])).strip()
+    if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', value):
+        return ('block', key_col, None)
+    if not value or value in ('!', '&'):
+        return ('empty', key_col, None)
+    if value[0] in '{[' or value[0] in '"\'':
+        return ('flow', key_col, _vs)
+    return ('plain', key_col, None)
+
+
+def _boundary_state():
+    return {'depth': 0, 'in_single': False, 'in_double': False,
+            'block': None, 'plain': None, 'flow_plain': False, 'last': None}
+
+
+def _boundary_open(state):
+    return state['depth'] > 0 or state['in_single'] or state['in_double']
+
+
+def _prefix_columns(text, is_header):
+    p = 0
+    last_dash = None
+    m = re.match(r'(?:-\s+)*-(?=\s|$)', text)
+    if m:
+        last_dash = m.group(0).rfind('-')
+        p = m.end()
+        while p < len(text) and text[p] in ' \t':
+            p += 1
+    node = p
+    qmark = False
+    qpos = None
+    q = _after_properties(text, p)
+    if text[q:q + 1] == '?' and text[q + 1:q + 2] in ('', ' ', '\t'):
+        qmark = True
+        qpos = q
+        node = q + 1
+        while node < len(text) and text[node] in ' \t':
+            node += 1
+        q = _after_properties(text, q + 1)
+        m = re.match(r'(?:-\s+)*-(?=\s|$)', text[q:])
+        if m:
+            last_dash = q + m.group(0).rfind('-')
+            node = q + m.end()
+            while node < len(text) and text[node] in ' \t':
+                node += 1
+    if last_dash is not None and (not qmark or last_dash > qpos):
+        _drest = _strip_properties(
+            _flow_strip_comments(text[last_dash + 1:])).strip()
+        if _drest in ('', '!', '&'):
+            node = last_dash
+    elif qmark:
+        _rest = _strip_properties(_flow_strip_comments(text[node:])).strip()
+        if _rest in ('', '-', '!', '&'):
+            node = qpos
+    return node, last_dash, qmark, qpos
+
+
+def _boundary_feed(state, line, item_indent, is_header):
+    raw_indent = len(line) - len(line.lstrip()) if line.strip() else None
+    text = line.strip()
+    if state['block'] is not None:
+        if raw_indent is None or raw_indent > state['block']:
+            return
+        state['block'] = None
+    if state['plain'] is not None:
+        if (raw_indent is None or raw_indent > state['plain']) \
+                and not (state['in_single'] or state['in_double']):
+            return
+        state['plain'] = None
+    if not text or (text.startswith('#')
+                    and not (state['in_single'] or state['in_double'])):
+        return
+    _started_in_quote = state['in_single'] or state['in_double']
+    _started_in_flow = state['depth'] > 0
+    _vstarts = set()
+    _plain_line = False
+    _span_start = None
+    _span_end = None
+    _dm0 = re.match(r'(?:-\s+)+', text)
+    if _dm0:
+        _span_start = _dm0.end()
+        _p = _dm0.end()
+        while _p < len(text) and text[_p] in '!&':
+            if text[_p] == '!' and text[_p + 1:_p + 2] == '<':
+                _gt = text.find('>', _p + 2)
+                _sp = len(text) if _gt == -1 else _gt + 1
+            else:
+                _sp = _p + 1
+                while _sp < len(text) and text[_sp] not in ' \t':
+                    _sp += 1
+            _span_end = _sp
+            _p = _sp
+            while _p < len(text) and text[_p] in ' \t':
+                _p += 1
+    _prev_last = state['last']
+    node_off, last_dash, qmark, qpos = _prefix_columns(text, is_header)
+    _node_scalar = _after_properties(text, node_off)
+    if not _started_in_quote and not _started_in_flow:
+        _node = _strip_properties(_flow_strip_comments(text)).strip()
+        if _node and _node not in ('!', '&'):
+            state['last'] = raw_indent + node_off
+    colon_seen = False
+    _closed_quotes = set()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if state['in_double']:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                state['in_double'] = False
+                _closed_quotes.add(i)
+            i += 1
+            continue
+        if state['in_single']:
+            if ch == "'" and text[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                state['in_single'] = False
+                _closed_quotes.add(i)
+            i += 1
+            continue
+        if ch == '!' and text[i + 1:i + 2] == '<' \
+                and not (state['depth'] > 0 and state['flow_plain']) \
+                and (_is_property_position(text, i)
+                     or (_span_end is not None and _span_start <= i < _span_end)):
+            end = text.find('>', i + 2)
+            i = len(text) if end == -1 else end + 1
+            continue
+        if ch == '#' and (i == 0 or text[i - 1] in ' \t'
+                          or (i - 1) in _closed_quotes
+                          or (not _plain_line
+                              and text[i - 1] in ',{}[]')):
+            break
+        if state['depth'] > 0:
+            if not state['flow_plain'] and ch in '!&' \
+                    and (_is_property_position(text, i)
+                         or (_span_end is not None
+                             and _span_start <= i < _span_end)):
+                if ch == '!' and text[i + 1:i + 2] == '<':
+                    end = text.find('>', i + 2)
+                    i = len(text) if end == -1 else end + 1
+                else:
+                    while i < len(text) and text[i] not in ' \t[]{},:':
+                        i += 1
+                _j = i
+                while _j < len(text) and text[_j] in ' \t':
+                    _j += 1
+                if _j < len(text) and text[_j] == ':':
+                    _j += 1
+                    while _j < len(text) and text[_j] in ' \t':
+                        _j += 1
+                    _vstarts.add(_j)
+                continue
+            if not state['flow_plain'] and ch == '*' \
+                    and _is_property_position(text, i):
+                while i < len(text) and text[i] not in ' \t[]{},:':
+                    i += 1
+                _j = i
+                while _j < len(text) and text[_j] in ' \t':
+                    _j += 1
+                if _j < len(text) and text[_j] == ':':
+                    _j += 1
+                    while _j < len(text) and text[_j] in ' \t':
+                        _j += 1
+                    _vstarts.add(_j)
+                continue
+            if ch in '{[':
+                state['depth'] += 1
+                state['flow_plain'] = False
+            elif ch in '}]':
+                state['depth'] -= 1
+                state['flow_plain'] = False
+            elif ch in ',':
+                state['flow_plain'] = False
+            elif ch == ':' and (not state['flow_plain']
+                                or text[i + 1:i + 2] in ('', ' ', '\t')):
+                state['flow_plain'] = False
+            elif ch == '?' and not state['flow_plain'] \
+                    and text[i + 1:i + 2] in ('', ' ', '\t'):
+                state['flow_plain'] = False
+            elif ch in '"\'' and not state['flow_plain'] \
+                    and (i in _vstarts or _quote_opens(text, i)):
+                if ch == '"':
+                    state['in_double'] = True
+                else:
+                    state['in_single'] = True
+                state['flow_plain'] = False
+            elif ch not in ' \t':
+                state['flow_plain'] = True
+            i += 1
+            continue
+        if not _plain_line and state['depth'] == 0 \
+                and (i == _node_scalar or i in _vstarts) \
+                and ch not in ' \t"\'{[]|>&!*#':
+            _plain_line = True
+        if ch in '"\'' and not _plain_line and (i == node_off
+                                                or i == _node_scalar
+                                                or i in _vstarts
+                                                or _quote_opens(text, i)):
+            if ch == '"':
+                state['in_double'] = True
+            else:
+                state['in_single'] = True
+            i += 1
+            continue
+        if ch in '{[' and (i == node_off or i == _node_scalar or colon_seen):
+            state['depth'] += 1
+            i += 1
+            continue
+        if ch == ':' and not colon_seen and text[i + 1:i + 2] in ('', ' ', '\t'):
+            colon_seen = True
+            _plain_line = False
+            value = _strip_properties(_flow_strip_comments(text[i + 1:])).strip()
+            if not value or value in ('!', '&'):
+                i += 1
+                continue
+            if value[0] in '{[' or value[0] in '"\'':
+                if i == _node_scalar:
+                    _pre0 = i + 1
+                    while _pre0 < len(text) and text[_pre0] in ' \t':
+                        _pre0 += 1
+                    _cm = _compact_value(text, _pre0)
+                    if _cm is not None:
+                        _kind, _col, _vs = _cm
+                        if _kind == 'block':
+                            state['block'] = raw_indent + _col
+                            return
+                        if _kind == 'plain':
+                            state['plain'] = raw_indent + _col
+                            return
+                        if _kind == 'empty':
+                            state['last'] = raw_indent + _col
+                            return
+                        state['last'] = raw_indent + _col
+                        if _vs is not None:
+                            _vstarts.add(_vs)
+                            _plain_line = False
+                            i = _vs
+                        else:
+                            i += 1
+                        continue
+                i += 1
+                continue
+            if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', value):
+                state['block'] = raw_indent + node_off
+                return
+            _p = i + 1
+            while _p < len(text) and text[_p] in ' \t':
+                _p += 1
+            _pre = _p
+            _p = _after_properties(text, _p)
+            _inner_dash = None
+            _qpos2 = None
+            _dm = re.match(r'(?:-\s+)*-(?=\s|$)', text[_p:])
+            if _dm:
+                _inner_dash = _p + _dm.group(0).rfind('-')
+                _p += _dm.end()
+                while _p < len(text) and text[_p] in ' \t':
+                    _p += 1
+                _pre = _p
+                _p = _after_properties(text, _p)
+            if text[_p:_p + 1] == '?' and text[_p + 1:_p + 2] in ('', ' ', '\t'):
+                _qpos2 = _p
+                _p += 1
+                while _p < len(text) and text[_p] in ' \t':
+                    _p += 1
+                _pre = _p
+                _p = _after_properties(text, _p)
+                _dm = re.match(r'(?:-\s+)*-(?=\s|$)', text[_p:])
+                if _dm:
+                    _inner_dash = _p + _dm.group(0).rfind('-')
+                    _p += _dm.end()
+                    while _p < len(text) and text[_p] in ' \t':
+                        _p += 1
+                    _pre = _p
+                    _p = _after_properties(text, _p)
+            _walked = _inner_dash is not None or _qpos2 is not None
+            if _walked:
+                _vstarts.add(_p)
+                _vnode = _strip_properties(
+                    _flow_strip_comments(text[_p:])).strip()
+                _parent = (_inner_dash if (_inner_dash is not None
+                                           and (_qpos2 is None
+                                                or _inner_dash > _qpos2))
+                           else _qpos2)
+                if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', _vnode):
+                    state['block'] = raw_indent + _parent
+                    return
+            if _walked or i == _node_scalar:
+                _cm = _compact_value(text, _pre)
+                if _cm is not None:
+                    _kind, _col, _vs = _cm
+                    if _kind == 'block':
+                        state['block'] = raw_indent + _col
+                        return
+                    if _kind == 'plain':
+                        state['plain'] = raw_indent + _col
+                        return
+                    if _kind == 'empty':
+                        state['last'] = raw_indent + _col
+                        return
+                    state['last'] = raw_indent + _col
+                    if _vs is not None:
+                        _vstarts.add(_vs)
+                        _plain_line = False
+                        i = _vs
+                    else:
+                        i += 1
+                    continue
+            if _walked:
+                if _vnode and _vnode[0] not in '{[' and _vnode[0] not in '"\'':
+                    state['plain'] = raw_indent + _parent
+                    return
+                if _vnode in ('', '!', '&'):
+                    state['last'] = raw_indent + _parent
+                i += 1
+                continue
+            state['plain'] = raw_indent + node_off
+            return
+        i += 1
+    if state['depth'] == 0 and not (state['in_single'] or state['in_double']) \
+            and not colon_seen and not _started_in_quote \
+            and not _started_in_flow:
+        node = _strip_properties(_flow_strip_comments(text)).strip()
+        if re.fullmatch(r'(?:-\s+)*-\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                        r'(?:\?\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                        r'(?:(?:-\s+)*-\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*)?)?'
+                        r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', node):
+            if qmark and qpos is not None:
+                _bbase = last_dash if last_dash is not None \
+                    and last_dash > qpos else qpos
+            else:
+                _bbase = last_dash if last_dash is not None else node_off
+            state['block'] = raw_indent + _bbase
+            return
+        if re.fullmatch(r'(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                        r'(?:\?\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                        r'(?:(?:-\s+)*-\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*)?)?'
+                        r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', node):
+            if last_dash is not None:
+                state['block'] = raw_indent + last_dash
+            elif qmark and qpos is not None:
+                state['block'] = raw_indent + qpos
+            else:
+                state['block'] = _prev_last if _prev_last is not None \
+                    else raw_indent + node_off
+            return
+        if qmark and qpos is not None:
+            _qbase = last_dash if last_dash is not None \
+                and last_dash > qpos else qpos
+            _rest = _strip_properties(
+                _flow_strip_comments(text[_qbase + 1:])).strip()
+            if _rest and _rest not in ('-', '!', '&') \
+                    and _rest[0] not in '{[' and _rest[0] not in '"\'':
+                state['plain'] = raw_indent + _qbase
+        if node and node[0] not in '{[' and node != '-' and not qmark \
+                and not _is_property_only(text):
+            if last_dash is not None:
+                _drest = _strip_properties(
+                    _flow_strip_comments(text[last_dash + 1:])).strip()
+                if _drest and _drest not in ('-', '!', '&') \
+                        and _drest[0] not in '{[' and _drest[0] not in '"\'':
+                    state['plain'] = raw_indent + last_dash
+            elif not is_header and _prev_last is not None:
+                state['plain'] = _prev_last
+            else:
+                state['plain'] = raw_indent + node_off
 
 
 def _workflow_jobs(text):
@@ -60,7 +538,21 @@ def _field_key_value(header):
 
 
 def _is_property_only(line):
-    return not _strip_properties(_flow_strip_comments(line.strip())).strip()
+    return _strip_properties(_flow_strip_comments(line.strip())).strip() in ('', '!', '&')
+
+
+def _after_properties(text, p):
+    while True:
+        while p < len(text) and text[p] in ' \t':
+            p += 1
+        if p >= len(text) or text[p] not in '!&':
+            return p
+        if text[p] == '!' and text[p + 1:p + 2] == '<':
+            gt = text.find('>', p + 2)
+            p = len(text) if gt == -1 else gt + 1
+        else:
+            while p < len(text) and text[p] not in ' \t':
+                p += 1
 
 
 def _workflow_fields(lines, indent):
@@ -100,7 +592,7 @@ def _workflow_fields(lines, indent):
                     if closed:
                         key_text = _flow_scalar(key_text[:scan + 1])
                         break
-                    key_text += '\n' + lines[j].strip()
+                    key_text += '\n' + lines[j]
                     j += 1
             if key_text and re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', key_text):
                 indicator = key_text
@@ -203,7 +695,7 @@ def _workflow_fields(lines, indent):
                     if cand_indent > indent and candidate[:1] in ('{', '['):
                         scan_value = candidate
                         start = nxt
-                        line += '\n' + cand_line.strip()
+                        line += '\n' + cand_line
                     elif cand_indent > indent and candidate[:1] in ('"', "'"):
                         probe = candidate
                         scan = 1
@@ -224,14 +716,14 @@ def _workflow_fields(lines, indent):
                         if not closed or not rest.startswith(':'):
                             scan_value = candidate
                             start = nxt
-                            line += '\n' + cand_line.strip()
+                            line += '\n' + cand_line
             if scan_value[:1] in ('{', '['):
                 probe = scan_value
                 j = start
                 while _flow_brace_depth(_flow_strip_comments(probe)) > 0 and j + 1 < len(cleaned):
                     j += 1
-                    line += '\n' + cleaned[j].strip()
-                    probe += '\n' + cleaned[j].strip()
+                    line += '\n' + cleaned[j]
+                    probe += '\n' + cleaned[j]
                 i = j
             if scan_value[:1] in ('"', "'"):
                 quote = scan_value[0]
@@ -255,8 +747,8 @@ def _workflow_fields(lines, indent):
                     if closed or j + 1 >= len(cleaned):
                         break
                     j += 1
-                    line += '\n' + cleaned[j].strip()
-                    probe += '\n' + cleaned[j].strip()
+                    line += '\n' + cleaned[j]
+                    probe += '\n' + cleaned[j]
                 i = j
         joined.append(line)
         i += 1
@@ -277,6 +769,10 @@ def _workflow_env(fields, indent):
         if start is not None and _strip_properties(lines[start].strip()).startswith('{'):
             value = _strip_properties(lines[start].strip())
             lines = lines[start + 1:]
+        elif start is not None and _strip_properties(lines[start].strip()).startswith('*'):
+            value = _strip_properties(lines[start].strip())
+    if value.startswith('*'):
+        raise ValueError(f'unsupported alias env value: {value[:60]}')
     if value.startswith('{'):
         idx = 0
         while _flow_brace_depth(_flow_strip_comments(value)) > 0 and idx < len(lines):
@@ -335,6 +831,10 @@ def _flow_brace_depth(text):
     depth = 0
     in_single = False
     in_double = False
+    flow_plain = False
+    vstarts = set()
+    vcolons = set()
+    propspans = []
     i = 0
     while i < len(text):
         ch = text[i]
@@ -358,14 +858,38 @@ def _flow_brace_depth(text):
             end = text.find('>', i + 2)
             i = len(text) if end == -1 else end + 1
             continue
-        if ch == '"' and _quote_opens(text, i):
+        if not flow_plain and ch in '!&*' and _is_property_position(text, i) \
+                and not (ch == '!' and text[i + 1:i + 2] == '<'):
+            j = i
+            while j < len(text) and text[j] not in ' \t[]{},:':
+                j += 1
+            propspans.append((i, j))
+            vstarts.add(_after_properties(text, j))
+            if j < len(text) and text[j] == ':':
+                vcolons.add(j)
+                vstarts.add(_after_properties(text, j + 1))
+        if ch == '"' and not flow_plain and (i in vstarts or _quote_opens(text, i)):
             in_double = True
-        elif ch == "'" and _quote_opens(text, i):
+            flow_plain = False
+        elif ch == "'" and not flow_plain and (i in vstarts or _quote_opens(text, i)):
             in_single = True
+            flow_plain = False
         elif ch in '{[':
             depth += 1
+            flow_plain = False
         elif ch in '}]':
             depth -= 1
+            flow_plain = False
+        if ch == ',':
+            flow_plain = False
+        elif ch == ':' and (i in vcolons or not flow_plain
+                            or text[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r')):
+            flow_plain = False
+        elif ch == '?' and not flow_plain \
+                and text[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r'):
+            flow_plain = False
+        elif ch not in ' \t\n\r"\'[]{}' and not any(a <= i < b for a, b in propspans):
+            flow_plain = True
         i += 1
     return depth
 
@@ -385,6 +909,10 @@ def _flow_mapping(text):
     if not (text.startswith('{') and text.endswith('}')):
         return {}
     inner = text[1:-1]
+    vstarts = set()
+    vcolons = set()
+    propspans = []
+    flow_plain = False
     parts = []
     depth = 0
     in_single = False
@@ -419,14 +947,38 @@ def _flow_mapping(text):
             buf.append(inner[i:end])
             i = end
             continue
-        if ch == '"' and _quote_opens(inner, i):
+        if not flow_plain and ch in '!&*' and _is_property_position(inner, i) \
+                and not (ch == '!' and inner[i + 1:i + 2] == '<'):
+            j = i
+            while j < len(inner) and inner[j] not in ' \t[]{},:':
+                j += 1
+            propspans.append((i, j))
+            vstarts.add(_after_properties(inner, j))
+            if j < len(inner) and inner[j] == ':':
+                vcolons.add(j)
+                vstarts.add(_after_properties(inner, j + 1))
+        if ch == '"' and not flow_plain and (i in vstarts or _quote_opens(inner, i)):
             in_double = True
-        elif ch == "'" and _quote_opens(inner, i):
+            flow_plain = False
+        elif ch == "'" and not flow_plain and (i in vstarts or _quote_opens(inner, i)):
             in_single = True
+            flow_plain = False
         elif ch in '{[':
             depth += 1
+            flow_plain = False
         elif ch in '}]':
             depth -= 1
+            flow_plain = False
+        if ch == ',':
+            flow_plain = False
+        elif ch == ':' and (i in vcolons or not flow_plain
+                            or inner[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r')):
+            flow_plain = False
+        elif ch == '?' and not flow_plain \
+                and inner[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r'):
+            flow_plain = False
+        elif ch not in ' \t\n\r"\'[]{}' and not any(a <= i < b for a, b in propspans):
+            flow_plain = True
         if ch == ',' and depth == 0:
             parts.append(''.join(buf))
             buf = []
@@ -673,6 +1225,7 @@ def _flow_strip_comments(text):
     out = []
     in_single = False
     in_double = False
+    _closed = set()
     i = 0
     while i < len(text):
         ch = text[i]
@@ -684,6 +1237,7 @@ def _flow_strip_comments(text):
                 continue
             if ch == '"':
                 in_double = False
+                _closed.add(i)
             i += 1
             continue
         if in_single:
@@ -694,6 +1248,7 @@ def _flow_strip_comments(text):
                 continue
             if ch == "'":
                 in_single = False
+                _closed.add(i)
             i += 1
             continue
         if ch == '!' and i + 1 < len(text) and text[i + 1] == '<' and _is_property_position(''.join(out), len(''.join(out))):
@@ -702,7 +1257,8 @@ def _flow_strip_comments(text):
             out.append(text[i:end])
             i = end
             continue
-        if ch == '#' and (i == 0 or text[i - 1] in ' \t\n,{}'):
+        if ch == '#' and (i == 0 or text[i - 1] in ' \t\n,{}[]'
+                          or (i - 1) in _closed):
             while i < len(text) and text[i] != '\n':
                 i += 1
             continue
@@ -715,64 +1271,559 @@ def _flow_strip_comments(text):
     return ''.join(out)
 
 
+def _flow_sequence_items(value):
+    inner = value[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    depth = 0
+    in_single = False
+    in_double = False
+    vstarts = set()
+    vcolons = set()
+    propspans = []
+    flow_plain = False
+    start = 0
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_double:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if inner[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if ch == '!' and i + 1 < len(inner) and inner[i + 1] == '<' and _is_property_position(inner, i):
+            end = inner.find('>', i + 2)
+            i = len(inner) if end == -1 else end + 1
+            continue
+        if not flow_plain and ch in '!&*' and _is_property_position(inner, i) \
+                and not (ch == '!' and inner[i + 1:i + 2] == '<'):
+            j = i
+            while j < len(inner) and inner[j] not in ' \t[]{},:':
+                j += 1
+            propspans.append((i, j))
+            vstarts.add(_after_properties(inner, j))
+            if j < len(inner) and inner[j] == ':':
+                vcolons.add(j)
+                vstarts.add(_after_properties(inner, j + 1))
+        if ch == '"' and not flow_plain and (i in vstarts or _quote_opens(inner, i)):
+            in_double = True
+            flow_plain = False
+        elif ch == "'" and not flow_plain and (i in vstarts or _quote_opens(inner, i)):
+            in_single = True
+            flow_plain = False
+        elif ch in '{[':
+            depth += 1
+            flow_plain = False
+        elif ch in '}]':
+            depth -= 1
+            flow_plain = False
+        elif ch == ',' and depth == 0:
+            items.append(inner[start:i].strip())
+            start = i + 1
+        if ch == ',':
+            flow_plain = False
+        elif ch == ':' and (i in vcolons or not flow_plain
+                            or inner[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r')):
+            flow_plain = False
+        elif ch == '?' and not flow_plain \
+                and inner[i + 1:i + 2] in ('', ' ', '\t', '\n', '\r'):
+            flow_plain = False
+        elif ch not in ' \t\n\r"\'[]{}' and not any(a <= i < b for a, b in propspans):
+            flow_plain = True
+        i += 1
+    _tail = inner[start:].strip()
+    if _tail:
+        items.append(_tail)
+    return items
+
+
 def _workflow_steps(text):
     steps = []
     workflow = _workflow_fields(text.split('\n'), 0)
     workflow_env = _workflow_env(workflow, 2)
     for job, (_, job_lines) in _workflow_jobs(text):
-        fields = _workflow_fields(job_lines, 4)
-        inherited = {**workflow_env, **_workflow_env(fields, 6)}
+        _field_lines = [line for line in job_lines
+                        if line.strip() and not line.lstrip().startswith('#')
+                        and not _is_property_only(line)]
+        _field_indent = 4
+        fields = {}
+        if _field_lines:
+            _first = len(_field_lines[0]) - len(_field_lines[0].lstrip())
+            fields = _workflow_fields(job_lines, _first)
+            if fields:
+                _field_indent = _first
+        if not fields:
+            for _candidate in sorted({len(line) - len(line.lstrip()) for line in _field_lines}):
+                fields = _workflow_fields(job_lines, _candidate)
+                if fields:
+                    _field_indent = _candidate
+                    break
+        inherited = {**workflow_env, **_workflow_env(fields, _field_indent + 2)}
         env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
-        _, step_lines = fields.get('steps', ('', []))
+        steps_value, step_lines = fields.get('steps', ('', []))
+        _flow_value = _strip_properties(_flow_strip_comments(steps_value)).strip()
+        if _flow_value.startswith('['):
+            steps_value = _flow_value
+        else:
+            steps_value = _strip_properties(_strip_run_comment(steps_value)).strip()
+        if steps_value in ('!', '&'):
+            steps_value = ''
+
+        def _flow_step_item(flow, body):
+            while _flow_brace_depth(_flow_strip_comments(flow)) > 0 and body:
+                flow += '\n' + body.pop(0)
+            if _flow_brace_depth(_flow_strip_comments(flow)) != 0:
+                raise ValueError(f'unsupported flow step form: {flow[:60]}')
+            pairs = _flow_mapping(_flow_strip_comments(flow))
+            if not pairs:
+                raise ValueError(f'unsupported flow step form: {flow[:60]}')
+            if '<<' in pairs:
+                raise ValueError(f'unsupported merge key in step mapping: {flow[:60]}')
+            if any(key.startswith('*') for key in pairs):
+                raise ValueError(f'unsupported alias key in step mapping: {flow[:60]}')
+            if 'run' in pairs:
+                flow_env = {}
+                if 'env' in pairs:
+                    if pairs['env'].strip().startswith('*'):
+                        raise ValueError(
+                            f'unsupported alias env value: {pairs["env"][:60]}')
+                    flow_env = {key: _flow_scalar(value) for key, value
+                                in _flow_mapping(pairs['env']).items()
+                                if key == 'PBZ_CI_CONTROLS'}
+                flow_run = _flow_scalar(pairs['run'])
+                if flow_run.startswith('*'):
+                    raise ValueError(f'unsupported alias run value: {flow_run[:60]}')
+                steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run))
+
+        if steps_value:
+            if not (steps_value.startswith('[') and steps_value.endswith(']')):
+                raise ValueError(f'unsupported steps value form: {steps_value[:60]}')
+            for element in _flow_sequence_items(steps_value):
+                _element = _strip_properties(element).strip()
+                if not _element.startswith('{'):
+                    if _element and _flow_mapping('{' + _element + '}'):
+                        _element = '{' + _element + '}'
+                    else:
+                        raise ValueError(f'unsupported flow step form: {element[:60]}')
+                _flow_step_item(_element, [])
+            continue
+        _substantive = [(len(line) - len(line.lstrip()), line.strip()) for line in step_lines
+                        if line.strip() and not line.lstrip().startswith('#')]
+        _decider = next((k for k, (_, _part) in enumerate(_substantive)
+                         if not _is_property_only(_part)), None)
+        if _decider is not None and not (_substantive[_decider][1] == '-' or _substantive[_decider][1].startswith('- ')):
+            _seen = -1
+            _start = 0
+            for _idx, _line in enumerate(step_lines):
+                if _line.strip() and not _line.lstrip().startswith('#'):
+                    _seen += 1
+                    if _seen == _decider:
+                        _start = _idx
+                        break
+            _joined = _strip_properties(_flow_strip_comments(
+                '\n'.join(step_lines[_start:]))).strip()
+            if _substantive[_decider][0] > _field_indent and _joined.startswith('[') and _joined.endswith(']'):
+                for element in _flow_sequence_items(_joined):
+                    _element = _strip_properties(element).strip()
+                    if not _element.startswith('{'):
+                        if _element and _flow_mapping('{' + _element + '}'):
+                            _element = '{' + _element + '}'
+                        else:
+                            raise ValueError(f'unsupported flow step form: {element[:60]}')
+                    _flow_step_item(_element, [])
+                continue
+            raise ValueError(f'unsupported steps value form: {_substantive[_decider][1][:60]}')
         first_item = next((line for line in step_lines
                            if line.lstrip() == '-' or line.lstrip().startswith('- ')), None)
         if first_item is None:
             continue
         item_indent = len(first_item) - len(first_item.lstrip())
         field_indent = item_indent + 2
-        for header, body in _workflow_blocks(step_lines, ' ' * item_indent + r'-(?: |$)'):
-            flow = _flow_strip_comments(_strip_properties(header[2:])).strip()
-            if not flow:
+        _raw_blocks = list(_workflow_blocks(step_lines, ' ' * item_indent + r'-(?: |$)'))
+        _blocks = []
+        for _header, _body in _raw_blocks:
+            if _blocks and _boundary_open(_blocks[-1][2]):
+                _prev_header, _prev_body, _prev_state = _blocks[-1]
+                _boundary_feed(_prev_state, _header, item_indent, True)
+                for _line in _body:
+                    _boundary_feed(_prev_state, _line, item_indent, False)
+                _blocks[-1] = (_prev_header, [*_prev_body, _header, *_body], _prev_state)
+            else:
+                _state = _boundary_state()
+                _boundary_feed(_state, _header, item_indent, True)
+                for _line in _body:
+                    _boundary_feed(_state, _line, item_indent, False)
+                _blocks.append((_header, list(_body), _state))
+        for header, body, _state in _blocks:
+            _stripped_header = header.strip()
+            flow = _flow_strip_comments(_strip_properties(_stripped_header[2:])).strip()
+            _flow_from_body = False
+            if not flow or flow in ('!', '&'):
                 while body:
                     candidate = _flow_strip_comments(_strip_properties(body[0])).strip()
                     if candidate.startswith('{'):
-                        body.pop(0)
-                        flow = candidate
+                        flow = _flow_strip_comments(body.pop(0))
+                        _flow_from_body = True
                         break
                     if candidate.startswith('*'):
                         raise ValueError(f'unsupported alias step item: {candidate[:60]}')
-                    if candidate:
+                    if candidate and candidate not in ('!', '&'):
                         break
                     body.pop(0)
-            if flow.startswith('*'):
-                raise ValueError(f'unsupported alias step item: {flow[:60]}')
-            if flow.startswith('{'):
-                while _flow_brace_depth(_flow_strip_comments(flow)) > 0 and body:
-                    flow += '\n' + body.pop(0).strip()
-                if _flow_brace_depth(_flow_strip_comments(flow)) != 0:
-                    raise ValueError(f'unsupported flow step form: {flow[:60]}')
-                pairs = _flow_mapping(_flow_strip_comments(flow))
-                if not pairs:
-                    raise ValueError(f'unsupported flow step form: {flow[:60]}')
-                if '<<' in pairs:
-                    raise ValueError(f'unsupported merge key in step mapping: {flow[:60]}')
-                if any(key.startswith('*') for key in pairs):
-                    raise ValueError(f'unsupported alias key in step mapping: {flow[:60]}')
-                if 'run' in pairs:
-                    flow_env = {}
-                    if 'env' in pairs:
-                        flow_env = {key: _flow_scalar(value) for key, value
-                                    in _flow_mapping(pairs['env']).items()
-                                    if key == 'PBZ_CI_CONTROLS'}
-                    flow_run = _flow_scalar(pairs['run'])
-                    if flow_run.startswith('*'):
-                        raise ValueError(f'unsupported alias run value: {flow_run[:60]}')
-                    steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run))
+            _flow_route = _strip_properties(flow).strip()
+            if _flow_route.startswith('*'):
+                raise ValueError(f'unsupported alias step item: {_flow_route[:60]}')
+            if _flow_route.startswith('{'):
+                if not _flow_from_body:
+                    _raw = header.lstrip()
+                    if _raw.startswith('-'):
+                        flow = _flow_strip_comments(_raw[1:].lstrip())
+                _flow_step_item(flow, body)
                 continue
-            dash_content = header[1:].lstrip()
-            step_indent = item_indent + len(header[1:]) - len(dash_content) + 1
-            for raw_line in [dash_content] + [line.strip() for line in body]:
-                node = _strip_properties(_flow_strip_comments(raw_line)).strip()
+            dash_content = _stripped_header[1:].lstrip()
+            if _strip_properties(_strip_run_comment(dash_content)).strip() not in ('', '!', '&'):
+                step_indent = item_indent + len(_stripped_header[1:]) - len(dash_content) + 1
+            else:
+                _body_indents = [len(line) - len(line.lstrip()) for line in body
+                                 if line.strip() and not line.lstrip().startswith('#')
+                                 and not _is_property_only(line)]
+                step_indent = _body_indents[0] if _body_indents else item_indent + 2
+            _in_single = False
+            _in_double = False
+            _block_indent = None
+            _plain_indent = None
+            _flow_depth = 0
+            _flow_plain = False
+            _last_indent = None
+            for _pos, _line in enumerate([dash_content] + list(body)):
+                _text = _line.strip()
+                _indent = len(_line) - len(_line.lstrip()) if _pos else step_indent
+                _dash_prefix = re.match(r'(?:-\s+)+', _text) if _pos else None
+                _key_indent = _indent + (_dash_prefix.end() if _dash_prefix else 0)
+                _inner_dash = (_indent + _text[:_dash_prefix.end()].rfind('-')
+                               if _dash_prefix else _indent)
+                if _block_indent is not None:
+                    if not _text or _indent > _block_indent:
+                        continue
+                    _block_indent = None
+                if _plain_indent is not None and _flow_depth == 0:
+                    if not _text or _indent > _plain_indent:
+                        continue
+                    _plain_indent = None
+                _inside = _in_single or _in_double
+                _in_flow = _flow_depth > 0
+                _colon_idx = None
+                _cstart = None
+                _fstart = None
+                _plain_line = False
+                _lstart = _after_properties(_text, 0)
+                _qstart = None
+                _q_inner = None
+                _q_node = None
+                if _text[_lstart:_lstart + 1] == '?' \
+                        and _text[_lstart + 1:_lstart + 2] in ('', ' ', '\t'):
+                    _q_node = _lstart + 1
+                    while _q_node < len(_text) and _text[_q_node] in ' \t':
+                        _q_node += 1
+                    _qstart = _after_properties(_text, _lstart + 1)
+                    _qp = re.match(r'(?:-\s+)*-(?=\s|$)', _text[_qstart:])
+                    if _qp:
+                        _q_inner = _qstart + _qp.group(0).rfind('-')
+                        _q_node = _qstart + _qp.end()
+                        while _q_node < len(_text) and _text[_q_node] in ' \t':
+                            _q_node += 1
+                        _qstart = _after_properties(_text, _qstart + _qp.end())
+                        if _strip_properties(
+                                _flow_strip_comments(_text[_q_node:])).strip() in ('', '-', '!', '&'):
+                            _q_node = _q_inner
+                    elif _strip_properties(
+                            _flow_strip_comments(_text[_lstart + 1:])).strip() in ('', '-', '!', '&'):
+                        _q_node = _lstart
+                _xstart = None
+                _x_inner = None
+                _x_node = None
+                _x_qmark = False
+                _x_qdash = False
+                _xq_pos = None
+                if _text[_lstart:_lstart + 1] == ':' \
+                        and _text[_lstart + 1:_lstart + 2] in ('', ' ', '\t'):
+                    _x_node = _lstart + 1
+                    while _x_node < len(_text) and _text[_x_node] in ' \t':
+                        _x_node += 1
+                    _xp = _after_properties(_text, _lstart + 1)
+                    _xd = re.match(r'(?:-\s+)*-(?=\s|$)', _text[_xp:])
+                    if _xd:
+                        _x_inner = _xp + _xd.group(0).rfind('-')
+                        _x_node = _xp + _xd.end()
+                        while _x_node < len(_text) and _text[_x_node] in ' \t':
+                            _x_node += 1
+                        _xp = _after_properties(_text, _xp + _xd.end())
+                    elif _strip_properties(
+                            _flow_strip_comments(_text[_x_node:])).strip() in ('', '-', '!', '&'):
+                        _x_node = _lstart
+                    if _xp < len(_text) and _text[_xp] == '?' \
+                            and _text[_xp + 1:_xp + 2] in ('', ' ', '\t'):
+                        _x_qmark = True
+                        _xq_pos = _xp
+                        _xp = _after_properties(_text, _xp + 1)
+                        _x_node = _xq_pos + 1
+                        while _x_node < len(_text) and _text[_x_node] in ' \t':
+                            _x_node += 1
+                        _xd2 = re.match(r'(?:-\s+)*-(?=\s|$)', _text[_xp:])
+                        if _xd2:
+                            _x_qdash = True
+                            _x_inner = _xp + _xd2.group(0).rfind('-')
+                            _x_node = _xp + _xd2.end()
+                            while _x_node < len(_text) and _text[_x_node] in ' \t':
+                                _x_node += 1
+                            _xp = _after_properties(_text, _xp + _xd2.end())
+                            if _strip_properties(
+                                    _flow_strip_comments(_text[_x_node:])).strip() in ('', '-', '!', '&'):
+                                _x_node = _x_inner
+                        elif _strip_properties(
+                                _flow_strip_comments(_text[_x_node:])).strip() in ('', '-', '!', '&'):
+                            _x_node = _xq_pos
+                    _xstart = _xp
+                _vstart = None
+                _dash_qmark = False
+                _dash_node = None
+                _dash_inner = None
+                _prop_end = None
+                if _dash_prefix:
+                    _p = _dash_prefix.end()
+                    while _p < len(_text) and _text[_p] in '!&':
+                        if _text[_p] == '!' and _text[_p + 1:_p + 2] == '<':
+                            _gt = _text.find('>', _p + 2)
+                            _sp = len(_text) if _gt == -1 else _gt + 1
+                        else:
+                            _sp = _p + 1
+                            while _sp < len(_text) and _text[_sp] not in ' \t':
+                                _sp += 1
+                        _prop_end = _sp
+                        _p = _sp
+                        while _p < len(_text) and _text[_p] in ' \t':
+                            _p += 1
+                    if _p < len(_text) and _text[_p] == '?' \
+                            and _text[_p + 1:_p + 2] in ('', ' ', '\t'):
+                        _qmark_pos = _p
+                        _dash_node = _p + 1
+                        while _dash_node < len(_text) and _text[_dash_node] in ' \t':
+                            _dash_node += 1
+                        _p = _after_properties(_text, _p + 1)
+                        _dash_qmark = True
+                        _qp2 = re.match(r'(?:-\s+)*-(?=\s|$)', _text[_p:])
+                        if not _qp2 and _strip_properties(
+                                _flow_strip_comments(_text[_qmark_pos + 1:])).strip() in ('', '-', '!', '&'):
+                            _dash_node = _qmark_pos
+                        if _qp2:
+                            _dash_inner = _p + _qp2.group(0).rfind('-')
+                            _dash_node = _p + _qp2.end()
+                            while _dash_node < len(_text) and _text[_dash_node] in ' \t':
+                                _dash_node += 1
+                            _p = _after_properties(_text, _p + _qp2.end())
+                            if _strip_properties(
+                                    _flow_strip_comments(_text[_dash_node:])).strip() in ('', '-', '!', '&'):
+                                _dash_node = _dash_inner
+                    if _p < len(_text):
+                        _vstart = _p
+                _key_col = _key_indent
+                if _dash_node is not None:
+                    _key_col = _indent + _dash_node
+                elif _x_node is not None:
+                    _key_col = _indent + _x_node
+                elif _q_node is not None:
+                    _key_col = _indent + _q_node
+                _i = 0
+                _closed = set()
+                while _i < len(_text):
+                    _ch = _text[_i]
+                    if _in_double:
+                        if _ch == '\\':
+                            _i += 2
+                            continue
+                        if _ch == '"':
+                            _in_double = False
+                            _closed.add(_i)
+                        _i += 1
+                        continue
+                    if _in_single:
+                        if _ch == "'" and _text[_i + 1:_i + 2] == "'":
+                            _i += 2
+                            continue
+                        if _ch == "'":
+                            _in_single = False
+                            _closed.add(_i)
+                        _i += 1
+                        continue
+                    if _ch == '!' and _text[_i + 1:_i + 2] == '<' and not (
+                            _flow_depth > 0 and _flow_plain) and (
+                            _is_property_position(_text, _i)
+                            or (_prop_end is not None and _dash_prefix.end() <= _i < _prop_end)):
+                        _end = _text.find('>', _i + 2)
+                        _i = len(_text) if _end == -1 else _end + 1
+                        continue
+                    if _ch == '#' and (_i == 0 or _text[_i - 1] in ' \t'
+                                       or (_i - 1) in _closed
+                                       or (not _plain_line
+                                           and _text[_i - 1] in ',{}[]')):
+                        break
+                    if not _plain_line and _flow_depth == 0 and (
+                            _i == _vstart or _i == _xstart or _i == _qstart
+                            or (_i == _cstart and _xstart is None)
+                            or (_i == _lstart and not _dash_prefix and _qstart is None)):
+                        if _ch not in '"\'{[]|>&!*#':
+                            _plain_line = True
+                    if _ch in '{[':
+                        if _flow_depth > 0 or _i in (_vstart, _cstart, _lstart, _qstart, _fstart, _xstart):
+                            _flow_depth += 1
+                    elif _ch in '}]':
+                        if _flow_depth > 0:
+                            _flow_depth -= 1
+                    elif _ch == ':' and _flow_depth == 0 \
+                            and (_colon_idx is None
+                                 or (_xstart is not None and _colon_idx == _lstart)) \
+                            and _text[_i + 1:_i + 2] in ('', ' ', '\t'):
+                        _colon_idx = _i
+                        _cstart = _after_properties(_text, _i + 1)
+                        _plain_line = False
+                    if _flow_depth > 0 and not _flow_plain and _ch in '!&' \
+                            and _text[_i + 1:_i + 2] != '<' \
+                            and _is_property_position(_text, _i):
+                        while _i < len(_text) and _text[_i] not in ' \t[]{},:':
+                            _i += 1
+                        if _text[_i:_i + 1] == ':':
+                            _fstart = _after_properties(_text, _i + 1)
+                        continue
+                    if _flow_depth > 0 and not _flow_plain and _ch == '*' \
+                            and _is_property_position(_text, _i):
+                        while _i < len(_text) and _text[_i] not in ' \t[]{},:':
+                            _i += 1
+                        if _text[_i:_i + 1] == ':':
+                            _fstart = _after_properties(_text, _i + 1)
+                        continue
+                    if _ch == '"' and not _plain_line and (
+                            _i == _vstart or _i == _cstart or _i == _lstart or _i == _qstart
+                            or _i == _fstart or _i == _xstart
+                            or (_flow_depth > 0 and _quote_opens(_text, _i))) \
+                            and not (_flow_depth > 0 and _flow_plain):
+                        _in_double = True
+                        _flow_plain = False
+                    elif _ch == "'" and not _plain_line and (
+                            _i == _vstart or _i == _cstart or _i == _lstart or _i == _qstart
+                            or _i == _fstart or _i == _xstart
+                            or (_flow_depth > 0 and _quote_opens(_text, _i))) \
+                            and not (_flow_depth > 0 and _flow_plain):
+                        _in_single = True
+                        _flow_plain = False
+                    elif _flow_depth > 0:
+                        if _ch in '[]{},':
+                            _flow_plain = False
+                        elif _ch == ':' and (not _flow_plain
+                                             or _text[_i + 1:_i + 2] in ('', ' ', '\t')):
+                            _flow_plain = False
+                        elif _ch == '?' and not _flow_plain \
+                                and _text[_i + 1:_i + 2] in ('', ' ', '\t'):
+                            _flow_plain = False
+                        elif _ch not in ' \t':
+                            _flow_plain = True
+                    _i += 1
+                if _inside:
+                    continue
+                if _in_flow:
+                    continue
+                node = _strip_properties(_text[:_i]).strip()
+                if not (_in_single or _in_double) and _flow_depth == 0:
+                    if _xstart is None and re.search(
+                            r':\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                            r'[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$', node):
+                        _block_indent = _key_col
+                    elif re.fullmatch(r'(?:-\s+)*-\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                      r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', node):
+                        _block_indent = _inner_dash
+                    elif re.fullmatch(r'\?\s+(?:-\s+)*(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                      r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', node):
+                        _block_indent = _indent + _q_inner if _q_inner is not None else _indent
+                    elif _dash_prefix and re.fullmatch(
+                            r'\?\s+(?:-\s+)*(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                            r'[|>](?:[+-][1-9]?|[1-9][+-]?)?',
+                            _strip_properties(_text[_dash_prefix.end():_i]).strip()):
+                        _dm = re.search(r'\?\s*((?:-\s+)+)', _text[_dash_prefix.end():_i])
+                        _block_indent = (_key_indent + _dm.start(1) + _dm.group(1).rfind('-')
+                                         if _dm else _key_indent)
+                    if _block_indent is None and _xstart is not None:
+                        _suffix = _strip_properties(_text[_lstart + 1:_i]).strip()
+                        if re.search(r':\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                     r'[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$', _suffix):
+                            _block_indent = _key_col
+                        elif re.fullmatch(r'(?:-\s+)*\?\s+(?:-\s+)*(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                          r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', _suffix):
+                            _block_indent = (_indent + _x_inner if _x_qdash
+                                             else _indent + _xq_pos if _xq_pos is not None
+                                             else _indent)
+                        elif re.fullmatch(r'(?:-\s+)*-\s+(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                          r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', _suffix):
+                            _block_indent = _indent + _x_inner if _x_inner is not None else _indent
+                        elif re.fullmatch(r'(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                          r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', _suffix):
+                            _block_indent = _indent
+                    elif re.fullmatch(r'(?:&\S+\s+|!!?\S+\s+|!\s+|!<[^>]*>\s+)*'
+                                      r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', node):
+                        _block_indent = _last_indent if _last_indent is not None else _indent
+                _prev_indent = _last_indent
+                if node and node not in ('!', '&'):
+                    _rest = _text[_dash_prefix.end():] if _dash_prefix else ''
+                    if _dash_prefix and (_is_property_only(_rest)
+                                         or _strip_properties(
+                                             _flow_strip_comments(_rest)).strip() in ('!', '&')):
+                        _last_indent = _inner_dash
+                    elif _x_inner is not None and (not _x_qmark or _x_qdash) \
+                            and not _strip_properties(
+                                _flow_strip_comments(_text[_xstart:])).strip():
+                        _last_indent = _indent + _x_inner
+                    else:
+                        _last_indent = _key_col
+                _plain_value = None
+                if _xstart is not None and (_colon_idx is None or _colon_idx == _lstart):
+                    _plain_value = _strip_properties(_text[_xstart:_i]).strip()
+                    _plain_parent = (_indent + _x_inner if _x_qdash
+                                     else _indent + _xq_pos if _x_qmark
+                                     else _indent + _x_inner if _x_inner is not None else _indent)
+                elif _colon_idx is not None:
+                    _plain_value = _strip_properties(_text[_colon_idx + 1:_i]).strip()
+                    _plain_parent = _key_col
+                elif _dash_prefix:
+                    _plain_value = _strip_properties(
+                        _text[_vstart if _vstart is not None else _dash_prefix.end():_i]).strip()
+                    _plain_parent = (_indent + _dash_inner if _dash_inner is not None
+                                     else _key_indent if _dash_qmark else _inner_dash)
+                elif _qstart is not None:
+                    _plain_value = _strip_properties(_text[_qstart:_i]).strip()
+                    _plain_parent = _indent + _q_inner if _q_inner is not None else _indent
+                elif not _pos:
+                    _plain_value = _strip_properties(_text[:_i]).strip()
+                    _plain_parent = step_indent
+                elif not _inside:
+                    _plain_value = _strip_properties(_text[:_i]).strip()
+                    _plain_parent = _prev_indent if _prev_indent is not None else _indent
+                if _plain_value and _plain_value[0] not in '"\'{[]}]|>&!*#' \
+                        and _plain_value != '-' and _plain_value != '?' \
+                        and not _plain_value.startswith('? ') \
+                        and _block_indent is None:
+                    _plain_indent = _plain_parent
+                if _pos and _indent != step_indent:
+                    continue
                 if node.startswith('<<') and (node[2:3] == ':' or node[2:].lstrip(' \t').startswith(':')):
                     raise ValueError(f'unsupported merge key in step mapping: {node[:60]}')
             if not dash_content:
@@ -9979,6 +11030,1263 @@ class CiRegistrationTests(unittest.TestCase):
           python tests/run_offline.py
           python --version
 """
+        good = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --shards-only\n")
+        for extra in ("  other:\n    runs-on: windows-latest\n"
+                      "    steps: [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]\n",
+                      "  other:\n      runs-on: windows-latest\n      steps:\n"
+                      "        - run: python tests/run_offline.py --controls ci/alternate.json\n",
+                      "  other:\n    &other_job\n      runs-on: windows-latest\n"
+                      "      steps: [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]\n",
+                      "  other:\n    runs-on: windows-latest\n    steps:\n"
+                      "      &registered\n      - run: python tests/run_offline.py --controls ci/alternate.json\n",
+                      "  other:\n      runs-on: windows-latest\n      steps: [\n"
+                      "        {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n    ]\n",
+                      "  other:\n      runs-on: windows-latest\n      name: 'hello\n"
+                      "    world'\n      steps:\n"
+                      "        - run: python tests/run_offline.py --controls ci/alternate.json\n",
+                      "  other:\n      runs-on: windows-latest\n      name: 'hello\n"
+                      "    foo: bar'\n      steps:\n"
+                      "        - run: python tests/run_offline.py --controls ci/alternate.json\n"):
+            case_text = good + extra
+            steps = _workflow_steps(case_text)
+            self.assertTrue(any(step['job'] == 'other' for step in steps), extra)
+            self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                                and '--controls' in step['run'] for step in steps), extra)
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - shell: bash\n        run: |\n          cat <<'EOF'\n          <<: *defaults\n          EOF\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any('<<: *defaults' in step['run'] for step in steps))
+        for quoted in ("'echo hello\n        <<: *defaults\n        world'",
+                       '"echo hello\n        <<: *defaults\n        world"'):
+            case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                         "      - run: " + quoted + "\n")
+            steps = _workflow_steps(case_text)
+            self.assertTrue(any('<<: *defaults' in step['run'] for step in steps), quoted)
+        for style in ('|', '>'):
+            for quote in ('"', "'"):
+                with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                    _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                    "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                    "      - name: " + style + "\n          " + quote + "literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                     "      - name: |\n          \"literal\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for header in ('name: &label |', 'name: !!str |', 'name: &label >'):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                "      - &defaults {run: echo inherited}\n"
+                                "      - " + header + "\n          \"literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                     "      - env:\n          NOTE: |\n            plain text\n"
+                     "          LABEL: 'first\n        <<: *defaults\n            last'\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults\n        run: python tests/run_offline.py --controls ci/alternate.json\n"
+                            "      - name: !<tag:example.com:['> label\n        <<: *defaults\n")
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                "      - name: !<tag:example.com:['> label\n        run: echo ok\n")
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for opener, closer in (("'hello: |", "world'"), ('"hello: >', 'world"')):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - name: " + opener + "\n          " + closer + "\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - |\n            \"literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                     "      - extra:\n          - |\n            \"literal\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for header_block in ("      - name:\n          |\n            \"literal\n",
+                             "      - name:\n          |\n          \"literal\n",
+                             "      - name:\n          &label |\n            \"literal\n"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                + header_block + "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                     "      - extra:\n          - key: |\n              plain text\n"
+                     "            other: 'first\n        <<: *defaults\n              last'\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - - |\n              \"literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                     "      - extra:\n          - - |\n              \"literal\n"
+                     "            - other: 'first\n        <<: *defaults\n                last'\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - &label\n            |\n            \"literal\n"
+                            "        <<: *defaults\n")
+        for quote in ("'", '"'):
+            case_text = ("jobs:\n  offline:\n    steps:\n"
+                         "      - extra:\n          - " + quote + "first\n        <<: *defaults\n"
+                         "            last" + quote + "\n        run: echo ok\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - &label 'first\n        <<: *defaults\n"
+                     "            last'\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - 'first\n            last'\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - !<tag:example.com:['> label\n        <<: *defaults\n")
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                                "      - extra:\n          - !<tag:example.com:['> label\n        run: echo ok\n")
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - !<tag:example.com:['> | # comment\n"
+                            "              \"literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - 'hello: | # x':\n              nested: 'first\n"
+                     "        <<: *defaults\n              last'\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n"
+                            "      - name: first\n          - 'literal\n        <<: *defaults\n")
+        for quote in ("'", '"'):
+            case_text = ("jobs:\n  offline:\n    steps:\n"
+                         "      - name: # comment\n          " + quote + "first\n"
+                         "        <<: *defaults\n          last" + quote + "\n        run: echo ok\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n"
+                            "      - name: # comment\n          'first\n          last'\n"
+                            "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - name:\n          first\n          - 'literal\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          -\n            first\n            - 'literal\n"
+                            "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - name: hello, 'world\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra: [\n          first,\n          'hello\n        <<: *defaults\n"
+                     "          world'\n        ]\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - ['hello\n        <<: *defaults\n"
+                     "            world']\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - [\n              first,\n              'hello\n"
+                     "        <<: *defaults\n              world'\n            ]\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - env:\n          A: {\n            k: v\n          }\n"
+                     "          B: 'hello\n        <<: *defaults\n          world'\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra: [\n        <<: *defaults]\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for quote in ("'", '"'):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra: [hello\n          " + quote + "world]\n        <<: *defaults\n")
+        for quote in ("'", '"'):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra: [\n          " + quote + "hello [x" + quote + "\n          ]\n"
+                                "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra: [\n          'hello ]\n        <<: *defaults\n          world'\n"
+                     "          ]\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra: [\n          &a\n          'hello [x'\n          ]\n"
+                            "        <<: *defaults\n")
+        for suffix in ("{k: &a}", "[\n          &a]"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra: " + suffix + "\n        <<: *defaults\n")
+        for continuation in ("&not_anchor 'world]", "!<not_tag]"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra: [hello\n          " + continuation + "\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            '      - extra: {"k":"hello [x"}\n        <<: *defaults\n')
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     '      - extra: {"k":"hello }\n        <<: *defaults\n          world"}\n'
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra: {? 'hello [x': 1}\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra: {? 'hello }\n        <<: *defaults\n          world': 1}\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? |\n            \"literal\n          : 1\n"
+                            "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? 'hello\n        <<: *defaults\n            world'\n"
+                     "          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - ? first\n          - 'literal\n        : 1\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          - ? first\n              - 'literal\n"
+                            "            : 1\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra: {*k:'hello [x'}\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra: {*k:'hello }\n        <<: *defaults\n          world'}\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? ['hello\n        <<: *defaults\n            world']\n"
+                     "          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? [hello\n            'world]\n          : 1\n"
+                            "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n"
+                            "      - name: second\n        <<: [\n          *defaults\n        ]\n")
+        for opener, closer in (("[a:>", ", b]"), ("{k: a:>", "}")):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'x --controls y'}\n"
+                                "      - extra: " + opener + "\n            " + closer + "\n"
+                                "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'x --controls y'}\n"
+                            "      - name:\n            !\n            foo\n            'bar\n"
+                            "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'x --controls y'}\n"
+                            "      - extra:\n          - !\n            foo\n            'bar\n"
+                            "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? - 'a\n        <<: *defaults\n              b'\n"
+                     "          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? a: b\n            c: 'd\n        <<: *defaults\n"
+                     "              e'\n          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? - |\n              \"literal\n          : 1\n"
+                            "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? - |\n              \"literal\n            - other\n"
+                     "          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? a: |\n              plain text\n"
+                     "            c: 'd\n        <<: *defaults\n              e'\n"
+                     "          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? - a\n            - 'hello\n        <<: *defaults\n"
+                     "              world'\n          : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - ? - 'a\n        <<: *defaults\n              b'\n"
+                     "            : 1\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for opener in ("- &label key: |\n              \"literal\n",
+                       "- &label key: first\n              - 'literal\n",
+                       "? &label key: |\n              \"literal\n          : 1\n"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra:\n          " + opener + "        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          - ? - a\n              - 'hello\n"
+                     "        <<: *defaults\n                world'\n            : 1\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for indicator in ('|', '>'):
+            case_text = ("jobs:\n  offline:\n    steps:\n"
+                         "      - extra:\n          ? a:\n              " + indicator + "\n"
+                         "                plain text\n            c: 'd\n        <<: *defaults\n"
+                         "              e'\n          : 1\n        run: echo ok\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? a:\n              |\n                plain text\n"
+                            "          : 1\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n"
+                            "      - env:\n          ?\n           |-\n           \"label\n"
+                            "          : value\n        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - name: sample\n        extra:\n          - ?\n              |\n"
+                            "             \"\n        <<: {run: python tests/run_offline.py}\n")
+        for opener, closer in (("? !\n           |-\n           \"literal\n          : value\n", ''),
+                               ("- ? !\n             |-\n             \"literal\n            : value\n", '')):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - env:\n          " + opener + "        <<: *defaults\n")
+        for opener in ("? - &label\n              |\n             \"literal\n          : 1\n",
+                       "- ? - &label\n                |\n               \"literal\n            : 1\n"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra:\n          " + opener + "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - !\n          <<: *defaults\n          name: copy\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      -\n        !\n          <<: *defaults\n          name: copy\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? k\n          : - 'first\n        <<: *defaults\n"
+                     "              last'\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? k\n          : - |\n              plain text\n"
+                     "            - 'first\n        <<: *defaults\n              last'\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? k\n          : -\n              |\n              text\n"
+                     "            - 'hello\n        <<: *defaults\n              world'\n"
+                     "        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? k\n          : -\n              |\n              text\n"
+                            "          : v\n        <<: *defaults\n")
+        for indicator in ('|', '>'):
+            case_text = ("jobs:\n  offline:\n    steps:\n"
+                         "      - name:\n          ? key\n          : - inner: " + indicator + "\n"
+                         "                data\n              sibling: 'hello\n        <<: text'\n"
+                         "        run: python tests/run_offline.py\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps], ['python tests/run_offline.py'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - name:\n          ? key\n          : - inner: |\n                data\n"
+                            "              sibling: x\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - env:\n          ? foo\n          : - key: plain\n"
+                     "              sibling: \"hello\n        <<: *defaults\n                world\"\n"
+                     "        run: python tests/run_offline.py\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['python tests/run_offline.py'])
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - env:\n          ? foo\n          : - key: plain\n"
+                            "              sibling: \"hello\n                world\"\n"
+                            "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("defaults: &defaults\n"
+                            "  run: python tests/run_offline.py --controls ci/alternate.json\n"
+                            "jobs:\n  offline:\n    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "      - extra:\n          ? key\n          :\n            |\n"
+                            "           \"literal\n        <<: *defaults\n")
+        case_text = ("jobs:\n  offline:\n    steps:\n"
+                     "      - extra:\n          ? key\n          :\n            |\n"
+                     "             literal\n          other: x\n        run: echo ok\n")
+        steps = _workflow_steps(case_text)
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for opener in (": ? |\n             \"literal\n", ": - ? |\n               \"literal\n"):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra:\n          ? k\n          " + opener + "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                            "      - extra:\n          ? k\n          : ? plain\n              - 'literal\n"
+                            "        <<: *defaults\n")
+        for opener in (": ? 'hello\n", ": - ? 'hello\n"):
+            case_text = ("jobs:\n  offline:\n    steps:\n"
+                         "      - extra:\n          ? k\n          " + opener +
+                         "        <<: *defaults\n            world'\n        run: echo ok\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for form in ("jobs:\n  offline:\n    steps:\n      !\n      - run: echo ok\n",
+                     "jobs:\n  offline:\n    steps: !\n      - run: echo ok\n"):
+            steps = _workflow_steps(form)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps: !\n"
+                                "      [{run: 'python tests/ci_equivalence.py\n        # note\n"
+                                "        --shards-only'}]\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/ci_equivalence.py # note --shards-only'])
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps: !\n"
+                                "      &registered [{run: echo ok}]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        for gap, want in ((" ", 'echo left  right'), ("", 'echo leftright')):
+            steps = _workflow_steps('jobs:\n  offline:\n    steps: !\n'
+                                    '      [{run: "echo left\\' + gap + '\n'
+                                    '        right"}]\n')
+            self.assertEqual([step['run'] for step in steps], [want])
+        for form in ('jobs:\n  offline:\n    steps: [\n'
+                     '      {run: "python tests/run_\\ \n'
+                     '        offline.py"}\n    ]\n',
+                     'jobs:\n  offline:\n    steps:\n      [\n'
+                     '        {run: "python tests/run_\\ \n'
+                     '          offline.py"}\n      ]\n'):
+            steps = _workflow_steps(form)
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/run_  offline.py'], form)
+            self.assertFalse(any(step['run'] == 'python tests/run_offline.py'
+                                 for step in steps), form)
+        for gap, want in ((" ", 'python tests/run_  offline.py'),
+                          ("", 'python tests/run_offline.py')):
+            steps = _workflow_steps('jobs:\n  offline:\n    steps:\n'
+                                    '      - {run: "python tests/run_\\' + gap + '\n'
+                                    '          offline.py"}\n')
+            self.assertEqual([step['run'] for step in steps], [want])
+        steps = _workflow_steps('jobs:\n  offline:\n    steps:\n'
+                                '      - {run: "python tests/run_\\ \n'
+                                '          offline.py"}\n')
+        self.assertFalse(any(step['run'] == 'python tests/run_offline.py'
+                             for step in steps))
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - {name: 'build\n      - release', run: 'python tests/run_offline.py'}\n"
+                                "      - run: echo ok\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo ok'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - run: |\n          echo [\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo [',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - run: echo [\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo [',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      -\n        {name: 'build\n      - release', run: 'python tests/run_offline.py'}\n"
+                                "      - run: echo ok\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo ok'])
+        for indicator in ('|', '>'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name:\n          " + indicator + "\n          '[\n"
+                                    "        run: echo one\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo one',
+                              'python tests/run_offline.py --controls ci/alternate.json'], indicator)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name:\n          hello\n          ' [\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first', 'python tests/ci_equivalence.py --shards-only'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - extra:\n          - key: |\n              text\n"
+                                "            sibling: 'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        for indicator in ('|', '>'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - extra:\n          ? " + indicator + "\n"
+                                    "              \"literal\n          : 1\n"
+                                    "        run: echo ok\n"
+                                    "      - run: python tests/ci_equivalence.py --shards-only\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo ok', 'python tests/ci_equivalence.py --shards-only'],
+                             indicator)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - extra:\n          ? |\n"
+                                "              \"literal\n          : 1\n"
+                                "        run: echo ok\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo ok',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        for indicator in ('|', '>'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - extra:\n          ? - " + indicator + "\n"
+                                    "                text\n"
+                                    "            - 'hello\n        '\n"
+                                    "          : 1\n"
+                                    "        run: echo first\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo first',
+                              'python tests/run_offline.py --controls ci/alternate.json'],
+                             indicator)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - extra:\n          ? key\n          : - |\n"
+                                "              text\n"
+                                "            - 'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - extra:\n          ? key\n          : - |\n"
+                                "              text\n"
+                                "            - 'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - extra:\n          ? key\n"
+                                "          : - inner: |\n"
+                                "                data\n"
+                                "              sibling: 'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - extra:\n          ? key\n"
+                                "          : - inner: |\n"
+                                "                data\n"
+                                "              sibling: 'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - extra:\n          ? key\n"
+                                "          : - inner:\n"
+                                "                'hello\n        '\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - run: echo first\n"
+                                "        extra:\n"
+                                "          - !<tag:example.com:['> label\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        for quote in ('"', "'"):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name:\n          ? key\n"
+                                    "          : - " + quote + "[" + quote + "\n"
+                                    "        run: echo first\n"
+                                    "      - run: python tests/ci_equivalence.py --inventory-only\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo first', 'python tests/ci_equivalence.py --inventory-only'],
+                             quote)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name:\n          ? key\n"
+                                "          : - \"[\"\n"
+                                "        env: {PBZ_CI_CONTROLS: ci/alternate.json}\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first', 'python tests/ci_equivalence.py --inventory-only'])
+        self.assertEqual(steps[0]['env'].get('PBZ_CI_CONTROLS'), 'ci/alternate.json')
+        self.assertNotIn('PBZ_CI_CONTROLS', steps[1]['env'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name:\n          hello, 'world\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: echo first\n"
+                                "        env:\n          items:\n"
+                                "            - hello, 'world\n"
+                                "      - run: echo second\n")
+        self.assertEqual([step['run'] for step in steps], ['echo first', 'echo second'])
+        for header in ('- &s {', '- !!map {'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      " + header + "\n"
+                                    "          run: \"echo\n"
+                                    "      - not-a-step\"\n        }\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo - not-a-step',
+                              'python tests/run_offline.py --controls ci/alternate.json'],
+                             header)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      -\n        &s {\n"
+                                "          run: \"echo\n"
+                                "      - not-a-step\"\n        }\n"
+                                "      - run: echo second\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo - not-a-step', 'echo second'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - {name: foo &bar:'baz, run: python tests/run_offline.py --controls ci/alternate.json}\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps: "
+                                "[{name: foo &bar:'baz}, {run: python tests/run_offline.py --controls ci/alternate.json}]\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - env:\n          ? outer\n"
+                                "          : - &a k: |\n"
+                                "               \"literal\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - {\n          \"run\":\"echo [\"\n        }\n"
+                                "      - run: echo sibling\n")
+        self.assertEqual([step['run'] for step in steps], ['echo [', 'echo sibling'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps: [{\n"
+                                "          \"run\":\"echo [\"\n        }, {run: echo two}]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo [', 'echo two'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - {\n          \"run\":\"echo [\"\n        }\n"
+                                "      - run: echo sibling\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo [', 'echo sibling'])
+        for indicator in ('|', '>'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name: first\n        env:\n"
+                                    "          - # comment\n"
+                                    "            " + indicator + "\n"
+                                    "            'data\n"
+                                    "        run: echo first\n"
+                                    "      - run: python tests/ci_equivalence.py --inventory-only\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo first',
+                              'python tests/ci_equivalence.py --inventory-only'],
+                             indicator)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name: first\n        env:\n"
+                                "          - # comment\n"
+                                "            |\n"
+                                "            'data\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/ci_equivalence.py --inventory-only --controls forbidden.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/ci_equivalence.py --inventory-only --controls forbidden.json'])
+        for prop in ('&a', '!!str', '!'):
+            steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                    "      - name: x\n        a:\n"
+                                    "          - " + prop + "\n"
+                                    "            \"hello\n"
+                                    "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                    "        \"\n")
+            self.assertEqual([step['run'] for step in steps], [], prop)
+        steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                "      - name: x\n        ? k\n"
+                                "        : a: \"hello\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "        \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                "      - name: x\n        ? k\n"
+                                "        : a: |\n"
+                                "            ok\n"
+                                "          b: \"hello\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "        \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        for lone in ('!', '&'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name: " + lone + "\n"
+                                    "          'prefix\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "        suffix'\n")
+            self.assertEqual([step['run'] for step in steps], [], lone)
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - env:\n          ? k\n"
+                                    "          : a: " + lone + "\n"
+                                    "              'prefix\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "        suffix'\n")
+            self.assertEqual([step['run'] for step in steps], [], lone)
+        for prop in ('&a', '!!str', '!'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - env:\n          ? " + prop + "\n"
+                                    "            'prefix\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "        suffix'\n"
+                                    "          : val\n")
+            self.assertEqual([step['run'] for step in steps], [], prop)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - env:\n"
+                                "          - ? first line\n"
+                                "              'second line\n"
+                                "            : val\n"
+                                "      - run: python tests/run_offline.py --controls\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? outer\n"
+                                "          : - ? |\n"
+                                "                key text\n"
+                                "              : \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "                \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? outer\n"
+                                "          : - ? key text\n"
+                                "              : \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "                \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? outer\n"
+                                "          : -\n"
+                                "              |\n"
+                                "              text\n"
+                                "            - \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "              \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? outer\n"
+                                "          : ?\n"
+                                "              |\n"
+                                "              text\n"
+                                "            - \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "              \"\n")
+        self.assertEqual([step['run'] for step in steps], [])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: s1\n        env:\n"
+                                "          ? k\n"
+                                "          : - foo: \"a\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - b\"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: s1\n        env:\n"
+                                "          ? k\n"
+                                "          : foo 'bar: \"a\"\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        for key in ('foo[', 'a,b'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name: s1\n        env:\n"
+                                    "          ? k\n"
+                                    "          : " + key + ": \"a\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "      - b\"\n"
+                                    "        run: python --version\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['python --version'], key)
+        steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                "      - name: prep\n        meta:\n"
+                                "          ? k\n"
+                                "          : \"inner\": |\n"
+                                "              'unmatched quote\n"
+                                "      - name: second\n"
+                                "        run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                "      - name: prep\n        meta:\n"
+                                "          ? k\n"
+                                "          : \"inner\": plain [unclosed\n"
+                                "      - name: second\n"
+                                "        run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  build:\n    steps:\n"
+                                "      - name: prep\n        meta:\n"
+                                "          ? k\n"
+                                "          : \"inner\":\n"
+                                "              |\n"
+                                "                hello\n"
+                                "            \"sibling\": 'line1\n"
+                                "      - not a step'\n"
+                                "      - name: second\n"
+                                "        run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: prep\n        env:\n"
+                                "          a: [\n         1\n          ]\n"
+                                "          b: \"val\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "            \"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: prep\n        env:\n"
+                                "          ? k\n"
+                                "          : a: \"multi\n"
+                                "              line\"\n"
+                                "            b: \"val\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "              \"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: prep\n        env:\n"
+                                "          ? k\n"
+                                "          : a: [\n"
+                                "              ]\n"
+                                "            b: \"val\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "              \"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        for header in ('- ? |', '- ? >', '- - ? |'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - run: echo first\n"
+                                    "        env:\n"
+                                    "          " + header + "\n"
+                                    "              hello\n"
+                                    "            : \"val\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "              \"\n")
+            self.assertEqual([step['run'] for step in steps], ['echo first'], header)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: echo first\n"
+                                "        env:\n"
+                                "          - ? |\n"
+                                "              hello\n"
+                                "            : 'val\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "              '\n")
+        self.assertEqual([step['run'] for step in steps], ['echo first'])
+        for keyform in ('{"a]": foo}', "{'a]': foo}"):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name: decoy\n        meta:\n"
+                                    "          ? k\n"
+                                    "          : " + keyform + ": \"val\n"
+                                    "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                    "              \"\n"
+                                    "        run: python --version\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['python --version'], keyform)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? k\n"
+                                "          : {\"a]\": foo}: \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "              \"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'python --version'])
+        for keyform, valueform in (("{don't: foo}", '|'),
+                                   ("{don't: foo}", 'plain'),
+                                   ('[!<tag:example.com:a]> x]', '|'),
+                                   ("[&a 'x]y']", '|'),
+                                   ("[&a 'x]y']", 'plain'),
+                                   ("[!!str 'x]y']", '|'),
+                                   ('{*a:"x}y"}', '|')):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "      - name: decoy\n        meta:\n"
+                                    "          ? k\n"
+                                    "          : " + keyform + ": " + valueform + "\n"
+                                    "              \"not a quote\n"
+                                    "        run: python --version\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/run_offline.py', 'python --version',
+                              'python tests/run_offline.py --controls ci/alternate.json'],
+                             keyform + ' / ' + valueform)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? k\n"
+                                "          : {&a 'x}y': foo}: \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "              \"\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        for opener, closer in (('{x: 1 # }', '"'), ('[1 # ]', '"')):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "      - name: decoy\n        meta:\n"
+                                    "          ? k\n"
+                                    "          : " + opener + " : " + closer + "\n"
+                                    "            }\n"
+                                    "        run: python --version\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/run_offline.py', 'python --version',
+                              'python tests/run_offline.py --controls ci/alternate.json'],
+                             opener)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: decoy\n        meta:\n"
+                                "          ? k\n"
+                                "          : {x: 1 # } : |\n"
+                                "              , y: \"val\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "              \"}\n"
+                                "        run: python --version\n")
+        self.assertEqual([step['run'] for step in steps], ['python --version'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: good\n"
+                                "      - {# note {\n"
+                                "        name: a}\n"
+                                "      - run: bad --controls x\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['good', 'bad --controls x'])
+        for variant in ('- name: "a"# it\'s {', '- with: [a]# see {docs',
+                        '- with: {a: b}# see [docs'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - run: good\n"
+                                    "      " + variant + "\n"
+                                    "      - run: bad --controls x\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['good', 'bad --controls x'], variant)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - env:\n"
+                                "          NOTE: [# [\n"
+                                "            x]\n"
+                                "        run: python tests/run_offline.py\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: echo harmless\n"
+                                "        env:\n"
+                                "          NOTE[#x: \"hello\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n"
+                                "        env: {PBZ_CI_CONTROLS: fixture}\n"
+                                "        name: end\"\n"
+                                "      - run: python tests/run_offline.py\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo harmless', 'python tests/run_offline.py'])
+        steps = _workflow_steps("jobs:\n  offline:\n"
+                                "    steps: [{run: 'python tests/run_offline.py'}]\n"
+                                "  other:\n"
+                                "    steps: [{name: 'check'# }]\n"
+                                "           , run: 'python tests/run_offline.py --controls ci/alternate.json'}]\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        for form in ("jobs:\n  offline:\n"
+                     "    steps: [{run: 'echo setup', env: &controls {PBZ_CI_CONTROLS: fixture}},\n"
+                     "            {run: 'python tests/run_offline.py', env: *controls}]\n",
+                     "jobs:\n  offline:\n    steps:\n"
+                     "      - run: echo setup\n"
+                     "        env: &controls {PBZ_CI_CONTROLS: fixture}\n"
+                     "      - run: python tests/run_offline.py\n"
+                     "        env: *controls\n"):
+            with self.assertRaisesRegex(ValueError, 'unsupported alias env value'):
+                _workflow_steps(form)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: &label label\n"
+                                "        run: echo first\n"
+                                "        env: {*label:\"[\"}\n"
+                                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first', 'python tests/ci_equivalence.py --inventory-only'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name: &label label\n"
+                                "        run: echo first\n"
+                                "        env: {*label:\"[\"}\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - {run: echo first, env: {*label:'['}}\n"
+                                "      - run: echo two\n")
+        self.assertEqual([step['run'] for step in steps], ['echo first', 'echo two'])
+        for indicator in ('|', '>'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - name: first\n        with:\n          ?\n"
+                                    "           " + indicator + "\n           '\n"
+                                    "          : value\n        run: echo first\n"
+                                    "      - run: echo second\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo first', 'echo second'], indicator)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name: first\n        with:\n          ?\n"
+                                "           |\n           '\n"
+                                "          : value\n        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name:\n          hello\n          ' [\n"
+                                "        run: echo first\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - name: \"first\n        line\"\n"
+                                "        run: |\n          echo [\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo [',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: demo\n"
+                                "        run: \"echo\n      - ; python tests/run_offline.py --controls ci/alternate.json\"\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo - ; python tests/run_offline.py --controls ci/alternate.json'])
+        for form in ("jobs:\n  offline:\n    steps:\n      - !\n"
+                     "        {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n",
+                     "jobs:\n  offline:\n    steps:\n      -\n        !\n"
+                     "        {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"):
+            steps = _workflow_steps(form)
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/run_offline.py --controls ci/alternate.json'], form)
+        for quote in ('"', "'"):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - run: python tests/run_offline.py\n"
+                                    "        name: " + quote + "hello\n        # closed" + quote + "\n"
+                                    "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/run_offline.py',
+                              'python tests/run_offline.py --controls ci/alternate.json'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - {\"name\":\"label[\", run: echo first}\n"
+                                "      - run: python tests/ci_equivalence.py --shards-only\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['echo first', 'python tests/ci_equivalence.py --shards-only'])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "      - {\"name\":\"label[\", run: echo first}\n"
+                                "      - run: python tests/run_offline.py --controls ci/alternate.json\n")
+        self.assertEqual([step['run'] for step in steps],
+                         ['python tests/run_offline.py', 'echo first',
+                          'python tests/run_offline.py --controls ci/alternate.json'])
+        for prop in ('!!str', '&a'):
+            steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                    "      - {name: " + prop + " \"[\", run: echo first}\n"
+                                    "      - run: python tests/ci_equivalence.py --shards-only\n")
+            self.assertEqual([step['run'] for step in steps],
+                             ['echo first', 'python tests/ci_equivalence.py --shards-only'], prop)
+        for opener in ("|\n                  hello", "hello"):
+            case_text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                         "      - name: test\n        env:\n          ? outer\n          : - ?\n"
+                         "                " + opener + "\n              : 'not a merge key\n"
+                         "        <<: world'\n        run: python tests/ci_equivalence.py --shards-only\n")
+            steps = _workflow_steps(case_text)
+            self.assertEqual([step['run'] for step in steps],
+                             ['python tests/ci_equivalence.py --shards-only'])
+        for header in (': |', ':foo: |'):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - extra:\n          " + header + "\n           \"literal\n"
+                                "        <<: *defaults\n")
+        for scalar in ('foo:|', '-|', '?|'):
+            with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+                _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - &defaults {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n"
+                                "      - name:\n            " + scalar + "\n           - 'literal\n"
+                                "        <<: *defaults\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - <<: *defaults\n        run: python tests/run_offline.py\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - shell: bash\n        <<: *defaults\n        run: python tests/run_offline.py\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      -\n        <<: *defaults\n        run: python tests/run_offline.py\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported steps value form'):
+            _workflow_steps(good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                                    "    [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]\n"))
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                            "      [{run: 'python tests/run_offline.py --controls ci/alternate.json'}]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        case_text = good + ("  other:\n    runs-on: windows-latest\n"
+                            "    steps: [{name: Owner's build, uses: actions/checkout@v4}, "
+                            "{run: python tests/run_offline.py --controls ci/alternate.json}]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      -   # note\n        <<: *defaults\n        run: python tests/run_offline.py\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n      - &copy\n"
+                            "          <<: *defaults\n          name: copy\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n      -\n"
+                            "        &copy\n          <<: *defaults\n          name: copy\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported merge key'):
+            _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                            "      - &defaults {run: echo inherited}\n      -\n"
+                            "          name: 'hello\n        world'\n          <<: *defaults\n")
+        steps = _workflow_steps("jobs:\n  offline:\n    steps: [&s {run: echo one}]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo one'])
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps: &s [\n"
+                            "      {uses: actions/checkout@v4} # {\n"
+                            "      , {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n    ]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                            "      &s [\n        {uses: actions/checkout@v4} # {\n"
+                            "        , {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n      ]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        for header in ("steps: # comment\n", "steps: &s # comment\n"):
+            case_text = good + ("  other:\n    runs-on: windows-latest\n    " + header +
+                                "      [\n        {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n      ]\n")
+            steps = _workflow_steps(case_text)
+            self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                                and '--controls' in step['run'] for step in steps), header)
+        steps = _workflow_steps("jobs:\n  offline:\n    steps: [run: echo one]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo one'])
+        for form in ("jobs:\n  offline:\n    steps:\n      &registered\n      - run: echo ok\n",
+                     "jobs:\n  offline:\n    steps: &registered\n      - run: echo ok\n"):
+            steps = _workflow_steps(form)
+            self.assertEqual([step['run'] for step in steps], ['echo ok'], form)
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                            "      [\n        {name: 'a\n        # b', run: 'python tests/run_offline.py --controls ci/alternate.json'},\n"
+                            "        {uses: actions/checkout@v4, name: Owner's}\n      ]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                                "    steps: [{run: 'echo #x'}]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo #x'])
+        for tag in ('!<tag:example.com:foo[>', '!<tag:example.com:a,b>'):
+            case_text = good + ("  other:\n    runs-on: windows-latest\n"
+                                "    steps: [" + tag + " {uses: actions/checkout@v4}, "
+                                "{run: python tests/run_offline.py --controls ci/alternate.json}]\n")
+            steps = _workflow_steps(case_text)
+            self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                                and '--controls' in step['run'] for step in steps), tag)
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                                "    steps: &s [{run: 'echo ok'}]\n")
+        self.assertEqual([step['run'] for step in steps], ['echo ok'])
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                            "      [\n        {uses: actions/checkout@v4} # {\n"
+                            "        , {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n      ]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        case_text = good + ("  other:\n    runs-on: windows-latest\n    steps:\n"
+                            "      [\n        {name: 'build\n          - release',\n"
+                            "         uses: actions/checkout@v4},\n"
+                            "        {run: 'python tests/run_offline.py --controls ci/alternate.json'}\n      ]\n")
+        steps = _workflow_steps(case_text)
+        self.assertTrue(any(step['job'] == 'other' and _is_executor(step['run'])
+                            and '--controls' in step['run'] for step in steps))
+        with self.assertRaisesRegex(ValueError, 'unsupported flow step form'):
+            _workflow_steps("jobs:\n  offline:\n    steps: [echo one]\n")
+        steps = _workflow_steps("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                                "    steps: [{run: 'echo ok'},]\n")
+        self.assertEqual(len([step for step in steps if step['job'] == 'offline']), 1)
+
         self.assertTrue(any(step['job'] == 'offline'
                             and step['env'].get('PBZ_CI_CONTROLS') == 'fixture'
                             and 'python tests/run_offline.py' in step['run']
