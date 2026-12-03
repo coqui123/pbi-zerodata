@@ -508,8 +508,45 @@ def _boundary_feed(state, line, item_indent, is_header):
                 state['plain'] = raw_indent + node_off
 
 
+def _quote_closed(text):
+    if not text or text[0] not in '"\'':
+        return False
+    q = text[0]
+    k = 1
+    while k < len(text):
+        if q == '"' and text[k] == '\\':
+            k += 2
+            continue
+        if text[k] == q:
+            if q == "'" and text[k + 1:k + 2] == "'":
+                k += 2
+                continue
+            return True
+        k += 1
+    return False
+
+
+def _root_indent(text):
+    for line in text.split('\n'):
+        if line.strip() and not line.lstrip().startswith('#') \
+                and not line.lstrip().startswith('%') \
+                and not _is_property_only(line):
+            _marker = _flow_strip_comments(line).strip()
+            if _marker == '---' or (_marker.startswith('--- ')
+                                    and not _strip_properties(
+                                        _marker[3:]).strip()):
+                continue
+            return len(line) - len(line.lstrip())
+    return 0
+
+
+def _root_fields(text):
+    return _workflow_fields(text.split('\n'), _root_indent(text))
+
+
 def _workflow_jobs(text):
-    workflow = _workflow_fields(text.split('\n'), 0)
+    text = text.removeprefix('\ufeff')
+    workflow = _root_fields(text)
     jobs_value, jobs = workflow.get('jobs', ('', []))
     _jobs_value = _strip_properties(_flow_strip_comments(jobs_value)).strip()
     if _jobs_value.startswith('*'):
@@ -643,8 +680,12 @@ def _workflow_fields(lines, indent):
                                           or _is_property_only(lines[j])):
                     j += 1
                 if j < len(lines):
-                    key_text = _strip_properties(_strip_run_comment(lines[j].strip())).strip()
-                    j += 1
+                    _cand = lines[j].strip()
+                    if not (_cand == '?' or _cand.startswith('? ')) \
+                            and len(lines[j]) - len(lines[j].lstrip()) > indent:
+                        key_text = _strip_properties(
+                            _strip_run_comment(lines[j].strip())).strip()
+                        j += 1
             if key_text[:1] in ('"', "'"):
                 while j < len(lines):
                     quote = key_text[0]
@@ -1423,9 +1464,10 @@ def _flow_sequence_items(value):
 
 
 def _workflow_steps(text):
+    text = text.removeprefix('\ufeff')
     steps = []
-    workflow = _workflow_fields(text.split('\n'), 0)
-    workflow_env = _workflow_env(workflow, 2)
+    workflow = _root_fields(text)
+    workflow_env = _workflow_env(workflow, _root_indent(text) + 2)
     for job, (job_value, job_lines) in _workflow_jobs(text):
         _field_indent = 4
         fields = {}
@@ -2267,6 +2309,7 @@ def _is_executor(run):
 
 
 def _executor_problems(text):
+    text = text.removeprefix('\ufeff')
     problems = []
     executor_jobs = set()
     for step in _workflow_steps(text):
@@ -2302,48 +2345,329 @@ def _executor_problems(text):
     # direct-suite diagnostics for forms the structural pass misses,
     # including commented block headers and commands on the following
     # line.
-    _jobs_lines = _workflow_fields(text.split('\n'), 0).get('jobs', ('', []))[1]
+    _root = _root_indent(text)
+    _jobs_lines = _root_fields(text).get('jobs', ('', []))[1]
     _job_names = {name for name, _ in _workflow_jobs(text)}
     _substantive = [line for line in _jobs_lines
                     if line.strip() and not line.lstrip().startswith('#')
                     and not _is_property_only(line)]
     _job_indent = (len(_substantive[0]) - len(_substantive[0].lstrip())) \
-        if _substantive else 2
+        if _substantive else _root + 2
     job = None
     in_run = False
     _in_jobs = False
+    _jobs_flow = False
+    _section_kind = None
+    _deferred = []
+    def _flush_deferred(owner):
+        if owner not in ('vendor-validator', 'live-synth'):
+            for _line_text in _deferred:
+                _problem = f'{owner}: direct suite invocation: {_line_text}'
+                if _problem not in problems:
+                    problems.append(_problem)
+        _deferred.clear()
+    _pend_section = None
+    _pend_section_name = False
+    _pend_job = None
+    _pend_job_name = False
+    _pend_name_ind = None
+    _pend_block = None
+    _pend_quote = None
+    _preamble = True
     _state = _boundary_state()
     for line in text.split('\n'):
         _stripped = line.strip()
         _ind = len(line) - len(line.lstrip()) if _stripped else None
+        _job_before = job
+        if _ind == 0 and _stripped \
+                and (_stripped.startswith('%')
+                     or _flow_strip_comments(line).strip() == '---'
+                     or (_flow_strip_comments(line).strip().startswith('--- ')
+                         and not _strip_properties(
+                             _flow_strip_comments(line).strip()[3:]).strip())):
+            continue
+        if _preamble and _stripped and _is_property_only(line):
+            continue
+        if _stripped and not _stripped.startswith('#') \
+                and not _is_property_only(line):
+            _preamble = False
         _inside = _state['in_single'] or _state['in_double'] \
             or _state['depth'] > 0 \
             or (_state['block'] is not None
                 and (_ind is None or _ind > _state['block'])) \
             or (_state['plain'] is not None
                 and (_ind is None or _ind > _state['plain']))
-        if _ind == 0 and _stripped and not _stripped.startswith('#') \
-                and not _inside \
+        _explicit = False
+        if _pend_block is not None:
+            _level, _q_ind, _header, _content, _c_ind, _done = _pend_block
+            if not _stripped:
+                if not _done:
+                    _content.append('')
+            elif _stripped.startswith('#'):
+                if _c_ind is not None and _ind is not None \
+                        and _ind < _c_ind:
+                    _pend_block[5] = True
+                elif not _done and _ind is not None and _ind > _q_ind \
+                        and (_c_ind is None or _ind >= _c_ind):
+                    if _c_ind is None:
+                        _pend_block[4] = _ind
+                    _content.append(_stripped)
+            elif not _done and _ind is not None and _ind > _q_ind:
+                if _c_ind is None:
+                    _pend_block[4] = _ind
+                _content.append(_stripped)
+            elif _ind == _q_ind and (_stripped == ':'
+                                     or _stripped.startswith(': ')):
+                if '+' not in _header:
+                    while _content and _content[-1] == '':
+                        _content.pop()
+                if _header.startswith('|'):
+                    _name = '\n'.join(_content)
+                else:
+                    _name = ' '.join(part for part in _content if part)
+                if '-' not in _header and _content:
+                    _name += '\n'
+                if _level == 'section':
+                    _in_jobs = _name == 'jobs'
+                    if not _in_jobs:
+                        _flush_deferred(None)
+                    _jobs_flow = _in_jobs and _strip_properties(
+                        _flow_strip_comments(
+                            _stripped[1:])).strip().startswith('{')
+                    job = None
+                else:
+                    job = _name
+                    _flush_deferred(job)
+                _pend_block = None
+                _explicit = True
+            else:
+                if '+' not in _header:
+                    while _content and _content[-1] == '':
+                        _content.pop()
+                if _header.startswith('|'):
+                    _name = '\n'.join(_content)
+                else:
+                    _name = ' '.join(part for part in _content if part)
+                if '-' not in _header and _content:
+                    _name += '\n'
+                _flush_deferred(_name if _level == 'job' else None)
+                _pend_block = None
+        if (_pend_section_name or _pend_job_name) and not _inside \
+                and _stripped and not _stripped.startswith('#') \
+                and not _is_property_only(line) \
+                and _ind is not None and _pend_name_ind is not None \
+                and _ind <= _pend_name_ind:
+            _flush_deferred(None)
+            _pend_section_name = False
+            _pend_job_name = False
+        if _pend_quote is not None and _stripped \
+                and not _stripped.startswith('#'):
+            _pend_quote[2] += '\n' + _stripped
+            _acc = _pend_quote[2]
+            _q = _pend_quote[1]
+            _k = 1
+            _closed_at = None
+            while _k < len(_acc):
+                if _q == '"' and _acc[_k] == '\\':
+                    _k += 2
+                    continue
+                if _acc[_k] == _q:
+                    if _q == "'" and _acc[_k + 1:_k + 2] == "'":
+                        _k += 2
+                        continue
+                    _closed_at = _k
+                    break
+                _k += 1
+            if _closed_at is not None:
+                _raw = _acc[:_closed_at + 1]
+                if _q == '"':
+                    _raw = re.sub(r'\\\n[ \t]*', '', _raw)
+                    _raw = re.sub(r'\n[ \t]*', ' ', _raw)
+                else:
+                    _raw = re.sub(r'\n[ \t]*', ' ', _raw)
+                _name = _flow_scalar(_raw)
+                _after = _flow_strip_comments(_acc[_closed_at + 1:])
+                _lvl = _pend_quote[0]
+                _pend_quote = None
+                if ':' in _after:
+                    if _lvl == 'section':
+                        _in_jobs = _name == 'jobs'
+                        _jobs_flow = False
+                        if not _in_jobs:
+                            _flush_deferred(None)
+                        job = None
+                    else:
+                        job = _name
+                        _flush_deferred(job)
+                elif _lvl == 'section':
+                    _pend_section = _name
+                else:
+                    _pend_job = _name
+            _explicit = True
+        if not _inside and _stripped and not _stripped.startswith('#') \
+                and not _is_property_only(line):
+            if (_pend_section_name or _pend_job_name) \
+                    and _strip_properties(
+                        _flow_strip_comments(_stripped))[:1] in ('"', "'") \
+                    and not _quote_closed(
+                        _strip_properties(
+                            _flow_strip_comments(_stripped))):
+                _pend_quote = ['section' if _pend_section_name else 'job',
+                               _strip_properties(
+                                   _flow_strip_comments(_stripped))[0],
+                               _strip_properties(
+                                   _flow_strip_comments(_stripped))]
+                _pend_section_name = False
+                _pend_job_name = False
+                _explicit = True
+            elif (_pend_section_name or _pend_job_name) and re.fullmatch(
+                    r'[|>](?:[+-][1-9]?|[1-9][+-]?)?',
+                    _strip_properties(_flow_strip_comments(_stripped))):
+                _pend_block = ['section' if _pend_section_name else 'job',
+                               _pend_name_ind,
+                               _strip_properties(
+                                   _flow_strip_comments(_stripped)),
+                               [], None, False]
+                _pend_section_name = False
+                _pend_job_name = False
+                _explicit = True
+            elif _pend_section_name:
+                _pend_section = _flow_scalar(
+                    _strip_properties(_flow_strip_comments(_stripped)))
+                _pend_section_name = False
+            elif _pend_job_name and _in_jobs:
+                _pend_job = _flow_scalar(
+                    _strip_properties(_flow_strip_comments(_stripped)))
+                _pend_job_name = False
+            elif _stripped == ':' or _stripped.startswith(': '):
+                if _ind == _root and _pend_section is not None:
+                    _in_jobs = _pend_section == 'jobs'
+                    if not _in_jobs:
+                        _flush_deferred(None)
+                    _jobs_flow = _in_jobs and _strip_properties(
+                        _flow_strip_comments(
+                            _stripped[1:])).strip().startswith('{')
+                    job = None
+                    _pend_section = None
+                    _explicit = True
+                elif _in_jobs and _ind == _job_indent \
+                        and _pend_job is not None:
+                    job = _pend_job
+                    _pend_job = None
+                    _flush_deferred(job)
+                    _explicit = True
+            else:
+                if _pend_section is not None:
+                    _flush_deferred(None)
+                if _pend_job is not None:
+                    _flush_deferred(_pend_job)
+                _pend_section = None
+                _pend_job = None
+                if _stripped.startswith('?') and (
+                        _ind == _root
+                        or (_in_jobs and _ind == _job_indent)):
+                    job = None
+                    _rest = _strip_properties(
+                        _flow_strip_comments(_stripped[1:])).strip()
+                    _level = 'section' if _ind == _root else 'job'
+                    if not _rest:
+                        if _level == 'section':
+                            _pend_section_name = True
+                        else:
+                            _pend_job_name = True
+                        _pend_name_ind = _ind
+                        _explicit = True
+                    elif re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?',
+                                      _rest):
+                        _pend_block = [_level, _ind, _rest, [], None, False]
+                        _explicit = True
+                    elif _rest[:1] in ('"', "'") and not _quote_closed(_rest):
+                        _pend_quote = [_level, _rest[0], _rest]
+                        _explicit = True
+                    else:
+                        _name = _field_key_value(_rest)[0]
+                        if ':' in _rest:
+                            if _level == 'section':
+                                _in_jobs = _name == 'jobs'
+                                if not _in_jobs:
+                                    _flush_deferred(None)
+                                _jobs_flow = _in_jobs and _strip_properties(
+                                    _flow_strip_comments(
+                                        _rest.split(':', 1)[1])
+                                ).strip().startswith('{')
+                                job = None
+                            else:
+                                job = _name
+                                _flush_deferred(job)
+                            _explicit = True
+                        elif _level == 'section':
+                            _pend_section = _name
+                            _explicit = True
+                        else:
+                            _pend_job = _name
+                            _explicit = True
+        if not _explicit and _ind == _root and _stripped \
+                and not _stripped.startswith('#') and not _inside \
                 and (':' in _stripped or _state['plain'] is None):
-            _in_jobs = _field_key_value(_strip_properties(line))[0] == 'jobs'
+            _key, _value = _field_key_value(_strip_properties(line))
+            _in_jobs = _key == 'jobs'
+            _jobs_flow = _in_jobs and _strip_properties(
+                _flow_strip_comments(_value)).strip().startswith('{')
             job = None
+        if _in_jobs and not _jobs_flow and job is None \
+                and not _inside \
+                and _strip_properties(
+                    _flow_strip_comments(_stripped)).strip().startswith('{'):
+            _jobs_flow = True
         if _in_jobs and not _inside and _ind == _job_indent \
                 and _stripped and not _stripped.startswith('#'):
             _key, _ = _field_key_value(_strip_properties(_stripped))
             if _key in _job_names:
                 job = _key
-        _boundary_feed(_state, line, 0, False)
+        if _jobs_flow and _section_kind is None:
+            _section_kind = 'flow'
+            _deferred.clear()
+        if _in_jobs and _section_kind is None and _stripped \
+                and not _stripped.startswith('#') \
+                and not _is_property_only(line) \
+                and _ind is not None and _ind > _root:
+            _section_kind = 'flow' if _jobs_flow else 'block'
+            if _section_kind == 'block':
+                _flush_deferred(_job_before)
+        _boundary_feed(_state, line, _root, False)
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
         if 'run:' in line:
             in_run = True
-        elif line.strip() and len(line) - len(line.lstrip()) <= 8:
+        elif line.strip() and len(line) - len(line.lstrip()) <= _root + 8:
             in_run = False
         if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
             problem = f'{job}: direct suite invocation: {line.strip()}'
-            if problem not in problems:
+            if (_in_jobs and _section_kind is None) \
+                    or _pend_section is not None \
+                    or _pend_section_name or _pend_job is not None \
+                    or _pend_job_name or _pend_quote is not None \
+                    or _pend_block is not None:
+                if line.strip() not in _deferred:
+                    _deferred.append(line.strip())
+            elif not _jobs_flow and problem not in problems:
                 problems.append(problem)
+    _owner = job
+    if _pend_job is not None:
+        _owner = _pend_job
+    elif _pend_block is not None and _pend_block[0] == 'job':
+        _content = _pend_block[3]
+        if '+' not in _pend_block[2]:
+            while _content and _content[-1] == '':
+                _content.pop()
+        if _pend_block[2].startswith('|'):
+            _owner = '\n'.join(_content)
+        else:
+            _owner = ' '.join(part for part in _content if part)
+        if '-' not in _pend_block[2] and _content:
+            _owner += '\n'
+    _flush_deferred(_owner)
     return problems
 
 
@@ -6131,6 +6455,353 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(problem.startswith('other: direct suite invocation')
                             for problem in problems), problems)
         self.assertFalse(any('vendor-validator' in problem
+                             for problem in problems), problems)
+        base = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: echo ok\n")
+        indented = '\n'.join(('  ' + line) if line.strip() else line
+                             for line in base.split('\n'))
+        self.assertEqual(_executor_problems(base),
+                         ['offline: missing executor invocation'])
+        self.assertEqual(_executor_problems(indented),
+                         ['offline: missing executor invocation'])
+        for spelling in ("  ? vendor-validator\n  :\n",
+                         "  ?\n    vendor-validator\n  :\n"):
+            text = ("jobs:\n" + spelling +
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], spelling)
+        text = ("jobs:\n  ?\n    build\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any(problem.startswith('None:')
+                             for problem in problems), problems)
+        for prefix in ('---\n', '%YAML 1.2\n---\n'):
+            text = (prefix + "  jobs:\n    offline:\n      steps:\n"
+                    "        - run: echo ok\n")
+            self.assertEqual(_executor_problems(text),
+                             ['offline: missing executor invocation'], prefix)
+        text = ("  jobs:\n    other:\n      steps:\n"
+                "        - run: echo ok\n"
+                "          name: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ?\n    vendor-validator # exempt\n  :\n"
+                "    steps:\n"
+                "      # - run: python tests/test_example.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("--- # workflow\n  jobs:\n    offline:\n      steps:\n"
+                "        - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        text = ("--- &workflow\n  jobs:\n    offline:\n      steps:\n"
+                "        - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        text = ("--- &workflow\n  jobs:\n    vendor-validator:\n      steps:\n"
+                "        # - run: python tests/test_example.py\n"
+                "    serial:\n      steps:\n"
+                "        - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for jobname in ('vendor-validator', 'build'):
+            text = ("jobs:\n  ?\n    !!str\n    " + jobname + "\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(any(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+                self.assertFalse(any(problem.startswith('None:')
+                                     for problem in problems), problems)
+        text = ("---\n&workflow\n  jobs:\n    offline:\n      steps:\n"
+                "        - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        text = ("---\n&workflow\n  jobs:\n    vendor-validator:\n      steps:\n"
+                "        - run: python tests/test_engine.py\n"
+                "    serial:\n      steps:\n"
+                "        - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for jobname in ('vendor-validator', 'build'):
+            text = ("jobs:\n  ? |-\n    " + jobname + "\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(any(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+                self.assertFalse(any(problem.startswith('None:')
+                                     for problem in problems), problems)
+        text = ("---\n# comment\n&workflow\n  jobs:\n"
+                "    vendor-validator:\n      steps:\n"
+                "        - run: python tests/test_engine.py\n"
+                "    serial:\n      steps:\n"
+                "        - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("? |-\n  jobs\n"
+                ": {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ? |-\n    vendor-validator\n\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ? |-\n    vendor-validator\n  # comment\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ? |-\n      vendor-validator\n"
+                "    # first comment ends the scalar\n"
+                "      # second comment\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for jobname, quoted in (('vendor-validator', '"vendor-\\\n      validator"'),
+                                ('build', '"bu\\\n      ild"')):
+            text = ("jobs:\n  ? " + quoted + "\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(problems, problems)
+                self.assertTrue(all(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+        text = ("\ufeff  jobs:\n    offline:\n      steps:\n"
+                "        - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        for jobname, quoted in (('vendor-validator', '"vendor-\\\n      validator"'),
+                                ('build', '"bu\\\n      ild"')):
+            text = ("jobs:\n  ?\n    " + quoted + "\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(problems, problems)
+                self.assertTrue(all(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+        text = ('? "jo\\\n  bs" # note: section\n'
+                ": {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs: # run: python tests/test_engine.py\n"
+                "  {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs: # run: python tests/test_engine.py\n"
+                "  other:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("jobs:\n  ?\n    vendor-validator # run: python tests/test_engine.py\n  :\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ?\n    build # run: python tests/test_engine.py\n  :\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(problems, problems)
+        self.assertTrue(all(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("jobs:\n  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_example.py\n"
+                "  ?\n    build # run: python tests/test_engine.py\n  :\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("name: ci # run: python tests/test_example.py\n"
+                "jobs: {vendor-validator: {steps: [{run: python tests/test_engine.py}]}}\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("? name # run: python tests/test_example.py\n"
+                ": ci\n"
+                "jobs: {vendor-validator: {steps: [{run: python tests/test_engine.py}]}}\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("? name # run: python tests/test_example.py\n"
+                "jobs: {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("jobs:\n  ? vendor-validator # run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ? build # run: python tests/test_engine.py\n"
+                "  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_example.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any('vendor-validator' in problem
+                             for problem in problems), problems)
+        text = "jobs:\n  ? vendor-validator # run: python tests/test_engine.py\n"
+        self.assertEqual(_executor_problems(text), [])
+        text = "jobs:\n  ? build # run: python tests/test_engine.py\n"
+        problems = _executor_problems(text)
+        self.assertEqual(problems, [
+            'build: direct suite invocation: ? build # run: python tests/test_engine.py'
+        ])
+        text = ("jobs:\n  ? |- # run: python tests/test_engine.py\n"
+                "    vendor-validator\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("? # run: python tests/test_example.py\n"
+                "jobs: {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any('jobs:' in problem for problem in problems),
+                         problems)
+        text = ("jobs:\n  ?\n  ? vendor-validator\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ? # run: python tests/test_example.py\n"
+                "  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(problems, problems)
+        self.assertTrue(all(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("?\njobs:\n  offline:\n    steps:\n"
+                "      - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        text = ("jobs:\n  ?\n  offline:\n    steps:\n"
+                "      - run: echo ok\n")
+        self.assertEqual(_executor_problems(text),
+                         ['offline: missing executor invocation'])
+        text = ("? jobs # run: python tests/test_engine.py\n"
+                ": {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("? jobs # run: python tests/test_engine.py\n"
+                ":\n  other:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('None: direct suite invocation')
+                            for problem in problems), problems)
+        for jobname, quoted in (('vendor-validator', '!!str "vendor-\\\n      validator"'),
+                                ('build', '!!str "bu\\\n      ild"')):
+            text = ("jobs:\n  ?\n    " + quoted + "\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(problems, problems)
+                self.assertTrue(all(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+        text = ('?\n  !!str "jo\\\n  bs"\n'
+                ":\n  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  ?\n    |-\n      vendor-validator\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("?\n  |-\n    jobs\n"
+                ":\n  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for jobname in ('vendor-validator', 'build'):
+            text = ("jobs:\n  ? |-\n      " + jobname + "\n"
+                    "    # Between the completed key and its value\n  :\n"
+                    "    steps:\n"
+                    "      - run: python tests/test_engine.py\n"
+                    "  serial:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n")
+            problems = _executor_problems(text)
+            if jobname == 'vendor-validator':
+                self.assertEqual(problems, [], jobname)
+            else:
+                self.assertTrue(any(problem.startswith(
+                    'build: direct suite invocation')
+                    for problem in problems), problems)
+                self.assertFalse(any(problem.startswith('None:')
+                                     for problem in problems), problems)
+        text = ("jobs:\n  ? build\n  :\n"
+                "    steps:\n"
+                "      - run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any(problem.startswith('None:')
+                             for problem in problems), problems)
+        text = ("jobs: {vendor-validator: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs: {build: {steps: [{run: python tests/test_engine.py}]}, "
+                "serial: {steps: [{run: python tests/run_offline.py}]}}\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('build: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
         text = ("jobs:\n    vendor-validator:\n        steps:\n"
                 "            - run: python tests/test_example.py\n"
