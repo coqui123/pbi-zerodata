@@ -1678,7 +1678,10 @@ def _workflow_steps(text):
                 flow_run = _flow_scalar(pairs['run'])
                 if flow_run.startswith('*'):
                     raise ValueError(f'unsupported alias run value: {flow_run[:60]}')
-                steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run))
+                flow_shell = _flow_scalar(pairs['shell']).strip().lower() \
+                    if 'shell' in pairs else ''
+                steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run,
+                                  shell=flow_shell))
 
         if steps_value:
             if not (steps_value.startswith('[') and steps_value.endswith(']')):
@@ -2282,7 +2285,12 @@ def _workflow_steps(text):
             if run:
                 if run.startswith('*'):
                     raise ValueError(f'unsupported alias run value: {run[:60]}')
-                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run))
+                shell = ''
+                if 'shell' in step_fields:
+                    shell = _strip_properties(
+                        _flow_strip_comments(step_fields['shell'][0])
+                    ).strip().strip('"').strip("'").lower()
+                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell))
     return steps
 
 
@@ -2402,11 +2410,11 @@ def _logical_lines(run):
     return lines
 
 
-def _invocations(run):
+def _invocations(run, shell=''):
     found = []
     for line in _logical_lines(run):
         for segment in _command_segments(_strip_run_comment(line)):
-            found.extend(_segment_invocations(segment))
+            found.extend(_segment_invocations(segment, shell))
     return found
 
 
@@ -2549,7 +2557,7 @@ def _shell_unquote(tok):
     return ''.join(out)
 
 
-def _segment_invocations(segment):
+def _segment_invocations(segment, shell=''):
     found = []
     for line in [segment]:
         try:
@@ -2598,15 +2606,44 @@ def _segment_invocations(segment):
                 pending = None
         if len(words) < 2:
             continue
-        executable = _word_unquote(words[0], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        if shell == 'bash':
+            executable = _shell_unquote(words[0]).rsplit('/', 1)[-1].lower()
+        else:
+            executable = _word_unquote(words[0], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
         if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
             continue
-        script = _word_unquote(words[1]).replace('\\', '/')
+        if shell == 'bash':
+            script = _shell_unquote(words[1])
+        else:
+            script = _word_unquote(words[1]).replace('\\', '/')
         if script.startswith('./'):
             script = script[2:]
         args = [_shell_unquote(word) for word in words[2:]]
         found.append((script, args))
     return found
+
+
+def _suite_candidates(script, args):
+    candidates = [script]
+    if script.startswith('-'):
+        sequence = [script, *args]
+        index = 0
+        while index < len(sequence):
+            word = sequence[index]
+            if word == '--':
+                index += 1
+                break
+            if word in ('-X', '-W'):
+                index += 2
+                continue
+            if word.startswith('-X') or word.startswith('-W') \
+                    or re.fullmatch(r'-[uBEsSOqvxIPVhi]+', word):
+                index += 1
+                continue
+            break
+        if index < len(sequence):
+            candidates.append(sequence[index])
+    return candidates
 
 
 def _is_descriptor_word(part):
@@ -2642,25 +2679,25 @@ _EQUIVALENCE_SCRIPTS = ('tests/ci_equivalence.py',
                         'skills/powerbi-zerodata/tests/ci_equivalence.py')
 
 
-def _is_runner(run):
-    return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run))
+def _is_runner(run, shell=''):
+    return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run, shell))
 
 
-def _has_controls_arg(run):
+def _has_controls_arg(run, shell=''):
     return any(arg == '--controls' or arg.startswith('--controls=')
-               for _script, args in _invocations(run) for arg in args)
+               for _script, args in _invocations(run, shell) for arg in args)
 
 
-def _has_controls_reference(run):
-    return '--controls' in run or _has_controls_arg(run)
+def _has_controls_reference(run, shell=''):
+    return '--controls' in run or _has_controls_arg(run, shell)
 
 
 def _has_rollout(args):
     return any(arg == '--rollout' or arg.startswith('--rollout=') for arg in args)
 
 
-def _is_executor(run):
-    invocations = _invocations(run)
+def _is_executor(run, shell=''):
+    invocations = _invocations(run, shell)
     if any(script in _RUNNER_SCRIPTS for script, _ in invocations):
         return True
     return any(script in _EQUIVALENCE_SCRIPTS and not _has_rollout(args)
@@ -2673,11 +2710,12 @@ def _executor_problems(text):
     executor_jobs = set()
     for step in _workflow_steps(text):
         job, run = step['job'], step['run']
-        if _is_executor(run):
+        shell = step.get('shell', '')
+        if _is_executor(run, shell):
             executor_jobs.add(job)
         for line in _logical_lines(run):
             for segment in _command_segments(_strip_run_comment(line)):
-                seg_invocations = _segment_invocations(segment)
+                seg_invocations = _segment_invocations(segment, shell)
                 seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
                                   if script in _RUNNER_SCRIPTS or script in _EQUIVALENCE_SCRIPTS}
                 seg_unrecognised = {name for name in ('run_offline.py', 'ci_equivalence.py')
@@ -2701,12 +2739,14 @@ def _executor_problems(text):
             seen_lines.add(line)
             if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
-        for script, _args in _invocations(run):
-            if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', script) \
-                    and not any(problem.startswith(
-                        f'{job}: direct suite invocation:')
-                        and script in problem for problem in problems):
-                problems.append(f'{job}: direct suite invocation: {script}')
+        for script, _args in _invocations(run, shell):
+            for candidate in _suite_candidates(script, _args):
+                if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', candidate) \
+                        and not any(problem.startswith(
+                            f'{job}: direct suite invocation:')
+                            and candidate in problem for problem in problems):
+                    problems.append(
+                        f'{job}: direct suite invocation: {candidate}')
     for job, _ in _workflow_jobs(text):
         if job in {'offline', 'serial', 'shard', 'reference', 'aggregate'} and job not in executor_jobs:
             problems.append(f'{job}: missing executor invocation')
@@ -6929,7 +6969,7 @@ def _equivalence_suffix_problems(text, job, expected):
     for index, step in enumerate(_workflow_steps(text)):
         if step['job'] != job:
             continue
-        for script, args in _invocations(step['run']):
+        for script, args in _invocations(step['run'], step.get('shell', '')):
             if script not in _EQUIVALENCE_SCRIPTS:
                 continue
             if _has_rollout(args):
@@ -7531,6 +7571,45 @@ class CiRegistrationTests(unittest.TestCase):
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: python tests/run_off\\line.py\n")
         self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"
+                "        shell: bash\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"
+                "        shell: pwsh\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python -u tests/\"test_engine.py\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: tests/test_engine.py'
+            for problem in problems), problems)
+        self.assertFalse(any('missing executor' in problem
+                             for problem in problems), problems)
+        for option_form in ('-X dev', '-W ignore'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: python " + option_form + " tests/\"test_engine.py\"\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: direct suite invocation: tests/test_engine.py'
+                for problem in problems), (option_form, problems))
+            self.assertFalse(any('missing executor' in problem
+                                 for problem in problems),
+                             (option_form, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python -u tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: python tests/\"ci_equivalence.py\" --inventory-only\n")
         self.assertEqual(_executor_problems(text), [])
@@ -13230,10 +13309,10 @@ class CiRegistrationTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         for name in ('tests.yml', 'offline-shadow.yml'):
             for step in _workflow_steps((root / '.github/workflows' / name).read_text()):
-                if not _is_executor(step['run']):
+                if not _is_executor(step['run'], step.get('shell', '')):
                     continue
-                self.assertFalse(_has_controls_reference(step['run']),
-                                 step['run'])
+                self.assertFalse(_has_controls_reference(
+                    step['run'], step.get('shell', '')), step['run'])
                 self.assertNotIn('PBZ_CI_CONTROLS', step['run'])
                 self.assertIn('PBZ_CI_CONTROLS', step['env'])
         assigned = 'opt=--controls\npython tests/run_offline.py "$opt" cfg'
