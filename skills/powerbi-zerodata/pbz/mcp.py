@@ -304,6 +304,14 @@ TOOLS = [
                "canvas": ("--canvas", D(B, "format the page itself: background.<p> / wallpaper.<p>, p = color, "
                                            "transparency, image (registered item), scaling (fit, fill, normal)"), "flag")},
          read_only=False),
+    Tool("edit", "Replace one value in a mirror visual by path: same JSON type and shape, every byte outside "
+                 "the edited value preserved, tokenized values refused. Works on any visualContainer schema "
+                 "version; publish with push.", ["edit"],
+         pos=[("page", D(S, "page display name or id"), False), ("visual", D(S, "visual id or layout label"), False)],
+         opts={"path": ("--path", D(S, "dot-separated path: object members and array indexes, e.g. position.width"), "value"),
+               "value": ("--value", D(S, "the replacement as one JSON value"), "value"),
+               "show": ("--show", D(B, "print the current value and its JSON type at --path"), "flag")},
+         read_only=False),
     Tool("image", "Report images: add a file (type checked from its header, staged in the private store, installed "
                   "by push; content never shown), list registered images with where they are used, or remove an "
                   "unused one. Use them with style --canvas (background / wallpaper), add_visual image, or an image "
