@@ -2326,6 +2326,23 @@ def _command_segments(line):
             i += 1
             continue
         if ch in ';|&':
+            _prev_op = False
+            if buf and buf[-1] in '><':
+                _bs = 0
+                _j = len(buf) - 2
+                while _j >= 0 and buf[_j] == '\\':
+                    _bs += 1
+                    _j -= 1
+                _prev_op = _bs % 2 == 0
+            if ch == '&' and (_prev_op
+                              or (i + 1 < len(line) and line[i + 1] == '>')):
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '|' and _prev_op and buf[-1] == '>':
+                buf.append(ch)
+                i += 1
+                continue
             segments.append(''.join(buf))
             buf = []
             i += 1
@@ -2336,12 +2353,170 @@ def _command_segments(line):
     return segments
 
 
+def _ends_continued(line):
+    trailing = len(line) - len(line.rstrip('\\'))
+    if trailing % 2 == 0:
+        return False
+    if _strip_run_comment(line) != line:
+        return False
+    try:
+        _run_tokens(line)
+    except ValueError:
+        return False
+    return True
+
+
 def _invocations(run):
     found = []
+    lines = []
     for line in _command_lines(run):
+        if lines and _ends_continued(lines[-1]):
+            lines[-1] = lines[-1][:-1] + line
+        else:
+            lines.append(line)
+    for line in lines:
         for segment in _command_segments(_strip_run_comment(line)):
             found.extend(_segment_invocations(segment))
     return found
+
+
+_ANSI_ESCAPES = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b',
+                 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t',
+                 'v': '\v', '\\': '\\', "'": "'", '"': '"', '?': '?'}
+
+
+def _ansi_escape(tok, i):
+    esc = tok[i + 1]
+    if esc in _ANSI_ESCAPES:
+        return _ANSI_ESCAPES[esc], i + 2
+    if esc == 'x':
+        digits = ''
+        j = i + 2
+        while j < len(tok) and len(digits) < 2 \
+                and tok[j] in '0123456789abcdefABCDEF':
+            digits += tok[j]
+            j += 1
+        if digits:
+            return chr(int(digits, 16)), j
+        return '\\x', i + 2
+    if esc in '01234567':
+        digits = ''
+        j = i + 1
+        while j < len(tok) and len(digits) < 3 and tok[j] in '01234567':
+            digits += tok[j]
+            j += 1
+        return chr(int(digits, 8) & 0xff), j
+    if esc in ('u', 'U'):
+        limit = 4 if esc == 'u' else 8
+        digits = ''
+        j = i + 2
+        while j < len(tok) and len(digits) < limit \
+                and tok[j] in '0123456789abcdefABCDEF':
+            digits += tok[j]
+            j += 1
+        if digits:
+            code = int(digits, 16)
+            if code <= 0x10ffff:
+                return chr(code), j
+            return tok[i:j], j
+        return '\\' + esc, i + 2
+    if esc == 'c':
+        if i + 2 >= len(tok) or tok[i + 2] == "'":
+            return '\\c', i + 2
+        if tok[i + 2] == '\\':
+            if i + 3 < len(tok) and tok[i + 3] == '\\':
+                return '\x1c', i + 4
+            if i + 3 < len(tok) and tok[i + 3] == "'":
+                return "\x1c'", i + 4
+            return '\x1c', i + 3
+        ctrl = tok[i + 2]
+        if ctrl == '?':
+            return '\x7f', i + 3
+        raw = ctrl.encode('utf-8')
+        first = raw[0]
+        if 0x61 <= first <= 0x7a:
+            first -= 0x20
+        first &= 0x1f
+        return (bytes([first]) + raw[1:]).decode('utf-8', 'surrogateescape'), i + 3
+    return '\\' + esc, i + 2
+
+
+def _shell_unquote(tok):
+    out = []
+    in_single = False
+    in_double = False
+    in_dollar = False
+    i = 0
+    while i < len(tok):
+        ch = tok[i]
+        if in_dollar:
+            if ch == "'":
+                in_dollar = False
+                i += 1
+                continue
+            if ch == '\\' and i + 1 < len(tok):
+                text, i = _ansi_escape(tok, i)
+                if text.startswith('\x00'):
+                    j = i
+                    while j < len(tok):
+                        if tok[j] == '\\':
+                            j += 2
+                            continue
+                        if tok[j] == "'":
+                            break
+                        j += 1
+                    i = j
+                    continue
+                out.append(text)
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == '\\' and i + 1 < len(tok) \
+                    and tok[i + 1] in '$`"\\\n':
+                if tok[i + 1] != '\n':
+                    out.append(tok[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '$' and i + 1 < len(tok) and tok[i + 1] == "'":
+            in_dollar = True
+            i += 2
+            continue
+        if ch == '$' and i + 1 < len(tok) and tok[i + 1] == '"':
+            in_double = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == '\\' and i + 1 < len(tok):
+            if tok[i + 1] != '\n':
+                out.append(tok[i + 1])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
 
 
 def _segment_invocations(segment):
@@ -2353,23 +2528,77 @@ def _segment_invocations(segment):
             continue
         if len(tokens) < 2:
             continue
-        executable = _unquote(tokens[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        first_parts = _token_parts(tokens[0])
+        if not first_parts or first_parts[0][0] != 'word':
+            continue
+        words = []
+        expect_target = False
+        pending = None
+        stop = False
+        parts_seq = [first_parts] + [_token_parts(tok) for tok in tokens[1:]]
+        for parts in parts_seq:
+            if stop:
+                break
+            for kind, part in parts:
+                if kind == 'word':
+                    if expect_target:
+                        expect_target = False
+                        continue
+                    if pending is not None:
+                        words.append(pending)
+                    pending = part
+                elif '>' in part or '<' in part:
+                    drop = part[:1] in ('>', '<') and pending is not None \
+                        and (_is_descriptor_word(pending) or pending == '{')
+                    if pending is not None and not drop:
+                        words.append(pending)
+                    pending = None
+                    expect_target = True
+                else:
+                    stop = True
+                    break
+            if pending is not None:
+                words.append(pending)
+                pending = None
+        if len(words) < 2:
+            continue
+        executable = _unquote(words[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
         if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
             continue
-        script = _unquote(tokens[1]).replace('\\', '/')
+        script = _unquote(words[1]).replace('\\', '/')
         if script.startswith('./'):
             script = script[2:]
-        args = []
-        for tok in tokens[2:]:
-            cut = _operator_cut(tok)
-            head = tok[:cut]
-            if len(head) >= 2 and head[0] == head[-1] and head[0] in ('"', "'"):
-                head = head[1:-1]
-            args.append(head)
-            if cut < len(tok):
-                break
+        args = [_shell_unquote(word) for word in words[2:]]
         found.append((script, args))
     return found
+
+
+def _is_descriptor_word(part):
+    if part.isascii() and part.isdigit():
+        return True
+    if len(part) > 2 and part[0] == '{' and part[-1] == '}':
+        name = part[1:-1]
+        return all(c.isascii() and (c.isalnum() or c == '_') for c in name) \
+            and not name[0].isdigit()
+    return False
+
+
+def _token_parts(tok):
+    parts = []
+    rest = tok
+    while rest:
+        cut = _operator_cut(rest)
+        if cut:
+            parts.append(('word', rest[:cut]))
+        if cut < len(rest):
+            j = cut
+            while j < len(rest) and rest[j] in ';|><&':
+                j += 1
+            parts.append(('op', rest[cut:j]))
+            rest = rest[j:]
+        else:
+            rest = ''
+    return parts
 
 
 _RUNNER_SCRIPTS = ('tests/run_offline.py', 'skills/powerbi-zerodata/tests/run_offline.py')
@@ -2813,7 +3042,7 @@ def _executor_problems(text):
                                 _comment_container = _ckcol
                             if _cvalue0[:1] in ('|', '>'):
                                 _comment_block = _ckcol
-        else:
+        elif _stripped:
             _comment_run = None
             _comment_container = None
             _comment_block = None
@@ -2828,7 +3057,9 @@ def _executor_problems(text):
             in_run = False
             _run_indent = None
         _matched = False
-        if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
+        if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py',
+                                line if _comment_line
+                                else _flow_strip_comments(line)):
             _matched = True
         elif not in_run and not _inside and _scope == 'comment' \
                 and not _comment_nested and not _comment_scalar \
@@ -5597,6 +5828,52 @@ def _in_arithmetic(text, limit=None, quote=(False, False, False), stack=None):
     return _in_arithmetic_walk(text, limit, quote, stack)[0]
 
 
+def _double_quoted_continuation(buf):
+    trailing = len(buf) - len(buf.rstrip('\\'))
+    if trailing % 2 == 0:
+        return False
+    in_single = False
+    in_double = False
+    in_dollar = False
+    i = 0
+    while i < len(buf):
+        ch = buf[i]
+        if in_dollar:
+            if ch == '\\' and i + 1 < len(buf):
+                i += 2
+                continue
+            if ch == "'":
+                in_dollar = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '\\' and i + 1 < len(buf):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == '$' and i + 1 < len(buf) and buf[i + 1] == "'":
+            in_dollar = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == '\\' and i + 1 < len(buf):
+            i += 2
+            continue
+        i += 1
+    return in_double
+
+
 def _command_lines(text, _carry=None):
     emitted = []
     block = 0
@@ -6425,6 +6702,8 @@ def _command_lines(text, _carry=None):
             buf = line_text
         elif continuing:
             buf = buf + line_text
+        elif _double_quoted_continuation(buf):
+            buf = buf[:-1] + line_text
         else:
             buf = buf + ' ' + line_text.strip()
         continuing = False
@@ -6821,6 +7100,168 @@ class CiRegistrationTests(unittest.TestCase):
                 "        run: python tests/run_offline.py\n")
         problems = _executor_problems(text)
         self.assertTrue(any('tests/test_alpha.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py > out.txt --rollout\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py > out.txt\n")
+        self.assertEqual(_executor_problems(text), [])
+        for spelling in ('--rollout', '--roll"out"'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/ci_equivalence.py "
+                    + spelling + "\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(problem == 'offline: missing executor invocation'
+                                for problem in problems), (spelling, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      # - run: |\n"
+                "\n"
+                "      #     python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: echo ok # docs: tests/test_engine.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for redirect in ('>| /dev/null', '<& 0'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/ci_equivalence.py "
+                    + redirect + " --rollout\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(problem == 'offline: missing executor invocation'
+                                for problem in problems), (redirect, problems))
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/ci_equivalence.py "
+                    + redirect + "\n")
+            self.assertEqual(_executor_problems(text), [], redirect)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py >one> --rollout\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py >one>two --rollout\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertEqual(_invocations('python tests/ci_equivalence.py "2">out'),
+                         [('tests/ci_equivalence.py', ['2'])])
+        self.assertEqual(_invocations('python tests/ci_equivalence.py 2&>out'),
+                         [('tests/ci_equivalence.py', ['2'])])
+        self.assertEqual(_invocations('python tests/ci_equivalence.py 2>out'),
+                         [('tests/ci_equivalence.py', [])])
+        self.assertEqual(_shell_unquote('--roll\\\nout'), '--rollout')
+        self.assertEqual(_shell_unquote('"--roll\\\nout"'), '--rollout')
+        self.assertEqual(_shell_unquote("'--roll\\\nout'"), '--roll\\\nout')
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py --roll\\\n"
+                "          out\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py --rollout\n"
+                "          # note \\\n"
+                "          python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertFalse(_ends_continued('# note \\'))
+        self.assertFalse(_ends_continued('echo ok # note \\'))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: printf x\\>| python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py \"--roll\\\n"
+                "          out\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py \"--roll\\\n"
+                "           out\"\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_invocations('python tests/ci_equivalence.py ²>out'),
+                         [('tests/ci_equivalence.py', ['²'])])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py> --rollout\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py>log --rollout\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --roll$'out'\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertEqual(_invocations("python tests/ci_equivalence.py '--roll$out'"),
+                         [('tests/ci_equivalence.py', ['--roll$out'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\o'ut"),
+                         [('tests/ci_equivalence.py', ['--roll\\out'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\?'ut"),
+                         [('tests/ci_equivalence.py', ['--roll?ut'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\x6f'ut"),
+                         [('tests/ci_equivalence.py', ['--rollout'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\157'ut"),
+                         [('tests/ci_equivalence.py', ['--rollout'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\u006f'ut"),
+                         [('tests/ci_equivalence.py', ['--rollout'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\557'ut"),
+                         [('tests/ci_equivalence.py', ['--rollout'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py $'\\c'ut"),
+                         [('tests/ci_equivalence.py', ['\\cut'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\c\\\\'ut"),
+                         [('tests/ci_equivalence.py', ['--roll\x1cut'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\0extra'out"),
+                         [('tests/ci_equivalence.py', ['--rollout'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py $'\\U00110000'"),
+                         [('tests/ci_equivalence.py', ['\\U00110000'])])
+        self.assertEqual(_invocations("python tests/ci_equivalence.py --roll$'\\c\\0extra'out"),
+                         [('tests/ci_equivalence.py', ['--roll\x1c0extraout'])])
+        self.assertEqual(_shell_unquote("$'\\c\\"), '\x1c')
+        self.assertEqual(_shell_unquote("--roll$'\\cß'out"),
+                         '--roll\x03\udc9fout')
+        self.assertEqual(_shell_unquote("--roll$'\\cअextra'out"), '--rollout')
+        self.assertNotEqual(_shell_unquote("--roll$'\\cĀ'out"), '--rollout')
+        self.assertEqual(_invocations('python {logfd}>/dev/null tests/ci_equivalence.py'),
+                         [('tests/ci_equivalence.py', [])])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python {>/dev/null tests/ci_equivalence.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertEqual(_invocations('python tests/ci_equivalence.py "{logfd}">out'),
+                         [('tests/ci_equivalence.py', ['{logfd}'])])
+        for spelling in ('python >/dev/null tests/ci_equivalence.py',
+                         'python>/dev/null tests/ci_equivalence.py',
+                         'python {logfd}>/dev/null tests/ci_equivalence.py'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: " + spelling + "\n")
+            self.assertEqual(_executor_problems(text), [], spelling)
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: " + spelling + " --rollout\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (spelling, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --roll$\"out\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py $'\\'' \"--roll\\\n"
+                "          out\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
                             for problem in problems), problems)
         text = ("jobs:\n    serial:\n        steps:\n"
                 "            - run: python tests/run_offline.py\n"
