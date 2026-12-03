@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -115,6 +116,35 @@ class RecordingResult(unittest.TestResult):
             self.outcome = "failure" if issubclass(err[0], test.failureException) else "error"
 
 
+def _publish_report(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        raw_fd = fd
+        try:
+            handle = os.fdopen(raw_fd, "w", encoding="utf-8")
+            raw_fd = None
+        finally:
+            if raw_fd is not None:
+                try:
+                    os.close(raw_fd)
+                except OSError:
+                    pass
+        with handle:
+            handle.write(text)
+        if path.exists():
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", default="ci-results/posix.json")
@@ -124,6 +154,7 @@ def main(argv=None):
     expected = []
     records = []
     error = None
+    cleanup_error = None
     shim = None
     os.environ["PBZ_FAKE_DPAPI"] = "1"
     os.environ["PBZ_TEST_HARNESS"] = "1"
@@ -165,7 +196,12 @@ def main(argv=None):
         error = str(exc)
     finally:
         if shim is not None:
-            shutil.rmtree(shim)
+            try:
+                shutil.rmtree(shim)
+            except OSError as exc:
+                cleanup_error = f"shim cleanup failed: {exc}"
+    if cleanup_error is not None:
+        error = cleanup_error if error is None else error + "; " + cleanup_error
 
     passed = (error is None and bool(expected)
               and Counter(i for i, _ in records) == Counter(expected)
@@ -184,7 +220,7 @@ def main(argv=None):
         report["recorded"] = [{"id": i, "outcome": outcome} for i, outcome in records]
     report_path = Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _publish_report(report_path, json.dumps(report, indent=2) + "\n")
     count = sum(outcome == "passed" for _, outcome in records)
     print(f"POSIX: {count}/{len(expected)} passed; validation {'passed' if passed else 'failed'}; report: {args.report}")
     return 0 if passed else 1

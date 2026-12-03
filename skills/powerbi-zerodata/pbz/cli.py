@@ -665,6 +665,13 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     p.add_argument("--canvas", action="store_true",
                    help="format the page itself: background.<p> and wallpaper.<p>, p = color, transparency (0-100), "
                         "image (a registered image), scaling (fit, fill, normal); a page, or --all for every page")
+    p = sub.add_parser("edit", help="replace one value in a mirror visual by path (same JSON type and shape; "
+                                    "every byte outside the edited value is preserved)")
+    p.add_argument("page", nargs="?", help="page display name or id")
+    p.add_argument("visual", nargs="?", help="visual id or its `pbz layout` label")
+    p.add_argument("--path", help="dot-separated path: object members and array indexes, e.g. position.width")
+    p.add_argument("--value", help="the replacement as one JSON value, e.g. 880.25 or \"'#00FF00'\"")
+    p.add_argument("--show", action="store_true", help="print the current value and its JSON type at --path")
     p = sub.add_parser("image", help="report images: add a file (checked, staged, installed by push), list, remove")
     p.add_argument("action", choices=["add", "list", "remove"])
     p.add_argument("target", nargs="?", help="add: image file (.png .jpg .jpeg .gif .bmp .svg); remove: item name")
@@ -1242,6 +1249,9 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                 out = images.list_(ws, project)
             else:
                 out = images.remove(ws, project, a.target)
+        elif a.cmd == "edit":
+            from pbz import pathedit
+            out = pathedit.run(ws, project, a.page, a.visual, path=a.path, value=a.value, show=a.show)
         elif a.cmd == "style":
             from pbz import style
             if a.list:
