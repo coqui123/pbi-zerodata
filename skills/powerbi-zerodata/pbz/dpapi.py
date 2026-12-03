@@ -236,12 +236,28 @@ def write_protected(path: str, data: bytes) -> bytes:
     _refuse_link(parent)
     _refuse_link(path)
     os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    _refuse_link(tmp)
-    with open(tmp, "wb") as f:
-        protected = protect(data)
-        f.write(protected)
-    os.replace(tmp, path)
+    protected = protect(data)
+    fd, tmp = tempfile.mkstemp(prefix=".pbz-", suffix=".tmp", dir=parent)
+    try:
+        raw_fd = fd
+        try:
+            handle = os.fdopen(raw_fd, "wb")
+            raw_fd = None
+        finally:
+            if raw_fd is not None:
+                try:
+                    os.close(raw_fd)
+                except OSError:
+                    pass
+        with handle:
+            handle.write(protected)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return protected
 
 
