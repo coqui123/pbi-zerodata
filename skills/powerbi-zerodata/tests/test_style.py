@@ -170,7 +170,14 @@ def main() -> int:
     check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
 
 
-    # ---------------------------------------------------------------- PKG-N-02: opaque visual distinction
+    # ---------------------------------------------------------------- PKG-N-16: unmodeled version is readable
+    # v_opaque declares visualContainer 2.99.0, a version this build has no model for. It is an ordinary
+    # readable visual: style shows it, refuses a catalog miss the way it would for a 2.10.0 table, and a
+    # page sweep writes to it. Every expectation below is the outcome for the identical body at 2.10.0
+    # (base code, read from style.run/_show/targets): show yields one formatting row set for the visual
+    # with no properties (objects is empty), labels.show refuses with BAD_REQUEST "table has no
+    # formatting property labels.show", and the container.border.show sweep changes the visual.
+    # v_broken, v_missing and zz-absent are controls and stay NOT_FOUND.
     tmp2 = tempfile.mkdtemp(prefix="pbzstyle-n02-")
     root2 = os.path.join(tmp2, "ws")
     test_parity.build(root2)
@@ -193,16 +200,26 @@ def main() -> int:
     ws2.private = os.path.join(tmp2, "private")
     project2 = ws2.project()
     mirror.pull(ws2, project2)
-    refused(style.run, ws2, project2, "p1", "v_opaque", show=True, code="UNSUPPORTED_SCHEMA")
     lab = {v["id"]: v["label"] for v in layout.run(ws2, project2, page="p1")["pages"][0]["visuals"]}
-    refused(style.run, ws2, project2, "p1", lab["v_opaque"], show=True, code="UNSUPPORTED_SCHEMA")
+    for ref in ("v_opaque", lab.get("v_opaque")):
+        try:
+            shown = style.run(ws2, project2, "p1", ref, show=True).get("formatting")
+        except PbzError as e:
+            check(False, f"N-16 style: show {ref} on the unmodeled-version visual refused: {e.code} {e.detail}")
+            continue
+        check(isinstance(shown, list) and len(shown) == 1 and shown[0].get("visual") == "v_opaque"
+              and shown[0].get("type") == "table" and shown[0].get("label") == lab.get("v_opaque")
+              and shown[0].get("properties") == [],
+              f"N-16 style: show {ref} does not cover the unmodeled-version visual: {shown}")
     mpath = os.path.join(project2.mirror_report, "definition", "pages", "p1", "visuals", "v_opaque", "visual.json")
     before_bytes = open(mpath, "rb").read()
-    refused(style.run, ws2, project2, "p1", "v_opaque", sets=["labels.show=true"], code="UNSUPPORTED_SCHEMA")
-    check(open(mpath, "rb").read() == before_bytes, "N-02 style: a refused set wrote to the opaque visual")
+    refused(style.run, ws2, project2, "p1", "v_opaque", sets=["labels.show=true"], code="BAD_REQUEST")
+    check(open(mpath, "rb").read() == before_bytes, "N-16 style: a refused set wrote to the readable visual")
     r = style.run(ws2, project2, "p1", None, sets=["container.border.show=true"], all_=True)
-    check(bool(r["changed"]), f"N-02 style: the page sweep changed nothing readable: {r}")
-    check(open(mpath, "rb").read() == before_bytes, "N-02 style: the page sweep wrote to the opaque visual")
+    check(bool(r["changed"]), f"N-16 style: the page sweep changed nothing readable: {r}")
+    check(any(c.get("visual") == "v_opaque" for c in r["changed"]),
+          f"N-16 style: the page sweep skipped the unmodeled-version visual: {r}")
+    check(open(mpath, "rb").read() != before_bytes, "N-16 style: the page sweep did not write to the readable visual")
     refused(style.run, ws2, project2, "p1", "v_broken", show=True, code="NOT_FOUND")
     refused(style.run, ws2, project2, "p1", "v_missing", show=True, code="NOT_FOUND")
     refused(style.run, ws2, project2, "p1", "zz-absent", show=True, code="NOT_FOUND")

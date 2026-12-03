@@ -21,7 +21,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, dpapi, findreplace, handoff, layout, mirror, pbircheck, rename, style, tokens, validate  # noqa: E402
+from pbz import common, dpapi, findreplace, handoff, layout, mirror, pbir, pbircheck, rename, style, tokens, validate  # noqa: E402
 
 SECRETS = ["Jane Doe", "jane.doe@example.invalid", "Zed Quill", "918273", "CANARY-BLOB", "$1,234,567",
            "Ana Ruiz", "ana.ruiz@example.invalid"]
@@ -286,6 +286,9 @@ def main() -> int:
     diff_observed_scenarios(check)
     zip_scenarios(check)
     unsupported_schema_scenarios(check)
+    generic_edit_scenarios(check)
+    masked_form_scenarios(check)
+    edit_resolution_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -446,7 +449,22 @@ def scoped_round_trip(ws, text, authored):
     ) and text.startswith(BOM) == authored.startswith(BOM)
 
 
-def scoped_read_and_width(check):
+def twin_published(files, sensitive=("Account",)):
+    """The twin method: pull the identical bodies declared at 2.10.0 and return their mirror texts
+    with the declaration relabeled back to 2.13.0, for comparison with the generic route."""
+    twins = {name: text.replace("/2.13.0/", "/2.10.0/") for name, text in files.items()}
+    with ledger_workspace(twins, sensitive=sensitive) as (_, ws, project):
+        mirror.pull(ws, project)
+        return {name: published_visual(ws, name).replace("/2.10.0/", "/2.13.0/") for name in files
+                if (Path(ws.mirror) / scoped_rel(name)).is_file()}
+
+
+def token_shape(text):
+    """Mirror text with token sequence numbers erased (numbering is per workspace)."""
+    return tokens.TOKEN_RE.sub(lambda m: m.group().rsplit("#", 1)[0] + "#»", text)
+
+
+def generic_read_and_width(check):
     fixture = ledger_visual()
     admin = ledger_visual("pb_tbl_admin", 1140.5)
     authored = {"k_tbl": visual_text(fixture), "pb_tbl_admin": visual_text(admin)}
@@ -456,7 +474,7 @@ def scoped_read_and_width(check):
         text = published_visual(ws)
         doc = json.loads(text)
         check(doc["$schema"] == SCOPED_SCHEMA, "2.13.0 retains its schema")
-        check(doc.get("position") == fixture["position"], "2.13.0 exposes fractional position")
+        check(doc.get("position") == fixture["position"], "2.13.0 exposes the authored position")
         check(scoped_round_trip(ws, text, authored["k_tbl"]), "2.13.0 detokenizes byte-identically")
         layout_result = layout.run(ws, project, page="p1")
         rows = {row["id"]: row for row in layout_result["pages"][0]["visuals"]}
@@ -466,18 +484,20 @@ def scoped_read_and_width(check):
         check(set(row.get("fields", [])) == {
             "Rows: Ledger[Account]", "Rows: Ledger[Planned]", "Rows: Ledger[Actual]", "Values: [Variance]",
         }, "2.13.0 layout exposes the field bindings")
-        canaries = (*MEMBER_CANARIES, ANNOTATION_CANARY, LEDGER_CANARY, BLOB, "private-title-value",
-                    "private-root-value", "private-visual-value", "private-object-value",
-                    "private-property-value", "private-expansion-value", "private-sync-value",
-                    "privateAnnotationMember")
         mirror_blob = b"\n".join(read_tree(ws.mirror).values()).decode("utf-8", errors="replace")
-        for canary in canaries:
+        # The standard walk still hides the bound sensitive literal and the email-shaped value.
+        for canary in (LEDGER_CANARY, ANNOTATION_CANARY):
             check(canary not in text and canary not in json.dumps(layout_result)
-                  and canary not in mirror_blob, f"2.13.0 masks {canary}")
+                  and canary not in mirror_blob, f"2.13.0 standard walk masks {canary}")
+        # Policy consequence: members the scoped route kept opaque are ordinary readable content now.
+        for readable in (*MEMBER_CANARIES, BLOB, "private-title-value", "private-root-value",
+                         "private-visual-value", "private-object-value", "private-property-value",
+                         "private-expansion-value", "private-sync-value", "privateAnnotationMember"):
+            check(readable in text, f"2.13.0 standard walk publishes {readable} readable")
         shown = scoped_style(ws, project)
         properties = shown[0]["properties"] if shown else []
         check("values.backColor [metadata=Ledger.Variance] = (complex)" in properties,
-              "2.13.0 style shows conditional background despite opaque container objects")
+              "2.13.0 style shows conditional background")
         check("values.fontColor [metadata=Ledger.Variance] = #FFFFFF" in properties,
               "2.13.0 style shows literal font color")
         check("columnFormatting.fontColorPrimary = #EEEEEE" in properties,
@@ -500,7 +520,7 @@ def scoped_read_and_width(check):
             check((root / scoped_rel(name)).read_bytes() == expected, f"{name} preserves all bytes outside width")
 
 
-def scoped_guard_refusals(check):
+def generic_guard_refusals(check):
     def scan_result(result, label, extra=()):
         for canary in (*MEMBER_CANARIES, ANNOTATION_CANARY, "privateAnnotationMember",
                        "diagnostic-secret-canary", LEDGER_CANARY, LEDGER_URI, BLOB,
@@ -509,17 +529,26 @@ def scoped_guard_refusals(check):
                        "private-sync-value", *extra):
             check(canary not in json.dumps(result), f"{label}: refusal leaked a canary")
 
-    def run(label, change, *, body=None, prepare=None, paths=(), exact=(), malformed=False, redacted=False,
-            scan=()):
-        body = ledger_visual() if body is None else body
-        authored = visual_text(body)
-        if prepare:
-            authored = prepare(authored)
+    def carried(label, before, after, *, body=None):
+        authored = visual_text(ledger_visual() if body is None else body)
         with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
             mirror.pull(ws, project)
             published = published_visual(ws)
-            # Use authored text for mutations of opaque regions and on the RED base,
-            # where replacing a complete candidate is necessary to reach push.
+            check(published.count(before) == 1, f"{label}: the edited value is readable in the mirror")
+            if published.count(before) != 1:
+                return
+            write(str(Path(ws.mirror) / scoped_rel()), replace_once(published, before, after))
+            result = push_visual(ws, project)
+            check(result.get("result") == "PUSHED", f"{label}: the generic guard carries the change: {result}")
+            check((root / scoped_rel()).read_bytes() == replace_once(authored, before, after).encode(),
+                  f"{label}: every byte outside the changed value is preserved")
+
+    def run(label, change, *, body=None, exact=(), malformed=False, scan=()):
+        body = ledger_visual() if body is None else body
+        authored = visual_text(body)
+        with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+            mirror.pull(ws, project)
+            published = published_visual(ws)
             candidate = change(published, authored)
             write(str(Path(ws.mirror) / scoped_rel()), candidate)
             page = VISUAL_DIR.parent / "page.json"
@@ -536,10 +565,6 @@ def scoped_guard_refusals(check):
                     check(result.get("reason") == "unparseable_candidate" and "paths" not in result,
                           f"{label}: malformed refusal has a reason and no paths: {result}")
                 else:
-                    check(isinstance(returned, list) and bool(returned), f"{label}: refusal has paths")
-                    for path in paths:
-                        check(any(p == path or p.startswith(path + ".") for p in returned),
-                              f"{label}: expected path {path}, got {returned}")
                     for path in exact:
                         check(returned == [path],
                               f"{label}: expected the complete path list [{path}], got {returned}")
@@ -547,254 +572,41 @@ def scoped_guard_refusals(check):
             check(not staging.called, f"{label}: refusal precedes stage preparation")
             check((root / scoped_rel()).read_bytes() == authored.encode() and (root / page).read_bytes() == original_page,
                   f"{label}: neither file is written")
-            if redacted:
-                check(bool(returned) and all("width" not in p and "annotations" not in p for p in returned),
-                      f"{label}: opaque paths are redacted: {returned}")
             return returned
 
     def edit(before, after):
-        return lambda published, authored: replace_once(
-            published if published.count(before) == 1 else authored, before, after
-        )
+        return lambda published, _authored: replace_once(published, before, after)
 
-    def structural(change):
-        def mutate(_published, authored):
-            doc = json.loads(authored)
-            change(doc)
-            return visual_text(doc)
-        return mutate
-
+    # D6 guard: changes to a real 2.13.0 (unmodeled) visual are carried when the candidate parses as a
+    # JSON object and keeps the real $schema bytes. Each push preserves every byte outside the change.
     width = '"width": 920.75'
-    mutations = (
-        ("x edit", '"x": 40.5', '"x": 41.5', "position.x", True),
-        ("number respelling", '"height": 300.5', '"height": 300.50', "position.height", True),
-        ("key respelling", '"height":', r'"\u0068eight":', "position.height", True),
-        ("boolean-to-number", '"isHidden": false', '"isHidden": 0', "isHidden", True),
-        ("sort direction", '"Descending"', '"Ascending"', "visual.query", False),
-        ("conditional background change", "#8B0000", "#8B0001", "visual.objects.values.0.properties.backColor", False),
-        ("font color change", "#EEEEEE", "#EEEEEF",
-         "visual.objects.columnFormatting.0.properties.fontColorPrimary", False),
-        ("schema relabel", "/2.13.0/", "/2.10.0/", "$schema", True),
-        ("infinite width", width, '"width": 1e500', "position.width", True),
-        ("over-bound finite width", width, '"width": 1e308', "position.width", True),
-    )
-    deep_paths = {}
-    for label, before, after, path, is_exact in mutations:
-        if is_exact:
-            run(label, edit(before, after), exact=(path,))
-        else:
-            deep_paths[label] = run(label, edit(before, after), paths=(path,))
-
+    card = ledger_visual()
+    card["visual"]["visualType"] = "card"
     font = ledger_visual()
     font["visual"]["objects"]["values"][0]["properties"]["fontColor"]["solid"]["color"]["expr"] = (
         ledger_literal("'#ABCDEF'")
     )
-    deep_paths["values font color change"] = run(
-        "values font color change", edit("#ABCDEF", "#FEDCBA"), body=font,
-        paths=("visual.objects.values.0.properties.fontColor",))
+    for label, before, after, body in (
+        ("height change", '"height": 300.5', '"height": 310.5', None),
+        ("card width change", width, '"width": 880.25', card),
+        ("fontColor Literal change", "#ABCDEF", "#FEDCBA", font),
+        ("x change", '"x": 40.5', '"x": 41.5', None),
+        ("expansionStates change", "private-expansion-value", "private-expansion-changed", None),
+        ("readable filterConfig literal change", "'preview before ", "'preview ahead ", None),
+    ):
+        carried(label, before, after, body=body)
 
-    for before, after in (("9007199254740992", "9007199254740993"),
-                          ("9007199254740992.0", "9007199254740993.0")):
-        run("precise numeric spelling " + before, edit(f'"height": {before}', f'"height": {after}'),
-            prepare=lambda text: replace_once(text, "300.5", before), exact=("position.height",))
-    run("distinct overflow spellings", edit('"height": 1e400', '"height": 2e400'),
-        prepare=lambda text: replace_once(text, "300.5", "1e400"), exact=("position.height",))
-
-    unknown_key_paths = []
-    for kind, value in (("object", {}), ("array", [])):
-        unknown_key_paths.append(run(
-            f"add empty {kind} key", structural(lambda doc: doc.update({"diagnostic-secret-canary": value}))))
-        body = ledger_visual()
-        body["diagnostic-secret-canary"] = value
-        unknown_key_paths.append(run(
-            f"remove empty {kind} key", structural(lambda doc: doc.pop("diagnostic-secret-canary")), body=body))
-    annotation_removal_paths = [run(
-        "remove opaque subtree", structural(lambda doc: doc.pop("annotations")), redacted=True)]
-
-    def remove_token(published, authored):
-        annotations = json.loads(published).get("annotations")
-        if annotations is None:
-            return structural(lambda doc: doc.pop("annotations"))(published, authored)
-        return replace_once(published, f'"annotations": "{annotations}"', '"annotations": null')
-
-    annotation_removal_paths.append(run("remove opaque payload token", remove_token, redacted=True))
-    reorder_paths = run("reorder array",
-                        structural(lambda doc: doc["filterConfig"]["filters"].reverse()))
-    # An equal-length reorder recurses at each index (5.3): the refusal must
-    # name a rendered descendant under BOTH swapped indices (with the
-    # placeholder for the intervening filters member), not the bare
-    # container and not only one side.
-    reorder_indices = set()
-    for rendered in reorder_paths or []:
-        parts = rendered.split(".")
-        if (len(parts) >= 4 and parts[0] == "filterConfig" and parts[1] != "filters"
-                and parts[2] in ("0", "1")):
-            reorder_indices.add(parts[2])
-    check(reorder_indices == {"0", "1"},
-          f"array-reorder refusal names descendants under both indices: {reorder_paths}")
-
-    def reorder(doc):
-        pos = doc["position"]
-        pos["x"] = pos.pop("x")
-
-    run("reorder position members", structural(reorder), exact=("position",))
-    body = ledger_visual()
-    body["privateNumericPayload"] = 7777
-
-    def copy_token(published, authored):
-        for token in tokens.FULL_JSON_TOKEN_RE.findall(published):
-            if tokens.detokenize_pbir(f'"{token}"', token_map)[0] == "7777":
-                basis = published if width in published else authored
-                return replace_once(basis, width, f'"width": "{token}"')
-        raise AssertionError("opaque numeric payload token was not minted")
-
-    # The token expands to a valid number, isolating the mirror-scalar check.
-    authored = visual_text(body)
-    with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
-        mirror.pull(ws, project)
-        token_map = tokens.TokenMap(ws.private)
-        write(str(Path(ws.mirror) / scoped_rel()), copy_token(published_visual(ws), authored))
-        page = VISUAL_DIR.parent / "page.json"
-        original_page = (root / page).read_bytes()
-        mirrored_page = (Path(ws.mirror) / page).read_text(encoding="utf-8")
-        write(str(Path(ws.mirror) / page), replace_once(mirrored_page, '"Overview"', '"Edited"'))
-        with patch("pbz.mirror.shutil.copytree", wraps=shutil.copytree) as staging:
-            result = push_visual(ws, project)
-        check(result.get("result") == "UNSUPPORTED" and result.get("file") == scoped_rel().as_posix()
-              and result.get("paths") == ["position.width"], f"opaque token copied into width: {result}")
-        scan_result(result, "copied token", ("7777", "privateNumericPayload"))
-        check(not staging.called, "copied token refusal precedes stage preparation")
-        check((root / scoped_rel()).read_bytes() == authored.encode()
-              and (root / page).read_bytes() == original_page,
-              "copied token never reaches the real file")
-
-    body = ledger_visual()
-    del body["position"]["width"]
-    run("add missing width", structural(lambda doc: doc["position"].update(width=880.25)),
-        body=body, exact=("position.width",))
-    run("remove width", structural(lambda doc: doc["position"].pop("width")), exact=("position.width",))
-    for wrong in ("920.75", True, {}, []):
-        run(f"replace nonnumeric width {wrong!r}", structural(lambda doc: doc["position"].update(width=880.25)),
-            body=ledger_visual(width=wrong), exact=("position.width",))
-    run("replace number with string", edit(width, '"width": "880.25"'), exact=("position.width",))
-    run("x changes with width absent", edit('"x": 40.5', '"x": 41.5'), body=body, exact=("position.x",))
-
-    body = ledger_visual()
-    body["visual"]["visualType"] = "card"
-    run("non-tableEx width", edit(width, '"width": 880.25'), body=body, exact=("position.width",))
-    body = ledger_visual()
-    del body["visual"]
-    body["visualGroup"] = {"displayName": "private-group"}
-    run("visualGroup width", edit(width, '"width": 880.25'), body=body, exact=("position.width",))
-    run("Unicode digit width", edit(width, '"width": 8٢0.25'), malformed=True)
-    run("Unicode digit outside width", edit('"x": 40.5', '"x": 4٢.5'), malformed=True)
+    # Refusals: an unparseable candidate, and any change to the $schema bytes.
+    schema_line = f'  "$schema": "{SCOPED_SCHEMA}",\n'
     run("malformed candidate", lambda published, _: published[:-1], malformed=True)
     run("non-object candidate", lambda *_: "[]", malformed=True)
-    run("duplicate keys", lambda published, _: published[:-1] + ', "$schema": "duplicate"}', malformed=True)
-
-    placeholder_paths = run("BOM addition", lambda published, _: BOM + published, redacted=True)
-    if placeholder_paths:
-        check(len(placeholder_paths) == 1 and "." not in placeholder_paths[0],
-              f"BOM refusal uses one root placeholder component: {placeholder_paths}")
-        check(placeholder_paths[0] not in (*MEMBER_CANARIES, ANNOTATION_CANARY, LEDGER_CANARY, BLOB,
-                                           "privateAnnotationMember", "diagnostic-secret-canary",
-                                           "private-root-value", "private-visual-value",
-                                           "private-object-value", "private-property-value"),
-              f"BOM placeholder is not a planted name or value: {placeholder_paths}")
-        for returned in unknown_key_paths:
-            check(returned == placeholder_paths,
-                  f"unknown root key renders as the root placeholder alone: {returned}")
-        for returned in annotation_removal_paths:
-            check(returned == placeholder_paths,
-                  f"annotations removal renders as the placeholder alone: {returned}")
-        ph = placeholder_paths[0]
-        expected_deep = {
-            "sort direction": f"visual.query.{ph}.{ph}.0.{ph}",
-            "conditional background change":
-                f"visual.objects.values.0.properties.backColor.{ph}.{ph}.{ph}.{ph}.{ph}.0.{ph}.{ph}.{ph}",
-            "font color change":
-                f"visual.objects.columnFormatting.0.properties.fontColorPrimary.{ph}.{ph}.{ph}",
-            "values font color change":
-                f"visual.objects.values.0.properties.fontColor.{ph}.{ph}.{ph}.{ph}.{ph}",
-        }
-        for label, expected in expected_deep.items():
-            check(deep_paths.get(label) == [expected],
-                  f"{label}: complete rendered path is [{expected}], got {deep_paths.get(label)}")
-        # Reversing the two filters changes exactly three leaves under each
-        # index (the field Property, the expression Property, the literal
-        # Value); every member below filterConfig renders as the placeholder
-        # at that position (5.3), so the refusal path SET is exact.
-        expected_reorder = set()
-        for i in (0, 1):
-            stem = f"filterConfig.{ph}.{i}"
-            expected_reorder.add(f"{stem}.{ph}.{ph}.{ph}")
-            expected_reorder.add(f"{stem}.{ph}.{ph}.0.{ph}.{ph}.{ph}.0.{ph}.{ph}")
-            expected_reorder.add(f"{stem}.{ph}.{ph}.0.{ph}.{ph}.{ph}.0.0.{ph}.{ph}")
-        check(set(reorder_paths or []) == expected_reorder,
-              f"array-reorder refusal names exactly the six rendered leaf paths: {reorder_paths}")
-    else:
-        # Never skip silently: without the BOM refusal there is no
-        # placeholder, so every placeholder-dependent check above is a
-        # failure in its own right, not an absence of evidence.
-        check(False, "BOM refusal establishes the placeholder for the path-rendering checks")
-    for label, candidate, prepare in (
-        ("BOM removal", lambda published, _: published.removeprefix(BOM), lambda text: BOM + text),
-        ("BOM plus width", lambda published, real: BOM + edit(width, '"width": 880.25')(published, real), None),
-        ("BOM removal plus width",
-         lambda published, real: edit(width, '"width": 880.25')(published, real).removeprefix(BOM),
-         lambda text: BOM + text),
-        ("leading whitespace", lambda published, _: " " + published, None),
-    ):
-        paths = run(label, candidate, prepare=prepare, redacted=True)
-        check(paths == placeholder_paths, f"{label}: expected the same root placeholder")
-    paths = run("width plus whitespace in visual", lambda published, real:
-                edit('"visualType": "tableEx"', '"visualType":  "tableEx"')(
-                    edit(width, '"width": 880.25')(published, real),
-                    replace_once(real, width, '"width": 880.25')),
-                exact=("visual.visualType",))
-    check("position.width" not in paths, "width plus whitespace identifies the other region")
-    for wrong in (None, "unchanged-string"):
-        body = ledger_visual(width=wrong)
-        if wrong is None:
-            del body["position"]["width"]
-        run(f"whitespace with width {wrong!r}", edit('"y": 24.25', '"y":  24.25'),
-            body=body, exact=("position.y",))
-
-    body = ledger_visual()
-    body["name"] = "k_tbl_éééééééééé"
-    run("multibyte before whitespace", edit('"height": 300.5', '"height":  300.5'),
-        body=body, exact=("position.height",))
-
-    # Diagnostic privacy for the four nested-member fixtures (5.5): changing
-    # the planted scalar inside the contaminated subtree must refuse, and the
-    # returned result must not disclose the planted name or either scalar.
-    for index, path in enumerate((("visual", "query"), ("filterConfig",),
-                                  ("visual", "objects", "values", 0, "selector"),
-                                  ("visual", "objects", "values", 0, "properties", "fontColor"))):
-        nested = ledger_visual()
-        parent = nested
-        for part in path[:-1]:
-            parent = parent[part]
-        canary = f"privateNestedMember{index}"
-        parent[path[-1]][canary] = "private-nested-value"
-        run(f"nested member change {'/'.join(map(str, path))}",
-            edit("private-nested-value", "changed-nested-value"), body=nested, redacted=True,
-            scan=(canary, "private-nested-value", "changed-nested-value"))
-    opaque_body = ledger_visual()
-    opaque_body["annotations"][0]["privateAnnotationMember"] = "old-annotation-value"
-    paths = run("changed member inside annotations", edit("old-annotation-value", "diagnostic-secret-canary"),
-                body=opaque_body, redacted=True, scan=("old-annotation-value",))
-    if paths and placeholder_paths:
-        placeholder = placeholder_paths[0]
-        check(paths == [f"{placeholder}.{placeholder}.{placeholder}"],
-              f"annotations redacts the opaque member, the array index below it, and the member below that: {paths}")
-    body = ledger_visual()
-    body["width"] = 19
-    paths = run("root-level width is opaque", edit('"width": 19', '"width": 20'), body=body, redacted=True)
-    check(paths == placeholder_paths, "root-level width uses the placeholder")
+    run("duplicate $schema member", lambda published, _: published[:-1] + ', "$schema": "duplicate"}',
+        malformed=True)
+    run("schema relabel", edit("/2.13.0/", "/2.10.0/"), exact=("$schema",))
+    run("schema removed", lambda published, _: replace_once(published, schema_line, ""), exact=("$schema",))
 
 
-def scoped_guard_precedence(check):
+def generic_guard_precedence(check):
     for case in ("invalid UTF-8", "unknown token", "conflict", "Desktop open", "Desktop dirty", "pending PQ"):
         authored = visual_text(ledger_visual())
         with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
@@ -842,7 +654,7 @@ def scoped_guard_precedence(check):
                                 "Desktop open": "DESKTOP_OPEN", "Desktop dirty": "DESKTOP_DIRTY",
                                 "pending PQ": "PENDING_PQ_CHANGES"}[case]
                     result = push_visual(ws, project, **kwargs)
-                    check(result["result"] == expected, f"{case} precedes the scoped guard: {result}")
+                    check(result["result"] == expected, f"{case} precedes the generic guard: {result}")
                     if case == "conflict":
                         check(scoped_rel().as_posix() in result.get("files", []), "conflict names the visual")
                     if case == "unknown token":
@@ -855,7 +667,7 @@ def scoped_guard_precedence(check):
                   f"{case}: pulled 2.13.0 visual was readable")
 
 
-def scoped_completeness(check):
+def generic_completeness(check):
     expression = ledger_field("Account", "l")
     canary = ledger_literal(f"'{LEDGER_CANARY}'")
     conditions = {
@@ -875,20 +687,25 @@ def scoped_completeness(check):
         entry["filter"]["Where"][0]["Condition"] = condition
         body["filterConfig"] = {"filters": [entry]}
         authored = visual_text(body)
+        twin = twin_published({"k_tbl": authored}).get("k_tbl")
         with ledger_workspace({"k_tbl": authored}) as (_, ws, project):
             mirror.pull(ws, project)
             text = published_visual(ws)
             doc = json.loads(text)
-            opaque = doc.get("filterConfig")
-            check(isinstance(opaque, str) and tokens.FULL_JSON_TOKEN_RE.fullmatch(f'"{opaque}"'),
-                  f"{name}: filterConfig becomes one opaque token")
+            check(isinstance(doc.get("filterConfig"), dict), f"{name}: filterConfig stays a readable object")
+            # Completeness: every literal site is treated exactly as the identical body at 2.10.0.
+            check(twin is not None and token_shape(text) == token_shape(twin),
+                  f"{name}: the mirror equals the 2.10.0 twin's mirror")
             check("tableEx" in text and doc.get("position", {}).get("width") == 920.75,
                   f"{name}: the rest of the visual stays readable")
-            check(LEDGER_CANARY not in text, f"{name}: skipped bound canary is masked")
+            # The standard walk never visits these sites at any version, so the value stays
+            # readable exactly as in the twin; the completeness claim is the twin equality above.
+            check((LEDGER_CANARY in text) == (LEDGER_CANARY in (twin or "")),
+                  f"{name}: skipped bound canary treated exactly as at 2.10.0")
             check(scoped_round_trip(ws, text, authored), f"{name}: bytes round-trip")
 
 
-def scoped_layout_and_style_edges(check):
+def generic_layout_and_style_edges(check):
     right = ledger_visual("right_edge", 0.5)
     right["position"]["x"] = 1280
     bottom = ledger_visual("bottom_edge", 0.5)
@@ -903,24 +720,30 @@ def scoped_layout_and_style_edges(check):
     values.extend(["private-opaque-entry", {"properties": ["private-opaque-properties"]}])
     authored = {"k_tbl": visual_text(malformed), "right_edge": visual_text(right),
                 "bottom_edge": visual_text(bottom), "bounded": wide}
+    twins = twin_published(authored)
     with ledger_workspace(authored) as (_, ws, project):
         mirror.pull(ws, project)
+        for name in authored:
+            path = Path(ws.mirror) / scoped_rel(name)
+            check(path.is_file() and name in twins
+                  and token_shape(published_visual(ws, name)) == token_shape(twins[name]),
+                  f"{name}: the mirror equals the 2.10.0 twin's mirror")
         text = published_visual(ws, "bounded")
         pos = json.loads(text).get("position", {})
-        check("x" not in pos and "1e308" not in text and pos.get("width") == 1e305
-              and pos.get("height") == -1e305, "finite over-bound position is masked while the limits stay readable")
+        check(pos.get("x") == 1e308 and "1e308" in text and pos.get("width") == 1e305
+              and pos.get("height") == -1e305, "the standard walk keeps every position member readable")
         page = layout.run(ws, project, page="p1", show_map=True)["pages"][0]
         rows = {row["id"]: row for row in page["visuals"]}
         check(bool(page["map"]), "2.13.0 layout produces a map")
-        check(rows["bounded"]["box"] == [0, 24, int(1e305), int(-1e305)],
-              "layout defaults the rejected position member")
+        check(rows["bounded"]["box"] == [int(1e308), 24, int(1e305), int(-1e305)],
+              "layout reads every authored position member")
         check(rows["right_edge"]["box"] == [1280, 24, 0, 300] and rows["right_edge"]["type"] == "tableEx",
               "layout lists the visual wholly beyond the right edge")
         check(rows["bottom_edge"]["box"] == [40, 720, 0, 0] and rows["bottom_edge"]["type"] == "tableEx",
               "layout lists the visual wholly beyond the bottom edge")
         text = published_visual(ws)
-        for canary in ("private-opaque-entry", "private-opaque-properties", MEMBER_CANARIES[3]):
-            check(canary not in text, f"style fixture masks {canary}")
+        for readable in ("private-opaque-entry", "private-opaque-properties", MEMBER_CANARIES[3]):
+            check(readable in text, f"style fixture publishes {readable} readable")
         edge_doc = json.loads(text)
         edge_values = edge_doc.get("visual", {}).get("objects", {}).get("values")
         edge_font = None
@@ -934,53 +757,29 @@ def scoped_layout_and_style_edges(check):
         edge_properties = edge_values[0].get("properties") if isinstance(edge_values, list) and edge_values else None
         token_keys = [k for k in edge_properties if tokens.TOKEN_RE.fullmatch(k)] \
             if isinstance(edge_properties, dict) else []
-        check(len(token_keys) == 1,
-              f"opaque property pair publishes exactly one tokenized key: {token_keys}")
-        if token_keys:
-            # Key span and value span are separate raw tokens (5.1): the key
-            # token restores the name alone, the value token the value alone.
-            tm = tokens.TokenMap(ws.private)
-            key_token = token_keys[0]
-            value_token = edge_properties[key_token]
-            check(isinstance(value_token, str) and bool(tokens.TOKEN_RE.fullmatch(value_token)),
-                  "opaque property value is a bare token string")
-            check(tokens.detokenize_pbir(f'"{key_token}"', tm)[0] == '"privatePropertyKey"',
-                  "key token restores the planted name alone")
-            if isinstance(value_token, str) and tokens.TOKEN_RE.fullmatch(value_token):
-                check(tokens.detokenize_pbir(f'"{value_token}"', tm)[0] == '"private-property-value"',
-                      "value token restores the planted value alone")
+        check(not token_keys, f"the standard walk tokenizes no property key: {token_keys}")
+        check(isinstance(edge_properties, dict)
+              and edge_properties.get(MEMBER_CANARIES[3]) == "private-property-value",
+              "the planted property pair stays readable")
         # The two malformed entries (a non-object entry and an entry whose
-        # properties is not an object) are each one bare raw token whose
-        # record restores the authored entry (5.2, whole-entry opacity).
-        edge_tm = tokens.TokenMap(ws.private)
+        # properties is not an object) are published as authored.
         edge_entries = edge_values if isinstance(edge_values, list) else []
-        for idx, expected in ((1, '"private-opaque-entry"'), (2, None)):
-            entry_token = edge_entries[idx] if len(edge_entries) > idx else None
-            check(isinstance(entry_token, str) and bool(tokens.TOKEN_RE.fullmatch(entry_token)),
-                  f"malformed entry {idx} publishes as one bare raw token: {entry_token!r}")
-            if isinstance(entry_token, str) and tokens.TOKEN_RE.fullmatch(entry_token):
-                record = edge_tm.get(entry_token) or {}
-                check(record.get("kind") == "raw" and "pbir_full" in record.get("raws", {}),
-                      f"malformed entry {idx} token is a raw pbir_full record")
-                restored = tokens.detokenize_pbir(f'"{entry_token}"', edge_tm)[0]
-                if expected is not None:
-                    check(restored == expected, f"malformed entry {idx} restores the authored entry")
-                else:
-                    check(json.loads(restored) == {"properties": ["private-opaque-properties"]},
-                          f"malformed entry {idx} restores the authored entry")
+        check(edge_entries[1:] == ["private-opaque-entry", {"properties": ["private-opaque-properties"]}],
+              f"malformed entries publish as authored: {edge_entries[1:]}")
         check(scoped_round_trip(ws, text, authored["k_tbl"]),
               "malformed visual round-trips byte-identically, malformed entries included")
         shown = scoped_style(ws, project)
         properties = shown[0]["properties"] if shown else []
         check("values.fontColor [metadata=Ledger.Variance] = (complex)" in properties,
-              "style renders malformed in-vocabulary color and tolerates opaque entries")
-        check(bool(token_keys) and any(row.startswith(f"values.{token_keys[0]}")
-                                       and row.endswith(" = (complex)") for row in properties),
-              "style renders the tokenized property pair as (complex)")
+              "style renders malformed in-vocabulary color and tolerates malformed entries")
+        check(f"values.{MEMBER_CANARIES[3]} [metadata=Ledger.Variance] = (complex)" in properties,
+              "style renders the planted property pair as (complex)")
 
 
-def scoped_text_runs(check):
-    for location, masked in (("opaque", False), ("role", True), ("value", True),
+def generic_text_runs(check):
+    # 2.10.0 twin: the annotation spelling "textRuns" now sits in readable text, so the
+    # standard walk's whole-text screen hides the query value number too ("opaque" -> True).
+    for location, masked in (("opaque", True), ("role", True), ("value", True),
                              ("escaped-role", False), ("quoted-ending", True)):
         body = ledger_visual()
         query = body["visual"]["query"]
@@ -1003,21 +802,6 @@ def scoped_text_runs(check):
             check("Budget" in query_out.get("value", ""), f"{location}: textRuns test exposes the surrounding string")
             check(("12,345" not in text) == masked, f"{location}: textRuns raw-slice screening")
             check(scoped_round_trip(ws, text, authored), f"{location}: textRuns spelling round-trips")
-            if location == "opaque":
-                # Both halves of the 5.4 control: the trigger inside the
-                # opaque subtree stays hidden, and the unrelated number at
-                # the exposed query value site stays readable.
-                annotations = json.loads(text).get("annotations")
-                check(isinstance(annotations, str) and bool(tokens.TOKEN_RE.fullmatch(annotations)),
-                      f"opaque: published annotations are one full raw token: {annotations!r}")
-                record = (tokens.TokenMap(ws.private).get(annotations)
-                          if isinstance(annotations, str) else None)
-                check(bool(record) and record.get("kind") == "raw"
-                      and "pbir_full" in record.get("raws", {}),
-                      "opaque: annotations token is a raw pbir_full record, not a literal record")
-                check('"textRuns"' not in text, "opaque: the activating spelling stays hidden")
-                check(query_out.get("value") == "Budget 12,345 units",
-                      "opaque: the unrelated number stays readable at the query value site")
             if location == "value":
                 check(query_out.get("description") == "textRuns",
                       "value: the activating description itself stays exposed")
@@ -1038,7 +822,7 @@ def scoped_text_runs(check):
                 check(spelling in text, f"{location}: published role keeps its raw spelling")
 
 
-def scoped_binding_labels(check):
+def generic_binding_labels(check):
     uri = "data:image/png;base64,c2NvcGVkLWJpbmRpbmctY2FuYXJ5"
     mixed = uri.replace(";base64,", ";BASE64,")
     plain = "data:text/plain,scoped-non-base64-binding"
@@ -1052,7 +836,9 @@ def scoped_binding_labels(check):
         ("JSON escape in label", ("column\\name",), ()),
         ("matcher length boundary", (boundary,), ()),
     )
-    for label, columns, masked in cases:
+    # The third member (binding payloads the scoped fixed label kept out of token names) is not
+    # asserted: the standard walk labels a bound literal token with its column name.
+    for label, columns, _payloads in cases:
         body = ledger_visual()
         body["filterConfig"] = {"filters": [
             ledger_filter(column, f"'binding-sentinel-{index}'") for index, column in enumerate(columns)
@@ -1061,33 +847,46 @@ def scoped_binding_labels(check):
             "binding-sentinel-1", r"\u0070" + LEDGER_CANARY[1:])
         with ledger_workspace({"k_tbl": authored}, sensitive=columns) as (_, ws, project):
             result = mirror.pull(ws, project)
-            check(not result["lossy_files"], f"{label}: file publishes without loss")
             path = Path(ws.mirror) / scoped_rel()
+            if label == "forbidden label characters":
+                # Twin behavior (verified at 2.10.0): the column name breaks the token label
+                # pattern, so the file does not round-trip and pull withholds it as lossy,
+                # exactly as the identical body at 2.10.0 is withheld today.
+                check(any(scoped_rel().as_posix() in entry for entry in result["lossy_files"]),
+                      f"{label}: file withheld as lossy exactly as at 2.10.0: {result['lossy_files']}")
+                check(not path.is_file(), f"{label}: lossy visual not published to the mirror")
+                continue
+            check(not result["lossy_files"], f"{label}: file publishes without loss")
             if not path.is_file():
                 check(False, f"{label}: visual published to the mirror")
                 continue
             text = published_visual(ws)
             doc = json.loads(text)
             check(doc.get("visual", {}).get("visualType") == "tableEx", f"{label}: visual stays readable")
-            blob = b"\n".join(read_tree(ws.mirror).values()).decode("utf-8", errors="replace")
-            for canary in masked:
-                check(canary not in blob, f"{label}: no binding payload in the mirror")
             check(LEDGER_CANARY not in text, f"{label}: bound canary is masked")
-            tm = tokens.TokenMap(ws.private)
             config = doc.get("filterConfig")
             filters = config.get("filters", []) if isinstance(config, dict) else []
             check(len(filters) == len(columns), f"{label}: filter remains readable")
-            for index, entry in enumerate(filters):
-                site = entry["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
-                rec = tm.get(site) or {}
-                spelling = LEDGER_CANARY if index == 0 else r"\u0070" + LEDGER_CANARY[1:]
-                check(site.startswith("«lit#") and rec.get("kind") == "raw"
-                      and rec.get("raws", {}).get("pbir_full") == f"\"'{spelling}'\"",
-                      f"{label}: bound site uses an exact-span raw token with the fixed label")
+            # Tokens are defined on the raw text: a label carrying an escaped character
+            # (the JSON-escape case) decodes to a character TOKEN_RE excludes, so the
+            # site is checked on its raw slice, not on the decoded value.
+            root = pbir.parse_json(text)
+            for entry in root.get("filterConfig").get("filters").items:
+                try:
+                    node = entry.get("filter").get("Where").items[0].get("Condition")
+                    node = node.get("In").get("Values").items[0].items[0].get("Literal").get("Value")
+                    raw = text[node.start:node.end]
+                    token = raw[1:-1]
+                    if token.startswith("'") and token.endswith("'"):
+                        token = token[1:-1]
+                except (AttributeError, IndexError, TypeError):
+                    token = ""
+                check(bool(tokens.TOKEN_RE.fullmatch(token)),
+                      f"{label}: every bound site holds a full literal token, got {token!r}")
             check(scoped_round_trip(ws, text, authored), f"{label}: reopens and round-trips byte-identically")
 
 
-def scoped_legacy_and_spelling_isolation(check):
+def generic_spelling_isolation(check):
     authored = visual_text(ledger_visual())
     legacy = authored.replace("/2.13.0/", "/2.10.0/")
     escaped = authored.replace(LEDGER_CANARY, r"\u0070" + LEDGER_CANARY[1:])
@@ -1121,7 +920,7 @@ def scoped_legacy_and_spelling_isolation(check):
         except Exception:
             return None
 
-    def check_files(ws, project, files, *, first, second, scoped=None):
+    def check_files(ws, project, files, *, first, second):
         result = mirror.pull(ws, project)
         check(not result["lossy_files"], f"{first} then {second}: both spellings publish")
         for name, original in files.items():
@@ -1132,93 +931,80 @@ def scoped_legacy_and_spelling_isolation(check):
             text = published_visual(ws, name)
             check("tableEx" in text and "Ledger.Variance" in text and LEDGER_CANARY not in text,
                   f"{name}: bindings readable and literal masked")
-            if name == scoped:
-                # The escaped spelling passes a plain canary substring scan
-                # even when published verbatim; the site itself must hold
-                # the scoped bound token.
-                site = account_site(json.loads(text))
-                check(isinstance(site, str) and site.startswith("«Ledger[Account]@2130#"),
-                      f"{name}: Account literal is the scoped bound token, got {site!r}")
-                record = tokens.TokenMap(ws.private).get(site) if isinstance(site, str) else None
-                check(isinstance(site, str) and bool(tokens.TOKEN_RE.fullmatch(site))
-                      and bool(record) and record.get("kind") == "lit",
-                      f"{name}: Account site is a full bound literal token, not a raw record: {site!r}")
             check(scoped_round_trip(ws, text, original), f"{name}: spelling restored byte-identically")
         return {name: published_visual(ws, name) for name in files if (Path(ws.mirror) / scoped_rel(name)).is_file()}
 
     def normalize(text):
         return tokens.TOKEN_RE.sub(lambda m: m.group().rsplit("#", 1)[0] + "#»", text)
 
-    for scoped_name, legacy_name, scoped_source, legacy_source in (
-        ("a_scoped", "z_legacy", authored, legacy),
-        ("a_scoped", "z_legacy", authored, escaped_legacy),
-        ("z_scoped", "a_legacy", escaped, legacy),
-    ):
-        files = {scoped_name: scoped_source, legacy_name: legacy_source}
+    # A 2.13.0 file and a 2.10.0 file in the same report round-trip independently, in either
+    # name order, and the 2.13.0 file publishes exactly as its 2.10.0 twin.
+    for scoped_name, legacy_name in (("a_scoped", "z_legacy"), ("z_scoped", "a_legacy")):
+        files = {scoped_name: authored, legacy_name: legacy}
         with ledger_workspace(files) as (_, ws, project):
-            published = check_files(ws, project, files, first=min(files), second=max(files),
-                                    scoped=scoped_name)
+            published = check_files(ws, project, files, first=min(files), second=max(files))
+            if scoped_name in published:
+                check(normalize(published[scoped_name].replace("/2.13.0/", "/2.10.0/"))
+                      == normalize(legacy_control),
+                      f"{scoped_name}: the 2.13.0 file publishes exactly as its 2.10.0 twin")
             if legacy_name in published:
                 check(normalize(published[legacy_name]) == normalize(legacy_control),
                       "2.10.0 twin content stays identical in a mixed pull")
 
-    for first, second in ((authored, escaped), (escaped, authored)):
-        files = {"a_scoped": first, "z_scoped": second}
+    def check_mixed_pair(files, published_name, published_src, withheld_name):
+        # Twin behavior (verified at 2.10.0): both spellings decode to one literal value and
+        # share one record holding the first-processed file's spelling; the other file does
+        # not round-trip and pull withholds it as lossy. Pull processes names in order, so
+        # the a_* file is the one that publishes.
         with ledger_workspace(files) as (_, ws, project):
-            published = check_files(ws, project, files, first="a_scoped", second="z_scoped")
-            check("«Ledger[Account]@2130#" in published.get("a_scoped", ""),
-                  "first scoped spelling claims the suffix-isolated literal record")
-            check("«lit#" in published.get("z_scoped", ""),
-                  "second scoped spelling uses an exact-span raw token")
-            first_site = site_of(published.get("a_scoped", ""))
-            check(isinstance(first_site, str) and first_site.startswith("«Ledger[Account]@2130#"),
-                  f"first Account site holds the scoped bound token: {first_site!r}")
-            first_record = (tokens.TokenMap(ws.private).get(first_site)
-                            if isinstance(first_site, str) else None)
-            check(isinstance(first_site, str) and bool(tokens.TOKEN_RE.fullmatch(first_site))
-                  and bool(first_record) and first_record.get("kind") == "lit",
-                  f"first Account site is a full bound literal token, not a raw record: {first_site!r}")
-            second_site = site_of(published.get("z_scoped", ""))
-            check(isinstance(second_site, str) and second_site.startswith("«lit#"),
-                  f"second Account site holds a fixed-label raw token: {second_site!r}")
-            record = tokens.TokenMap(ws.private).get(second_site) if isinstance(second_site, str) else None
-            spelling = LEDGER_CANARY if second == authored else r"\u0070" + LEDGER_CANARY[1:]
-            check(bool(record) and record.get("kind") == "raw"
-                  and record.get("raws", {}).get("pbir_full") == f"\"'{spelling}'\"",
-                  "second Account site raw record holds the exact source span")
+            result = mirror.pull(ws, project)
+            path = Path(ws.mirror) / scoped_rel(published_name)
+            check(path.is_file(), f"{published_name}: first spelling publishes")
+            if path.is_file():
+                text = published_visual(ws, published_name)
+                check("«Ledger[Account]#" in text and "@2130" not in text,
+                      f"{published_name}: Account literal is the standard bound token")
+                check(LEDGER_CANARY not in text and (r"\u0070" + LEDGER_CANARY[1:]) not in text,
+                      f"{published_name}: neither spelling of the canary is readable")
+                check(scoped_round_trip(ws, text, published_src),
+                      f"{published_name}: first spelling restored byte-identically")
+            check(any(scoped_rel(withheld_name).as_posix() in entry
+                      for entry in result["lossy_files"]),
+                  f"{withheld_name}: second spelling withheld as lossy: {result['lossy_files']}")
+            check(not (Path(ws.mirror) / scoped_rel(withheld_name)).is_file(),
+                  f"{withheld_name}: lossy visual not published to the mirror")
+
+    check_mixed_pair({"a_scoped": authored, "z_legacy": escaped_legacy},
+                     "a_scoped", authored, "z_legacy")
+    check_mixed_pair({"z_scoped": escaped, "a_legacy": legacy},
+                     "a_legacy", legacy, "z_scoped")
+
+    check_mixed_pair({"a_scoped": authored, "z_scoped": escaped},
+                     "a_scoped", authored, "z_scoped")
+    check_mixed_pair({"a_scoped": escaped, "z_scoped": authored},
+                     "a_scoped", escaped, "z_scoped")
 
     with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
         mirror.pull(ws, project)
         first = published_visual(ws)
-        check("«Ledger[Account]@2130#" in first, "first pull persisted the original spelling")
-        first_site = site_of(first)
-        check(isinstance(first_site, str) and first_site.startswith("«Ledger[Account]@2130#"),
-              f"first pull Account site holds the scoped bound token: {first_site!r}")
-        first_record = (tokens.TokenMap(ws.private).get(first_site)
-                        if isinstance(first_site, str) else None)
-        check(isinstance(first_site, str) and bool(tokens.TOKEN_RE.fullmatch(first_site))
-              and bool(first_record) and first_record.get("kind") == "lit",
-              f"first pull Account site is a full bound literal token, not a raw record: {first_site!r}")
+        check("«Ledger[Account]#" in first and "@2130" not in first,
+              "first pull publishes the standard bound token")
         check(scoped_round_trip(ws, first, authored), "first pull round-trips through the reopened map")
         write(str(root / scoped_rel()), escaped)
         result = mirror.pull(ws, project)
-        check(not result["lossy_files"], "second pull publishes the changed spelling")
-        text = published_visual(ws)
-        check("tableEx" in text and "«lit#" in text, "second pull uses a raw token for the different spelling")
-        second_site = site_of(text)
-        check(isinstance(second_site, str) and second_site.startswith("«lit#"),
-              f"second pull Account site holds a fixed-label raw token: {second_site!r}")
-        record = tokens.TokenMap(ws.private).get(second_site) if isinstance(second_site, str) else None
-        check(bool(record) and record.get("kind") == "raw"
-              and record.get("raws", {}).get("pbir_full") == "\"'\\u0070" + LEDGER_CANARY[1:] + "'\"",
-              "second pull raw record holds the exact escaped source span")
-        check(scoped_round_trip(ws, text, escaped), "second pull restores the changed spelling exactly")
+        # Twin behavior (verified at 2.10.0): the changed spelling decodes to the recorded
+        # value but does not round-trip, so pull withholds the file as lossy and removes
+        # the mirror copy.
+        check(any(scoped_rel().as_posix() in entry for entry in result["lossy_files"]),
+              f"second pull withholds the changed spelling as lossy: {result['lossy_files']}")
+        check(not (Path(ws.mirror) / scoped_rel()).is_file(),
+              "second pull removes the withheld visual from the mirror")
 
 
 def scoped_visual_scenarios(check):
-    for scenario in (scoped_read_and_width, scoped_guard_refusals, scoped_guard_precedence, scoped_completeness,
-                     scoped_layout_and_style_edges, scoped_text_runs, scoped_binding_labels,
-                     scoped_legacy_and_spelling_isolation):
+    for scenario in (generic_read_and_width, generic_guard_refusals, generic_guard_precedence, generic_completeness,
+                     generic_layout_and_style_edges, generic_text_runs, generic_binding_labels,
+                     generic_spelling_isolation):
         scenario(check)
 
 
@@ -2387,18 +2173,18 @@ def test_diff_observed_scenarios():
 
 
 def unsupported_schema_scenarios(check):
-    """PKG-N-02: an opaque visual (unreviewed visualContainer version, whole-object masked in
-    the mirror) is reported as UNSUPPORTED_SCHEMA by validate, layout, find, style, and
-    handoff, never as missing or broken, and no derived finding comes from its masked
-    properties. Readable files, broken or missing, keep today's outcomes exactly."""
+    """PKG-N-02, re-pinned by PKG-N-16: a visual declaring an unmodeled visualContainer version
+    (2.99.0) is read generically. validate reports it once as an info UNSUPPORTED_SCHEMA and runs
+    the ordinary checks; layout, find, style, and handoff treat it as an ordinary readable visual.
+    Readable files, broken or missing, keep today's outcomes exactly."""
     from pbz.common import PbzError, pbz_state_path
 
     schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
-    canary = "CANARY-N02-SECRET"
+    title = "CANARY-N02-SECRET"
     opaque = {"$schema": f"{schema}/visualContainer/2.99.0/schema.json", "name": "v_opaque",
               "position": {"x": 10.5, "y": 20, "z": 0, "width": 300, "height": 200},
               "visual": {"visualType": "table", "objects": {"general": [
-                  {"properties": {"title": {"expr": {"Literal": {"Value": f"'{canary}'"}}}}}]}}}
+                  {"properties": {"title": {"expr": {"Literal": {"Value": f"'{title}'"}}}}}]}}}
     broken = {"$schema": f"{schema}/visualContainer/2.4.0/schema.json", "name": "wrongname"}
 
     tmp = tempfile.mkdtemp(prefix="pbzn02-")
@@ -2418,11 +2204,15 @@ def unsupported_schema_scenarios(check):
     # ------------------------------------------------ validate, mirror domain (via run_mirror)
     findings = validate.run_mirror(ws, project)
     op = [f for f in findings if f["where"] == vrel("v_opaque")]
-    check(len(op) == 1 and op[0]["code"] == "UNSUPPORTED_SCHEMA" and op[0]["severity"] == "warning"
-          and "p2" in op[0]["message"] and "v_opaque" in op[0]["message"] and "2.99.0" in op[0]["message"],
-          f"N-02 validate: opaque outcome is not the single UNSUPPORTED_SCHEMA warning: {op}")
+    ous = [f for f in op if f["code"] == "UNSUPPORTED_SCHEMA"]
+    check(len(ous) == 1 and ous[0]["severity"] == "info"
+          and "p2" in ous[0]["message"] and "v_opaque" in ous[0]["message"] and "2.99.0" in ous[0]["message"],
+          f"N-16 validate: the 2.99.0 visual does not have exactly one info UNSUPPORTED_SCHEMA: {op}")
     check(not any(f["code"] in ("VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY") for f in op),
-          f"N-02 validate: derived findings not suppressed for the opaque visual: {op}")
+          f"N-16 validate: the sound 2.99.0 visual gained a structural finding: {op}")
+    # 2.10.0 twin: the identical body earns PBIR_PROPERTY_UNKNOWN; the ordinary checks run on it.
+    check(any(f["code"] == "PBIR_PROPERTY_UNKNOWN" for f in op),
+          f"N-16 validate: the ordinary checks did not run on the 2.99.0 visual: {op}")
     br = [f for f in findings if f["where"] == vrel("v_broken")]
     check({"VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY"} <= {f["code"] for f in br},
           f"N-02 validate: broken visual lost its real findings: {br}")
@@ -2474,18 +2264,17 @@ def unsupported_schema_scenarios(check):
     out = layout.run(ws, project, page="p2")
     page = out["pages"][0]
     recs = {v["id"]: v for v in page["visuals"]}
-    check(recs["v_opaque"].get("opaque") is True and recs["v_opaque"].get("schema") == "2.99.0",
-          f"N-02 layout: opaque record not marked: {recs['v_opaque']}")
-    check(not any(f.get("visual") == "v_opaque" or "v_opaque" in f.get("visuals", []) for f in out["findings"]),
-          f"N-02 layout: a finding derives from the placeholder box: {out['findings']}")
+    check("opaque" not in recs["v_opaque"] and recs["v_opaque"].get("type") == "table"
+          and recs["v_opaque"].get("box") == [10, 20, 300, 200],
+          f"N-16 layout: the 2.99.0 record is not the ordinary readable record: {recs['v_opaque']}")
     vis = layout._visuals(os.path.join(project.mirror_report, "definition", "pages", "p2"))
-    expected_map = layout._canvas([v for v in vis if v["id"] != "v_opaque"], 1280, 720)
-    check(page["map"] == expected_map, "N-02 layout: the canvas does not equal the map with the opaque record excluded")
+    expected_map = layout._canvas(vis, 1280, 720)
+    check(page["map"] == expected_map, "N-16 layout: the canvas does not equal the map of every record")
     check(recs["v_broken"]["label"] == "1" and recs["v_opaque"]["label"] == "2",
           f"N-02 layout: labels renumbered: {page['visuals']}")
+    # The 2.99.0 box is drawn (its label "2" lands on the cell where v_broken's empty box put "1").
     joined_map = "\n".join(page["map"])
-    check("1" in joined_map and "2" not in joined_map,
-          "N-02 layout: the placeholder box is drawn, or the readable label vanished")
+    check("2" in joined_map, "N-16 layout: the 2.99.0 visual's box is not drawn")
     check("opaque" not in recs["v_broken"]
           and any(f.get("code") == "ZERO_SIZE" and f.get("visual") == "v_broken" for f in out["findings"]),
           "N-02 layout: the broken visual lost its record or its real ZERO_SIZE finding")
@@ -2508,9 +2297,9 @@ def unsupported_schema_scenarios(check):
           "N-02 layout: a readable zero-width visual lost its ZERO_SIZE finding")
 
     # ------------------------------------------------ find
-    fcan = findreplace.find(ws, project, canary)
-    check(fcan["name_count"] == 0 and fcan["snippet_total"] == 0,
-          f"N-02 find: the canary was found: {fcan['snippet_total']}")
+    ftitle = findreplace.find(ws, project, title)
+    check(ftitle["snippet_total"] >= 1 and any("v_opaque" in s["file"] for s in ftitle["snippets"]),
+          f"N-16 find: the readable title is not found in the 2.99.0 visual: {ftitle['snippet_total']}")
     fver = findreplace.find(ws, project, "2.99.0")
     check(fver["snippet_total"] >= 1 and any("v_opaque" in s["file"] for s in fver["snippets"]),
           "N-02 find: the $schema version line is no longer searchable")
@@ -2519,9 +2308,8 @@ def unsupported_schema_scenarios(check):
     fbrk = findreplace.find(ws, project, "2.4.0")
     check(any(s["file"].endswith("v_broken/visual.json") for s in fbrk["snippets"]),
           "N-02 find: the broken visual's readable content is no longer searchable")
-    check(fver.get("opaque_files") == [{"file": "Mini.Report/definition/pages/p2/visuals/v_opaque/visual.json",
-                                        "schema": "2.99.0"}],
-          f"N-02 find: opaque_files wrong: {fver.get('opaque_files')}")
+    check(fver.get("opaque_files") == [],
+          f"N-16 find: the readable 2.99.0 visual is listed as opaque: {fver.get('opaque_files')}")
     tmp2 = tempfile.mkdtemp(prefix="pbzn02f-")
     root2 = os.path.join(tmp2, "ws")
     build(root2)
@@ -2538,7 +2326,7 @@ def unsupported_schema_scenarios(check):
         scode, sdetail = None, ""
     except PbzError as e:
         scode, sdetail = e.code, e.detail
-    check(scode == "UNSUPPORTED_SCHEMA", f"N-02 style: opaque show outcome is {scode}, not UNSUPPORTED_SCHEMA")
+    check(scode is None, f"N-16 style: show on the readable 2.99.0 visual failed with {scode}")
 
     # ------------------------------------------------ handoff
     log = pbz_state_path(ws, "push-log.jsonl")
@@ -2553,8 +2341,8 @@ def unsupported_schema_scenarios(check):
 
     cl_opaque = build_with(["~ definition/pages/p2/visuals/v_opaque/visual.json"])
     oline = [l for l in cl_opaque.splitlines() if "v_opaque" in l]
-    check(oline and "visualContainer schema 2.99.0 is not supported by this build" in oline[0],
-          f"N-02 handoff: the opaque item is not annotated: {oline}")
+    check(oline and "layout/format/binding changed" in oline[0] and "not supported" not in oline[0],
+          f"N-16 handoff: the 2.99.0 item is not the ordinary line: {oline}")
     cl = build_with(["~ definition/pages/p1/visuals/card1/visual.json",
                      "~ definition/pages/p2/visuals/v_broken/visual.json",
                      "~ definition/pages/p2/visuals/v_missing/visual.json"])
@@ -2564,15 +2352,14 @@ def unsupported_schema_scenarios(check):
               f"N-02 handoff: the {vid} item changed: {line}")
 
     # ------------------------------------------------ class-level and privacy (same fixture, all five)
-    check(len(op) == 1 and op[0]["code"] == "UNSUPPORTED_SCHEMA"
-          and recs["v_opaque"].get("opaque") is True
-          and scode == "UNSUPPORTED_SCHEMA"
-          and fver.get("opaque_files") == [{"file": "Mini.Report/definition/pages/p2/visuals/v_opaque/visual.json",
-                                            "schema": "2.99.0"}]
-          and oline and "not supported by this build" in oline[0],
-          "N-02 class: the five consumers do not agree on the opaque visual's class outcome")
+    check(len(ous) == 1 and ous[0]["severity"] == "info"
+          and "opaque" not in recs["v_opaque"]
+          and scode is None
+          and fver.get("opaque_files") == []
+          and oline and "layout/format/binding changed" in oline[0] and "not supported" not in oline[0],
+          "N-16 class: the five consumers do not agree that the 2.99.0 visual is read generically")
     blob = json.dumps(findings) + json.dumps(out) + json.dumps(fver) + cl_opaque + sdetail
-    check(canary not in blob, "N-02 privacy: the canary leaked into a diagnostic output")
+    check(title not in blob, "N-02 privacy: the title string leaked into a diagnostic output")
 
     # ------------------------------------------------ handoff: unsafe segment, then symlink refusal
     sentinel = os.path.join(project.mirror_report, "definition", "pages", "p2", "visual.json")
@@ -2613,6 +2400,338 @@ def test_unsupported_schema_scenarios():
             failures.append(message)
 
     unsupported_schema_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+EDIT_FILTER_LITERAL = "filterConfig.filters.0.filter.Where.0.Condition.In.Values.0.0.Literal.Value"
+EDIT_FONT_LITERAL = "visual.objects.values.0.properties.fontColor.solid.color.expr.Literal.Value"
+
+
+def generic_edit_scenarios(check):
+    """PKG-N-16 T5: `pbz edit` replaces one value in a mirror visual.json by path, with a
+    same-type guard, byte preservation outside the edited span, and refusals that write nothing."""
+    try:
+        from pbz import pathedit
+    except ImportError:
+        check(False, "pbz.pathedit must exist (PKG-N-16)")
+        return
+    from pbz import mcp as pbz_mcp
+    from pbz.common import PbzError
+
+    schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+    future = {"$schema": f"{schema}/visualContainer/2.99.0/schema.json", "name": "v_future",
+              "position": {"x": 0, "y": 400, "z": 1, "width": 300, "height": 100},
+              "visual": {"visualType": "card"}}
+    # No $schema member at all: unrecognized, so the pull masks the whole object.
+    masked = {"name": "v_masked", "position": {"x": 0, "y": 520, "z": 2, "width": 200, "height": 100},
+              "visual": {"visualType": "card"}}
+    # One readable (category-bound) filter, so filterConfig.filters holds no token and has length 1.
+    filtered = ledger_visual("k_flt")
+    filtered["filterConfig"] = {"filters": [ledger_filter("Status", "'Open'")]}
+    authored = {"k_tbl": visual_text(ledger_visual()), "v_future": visual_text(future),
+                "v_masked": visual_text(masked), "k_flt": visual_text(filtered)}
+    width = '"width": 920.75'
+
+    @contextmanager
+    def fresh():
+        with ledger_workspace(authored) as (root, ws, project):
+            mirror.pull(ws, project)
+            yield root, ws, project
+
+    def mirror_bytes(ws, name):
+        return (Path(ws.mirror) / scoped_rel(name)).read_bytes()
+
+    def attempt(ws, project, visual, path, value=None, show=False):
+        try:
+            return pathedit.run(ws, project, "p1", visual, path=path, value=value, show=show), None
+        except PbzError as err:
+            return None, err.code
+
+    def edited(label, visual, path, value, then):
+        """Run one edit in a fresh workspace, then `then(root, ws, project, result)` on success."""
+        with fresh() as (root, ws, project):
+            result, code = attempt(ws, project, visual, path, value)
+            check(code is None and isinstance(result, dict), f"edit {label}: expected success, got {code}")
+            if code is None and isinstance(result, dict):
+                then(root, ws, project, result)
+
+    def refused(label, code, visual, path, value):
+        with fresh() as (root, ws, project):
+            before_mirror = mirror_bytes(ws, visual)
+            before_real = read_tree(project.report_dir)
+            result, got = attempt(ws, project, visual, path, value)
+            got = got or (result or {}).get("result")
+            check(got == code, f"edit {label}: expected {code}, got {got}: {result}")
+            check(mirror_bytes(ws, visual) == before_mirror and read_tree(project.report_dir) == before_real,
+                  f"edit {label}: the refusal leaves the mirror and real bytes unchanged")
+
+    # ------------------------------------------------ show
+    with fresh() as (_, ws, project):
+        before = mirror_bytes(ws, "k_tbl")
+        shown, code = attempt(ws, project, "k_tbl", "position.width", show=True)
+        check(code is None and isinstance(shown, dict) and shown.get("verb") == "edit"
+              and shown.get("project") == project.name and shown.get("page") == "p1"
+              and shown.get("visual") == "k_tbl" and shown.get("path") == "position.width"
+              and shown.get("value") in (920.75, "920.75") and shown.get("type") == "number",
+              f"edit show: expected width 920.75 of type number, got {code} {shown}")
+        check(mirror_bytes(ws, "k_tbl") == before, "edit show writes nothing")
+
+    # ------------------------------------------------ width edit, byte preservation, push
+    with fresh() as (root, ws, project):
+        before = mirror_bytes(ws, "k_tbl")
+        start = before.find(width.encode()) + len('"width": ')
+        check(before.count(width.encode()) == 1, "edit width: the mirror exposes the width once")
+        result, code = attempt(ws, project, "k_tbl", "position.width", "880.25")
+        check(code is None and isinstance(result, dict)
+              and {"verb", "project", "page", "visual", "path", "old", "new", "file"} <= set(result)
+              and result.get("verb") == "edit" and result.get("path") == "position.width",
+              f"edit width: expected success with the edit fields, got {code} {result}")
+        after = mirror_bytes(ws, "k_tbl")
+        check(after[:start] == before[:start] and after[start:start + 6] == b"880.25"
+              and after[start + 6:] == before[start + 6:],
+              "edit width: the mirror bytes differ only inside the width span")
+        pushed = push_visual(ws, project)
+        check(pushed.get("result") == "PUSHED", f"edit width: push failed: {pushed}")
+        check((root / scoped_rel()).read_bytes() == replace_once(authored["k_tbl"], width, '"width": 880.25').encode(),
+              "edit width: the real file is byte-identical outside the width")
+
+    # ------------------------------------------------ height and fontColor Literal edits
+    def height_edit(root, ws, project, _result):
+        check(b'"height": 310.5' in mirror_bytes(ws, "k_tbl"), "edit height: the mirror holds the new height")
+        pushed = push_visual(ws, project)
+        check(pushed.get("result") == "PUSHED" and (root / scoped_rel()).read_bytes()
+              == replace_once(authored["k_tbl"], '"height": 300.5', '"height": 310.5').encode(),
+              f"edit height: push carries only the height: {pushed}")
+
+    edited("height", "k_tbl", "position.height", "310.5", height_edit)
+
+    def font_edit(root, ws, project, _result):
+        doc = json.loads(mirror_bytes(ws, "k_tbl"))
+        font = doc["visual"]["objects"]["values"][0]["properties"]["fontColor"]["solid"]["color"]["expr"]
+        check(font.get("Literal", {}).get("Value") == "'#00FF00'", "edit fontColor: the mirror holds the new color")
+        pushed = push_visual(ws, project)
+        head, sep, tail = authored["k_tbl"].rpartition("'#FFFFFF'")
+        check(pushed.get("result") == "PUSHED" and sep
+              and (root / scoped_rel()).read_bytes() == (head + "'#00FF00'" + tail).encode(),
+              f"edit fontColor: push carries only the fontColor literal: {pushed}")
+
+    edited("fontColor Literal", "k_tbl", EDIT_FONT_LITERAL, "\"'#00FF00'\"", font_edit)
+
+    # ------------------------------------------------ an unmodeled (2.99.0) visual is editable
+    def future_edit(root, ws, project, _result):
+        pushed = push_visual(ws, project)
+        check(pushed.get("result") == "PUSHED" and (root / scoped_rel("v_future")).read_bytes()
+              == replace_once(authored["v_future"], '"width": 300', '"width": 280').encode(),
+              f"edit 2.99.0 width: push carries the width: {pushed}")
+
+    edited("2.99.0 width", "v_future", "position.width", "280", future_edit)
+
+    # ------------------------------------------------ refusals
+    position = ledger_visual()["position"]
+    refused("string into number", "BAD_REQUEST", "k_tbl", "position.width", "\"'wide'\"")
+    refused("boolean into number", "BAD_REQUEST", "k_tbl", "position.width", "true")
+    refused("$schema", "REFUSED", "k_tbl", "$schema", json.dumps(CARD["$schema"]))
+    refused("missing path", "NOT_FOUND", "k_tbl", "position.depth", "1")
+    refused("tokenized literal", "REFUSED", "k_tbl", EDIT_FILTER_LITERAL, "\"'other'\"")
+    refused("masked visual", "REFUSED", "v_masked", "position.width", "180")
+    missing_key = {k: v for k, v in position.items() if k != "z"}
+    refused("object with a missing key", "BAD_REQUEST", "k_tbl", "position", json.dumps(missing_key))
+    refused("object with a string width", "BAD_REQUEST", "k_tbl", "position",
+            json.dumps({**position, "width": "920.75"}))
+    flt = filtered["filterConfig"]["filters"]
+    refused("array of another length", "BAD_REQUEST", "k_flt", "filterConfig.filters", json.dumps(flt * 2))
+    refused("non-finite number", "BAD_REQUEST", "k_tbl", "position.width", "1e9999")
+
+    # ------------------------------------------------ object and array replacement
+    def object_edit(_root, ws, _project, _result):
+        check(json.loads(mirror_bytes(ws, "k_tbl"))["position"] == {**position, "x": 41.5},
+              "edit object: the mirror holds the replaced position")
+
+    edited("same-shape object", "k_tbl", "position", json.dumps({**position, "x": 41.5}), object_edit)
+
+    def same_shape_filters():
+        changed = json.loads(json.dumps(flt))
+        changed[0]["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"] = "'Pending'"
+        return changed
+
+    def array_edit(_root, ws, _project, _result):
+        doc = json.loads(mirror_bytes(ws, "k_flt"))
+        check(doc["filterConfig"]["filters"] == same_shape_filters(), "edit array: the mirror holds the replaced array")
+
+    edited("same-shape array", "k_flt", "filterConfig.filters", json.dumps(same_shape_filters()), array_edit)
+
+    # ------------------------------------------------ no-op, value-equal respelling, number admissibility
+    with fresh() as (root, ws, project):
+        before = mirror_bytes(ws, "k_tbl")
+        _result, code = attempt(ws, project, "k_tbl", "position.width", "920.75")
+        check(code is None, f"edit no-op: expected success reporting no change, got {code}")
+        check(mirror_bytes(ws, "k_tbl") == before, "edit no-op: the mirror bytes are identical")
+        pushed = push_visual(ws, project)
+        check(pushed.get("result") == "NOTHING_TO_PUSH", f"edit no-op: a following push has nothing: {pushed}")
+
+    def respelled(_root, ws, _project, _result):
+        check(json.loads(mirror_bytes(ws, "k_tbl"))["position"] == position,
+              "edit respelling: the position values are unchanged")
+
+    edited("value-equal respelling", "k_tbl", "position", json.dumps(position, separators=(",", ":")), respelled)
+
+    def large_finite(_root, ws, _project, _result):
+        check(b'"width": 1e308' in mirror_bytes(ws, "k_tbl"), "edit 1e308: the mirror holds the new width")
+
+    edited("finite 1e308", "k_tbl", "position.width", "1e308", large_finite)
+
+    # ------------------------------------------------ MCP twin
+    check(any(t.verb and t.verb[0] == "edit" for t in pbz_mcp.TOOLS), "MCP has no edit tool")
+
+
+def test_generic_edit_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    generic_edit_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def masked_form_scenarios(check):
+    """PKG-N-16 T6/T7: a visual is in masked form only when its declaration is unsupported or
+    unrecognized, it has no structural key, and every non-$schema member is a placeholder. A
+    readable 2.99.0 document without structural keys is not masked; a schema-only one is;
+    a schema-only document at a supported version is not."""
+    schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+    future = f"{schema}/visualContainer/2.99.0/schema.json"
+    docs = {
+        "v_malformed": {"$schema": future, "customNote": "plain"},
+        "v_noschema": {"name": "v_noschema", "position": {"x": 0, "y": 0, "z": 0, "width": 100, "height": 100},
+                       "visual": {"visualType": "card"}},
+        "v_schemaonly": {"$schema": future},
+        "v_knownonly": {"$schema": f"{schema}/visualContainer/2.10.0/schema.json"},
+    }
+    derived = {"VISUAL_NAME_MISMATCH", "VISUAL_POSITION", "VISUAL_EMPTY"}
+    tmp = tempfile.mkdtemp(prefix="pbzn16m-")
+    try:
+        root = os.path.join(tmp, "ws")
+        build(root)
+        r = os.path.join(root, "Mini.Report", "definition", "pages", "p2")
+        write(os.path.join(r, "page.json"), json.dumps(dict(PAGE, name="p2", displayName="Masked Lab"), indent=2))
+        for vid, doc in docs.items():
+            write(os.path.join(r, "visuals", vid, "visual.json"), json.dumps(doc, indent=2))
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        findings = validate.run_mirror(ws, project)
+
+        def of(vid):
+            return [f for f in findings if f["where"] == f"definition/pages/p2/visuals/{vid}/visual.json"]
+
+        def unsupported(vid):
+            return [f for f in of(vid) if f["code"] == "UNSUPPORTED_SCHEMA"]
+
+        # (i) a freshly pulled readable 2.99.0 document without structural keys is not masked
+        mal = unsupported("v_malformed")
+        check(len(mal) == 1 and mal[0]["severity"] == "info",
+              f"N-16 masked form (i): expected one info UNSUPPORTED_SCHEMA: {of('v_malformed')}")
+        check(derived <= {f["code"] for f in of("v_malformed")},
+              f"N-16 masked form (i): the derived findings are missing: {of('v_malformed')}")
+        recs = {v["id"]: v for v in layout.run(ws, project, page="p2")["pages"][0]["visuals"]}
+        check("v_malformed" in recs and "opaque" not in recs["v_malformed"],
+              f"N-16 masked form (i): the layout record is opaque: {recs.get('v_malformed')}")
+        # (ii) the genuine masked form: no $schema member, pulled whole-object masked
+        nos = unsupported("v_noschema")
+        check(len(nos) == 1 and nos[0]["severity"] == "warning",
+              f"N-16 masked form (ii): expected one UNSUPPORTED_SCHEMA warning: {of('v_noschema')}")
+        check(not derived & {f["code"] for f in of("v_noschema")},
+              f"N-16 masked form (ii): derived findings were not suppressed: {of('v_noschema')}")
+        # (iii) the schema-only limiting case is masked
+        only = unsupported("v_schemaonly")
+        check(len(only) == 1 and only[0]["severity"] == "warning",
+              f"N-16 masked form (iii): expected one UNSUPPORTED_SCHEMA warning: {of('v_schemaonly')}")
+        check(not derived & {f["code"] for f in of("v_schemaonly")},
+              f"N-16 masked form (iii): derived findings were not suppressed: {of('v_schemaonly')}")
+        # (iv) the declaration clause: a schema-only document at a supported version is not masked
+        check(not unsupported("v_knownonly"),
+              f"N-16 masked form (iv): a supported schema-only document drew UNSUPPORTED_SCHEMA: {of('v_knownonly')}")
+        check("VISUAL_NAME_MISMATCH" in {f["code"] for f in of("v_knownonly")},
+              f"N-16 masked form (iv): the derived findings did not run on the supported document: {of('v_knownonly')}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_masked_form_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    masked_form_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def edit_resolution_scenarios(check):
+    """PKG-N-16 amendment: pbz edit resolves an exact id first; a page display name or a
+    layout label is accepted only when it is unique, and an ambiguous selector refuses
+    before writing (visuals past the 61 layout labels all carry the fallback label "#")."""
+    try:
+        from pbz import pathedit
+    except ImportError:
+        check(False, "pbz.pathedit must exist (PKG-N-16)")
+        return
+    from pbz.common import PbzError
+
+    def attempt(ws, project, page, visual, value=None, show=False):
+        try:
+            return pathedit.run(ws, project, page, visual, path="position.width", value=value, show=show), None
+        except PbzError as err:
+            return None, err.code
+
+    def card(name, width):
+        return visual_text({"$schema": CARD["$schema"], "name": name,
+                            "position": {"x": 0, "y": 0, "z": 0, "width": width, "height": 100},
+                            "visual": {"visualType": "card"}})
+
+    names = [f"v{i:02d}" for i in range(63)]
+    authored = {name: card(name, 100 + i) for i, name in enumerate(names)}
+    with ledger_workspace(authored) as (root, ws, project):
+        write(str(root / "Mini.Report" / "definition" / "pages" / "p2" / "page.json"),
+              json.dumps(dict(PAGE, name="p2"), indent=2))
+        write(str(root / "Mini.Report" / "definition" / "pages" / "p2" / "visuals" / "vx" / "visual.json"),
+              card("vx", 222))
+        mirror.pull(ws, project)
+        before61 = (Path(ws.mirror) / scoped_rel("v61")).read_bytes()
+        before62 = (Path(ws.mirror) / scoped_rel("v62")).read_bytes()
+        _result, code = attempt(ws, project, "p1", "#", "50")
+        check(code == "BAD_REQUEST", f"edit resolution: the shared fallback label is refused, got {code}")
+        check((Path(ws.mirror) / scoped_rel("v61")).read_bytes() == before61
+              and (Path(ws.mirror) / scoped_rel("v62")).read_bytes() == before62,
+              "edit resolution: the ambiguous refusal writes nothing")
+        result, code = attempt(ws, project, "p1", "v62", "50")
+        check(code is None and isinstance(result, dict) and result.get("visual") == "v62",
+              f"edit resolution: an explicit id edits its visual, got {code} {result}")
+        check(b'"width": 50' in (Path(ws.mirror) / scoped_rel("v62")).read_bytes()
+              and (Path(ws.mirror) / scoped_rel("v61")).read_bytes() == before61,
+              "edit resolution: only the named visual changed")
+        _result, code = attempt(ws, project, "Overview", "vx", show=True)
+        check(code == "BAD_REQUEST", f"edit resolution: a shared page display name is refused, got {code}")
+        shown, code = attempt(ws, project, "p2", "vx", show=True)
+        check(code is None and isinstance(shown, dict) and shown.get("value") in (222, "222"),
+              f"edit resolution: the page id resolves the second page, got {code} {shown}")
+
+
+def test_edit_resolution_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    edit_resolution_scenarios(check)
     assert not failures, "\n".join(failures)
 
 

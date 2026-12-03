@@ -80,20 +80,37 @@ class InputGateTests(unittest.TestCase):
 
     def test_unknown_pbir_schema_tokenizes_payload(self):
         body = {
+            "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/9.9.9/schema.json",
+            "name": "p1",
+            "displayName": "SECRET PAYLOAD",
+        }
+        text = json.dumps(body)
+        out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, self.clf, self.tm)
+        self.assertNotIn("SECRET PAYLOAD", out)
+        self.assertNotIn('"p1"', out)
+        self.assertIn("$schema", out)
+        self.assertIn("«payload:schema#", out)
+        back, unknown = tokens.detokenize_pbir(out, self.tm)
+        self.assertEqual(unknown, [])
+        self.assertEqual(json.loads(back)["displayName"], "SECRET PAYLOAD")
+
+    def test_unmodeled_visual_container_schema_reads_generically(self):
+        # PKG-N-16: a recognized visualContainer declaration takes the standard walk
+        # whatever its version, so an unmodeled version keeps its structure readable
+        # (screened like any known version) instead of masking the whole object.
+        body = {
             "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/9.9.9/schema.json",
             "name": "v1",
             "visual": {"visualType": "card", "title": "SECRET PAYLOAD"},
         }
         text = json.dumps(body)
         out = tokens.tokenize_pbir(text, "definition/pages/p/visuals/v/visual.json", None, self.clf, self.tm)
-        self.assertNotIn("SECRET PAYLOAD", out)
-        self.assertNotIn('"card"', out)
-        self.assertNotIn('"v1"', out)
-        self.assertIn("$schema", out)
-        self.assertIn("«payload:schema#", out)
+        self.assertIn('"card"', out)
+        self.assertIn('"v1"', out)
+        self.assertNotIn("«payload:schema#", out)
         back, unknown = tokens.detokenize_pbir(out, self.tm)
         self.assertEqual(unknown, [])
-        self.assertEqual(json.loads(back)["visual"]["title"], "SECRET PAYLOAD")
+        self.assertEqual(back, text)
 
     def test_schema_members_are_independent(self):
         text = '{"$schema":918273,"$schema":true,"title":"CANARY-NAME"}'
@@ -1645,6 +1662,29 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
             self.assertEqual(document["visual"]["visualType"], visual_type)
         return output, document
 
+    def standard(self, body, *, text=None, visual_type="tableEx"):
+        """Tokenize a 2.13.0 body and require exactly the 2.10.0 twin's standard-walk output.
+
+        The twin is tokenized first into the same map, so the 2.13.0 run must reuse its tokens
+        byte for byte; only the declared version may differ. No scoped @2130 label survives.
+        """
+        original = visual_text(body) if text is None else text
+        self.assertIn("/2.13.0/", original)
+        twin = self.tokenize(original.replace("/2.13.0/", "/2.10.0/", 1))
+        output = self.tokenize(original)
+        self.assertEqual(output, twin.replace("/2.10.0/", "/2.13.0/", 1))
+        self.assertNotIn("@2130", output)
+        document = json.loads(output)
+        self.assertEqual(document.get("$schema"), json.loads(original)["$schema"])
+        self.assertEqual(document.get("name"), body["name"])
+        if visual_type is not None:
+            self.assertEqual(document["visual"]["visualType"], visual_type)
+        return output, document
+
+    def account_site(self, document, index=0):
+        return (document["filterConfig"]["filters"][index]["filter"]["Where"][0]["Condition"]["In"]
+                ["Values"][0][0]["Literal"]["Value"])
+
     def assert_opaque(self, value):
         self.assertIsInstance(value, str)
         token = tokens.TOKEN_RE.fullmatch(value)
@@ -1658,32 +1698,42 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
         reopened = tokens.TokenMap(str(Path(self.tm.path).parent))
         self.assertEqual(tokens.detokenize_pbir(output, reopened), (original, []))
 
-    def test_2130_scoped_exposure_and_canaries(self):
+    def test_2130_standard_exposure_and_canaries(self):
+        # Twin (2.10.0, base walk; cf. test_mirror scoped_legacy_and_spelling_isolation): only the
+        # bound Account literal, the embedded image URI and the annotation email are tokens
+        # ("«Ledger[Account]#1»", "«payload:image#…»", "«pii#…»"); member names, unmodeled
+        # subtrees, numbers and unclassified strings stay readable.
         body = ledger_visual()
         body["visualGroup"] = {"displayName": "private-group-value"}
         body["position"]["privatePositionKey"] = 234567
         entry = body["visual"]["objects"]["values"][0]
         entry["privateEntryKey"] = "private-entry-value"
-        text, doc = self.scoped(body)
-        self.assertEqual(doc["$schema"], body["$schema"])
-        self.assertEqual({key: doc["position"][key] for key in ("x", "y", "width", "height")},
-                         {"x": 40.5, "y": 24.25, "width": 920.75, "height": 300.5})
-        visual = doc["visual"]
-        self.assertEqual(visual["query"], body["visual"]["query"])
-        properties = visual["objects"]["values"][0]["properties"]
-        self.assertEqual(properties["backColor"], entry["properties"]["backColor"])
-        self.assertEqual(properties["fontColor"], entry["properties"]["fontColor"])
-        for value in (doc["annotations"], doc["visualGroup"], visual["visualContainerObjects"],
-                      visual["expansionStates"], visual["syncGroup"]):
-            self.assert_opaque(value)
-        for canary in (*MEMBER_CANARIES, "privateEntryKey", "privatePositionKey", "234567",
-                       LEDGER_CANARY, ANNOTATION_CANARY, BLOB, "private-group-value",
-                       "private-title-value", "private-expansion-value", "private-sync-value",
-                       "private-entry-value", "private-root-value", "private-visual-value",
-                       "private-object-value", "private-property-value"):
-            self.assertNotIn(canary, text)
+        text, doc = self.standard(body)
+        self.assertEqual(doc["position"], body["position"])
+        self.assertEqual(doc["visual"], body["visual"])
+        self.assertEqual(doc["visualGroup"], body["visualGroup"])
+        self.assertEqual(doc[MEMBER_CANARIES[0]], "private-root-value")
+        self.assertEqual(doc["annotations"][1], body["annotations"][1])
+        self.assertEqual(doc["annotations"][0]["name"], "privateAnnotationMember")
+        email = doc["annotations"][0]["value"]
+        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(email), email)
+        self.assertTrue(email.startswith("«pii#"), email)
+        site = self.account_site(doc)
+        self.assertEqual(site, "«Ledger[Account]#1»")
+        self.assertEqual(self.tm.get(site)["kind"], "lit")
+        status = self.account_site(doc, 1)
+        self.assertTrue(status.startswith("'preview before «payload:image#") and status.endswith("» after'"), status)
+        for canary in (*MEMBER_CANARIES, "privateEntryKey", "privatePositionKey", "234567", BLOB,
+                       "private-group-value", "private-title-value", "private-expansion-value",
+                       "private-sync-value", "private-entry-value", "private-root-value",
+                       "private-visual-value", "private-object-value", "private-property-value"):
+            self.assertIn(canary, text)
+        for hidden in (LEDGER_CANARY, ANNOTATION_CANARY, LEDGER_URI):
+            self.assertNotIn(hidden, text)
 
-    def test_2130_member_names_make_only_their_subtree_opaque(self):
+    def test_2130_member_names_stay_readable(self):
+        # Twin (2.10.0, base walk): member names are never screened and an unclassified string
+        # value stays readable, so the planted member and its value are carried as authored.
         sites = (
             ("visual", "query"),
             ("filterConfig",),
@@ -1698,15 +1748,15 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                     parent = parent[part]
                 canary = f"privateNestedMember{index}"
                 parent[path[-1]][canary] = "private-nested-value"
-                text, doc = self.scoped(body)
+                text, doc = self.standard(body)
                 site = doc
                 for part in path:
                     site = site[part]
-                self.assert_opaque(site)
-                self.assertNotIn(canary, text)
-                self.assertNotIn("private-nested-value", text)
-                # Opacity stops at the contaminated subtree: unaffected sites
-                # keep their expected exposure in every variant.
+                self.assertIsInstance(site, dict)
+                self.assertEqual(site[canary], "private-nested-value")
+                self.assertIn(canary, text)
+                self.assertNotIn(LEDGER_CANARY, text)
+                # Every other site keeps its standard-walk exposure in every variant.
                 self.assertEqual(doc["position"]["width"], 920.75)
                 if path != ("filterConfig",):
                     filters = doc["filterConfig"]["filters"]
@@ -1733,73 +1783,99 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                                      clean_entry["properties"]["backColor"])
                     self.assertEqual(entry["properties"]["fontColor"],
                                      clean_entry["properties"]["fontColor"])
-                # Section 5.5: the planted name and value may not appear in
-                # layout output either, and the visual row stays readable.
-                # Scan the complete layout result (page map and findings
-                # included), not only the visual rows.
+                # The pulled mirror carries the member readable as at 2.10.0.
+                # Layout projects only ids, types, boxes and queryState fields
+                # (layout._visuals), so neither the name nor its value reaches it.
                 with ledger_workspace({"k_tbl": visual_text(body)}) as (_, ws, project):
                     mirror.pull(ws, project)
                     layout_result = layout.run(ws, project, page="p1")
                     rows = {row["id"]: row for row in layout_result["pages"][0]["visuals"]}
                     self.assertEqual(rows["k_tbl"]["type"], "tableEx")
+                    self.assertNotIn("opaque", rows["k_tbl"])
                     layout_blob = json.dumps(layout_result)
                     self.assertNotIn(canary, layout_blob)
                     self.assertNotIn("private-nested-value", layout_blob)
-                    mirror_blob = "\n".join(
-                        p.read_bytes().decode("utf-8", errors="replace")
-                        for p in sorted(Path(ws.mirror).rglob("*")) if p.is_file())
-                    self.assertNotIn(canary, mirror_blob)
-                    self.assertNotIn("private-nested-value", mirror_blob)
+                    mirror_text = published_visual(ws)
+                    self.assertIn(canary, mirror_text)
+                    self.assertIn("private-nested-value", mirror_text)
+                    self.assertNotIn(LEDGER_CANARY, mirror_text)
 
-    def test_2130_query_role_exemption_is_local(self):
+    def test_2130_query_roles_stay_readable(self):
+        # Twin (2.10.0, base walk): role names are member names and stay readable wherever
+        # they sit; the filters keep their bound literal token.
         body = ledger_visual()
         body["visual"]["query"]["queryState"]["ReadableCustomRole"] = {"projections": []}
         body["filterConfig"]["queryState"] = {"privateRoleCanary": {"projections": []}}
-        text, doc = self.scoped(body)
-        self.assertIn("ReadableCustomRole", doc["visual"]["query"]["queryState"])
-        self.assert_opaque(doc["filterConfig"])
-        self.assertNotIn("privateRoleCanary", text)
+        text, doc = self.standard(body)
+        self.assertEqual(doc["visual"]["query"], body["visual"]["query"])
+        self.assertEqual(doc["filterConfig"]["queryState"], {"privateRoleCanary": {"projections": []}})
+        self.assertIn("privateRoleCanary", text)
+        self.assertEqual(self.account_site(doc), "«Ledger[Account]#1»")
+        self.assertNotIn(LEDGER_CANARY, text)
 
-    def test_2130_scalar_slots_fail_closed(self):
+    def test_2130_scalar_slots_match_twin(self):
+        # Twin (2.10.0, base walk): an object in a scalar slot is walked like any subtree.
+        # Its member name and a plain string stay readable; an email value is a free-text
+        # "«pii#…»" token, the same token the annotation email gets.
         for path in (("isHidden",), ("visual", "visualType")):
-            with self.subTest(path=path):
-                body = ledger_visual()
-                parent = body["visual"] if len(path) == 2 else body
-                parent[path[-1]] = {"privateScalarKey": "private-scalar-value"}
-                text, doc = self.scoped(body, visual_type=None)
-                self.assertEqual(doc["position"]["width"], 920.75)
-                parent = doc["visual"] if len(path) == 2 else doc
-                self.assert_opaque(parent[path[-1]])
-                self.assertNotIn("privateScalarKey", text)
-                self.assertNotIn("private-scalar-value", text)
+            for value, classified in (("private-scalar-value", False), (ANNOTATION_CANARY, True)):
+                with self.subTest(path=path, classified=classified):
+                    body = ledger_visual()
+                    parent = body["visual"] if len(path) == 2 else body
+                    parent[path[-1]] = {"privateScalarKey": value}
+                    text, doc = self.standard(body, visual_type=None)
+                    self.assertEqual(doc["position"]["width"], 920.75)
+                    self.assertIn("privateScalarKey", text)
+                    parent = doc["visual"] if len(path) == 2 else doc
+                    slot = parent[path[-1]]["privateScalarKey"]
+                    if classified:
+                        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(slot), slot)
+                        self.assertTrue(slot.startswith("«pii#"), slot)
+                        self.assertEqual(slot, doc["annotations"][0]["value"])
+                        self.assertNotIn(ANNOTATION_CANARY, text)
+                    else:
+                        self.assertEqual(slot, "private-scalar-value")
+                    # The other scalar slot is a plain readable scalar.
+                    if len(path) == 2:
+                        self.assertIs(doc["isHidden"], False)
+                    else:
+                        self.assertEqual(doc["visual"]["visualType"], "tableEx")
 
-    def test_2130_opaque_root_literal_cannot_claim_bound_filter(self):
+    def test_2130_root_literal_matches_twin(self):
+        # Twin behavior (verified at 2.10.0): a root "Literal" member ends the literal walk
+        # early, so no binding is collected and the filter value is screened as free text
+        # only; the canary and the root literal stay readable at every version.
         body = ledger_visual()
         body["Literal"] = {"Value": "'private-root-literal'"}
-        text, doc = self.scoped(body)
+        text, doc = self.standard(body)
         self.assertIsInstance(doc["filterConfig"], dict)
-        self.assertIn("«Ledger[Account]@2130#", text)
-        self.assertNotIn(LEDGER_CANARY, text)
-        self.assertNotIn("Literal", doc)
-        self.assertNotIn("private-root-literal", text)
+        self.assertEqual(doc["Literal"], {"Value": "'private-root-literal'"})
+        self.assertIn(LEDGER_CANARY, text)
+        self.assertIn("private-root-literal", text)
 
-    def test_2130_literal_site_completeness(self):
+    def test_2130_literal_sites_match_twin(self):
+        # Twin (2.10.0, base walk): pbir.walk_literals stops at the query's own Literal, so the
+        # nested DefaultValue literal is screened as free text only; neither unbound value is
+        # classified and the whole query is carried readable.
         for skipped_site in (False, True):
             with self.subTest(skipped_site=skipped_site):
                 body = ledger_visual()
                 query = body["visual"]["query"]
                 query.update(ledger_literal("'#8B0000'"))
                 query["DefaultValue"] = ledger_literal("'private-skipped-value'") if skipped_site else "benign"
-                text, doc = self.scoped(body)
-                query = doc["visual"]["query"]
+                text, doc = self.standard(body)
+                self.assertEqual(doc["visual"]["query"], body["visual"]["query"])
+                self.assertEqual(doc["visual"]["query"]["Literal"]["Value"], "'#8B0000'")
                 if skipped_site:
-                    self.assert_opaque(query)
-                    self.assertNotIn("private-skipped-value", text)
+                    self.assertIn("private-skipped-value", text)
                 else:
-                    self.assertEqual(query["Literal"]["Value"], "'#8B0000'")
-                    self.assertEqual(query["DefaultValue"], "benign")
+                    self.assertEqual(doc["visual"]["query"]["DefaultValue"], "benign")
+                self.assertEqual(self.account_site(doc), "«Ledger[Account]#1»")
 
-    def test_2130_raw_literal_encoding_makes_subtree_opaque(self):
+    def test_2130_raw_literal_encoding_matches_twin(self):
+        # Twin (2.10.0, base walk): an unquoted Value decodes as vtype "raw", which is neither
+        # classified nor URI-scanned, and the site is not screened again as a string node, so
+        # the filter is published as authored in both spellings.
         for escaped in (False, True):
             with self.subTest(escaped=escaped):
                 body = ledger_visual()
@@ -1807,34 +1883,48 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 original = visual_text(body)
                 if escaped:
                     original = original.replace("base64,", r"base\u00364,")
-                text, doc = self.scoped(body, text=original)
-                self.assert_opaque(doc["filterConfig"])
-                self.assertNotIn(BLOB, text)
+                text, doc = self.standard(body, text=original)
+                self.assertEqual(doc["filterConfig"], body["filterConfig"])
+                self.assertIn(BLOB, text)
 
-    def test_2130_disagreeing_or_raising_decode_map_uses_one_raw_token(self):
-        for raw in (r"\uD800\u0041 prefix " + LEDGER_URI, r"\uDBFF\uFFFF"):
-            with self.subTest(raw=raw[:12]):
-                body = ledger_visual()
-                body["visual"]["query"]["description"] = "decode-map-placeholder"
-                original = visual_text(body).replace("decode-map-placeholder", raw)
-                text, doc = self.scoped(body, text=original)
-                self.assert_opaque(doc["visual"]["query"]["description"])
-                self.assertNotIn(raw, text)
-                self.assertNotIn(BLOB, text)
+    def test_2130_disagreeing_or_raising_decode_map_matches_twin(self):
+        # Twin behavior (verified at 2.10.0): the first spelling tokenizes exactly as the
+        # twin does; the second makes the escape decoder raise ValueError at every version.
+        body = ledger_visual()
+        body["visual"]["query"]["description"] = "decode-map-placeholder"
+        raw = r"\uD800\u0041 prefix " + LEDGER_URI
+        original = visual_text(body).replace("decode-map-placeholder", raw)
+        text, doc = self.standard(body, text=original)
+        self.assertNotIn(raw, text)
+        self.assertNotIn(LEDGER_URI, text)
+        self.assertIn("«payload:image#", doc["visual"]["query"]["description"])
+        raw = r"\uDBFF\uFFFF"
+        original = visual_text(body).replace("decode-map-placeholder", raw)
+        for candidate in (original, original.replace("/2.13.0/", "/2.10.0/", 1)):
+            with self.subTest(candidate=candidate[:40]):
+                with self.assertRaises(ValueError):
+                    tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
 
-    def test_2130_deneb_trailing_newline_is_opaque(self):
+    def test_2130_deneb_trailing_newline_matches_twin(self):
+        # Twin (2.10.0, base walk): LIT_RE accepts the value as a string literal before the
+        # trailing newline, but the Deneb scan needs a closing quote and free-text mapping
+        # needs one quoted literal, so the unbound site is published as authored.
         canary = "private-inline-deneb"
         body = ledger_visual()
         value = "'" + json.dumps({"data": {"values": [{"name": canary}]}}) + "'\n"
         body["visual"]["query"].update(ledger_literal(value))
-        text, doc = self.scoped(body)
-        self.assert_opaque(doc["visual"]["query"])
-        self.assertNotIn(canary, text)
+        text, doc = self.standard(body)
+        self.assertEqual(doc["visual"]["query"]["Literal"]["Value"], value)
+        self.assertIn(canary, text)
+        self.assertNotIn("«payload:deneb#", text)
 
-    def test_2130_over_limit_integer_literal_or_aggregation_is_opaque(self):
+    def test_2130_over_limit_integer_literal_or_aggregation_matches_twin(self):
         # Pin a finite conversion limit so the failure is exercised whatever
         # limit the host runs with (a disabled limit reports 0 and would
         # otherwise let a 5000-digit value convert successfully).
+        # Twin behavior (verified at 2.10.0): decoding the over-limit integer raises
+        # ValueError out of the tokenizer at every version, for a literal and for an
+        # aggregation function argument alike.
         prior_limit = sys.get_int_max_str_digits()
         sys.set_int_max_str_digits(640)
         self.addCleanup(sys.set_int_max_str_digits, prior_limit)
@@ -1852,40 +1942,54 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 original = visual_text(body)
                 if aggregation:
                     original = original.replace('"Function": 7654321', '"Function": ' + digits)
-                text, doc = self.scoped(body, text=original)
-                self.assert_opaque(doc["filterConfig"])
-                self.assertNotIn(digits, text)
-                self.assertNotIn(LEDGER_CANARY, text)
+                for candidate in (original, original.replace("/2.13.0/", "/2.10.0/", 1)):
+                    with self.assertRaises(ValueError):
+                        tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
 
-    def test_2130_bound_lone_surrogate_saves_and_reopens(self):
+    def test_2130_bound_lone_surrogate_matches_twin(self):
+        # Twin behavior (verified at 2.10.0): the site tokenizes exactly as the twin's,
+        # but the token record holds the decoded lone surrogate, so saving the token
+        # map raises UnicodeEncodeError at every version.
         body = ledger_visual()
         original = visual_text(body).replace(LEDGER_CANARY, r"private-\uD800-canary")
-        text, doc = self.scoped(body, text=original)
-        value = doc["filterConfig"]["filters"][0]["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]
-        self.assert_opaque(value["Literal"]["Value"])
+        text, doc = self.standard(body, text=original)
         self.assertNotIn(r"\uD800", text)
-        self.assert_reopens(text, original)
+        site = self.account_site(doc)
+        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(site), site)
+        with self.assertRaises(UnicodeEncodeError):
+            self.tm.save()
 
-    def test_2130_two_literal_spellings_save_and_reopen(self):
+    def test_2130_two_literal_spellings_match_twin(self):
+        # Twin behavior (verified at 2.10.0): both spellings decode to one value and share
+        # the first spelling's bound literal record, so detokenizing restores the second
+        # site with the first spelling (the lossy outcome pull withholds, as at 2.10.0).
+        # The tokenizer output itself is byte-identical to the twin's, so this test calls
+        # the tokenizer directly instead of the round-trip-asserting helper.
         body = ledger_visual()
         body["filterConfig"] = {"filters": [
             ledger_filter("Account", "'sentinel-a'"), ledger_filter("Account", "'sentinel-b'"),
         ]}
         original = visual_text(body).replace("sentinel-a", LEDGER_CANARY).replace(
             "sentinel-b", r"\u0070" + LEDGER_CANARY[1:])
-        text, doc = self.scoped(body, text=original)
+        twin_text = original.replace("/2.13.0/", "/2.10.0/", 1)
+        twin_output = tokens.tokenize_pbir(twin_text, scoped_rel().as_posix(), None, self.clf, self.tm)
+        output = tokens.tokenize_pbir(original, scoped_rel().as_posix(), None, self.clf, self.tm)
+        self.assertEqual(output, twin_output.replace("/2.10.0/", "/2.13.0/", 1))
+        self.assertNotIn("@2130", output)
+        doc = json.loads(output)
         filters = doc["filterConfig"]["filters"]
         first, second = [f["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
                          for f in filters]
-        self.assertTrue(first.startswith("«Ledger[Account]@2130#"))
-        # The first spelling is a bound LITERAL record, not a raw record
-        # carrying the scoped label (5.1, universal stored-spelling check).
+        self.assertEqual(first, second)
+        self.assertTrue(first.startswith("«Ledger[Account]#"), first)
         self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(first), first)
         self.assertEqual(self.tm.get(first)["kind"], "lit")
-        self.assertTrue(second.startswith("«lit#"))
-        self.assert_opaque(second)
-        self.assertNotIn(LEDGER_CANARY, text)
-        self.assert_reopens(text, original)
+        self.assertNotIn(LEDGER_CANARY, output)
+        restored, missing = tokens.detokenize_pbir(output, self.tm)
+        twin_restored, _ = tokens.detokenize_pbir(twin_output, self.tm)
+        self.assertEqual(missing, [])
+        self.assertEqual(restored, twin_restored.replace("/2.10.0/", "/2.13.0/", 1))
+        self.assertNotEqual(restored, original)
 
     def test_2130_ending_quote_matches_legacy_raw_screening(self):
         for spelling, masked in ((r'prefix\"textRuns', True), (r'prefix\u0022textRuns', False)):
@@ -1893,9 +1997,9 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 body = ledger_visual()
                 body["visual"]["query"].update(description="quote-placeholder", value="Budget 12,345 units")
                 original = visual_text(body).replace("quote-placeholder", spelling)
-                legacy = self.tokenize(original.replace("/2.13.0/", "/2.10.0/"))
-                self.assertEqual("12,345" not in legacy, masked)
-                text, doc = self.scoped(body, text=original)
+                # standard() requires the 2.10.0 twin's exact output, so the
+                # raw "textRuns" screening decision is the legacy one.
+                text, doc = self.standard(body, text=original)
                 self.assertEqual("12,345" not in text, masked)
                 self.assertIn("Budget", doc["visual"]["query"]["value"])
                 if not masked:
@@ -1905,27 +2009,25 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                     self.assertEqual(doc["visual"]["query"]["description"], 'prefix"textRuns')
                     self.assertIn(r'"description": "prefix\u0022textRuns"', text)
 
-    def test_2130_bound_deneb_takes_whole_site_mask(self):
+    def test_2130_bound_deneb_matches_twin(self):
+        # Twin (2.10.0, base walk): the Deneb scan runs before the classifier, so the bound
+        # Account site keeps its JSON structure, only the inline values array becomes one
+        # inner "«payload:deneb#…»" token, and the remaining spec text is free-text screened
+        # (nothing in it is classified). No Ledger[Account] token is minted for the site.
         outside, inline = "private-ordinary-canary", "private-inline-canary"
         body = ledger_visual()
         value = "'" + json.dumps({"description": outside, "data": {"values": [{"name": inline}]}}) + "'"
         body["filterConfig"] = {"filters": [ledger_filter("Account", value)]}
-        text, doc = self.scoped(body)
-        self.assertIsInstance(doc["filterConfig"], dict)
-        self.assertIn("«Ledger[Account]@2130#", text)
-        self.assertNotIn(outside, text)
+        text, doc = self.standard(body)
+        site = self.account_site(doc)
+        self.assertIsNone(tokens.TOKEN_RE.fullmatch(site), site)
+        self.assertTrue(site.startswith("'{") and site.endswith("}'"), site)
+        self.assertIn("«payload:deneb#", site)
+        self.assertNotIn("«Ledger[Account]#", text)
         self.assertNotIn(inline, text)
-        # The whole site is one bound token, not readable JSON structure
-        # around a token (5.1, classifier-before-Deneb whole-site mask).
-        site = (doc["filterConfig"]["filters"][0]["filter"]["Where"][0]["Condition"]["In"]
-                ["Values"][0][0]["Literal"]["Value"])
-        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(site), site)
-        self.assertTrue(site.startswith("«Ledger[Account]@2130#"), site)
-        # The bound classifier win mints a literal record, not a raw record
-        # carrying the scoped label (5.1, classifier-before-Deneb).
-        self.assertEqual((self.tm.get(site) or {}).get("kind"), "lit")
+        self.assertIn(outside, text)
 
-    def test_2130_embedded_and_structural_data_uris_are_masked(self):
+    def test_2130_embedded_and_structural_data_uris_match_twin(self):
         for escaped in (False, True):
             with self.subTest(escaped=escaped):
                 body = ledger_visual()
@@ -1933,48 +2035,61 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 original = visual_text(body)
                 if escaped:
                     original = original.replace("base64,", r"base\u00364,")
-                text, doc = self.scoped(body, text=original)
-                self.assertIsInstance(doc["filterConfig"], dict)
+                # Twin (2.10.0, base walk): the whole-string data: URI is one
+                # "«payload:data#…»" raw token (pbir_full). The embedded URI scan
+                # looks for "base64," in the raw JSON text, so the escaped marker
+                # leaves the Status literal (a category column, unclassified) as
+                # authored; the annotation BLOB is readable in both.
+                text, doc = self.standard(body, text=original)
                 self.assert_opaque(doc["howCreated"])
+                self.assertTrue(doc["howCreated"].startswith("«payload:data#"), doc["howCreated"])
                 self.assertNotIn("structural-uri-canary", text)
-                self.assertNotIn(BLOB, text)
+                self.assertIn(BLOB, text)
                 self.assertIn("preview before", text)
-                # Inner-span edit at the Status site (5.1): the text on BOTH
-                # sides of the embedded URI stays readable and only the URI
-                # itself is a token, for the direct and escaped markers.
-                status = (doc["filterConfig"]["filters"][1]["filter"]["Where"][0]["Condition"]["In"]
-                          ["Values"][0][0]["Literal"]["Value"])
+                status = self.account_site(doc, 1)
                 self.assertTrue(status.startswith("'preview before ")
                                 and status.endswith(" after'"), status)
                 inner = status[len("'preview before "):-len(" after'")]
-                self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(inner), inner)
+                if escaped:
+                    self.assertEqual(inner, LEDGER_URI)
+                else:
+                    # Inner-span edit: only the URI itself is a token.
+                    self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(inner), inner)
+                    self.assertTrue(inner.startswith("«payload:image#"), inner)
+                    self.assertNotIn(LEDGER_URI, text)
 
-    def test_2130_position_and_values_shape_fallbacks(self):
+    def test_2130_position_and_values_shapes_stay_readable(self):
+        # Twin (2.10.0, base walk): unexpected shapes are walked like any subtree; their
+        # names and unclassified strings are carried as authored.
         for position in ("private-position-value", {"x": 40.5, "height": "private-height-value"}):
             with self.subTest(position=position):
                 body = ledger_visual()
                 body["position"] = position
                 body["visual"]["objects"]["values"] = {"privateValuesKey": "private-values-value"}
-                text, doc = self.scoped(body)
-                if isinstance(position, str):
-                    self.assert_opaque(doc["position"])
-                else:
-                    self.assertEqual(doc["position"]["x"], 40.5)
-                    self.assertNotIn("height", doc["position"])
-                self.assert_opaque(doc["visual"]["objects"]["values"])
-                for canary in ("private-position-value", "private-height-value", "privateValuesKey",
-                               "private-values-value"):
-                    self.assertNotIn(canary, text)
+                text, doc = self.standard(body)
+                self.assertEqual(doc["position"], position)
+                self.assertEqual(doc["visual"]["objects"]["values"], {"privateValuesKey": "private-values-value"})
+                for canary in ("privateValuesKey", "private-values-value",
+                               "private-position-value" if isinstance(position, str) else "private-height-value"):
+                    self.assertIn(canary, text)
+                self.assertNotIn(LEDGER_CANARY, text)
 
-    def test_2130_overflow_position_layout_defaults(self):
+    def test_2130_overflow_position_matches_twin(self):
+        # Twin behavior (verified at 2.10.0): the standard walk carries the non-finite
+        # number as authored, pull publishes it, and layout raises OverflowError when it
+        # converts the infinite coordinate, at every version alike.
         original = visual_text(ledger_visual()).replace('"x": 40.5', '"x": 1e500')
-        with ledger_workspace({"k_tbl": original}) as (_, ws, project):
-            mirror.pull(ws, project)
-            doc = json.loads(published_visual(ws))
-            self.assertEqual(doc.get("visual", {}).get("visualType"), "tableEx")
-            self.assertNotIn("x", doc["position"])
-            self.assertNotIn("1e500", published_visual(ws))
-            self.assertEqual(visual_rows(ws, project)["k_tbl"]["box"], [0, 24, 920, 300])
+        for candidate in (original, original.replace("/2.13.0/", "/2.10.0/", 1)):
+            with self.subTest(candidate=candidate[:30]):
+                with ledger_workspace({"k_tbl": candidate}) as (_, ws, project):
+                    result = mirror.pull(ws, project)
+                    self.assertEqual(result["lossy_files"], [])
+                    doc = json.loads(published_visual(ws))
+                    self.assertEqual(doc.get("visual", {}).get("visualType"), "tableEx")
+                    self.assertIn("x", doc["position"])
+                    self.assertIn("1e500", published_visual(ws))
+                    with self.assertRaises(OverflowError):
+                        visual_rows(ws, project)
 
     def test_2130_style_decode_guards(self):
         cases = (
@@ -2044,20 +2159,30 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
             f"'{LEDGER_CANARY}'", "«Ledger[Account]#1»")
         self.assertEqual(self.tokenize(original), expected)
 
-    def test_unreviewed_and_spoofed_2130_schemas_stay_opaque(self):
-        for old, new in (("/2.13.0/", "/2.99.0/"), ("developer.microsoft.com", "spoof.invalid")):
-            with self.subTest(new=new):
-                body = ledger_visual()
-                body["$schema"] = body["$schema"].replace(old, new)
-                text = self.tokenize(visual_text(body))
-                self.assertIn("«payload:schema#", text)
-                for plain in ("tableEx", '"position"', "920.75", LEDGER_CANARY, BLOB):
-                    self.assertNotIn(plain, text)
-                if new == "spoof.invalid":
-                    self.assertNotIn(new, text)
-                with ledger_workspace({"k_tbl": visual_text(body)}) as (_, ws, project):
-                    mirror.pull(ws, project)
-                    self.assertEqual(visual_rows(ws, project)["k_tbl"]["type"], "?")
+    def test_unreviewed_2990_reads_generically_and_spoofed_schemas_stay_opaque(self):
+        # An unreviewed but recognized visualContainer version (2.99.0) now takes the
+        # standard walk exactly like its 2.10.0 twin; only an unrecognized declaration
+        # (spoofed host) stays whole-object opaque.
+        body = ledger_visual()
+        body["$schema"] = body["$schema"].replace("/2.13.0/", "/2.99.0/")
+        original = visual_text(body)
+        twin_output = tokens.tokenize_pbir(
+            original.replace("/2.99.0/", "/2.10.0/", 1), scoped_rel().as_posix(), None, self.clf, self.tm)
+        output = self.tokenize(original)
+        self.assertEqual(output, twin_output.replace("/2.10.0/", "/2.99.0/", 1))
+        with ledger_workspace({"k_tbl": original}) as (_, ws, project):
+            mirror.pull(ws, project)
+            self.assertEqual(visual_rows(ws, project)["k_tbl"]["type"], "tableEx")
+        body = ledger_visual()
+        body["$schema"] = body["$schema"].replace("developer.microsoft.com", "spoof.invalid")
+        text = self.tokenize(visual_text(body))
+        self.assertIn("«payload:schema#", text)
+        for plain in ("tableEx", '"position"', "920.75", LEDGER_CANARY, BLOB):
+            self.assertNotIn(plain, text)
+        self.assertNotIn("spoof.invalid", text)
+        with ledger_workspace({"k_tbl": visual_text(body)}) as (_, ws, project):
+            mirror.pull(ws, project)
+            self.assertEqual(visual_rows(ws, project)["k_tbl"]["type"], "?")
 
     def test_2130_array_root_refused_at_pull(self):
         with ledger_workspace({"k_tbl": visual_text([ledger_visual()])}) as (_, ws, project):
