@@ -541,7 +541,92 @@ def _root_indent(text):
 
 
 def _root_fields(text):
-    return _workflow_fields(text.split('\n'), _root_indent(text))
+    lines = text.split('\n')
+    for line in lines:
+        if line.strip() and not line.lstrip().startswith('#') \
+                and not line.lstrip().startswith('%') \
+                and not _is_property_only(line):
+            _marker = _flow_strip_comments(line).strip()
+            if _marker == '---' or (_marker.startswith('--- ')
+                                    and not _strip_properties(
+                                        _marker[3:]).strip()):
+                continue
+            _content = line.lstrip()
+            if _content.startswith('---') and _content[3:4] in (' ', '\t'):
+                _content = _content[3:].lstrip(' \t')
+            _first = _strip_properties(_flow_strip_comments(_content)).strip()
+            if _first.startswith('{'):
+                _joined = _first
+                _idx = lines.index(line) + 1
+                while _flow_brace_depth(_flow_strip_comments(_joined)) > 0 \
+                        and _idx < len(lines):
+                    _joined += '\n' + lines[_idx].strip()
+                    _idx += 1
+                return {key: (val, []) for key, val in _flow_mapping(
+                    _flow_strip_comments(_joined)).items()}
+            break
+    return _workflow_fields(lines, _root_indent(text))
+
+
+def _run_key_matches(text):
+    text = text.strip()
+    if text.startswith('#'):
+        text = text[1:].lstrip()
+    if text.startswith('- '):
+        text = text[2:].lstrip()
+    if text.startswith('? '):
+        text = text[2:].lstrip()
+    text = _strip_properties(text)
+    if text[:1] in ('"', "'"):
+        return _field_key_value(text)[0] == 'run'
+    return re.match(r'run\s*:(?=\s|$)', text) is not None
+
+
+def _run_key_scope(line):
+    if not line.strip().startswith('#') and _run_key_matches(line):
+        return 'line'
+    stripped = _flow_strip_comments(line)
+    if len(stripped) < len(line) \
+            and _run_key_matches(line[len(stripped):]):
+        return 'comment'
+    return None
+
+
+def _is_run_key_line(line):
+    return _run_key_scope(line) is not None
+
+
+def _run_key_column(line):
+    stripped = line.strip()
+    base = len(line) - len(line.lstrip())
+    text = stripped
+    if text.startswith('#'):
+        text = text[1:].lstrip()
+    if text.startswith('- '):
+        text = text[2:].lstrip()
+    if text.startswith('? '):
+        text = text[2:].lstrip()
+    text = _strip_properties(text)
+    return base + (len(stripped) - len(text))
+
+
+def _is_mapping_key_line(line):
+    text = line.strip()
+    if not text or text.startswith('#'):
+        return False
+    if text.startswith('- '):
+        text = text[2:].lstrip()
+    text = _strip_properties(text)
+    if text[:1] in ('{', '['):
+        return True
+    if text == '?' or text.startswith('? '):
+        return True
+    if text[:1] in ('"', "'"):
+        return re.match(r'"(?:\\.|[^"\\])*"\s*:(?=\s|$)|\'(?:\'\'|[^\'])*\'\s*:(?=\s|$)',
+                        text) is not None
+    key, sep, rest = text.partition(':')
+    return bool(sep) and re.fullmatch(r'[\w.-]+', key.strip()) is not None \
+        and (not rest or rest[0] in ' \t')
 
 
 def _workflow_jobs(text):
@@ -2355,6 +2440,7 @@ def _executor_problems(text):
         if _substantive else _root + 2
     job = None
     in_run = False
+    _run_indent = None
     _in_jobs = False
     _jobs_flow = False
     _section_kind = None
@@ -2638,11 +2724,25 @@ def _executor_problems(text):
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
-        if 'run:' in line:
-            in_run = True
-        elif line.strip() and len(line) - len(line.lstrip()) <= _root + 8:
+        _scope = _run_key_scope(line)
+        if _stripped.startswith('#') and _run_indent is not None \
+                and _ind is not None and _ind <= _run_indent:
             in_run = False
+            _run_indent = None
+        if not _inside and _scope == 'line':
+            in_run = True
+            _run_indent = _run_key_column(line)
+        elif not _inside and _is_mapping_key_line(line):
+            in_run = False
+            _run_indent = None
+        _matched = False
         if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
+            _matched = True
+        elif not in_run and not _inside and _scope == 'comment' \
+                and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py',
+                              line[len(_flow_strip_comments(line)):]):
+            _matched = True
+        if _matched:
             problem = f'{job}: direct suite invocation: {line.strip()}'
             if (_in_jobs and _section_kind is None) \
                     or _pend_section is not None \
@@ -6642,6 +6742,131 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(problems, problems)
         self.assertTrue(all(problem.startswith('build: direct suite invocation')
                             for problem in problems), problems)
+        for command in ('echo hello', 'python tests/run_offline.py'):
+            expected = ['offline: missing executor invocation'] \
+                if command == 'echo hello' else []
+            for text in ("{name: example, 'on': push, jobs: {offline: "
+                         "{runs-on: ubuntu-latest, steps: [{run: '" + command + "'}]}}}\n",
+                         "--- {name: example, 'on': push, jobs: {offline: "
+                         "{runs-on: ubuntu-latest, steps: [{run: '" + command + "'}]}}}\n",
+                         "jobs:\n  offline:\n    runs-on: ubuntu-latest\n"
+                         "    steps:\n      - run: " + command + "\n"):
+                self.assertEqual(_executor_problems(text), expected,
+                                 (command, text[:12]))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: 'Dry run: inspect tests/test_engine.py'\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: 'Dry run of the thing'\n"
+                "        run: python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'offline: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: |-\n"
+                "          run: inspect tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: |-\n"
+                "          inspect the thing\n"
+                "        run: |\n"
+                "          python tests/test_engine.py\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'offline: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: 'Inspect tests/test_engine.py' # run: echo hello\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Inspect # run: python tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'offline: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  other:\n    steps:\n"
+                "      # run:book tests/test_engine.py\n"
+                "      - run: python tests/run_offline.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "        - run: python tests/run_offline.py\n"
+                "          name: Inspect tests/test_engine.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  other:\n    steps:\n"
+                "      - run: python\n"
+                "          tests/test_example.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'other: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: | # run: echo hello\n"
+                "          Inspect tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: 'Inspect' # run: echo hello\n"
+                "        # see tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  other:\n    steps:\n"
+                "      - run: echo start\n"
+                "          https://example.com\n"
+                "          # python tests/test_example.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'other: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - {name: 'Inspect tests/test_engine.py', uses: 'actions/checkout@v4'}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      # run: echo hello\n"
+                "      # see tests/test_engine.py\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  other:\n    steps:\n"
+                "      # run: python tests/test_engine.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith(
+            'other: direct suite invocation') for problem in problems),
+            problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - &inspect {name: 'Inspect tests/test_engine.py', uses: 'actions/checkout@v4'}\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - ? name\n"
+                "        : Inspect tests/test_engine.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      # The next step displays results from tests/test_engine.py\n"
+                "      - name: Show results\n"
+                "        run: echo done\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        # Note: tests/test_engine.py is covered by the offline runner\n"
+                "      - name: Show results\n"
+                "        run: echo done\n")
+        self.assertEqual(_executor_problems(text), [])
         text = ("jobs:\n  vendor-validator:\n    steps:\n"
                 "      - run: python tests/test_example.py\n"
                 "  ?\n    build # run: python tests/test_engine.py\n  :\n"
