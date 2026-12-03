@@ -380,9 +380,15 @@ def _resolve(ws, project, vt: str, where: str, obj: str, prop: str):
 # ---------------------------------------------------------------- edit
 
 def _entry(entries: list, selector: dict | None, create: bool) -> dict | None:
+    found = None
     for e in entries:
         if isinstance(e, dict) and (e.get("selector") or None) == selector:
-            return e
+            if found is not None:
+                raise PbzError("REFUSED", "ambiguous: multiple entries match the requested selector; "
+                                          "refusing to guess which one to edit")
+            found = e
+    if found is not None:
+        return found
     if not create:
         return None
     e = {"properties": {}}
@@ -390,6 +396,32 @@ def _entry(entries: list, selector: dict | None, create: bool) -> dict | None:
         e["selector"] = selector
     entries.append(e)
     return e
+
+
+def _preserve_schema_spelling(source: str, serialized: str) -> str:
+    """Keep the source document's raw $schema literal across a reserialization.
+
+    json.dumps respells string escapes (an authored escaped-slash declaration
+    comes back in plain spelling), and the mirror guard compares the
+    declaration's raw bytes, so a style rewrite would be refused for a
+    spelling change that is not a value change. When both texts parse with
+    pbz.pbir and their root $schema values are strings that decode equally,
+    splice the source literal into the serialized text; every other input
+    (no declaration, a non-string declaration, a text the span parser
+    rejects) is returned unchanged.
+    """
+    try:
+        src_root = pbir.parse_json(source)
+        out_root = pbir.parse_json(serialized)
+    except ValueError:
+        return serialized
+    if not isinstance(src_root, pbir.JObj) or not isinstance(out_root, pbir.JObj):
+        return serialized
+    src = src_root.get("$schema")
+    out = out_root.get("$schema")
+    if not isinstance(src, pbir.JStr) or not isinstance(out, pbir.JStr) or src.value != out.value:
+        return serialized
+    return serialized[:out.start] + source[src.start:src.end] + serialized[out.end:]
 
 
 def _series_selector(visual: dict, model, ref: str) -> dict:
@@ -495,7 +527,8 @@ def run(ws, project, page: str | None = None, visual: str | None = None, sets: l
                     raise
                 problems.append(err.detail or err.code)
         if done:
-            pending.append((t["path"], json.dumps(doc, indent=2, ensure_ascii=False) + "\n", bom))
+            pending.append((t["path"], _preserve_schema_spelling(
+                text, json.dumps(doc, indent=2, ensure_ascii=False) + "\n"), bom))
             files.append(rel)
             changed.append({"page": t["page"], "visual": t["id"], "label": t["label"], "type": t["type"], "changes": done})
         if problems:
