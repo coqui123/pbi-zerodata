@@ -94,6 +94,7 @@ Deep docs are linked per group. For flags not listed here, run `pbz <verb> -h`.
 | `bookmark` | Show/hide bookmarks | `add` \| `remove` \| `list` | authoring |
 | `interaction` | Visual cross-filter mode | `page source target filter\|highlight\|none\|default`, or `page --show` | authoring |
 | `style` | Visual formatting | `--set`, `--unset`, `--canvas`, `--list` | [style.md](../skills/powerbi-zerodata/reference/style.md) |
+| `edit` | Replace one value in a mirror visual by path | `--path`, `--value`, `--show` | authoring |
 | `image` | Stage report images | `add` \| `list` \| `remove` | authoring |
 | `visual` | Built-in + custom catalog | `list` \| `roles` \| `import` \| `register` | visuals |
 | `layout` | Text canvas map + lint | `--page`, `--no-map` | authoring |

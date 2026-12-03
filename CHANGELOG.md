@@ -6,6 +6,10 @@ honesty and atomicity notes.
 
 ## Unreleased
 
+- Visual reads are generic across visualContainer schema versions: any recognized version takes the standard tokenizer walk, so unmodeled versions (including 2.13.0) open, list, and check with the same walk as known versions. Mirror validation reports an unmodeled but readable visual as one `UNSUPPORTED_SCHEMA` note at info severity; a visual still in masked form keeps the existing warning and suppression. The per-version scoped route for 2.13.0 and its single-verified-edit push restriction are retired; a push that changes an unmodeled-version visual is now governed by one generic guard (the real file must not have drifted, the candidate must parse as a JSON object with ASCII number spellings, and the `$schema` declaration bytes must be unchanged).
+
+- New `pbz edit PAGE VISUAL --path a.b.0.c --value JSON` verb (with its MCP twin) replaces one value in a mirror visual by path with a same-type and same-shape guard, finite ASCII numbers only, byte preservation outside the edited value, and refusals for tokenized values, the `$schema` declaration, and visuals still in masked form; `--show` reads the current value and its JSON type.
+
 - New `pbz zip` verb writes a zip archive of the mirror clone, the real dashboard project, or both, with the real-data targets requiring an explicit `--out` destination; the MCP twin archives the mirror only.
 
 - A check row with status `INVALID` now fails the envelope (`FAILED`, exit 1) instead of reporting success, matching evidence.
