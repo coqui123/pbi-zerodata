@@ -555,9 +555,11 @@ def _workflow_jobs(text):
     _substantive = [line for line in jobs
                     if line.strip() and not line.lstrip().startswith('#')
                     and not _is_property_only(line)]
+    _key_indent = 2
     if _substantive:
         _key_indent = len(_substantive[0]) - len(_substantive[0].lstrip())
         _state = _boundary_state()
+        _pending_q = False
         for line in jobs:
             _indent = len(line) - len(line.lstrip()) if line.strip() else None
             _inside = _state['in_single'] or _state['in_double'] \
@@ -567,11 +569,22 @@ def _workflow_jobs(text):
                 or (_state['plain'] is not None
                     and (_indent is None or _indent > _state['plain']))
             if not _inside and _indent == _key_indent \
-                    and re.match(r'\*[^ \t]*\s*:', line.strip()):
+                    and (re.match(r'\*[^ \t]*\s*:', line.strip())
+                         or re.match(r'\?\s+\*[^ \t]*\s*(?:[:#].*)?$',
+                                     line.strip())):
                 raise ValueError(
                     f'unsupported alias job key: {line.strip()[:60]}')
+            if not _inside and _pending_q and line.strip() \
+                    and not line.lstrip().startswith('#'):
+                if re.match(r'\*[^ \t:]*\s*(?:#.*)?$', line.strip()):
+                    raise ValueError(
+                        f'unsupported alias job key: {line.strip()[:60]}')
+                _pending_q = False
+            if not _inside and _indent == _key_indent \
+                    and re.fullmatch(r'\?(\s+#.*)?', line.strip()):
+                _pending_q = True
             _boundary_feed(_state, line, _key_indent, False)
-    yield from _workflow_fields(jobs, 2).items()
+    yield from _workflow_fields(jobs, _key_indent).items()
 
 
 def _field_key_value(header):
@@ -1424,7 +1437,7 @@ def _workflow_steps(text):
             for _line in job_lines:
                 if _line.strip() and not _line.lstrip().startswith('#') \
                         and not _is_property_only(_line):
-                    if _line.strip().startswith('*'):
+                    if re.match(r'\*[^ \t:]*\s*(?:#.*)?$', _line.strip()):
                         raise ValueError(
                             f'unsupported alias job value: {job}')
                     break
@@ -1470,6 +1483,39 @@ def _workflow_steps(text):
                     if fields:
                         _field_indent = _candidate
                         break
+            _scan_indent = (len(_field_lines[0])
+                            - len(_field_lines[0].lstrip())) \
+                if _field_lines else _field_indent
+            _state = _boundary_state()
+            _pending_q = False
+            for _line in job_lines:
+                _ind = len(_line) - len(_line.lstrip()) if _line.strip() else None
+                _inside = _state['in_single'] or _state['in_double'] \
+                    or _state['depth'] > 0 \
+                    or (_state['block'] is not None
+                        and (_ind is None or _ind > _state['block'])) \
+                    or (_state['plain'] is not None
+                        and (_ind is None or _ind > _state['plain']))
+                if not _inside and _ind == _scan_indent \
+                        and (re.match(r'\*[^ \t]*\s*:', _line.strip())
+                             or re.match(r'\?\s+\*[^ \t]*\s*(?:[:#].*)?$',
+                                         _line.strip())):
+                    raise ValueError(
+                        f'unsupported alias field key: {_line.strip()[:60]}')
+                if not _inside and _pending_q and _line.strip() \
+                        and not _line.lstrip().startswith('#'):
+                    if re.match(r'\*[^ \t:]*\s*(?:#.*)?$', _line.strip()):
+                        raise ValueError(
+                            f'unsupported alias field key: {_line.strip()[:60]}')
+                    _pending_q = False
+                if not _inside and _ind == _scan_indent \
+                        and re.fullmatch(r'\?(\s+#.*)?', _line.strip()):
+                    _pending_q = True
+                _boundary_feed(_state, _line, _scan_indent, False)
+        for _field_key in fields:
+            if _field_key.startswith('*'):
+                raise ValueError(
+                    f'unsupported alias field key: {_field_key}')
         inherited = {**workflow_env, **_workflow_env(fields, _field_indent + 2)}
         env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
         steps_value, step_lines = fields.get('steps', ('', []))
@@ -12241,6 +12287,99 @@ class CiRegistrationTests(unittest.TestCase):
                             "    steps:\n"
                             "      - run: python tests/run_offline.py\n"
                             "  *job_id : {steps: [{run: python tests/test_tools.py}]}\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &id serial\n"
+                            "jobs:\n  offline:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  ? *id\n"
+                            "  :\n"
+                            "    steps:\n"
+                            "      - run: echo hello\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("name: &field steps\n"
+                            "jobs:\n  offline:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  other:\n"
+                            "    *field : [{\"run\": \"python tests/test_example.py\"}]\n")
+        steps = _workflow_steps("jobs:\n    offline:\n"
+                                "        steps:\n"
+                                "            - run: python tests/run_offline.py\n"
+                                "    other:\n"
+                                "        steps:\n"
+                                "            - run: python tests/test_tools.py\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/run_offline.py'),
+                          ('other', 'python tests/test_tools.py')])
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job value'):
+            _workflow_steps("jobs:\n  other:\n    *job_def # reuse\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &id serial\n"
+                            "jobs:\n  offline:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  ? *id # comment\n"
+                            "  :\n"
+                            "    steps:\n"
+                            "      - run: echo hello\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("name: &field steps\n"
+                            "jobs:\n  other:\n"
+                            "    ? *field # comment\n"
+                            "    : [{run: 'python tests/test_example.py'}]\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &id other\n"
+                            "jobs:\n"
+                            "  ?\n"
+                            "    *id\n"
+                            "  :\n"
+                            "    steps: []\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("name: &field steps\n"
+                            "jobs:\n  other:\n"
+                            "    ? # key follows\n"
+                            "      *field\n"
+                            "    : [{run: 'python tests/test_example.py'}]\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("name: &field steps\n"
+                            "jobs:\n  offline:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  other:\n"
+                            "    *field :\n"
+                            "      - name: suite\n"
+                            "        \"run\": python tests/test_example.py\n")
+        steps = _workflow_steps("name: &field steps\n"
+                                "jobs:\n  offline:\n"
+                                "    steps:\n"
+                                "      - run: python tests/run_offline.py\n"
+                                "  other:\n"
+                                "    steps:\n"
+                                "      - name: suite\n"
+                                "        \"run\": python tests/test_example.py\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'python tests/run_offline.py'),
+                          ('other', 'python tests/test_example.py')])
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("jobs:\n  offline: {steps: [{run: 'python tests/run_offline.py'}]}\n"
+                            "  other: {*field : [{\"run\": \"python tests/test_example.py\"}]}\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias field key'):
+            _workflow_steps("jobs:\n  other: {? *field : [{run: python tests/test_example.py}]}\n")
+        steps = _workflow_steps("jobs:\n  other:\n"
+                                "    ?\n"
+                                "      'steps'\n"
+                                "    :\n"
+                                "      - run: echo ok\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('other', 'echo ok')])
+        steps = _workflow_steps("jobs:\n  other:\n"
+                                "    ?\n"
+                                "      steps\n"
+                                "    :\n"
+                                "      - run: echo ok\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('other', 'echo ok')])
         with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
             _workflow_steps("name: &job_id other\n"
                             "on: push\n"
