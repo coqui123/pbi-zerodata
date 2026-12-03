@@ -118,18 +118,31 @@ def run(ws, project, page: str | None = None, visual: str | None = None,
     if not show and value is None:
         raise PbzError("BAD_REQUEST", "give a --value (one JSON value), or --show to read the current value")
     pdir, pages = _pages(project)
-    matched = [p for p in pages if page.lower() in (p[0].lower(), str(p[1]).lower())]
-    if not matched:
-        raise PbzError("NOT_FOUND", f"page {page}")
-    pid, pname = matched[0]
+    by_id = [p for p in pages if p[0].lower() == page.lower()]
+    if by_id:
+        pid, pname = by_id[0]
+    else:
+        by_name = [p for p in pages if str(p[1]).lower() == page.lower()]
+        if len(by_name) > 1:
+            raise PbzError("BAD_REQUEST", f"page {page}: the display name is ambiguous; use the page id")
+        if not by_name:
+            raise PbzError("NOT_FOUND", f"page {page}")
+        pid, pname = by_name[0]
     vis = _visuals(os.path.join(pdir, pid))
     target = None
-    for i, v in enumerate(vis):
-        if visual in (v["id"], LABELS[i] if i < len(LABELS) else "#"):
+    for v in vis:
+        if v["id"] == visual:
             target = v
             break
     if target is None:
-        raise PbzError("NOT_FOUND", f"visual {visual} on page {page} (ids and labels: `pbz layout --page`)")
+        labelled = [v for i, v in enumerate(vis)
+                    if (LABELS[i] if i < len(LABELS) else "#") == visual]
+        if len(labelled) > 1:
+            raise PbzError("BAD_REQUEST", f"visual {visual} on page {pid}: the layout label is ambiguous; "
+                                          "use the visual id")
+        if not labelled:
+            raise PbzError("NOT_FOUND", f"visual {visual} on page {page} (ids and labels: `pbz layout --page`)")
+        target = labelled[0]
     if target.get("opaque"):
         raise PbzError("REFUSED", f"visual {target['id']} on page {pid} is in whole-object masked form; "
                                   "run `pbz pull` to refresh the mirror before editing it")

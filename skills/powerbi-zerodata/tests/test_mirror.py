@@ -288,6 +288,7 @@ def main() -> int:
     unsupported_schema_scenarios(check)
     generic_edit_scenarios(check)
     masked_form_scenarios(check)
+    edit_resolution_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -2669,6 +2670,68 @@ def test_masked_form_scenarios():
             failures.append(message)
 
     masked_form_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def edit_resolution_scenarios(check):
+    """PKG-N-16 amendment: pbz edit resolves an exact id first; a page display name or a
+    layout label is accepted only when it is unique, and an ambiguous selector refuses
+    before writing (visuals past the 61 layout labels all carry the fallback label "#")."""
+    try:
+        from pbz import pathedit
+    except ImportError:
+        check(False, "pbz.pathedit must exist (PKG-N-16)")
+        return
+    from pbz.common import PbzError
+
+    def attempt(ws, project, page, visual, value=None, show=False):
+        try:
+            return pathedit.run(ws, project, page, visual, path="position.width", value=value, show=show), None
+        except PbzError as err:
+            return None, err.code
+
+    def card(name, width):
+        return visual_text({"$schema": CARD["$schema"], "name": name,
+                            "position": {"x": 0, "y": 0, "z": 0, "width": width, "height": 100},
+                            "visual": {"visualType": "card"}})
+
+    names = [f"v{i:02d}" for i in range(63)]
+    authored = {name: card(name, 100 + i) for i, name in enumerate(names)}
+    with ledger_workspace(authored) as (root, ws, project):
+        write(str(root / "Mini.Report" / "definition" / "pages" / "p2" / "page.json"),
+              json.dumps(dict(PAGE, name="p2"), indent=2))
+        write(str(root / "Mini.Report" / "definition" / "pages" / "p2" / "visuals" / "vx" / "visual.json"),
+              card("vx", 222))
+        mirror.pull(ws, project)
+        before61 = (Path(ws.mirror) / scoped_rel("v61")).read_bytes()
+        before62 = (Path(ws.mirror) / scoped_rel("v62")).read_bytes()
+        _result, code = attempt(ws, project, "p1", "#", "50")
+        check(code == "BAD_REQUEST", f"edit resolution: the shared fallback label is refused, got {code}")
+        check((Path(ws.mirror) / scoped_rel("v61")).read_bytes() == before61
+              and (Path(ws.mirror) / scoped_rel("v62")).read_bytes() == before62,
+              "edit resolution: the ambiguous refusal writes nothing")
+        result, code = attempt(ws, project, "p1", "v62", "50")
+        check(code is None and isinstance(result, dict) and result.get("visual") == "v62",
+              f"edit resolution: an explicit id edits its visual, got {code} {result}")
+        check(b'"width": 50' in (Path(ws.mirror) / scoped_rel("v62")).read_bytes()
+              and (Path(ws.mirror) / scoped_rel("v61")).read_bytes() == before61,
+              "edit resolution: only the named visual changed")
+        _result, code = attempt(ws, project, "Overview", "vx", show=True)
+        check(code == "BAD_REQUEST", f"edit resolution: a shared page display name is refused, got {code}")
+        shown, code = attempt(ws, project, "p2", "vx", show=True)
+        check(code is None and isinstance(shown, dict) and shown.get("value") in (222, "222"),
+              f"edit resolution: the page id resolves the second page, got {code} {shown}")
+
+
+def test_edit_resolution_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    edit_resolution_scenarios(check)
     assert not failures, "\n".join(failures)
 
 
