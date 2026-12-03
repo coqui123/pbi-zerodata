@@ -987,6 +987,24 @@ def _workflow_env(fields, indent):
     return {key: value for key, (value, _) in _workflow_fields(lines, indent).items()}
 
 
+def _field_scalar(fields, name):
+    value, lines = fields.get(name, ('', []))
+    value = _strip_properties(_flow_strip_comments(value)).strip()
+    body = [line.strip() for line in lines
+            if line.strip() and not line.lstrip().startswith('#')
+            and not _is_property_only(line)]
+    if re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?', value):
+        return ' '.join(body)
+    if (not value and body
+            and re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?',
+                             _strip_properties(
+                                 _flow_strip_comments(body[0])).strip())):
+        return ' '.join(body[1:])
+    if not value and body:
+        return body[0]
+    return value
+
+
 def _shell_family(value):
     word = _strip_properties(_flow_strip_comments(value)).strip() \
         .strip('"').strip("'").lower()
@@ -1035,7 +1053,395 @@ def _defaults_shell(fields):
     inner = _workflow_fields(run_lines, sub_indents[0])
     if 'shell' not in inner:
         return ''
-    return _shell_family(inner['shell'][0])
+    return _shell_family(_field_scalar(inner, 'shell'))
+
+
+def _ends_quoted_key(raw):
+    if not re.search(r'["\']\s*:\s*$', raw):
+        return False
+    start = 0
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if in_double:
+            if ch == '\\':
+                i += 1
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if raw[i + 1:i + 2] == "'":
+                    i += 1
+                else:
+                    in_single = False
+        elif ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '\n':
+            start = i + 1
+        elif ch == '{' and _at_scalar_start(list(raw[:i]) + [ch]):
+            start = i + 1
+        i += 1
+    token = raw[start:].lstrip(' \t')
+    if token.startswith('- '):
+        token = token[2:].lstrip(' \t')
+    token = _strip_properties(token)
+    if token[:1] not in ('"', "'"):
+        return False
+    return _quoted_key(token) is not None
+
+
+def _ends_key_colon(text):
+    if not text.endswith(':'):
+        return False
+    if _ends_quoted_key(text):
+        return True
+    head = text[:-1].rstrip()
+    brace = head.find('{')
+    if brace >= 0:
+        lead = head[:brace].split()
+        if lead and lead[0] == '-':
+            lead = lead[1:]
+        if all(token.startswith('&') or token.startswith('!')
+               or token in ('{', '[') for token in lead):
+            return True
+    token = head[max(head.rfind('{'), head.rfind('['),
+                     head.rfind(','), head.rfind('\n')) + 1:].strip()
+    if token.startswith('- '):
+        token = token[2:].strip()
+    token = _strip_properties(token)
+    if token[:1] in ('"', "'"):
+        return _quoted_key(token + ':') is not None
+    return re.match(r'^[^\s:"\']+$', token) is not None
+
+
+def _at_scalar_start(buf):
+    raw = ''.join(buf)
+    prefix = raw.strip()
+    if not prefix:
+        return True
+    if prefix == '-':
+        return raw[-1:].isspace()
+    if prefix[-1] in '{[':
+        before = raw.rstrip()[:-1]
+        if not before.strip() or _at_scalar_start(before):
+            return True
+        if before[-1].isspace():
+            head = before.rstrip()
+            if _at_scalar_start(head) or _ends_key_colon(head):
+                return True
+        if before[-1] == ':':
+            head = before.rstrip()
+            brace = head.find('{')
+            if brace >= 0:
+                lead = head[:brace].split()
+                if lead and lead[0] == '-':
+                    lead = lead[1:]
+                if all(token.startswith('&') or token.startswith('!')
+                       or token in ('{', '[') for token in lead):
+                    return True
+            if _ends_quoted_key(head):
+                return True
+    if re.search(r':\s+$', raw) is not None:
+        return True
+    if _ends_quoted_key(raw):
+        return True
+    if not raw[-1:].isspace():
+        return False
+    tokens = prefix.split()
+    while tokens:
+        if tokens[0] == '-':
+            tokens = tokens[1:]
+        elif tokens[0][:1] in ('{', '['):
+            tokens[0] = tokens[0][1:]
+            if not tokens[0]:
+                tokens = tokens[1:]
+        elif tokens[0].startswith('&') or tokens[0].startswith('!'):
+            tokens = tokens[1:]
+        else:
+            break
+    if not tokens:
+        return True
+    if all(token.startswith('&') or token.startswith('!')
+           for token in tokens):
+        return True
+    stripped = 0
+    attached_stripped = False
+    while tokens:
+        last = tokens[-1]
+        if last.endswith((':', '"', "'")):
+            break
+        attached = re.search(r':(&[^:\s"\']+|![^:\s"\']+)$', last)
+        if attached:
+            tokens[-1] = last[:attached.start() + 1]
+            stripped += 1
+            attached_stripped = True
+            continue
+        if last.startswith('&') or last.startswith('!'):
+            tokens = tokens[:-1]
+            stripped += 1
+            continue
+        break
+    if not stripped:
+        return False
+    if not tokens:
+        return True
+    head = ' '.join(tokens)
+    if head == '-' or _at_scalar_start(head):
+        return True
+    if _ends_quoted_key(head):
+        return True
+    if attached_stripped:
+        return False
+    if head.endswith(':'):
+        token = head[:-1].rstrip()
+        token = token[max(token.rfind('{'), token.rfind('['),
+                          token.rfind(','), token.rfind('\n')) + 1:].strip()
+        if token.startswith('- '):
+            token = token[2:].strip()
+        token = _strip_properties(token)
+        return re.match(r'^[^\s:"\']+$', token) is not None
+    return False
+
+
+def _label_items(text):
+    items = []
+    buf = []
+    in_single = False
+    in_double = False
+    depth = 0
+    item_start = 0
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 1
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    buf.append(text[i + 1])
+                    i += 1
+                else:
+                    in_single = False
+        elif ch == '"' and _at_scalar_start(buf):
+            in_double = True
+            buf.append(ch)
+        elif ch == "'" and _at_scalar_start(buf):
+            in_single = True
+            buf.append(ch)
+        elif ch == '\n':
+            folded = depth > 0
+            if folded:
+                buf.append(' ')
+            buf_text = ''.join(buf)
+            indicator = re.search(
+                r'[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$', buf_text)
+            header = False
+            bare_header = False
+            if (indicator is not None
+                    and (indicator.start() == 0
+                         or buf_text[indicator.start() - 1].isspace())):
+                head = buf_text[:indicator.start()].rstrip()
+                lead = head.split()
+                has_marker = bool(lead) and lead[0] == '-'
+                if has_marker:
+                    lead = lead[1:]
+                key_head = head.split()
+                attached_stripped = False
+                while key_head:
+                    last = key_head[-1]
+                    if last.endswith((':', '"', "'")):
+                        break
+                    attached = re.search(
+                        r':(&[^:\s"\']+|![^:\s"\']+)$', last)
+                    if attached:
+                        key_head[-1] = last[:attached.start() + 1]
+                        attached_stripped = True
+                    elif last.startswith('&') or last.startswith('!'):
+                        key_head = key_head[:-1]
+                    else:
+                        break
+                key_verified = (
+                    _ends_quoted_key(' '.join(key_head))
+                    if attached_stripped
+                    else _ends_key_colon(' '.join(key_head)))
+                if (not lead
+                        or all(token.startswith('&')
+                               or token.startswith('!')
+                               for token in lead)
+                        or key_verified):
+                    header = True
+                    bare_header = not has_marker and not key_verified
+            block_done = False
+            if header and depth == 0:
+                items.append((''.join(buf), False))
+                buf = []
+                block_done = True
+                line_begin = text.rfind('\n', 0, item_start) + 1
+                seg_end = text.find('\n', line_begin)
+                if seg_end < 0:
+                    seg_end = len(text)
+                seg = text[line_begin:seg_end]
+                own_indent = len(seg) - len(seg.lstrip())
+                threshold = own_indent if bare_header else own_indent + 1
+                pos = i + 1
+                body = []
+                last_end = pos
+                while pos <= len(text):
+                    end = text.find('\n', pos)
+                    if end < 0:
+                        end = len(text)
+                    line = text[pos:end]
+                    if not line.strip():
+                        pos = end + 1
+                        continue
+                    if len(line) - len(line.lstrip()) >= threshold:
+                        body.append(line.strip())
+                        pos = end + 1
+                        last_end = pos
+                        continue
+                    break
+                if body:
+                    items.append((' '.join(body), True))
+                    i = last_end - 1
+                    item_start = last_end
+                else:
+                    item_start = i + 1
+            if not block_done and depth == 0 and buf_text.strip() and not header:
+                line_start = i + 1
+                next_line = None
+                stripped = ''
+                while line_start <= len(text):
+                    line_end = text.find('\n', line_start)
+                    if line_end < 0:
+                        line_end = len(text)
+                    next_line = text[line_start:line_end]
+                    stripped = next_line.lstrip()
+                    if stripped or line_end == len(text):
+                        break
+                    line_start = line_end + 1
+                candidate = _strip_properties(stripped)
+                foldable = (stripped
+                            and not (candidate[:1] in ('"', "'")
+                                     and _quoted_key(candidate) is not None)
+                            and re.match(r'^[^\s:\'"]+\s*:(\s|$)',
+                                         candidate) is None)
+                if stripped == '-' or stripped.startswith('- '):
+                    line_begin = text.rfind('\n', 0, item_start) + 1
+                    seg_end = text.find('\n', line_begin)
+                    if seg_end < 0:
+                        seg_end = len(text)
+                    seg = text[line_begin:seg_end]
+                    marker_match = re.match(r'^( *)-(?: |$)', seg)
+                    cand_indent = len(next_line) - len(stripped)
+                    if marker_match is not None:
+                        foldable = (foldable
+                                    and cand_indent
+                                    > len(marker_match.group(1)))
+                    else:
+                        own_indent = len(seg) - len(seg.lstrip())
+                        buf_content = _strip_properties(buf_text.lstrip())
+                        while buf_content[:1] in ('{', '['):
+                            buf_content = buf_content[1:].lstrip()
+                        key_end = None
+                        key_match = re.match(
+                            r'^[^\s:\'"]+\s*:(?=\s|$)', buf_content)
+                        if key_match is not None:
+                            key_end = key_match.end()
+                        elif (buf_content[:1] in ('"', "'")
+                                and _quoted_key(buf_content) is not None):
+                            quote = buf_content[0]
+                            j = 1
+                            while j < len(buf_content):
+                                ch = buf_content[j]
+                                if quote == '"' and ch == '\\':
+                                    j += 2
+                                    continue
+                                if ch == quote:
+                                    if (quote == "'"
+                                            and buf_content[j + 1:j + 2]
+                                            == "'"):
+                                        j += 2
+                                        continue
+                                    break
+                                j += 1
+                            rest = buf_content[j + 1:].lstrip()
+                            if rest.startswith(':'):
+                                key_end = len(buf_content) - len(rest) + 1
+                        if key_end is None:
+                            foldable = (foldable and bool(buf_content)
+                                        and cand_indent >= own_indent)
+                        elif _strip_properties(
+                                buf_content[key_end:].strip()):
+                            foldable = (foldable
+                                        and cand_indent > own_indent)
+                        else:
+                            foldable = False
+                if foldable:
+                    buf.append(' ')
+                    i = (line_start + len(next_line)
+                         - len(stripped) - 1)
+                    folded = True
+            if not block_done and not folded:
+                items.append((''.join(buf), False))
+                buf = []
+                item_start = i + 1
+        elif ch == '[' and _at_scalar_start(buf + [ch]):
+            depth += 1
+            items.append((''.join(buf), False))
+            buf = []
+            item_start = i + 1
+        elif ch == ']' and depth > 0:
+            depth -= 1
+            items.append((''.join(buf), False))
+            buf = []
+            item_start = i + 1
+        elif ch == ',' and depth > 0:
+            items.append((''.join(buf), False))
+            buf = []
+            item_start = i + 1
+        elif ch == '{' and _at_scalar_start(buf + [ch]):
+            depth += 1
+            buf.append(ch)
+        elif ch == '}' and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    items.append((''.join(buf), False))
+    return items
+
+
+def _quoted_key(item):
+    quote = item[0]
+    i = 1
+    while i < len(item):
+        ch = item[i]
+        if quote == '"' and ch == '\\':
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and item[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            break
+        i += 1
+    else:
+        return None
+    rest = item[i + 1:].lstrip(' \t')
+    if rest.startswith(':'):
+        return item[1:i], rest[1:].strip()
+    return None
 
 
 def _runner_shell(fields):
@@ -1044,9 +1450,69 @@ def _runner_shell(fields):
             + '\n'.join(_flow_strip_comments(line) for line in lines)).lower()
     if '${{' in text:
         return ''
-    if 'ubuntu' in text or 'macos' in text:
+    labels = []
+    scope = None
+    body_bash = False
+    body_pwsh = False
+    flow_depth = 0
+
+    def _structural(item):
+        nonlocal flow_depth
+        item = item.strip()
+        while item.startswith('{'):
+            flow_depth += 1
+            item = item[1:].strip()
+        while item.endswith('}') and flow_depth > 0:
+            flow_depth -= 1
+            item = item[:-1].strip()
+        return item
+
+    for item, opaque in _label_items(text):
+        if opaque:
+            if scope is not None and scope != 'labels':
+                continue
+            if item.strip() == 'linux':
+                body_bash = True
+            elif 'ubuntu' in item or 'macos' in item:
+                body_bash = True
+            elif 'windows' in item:
+                body_pwsh = True
+            continue
+        item = item.strip()
+        if item.startswith('- '):
+            item = item[2:].strip()
+        item = _structural(item)
+        item = _structural(_strip_properties(item))
+        item = _strip_properties(item)
+        if item.startswith(('"', "'")):
+            quoted = _quoted_key(item)
+            if quoted is not None:
+                scope = quoted[0]
+                if scope != 'labels':
+                    continue
+                item = quoted[1]
+            elif scope is not None and scope != 'labels':
+                continue
+        else:
+            key = re.match(r'^([^:\s]+)\s*:(?:\s+|$)', item)
+            if key:
+                scope = key.group(1)
+                if scope != 'labels':
+                    continue
+                item = item[key.end():]
+            elif scope is not None and scope != 'labels':
+                continue
+        item = _strip_properties(item).strip()
+        if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
+            item = item[1:-1]
+        if item:
+            labels.append(item)
+    if any(item == 'linux' or item == 'ubuntu' or item.startswith('ubuntu-')
+           or item == 'macos' or item.startswith('macos-')
+           for item in labels) or body_bash:
         return 'bash'
-    if 'windows' in text:
+    if any(item == 'windows' or item.startswith('windows-')
+           for item in labels) or body_pwsh:
         return 'pwsh'
     return ''
 
@@ -2354,7 +2820,7 @@ def _workflow_steps(text):
                     raise ValueError(f'unsupported alias run value: {run[:60]}')
                 shell = ''
                 if 'shell' in step_fields:
-                    shell = _shell_family(step_fields['shell'][0])
+                    shell = _shell_family(_field_scalar(step_fields, 'shell'))
                 steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell or job_shell))
     return steps
 
@@ -2702,7 +3168,7 @@ def _suite_candidates(script, args):
                 index += 2
                 continue
             if word.startswith('-X') or word.startswith('-W') \
-                    or re.fullmatch(r'-[uBEsSOqvxIPVhi]+', word):
+                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]+', word):
                 index += 1
                 continue
             break
@@ -7748,6 +8214,812 @@ class CiRegistrationTests(unittest.TestCase):
             for problem in problems), problems)
         self.assertTrue(_equivalence_suffix_problems(
             text, 'offline', {'--inventory-only'}))
+        for shell_spelling in ('shell:\n          bash', 'shell: >-\n          bash'):
+            text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests\\ci_equivalence.py --inventory-only\n"
+                    "        " + shell_spelling + "\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (shell_spelling, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                text, 'offline', {'--inventory-only'}), shell_spelling)
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run:\n        shell:\n          bash\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run:\n        shell: >-\n          bash\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, linux, x64]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, linux, x64]\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, windows, linux-tools]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, windows, \"tools linux x64\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, windows, \"tools, linux, x64\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, windows, \"tools: linux\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, windows, tools:linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for group_form in (
+                "jobs:\n  offline:\n    runs-on: {group: linux, labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      group: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(group_form), [], group_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                group_form, 'offline', {'--inventory-only'}), [], group_form)
+        for group_form in (
+                "jobs:\n  offline:\n    runs-on:\n      group:\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      group: >-\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(group_form), [], group_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                group_form, 'offline', {'--inventory-only'}), [], group_form)
+        text = ("jobs:\n  offline:\n    runs-on: [bob's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, bob's-runner, windows]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [bob-'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [bob-'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: [self-hosted, bob-'s-runner, windows]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for block_list in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - \"tools, linux, x64\"\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels:\n        - windows\n        - \"tools, linux, x64\"\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(block_list), [], block_list)
+            self.assertEqual(_equivalence_suffix_problems(
+                block_list, 'offline', {'--inventory-only'}), [], block_list)
+        text = ("jobs:\n  offline:\n    runs-on: [tools:'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: [tools:'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for quoted_key_form in (
+                "jobs:\n  offline:\n    runs-on: {\"labels\": ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"labels\": ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(quoted_key_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (quoted_key_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                quoted_key_form, 'offline', {'--inventory-only'}),
+                quoted_key_form)
+        text = ("jobs:\n  offline:\n    runs-on: [\"foo\\\": bar\", ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: {\"labels\":\"ubuntu-latest\"}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for quoted_value_form in (
+                "jobs:\n  offline:\n    runs-on: {\"group\":\"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"labels\":\"windows\", \"group\":\"a, labels: linux\"}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(quoted_value_form), [],
+                             quoted_value_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                quoted_value_form, 'offline', {'--inventory-only'}), [],
+                quoted_value_form)
+        for spaced_key_form in (
+                "jobs:\n  offline:\n    runs-on: {\"labels\" : ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"labels\" : ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {labels : ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels : ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(spaced_key_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (spaced_key_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                spaced_key_form, 'offline', {'--inventory-only'}),
+                spaced_key_form)
+        for spaced_group_form in (
+                "jobs:\n  offline:\n    runs-on:\n      group :\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"group\" :\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(spaced_group_form), [],
+                             spaced_group_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                spaced_group_form, 'offline', {'--inventory-only'}), [],
+                spaced_group_form)
+        for property_form in (
+                "jobs:\n  offline:\n    runs-on: [windows, !!str \"tools, linux, x64\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [windows, &x \"tools, linux, x64\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(property_form), [],
+                             property_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                property_form, 'offline', {'--inventory-only'}), [],
+                property_form)
+        text = ("jobs:\n  offline:\n    runs-on: [tools\":'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for property_value_form in (
+                "jobs:\n  offline:\n    runs-on: {group: &x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"group\": &x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"my,group\":\"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(property_value_form), [],
+                             property_value_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                property_value_form, 'offline', {'--inventory-only'}), [],
+                property_value_form)
+        for attached_property_form in (
+                "jobs:\n  offline:\n    runs-on: {\"group\":&x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"group\":!!str \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(attached_property_form), [],
+                             attached_property_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                attached_property_form, 'offline', {'--inventory-only'}), [],
+                attached_property_form)
+        for prefixed_key_form in (
+                "jobs:\n  offline:\n    runs-on: {&k labels: ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: !!str \"labels\": ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(prefixed_key_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (prefixed_key_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                prefixed_key_form, 'offline', {'--inventory-only'}),
+                prefixed_key_form)
+        for prefixed_group_form in (
+                "jobs:\n  offline:\n    runs-on:\n      &k group:\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      &k \"group\":\n        linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(prefixed_group_form), [],
+                             prefixed_group_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                prefixed_group_form, 'offline', {'--inventory-only'}), [],
+                prefixed_group_form)
+        for brace_property_form in (
+                "jobs:\n  offline:\n    runs-on: {&k \"linux, a\": x, labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {&k \"my,group\":\"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {&k group: &x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      &k group: &x \"a, labels: linux\"\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(brace_property_form), [],
+                             brace_property_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                brace_property_form, 'offline', {'--inventory-only'}), [],
+                brace_property_form)
+        for prefixed_mapping_form in (
+                "jobs:\n  offline:\n    runs-on: &x {labels: ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: !!map {labels: ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(prefixed_mapping_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (prefixed_mapping_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                prefixed_mapping_form, 'offline', {'--inventory-only'}),
+                prefixed_mapping_form)
+        text = ("jobs:\n  offline:\n    runs-on: &x {labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for combined_property_form in (
+                "jobs:\n  offline:\n    runs-on: &x {&k \"linux, a\": x, labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: !!map {&k \"linux, a\": x, labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(combined_property_form), [],
+                             combined_property_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                combined_property_form, 'offline', {'--inventory-only'}), [],
+                combined_property_form)
+        for colon_apos_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools:'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels:\n        - tools:'s-runner\n        - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [&x tools:'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(colon_apos_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (colon_apos_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                colon_apos_form, 'offline', {'--inventory-only'}),
+                colon_apos_form)
+        for attached_scalar_form in (
+                "jobs:\n  offline:\n    runs-on: [tools:&x 's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [tools:!x 's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [tools:&x's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [tools:!x's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [tools:&x !!str 's-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(attached_scalar_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (attached_scalar_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                attached_scalar_form, 'offline', {'--inventory-only'}),
+                attached_scalar_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - tools{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for glued_brace_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools-{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools:{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(glued_brace_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (glued_brace_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                glued_brace_form, 'offline', {'--inventory-only'}),
+                glued_brace_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - tools{:{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on:\n      - tools {'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for embedded_brace_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools{{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools{ {'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(embedded_brace_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (embedded_brace_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                embedded_brace_form, 'offline', {'--inventory-only'}),
+                embedded_brace_form)
+        for brace_property_apos_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools{ &x 's-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools{ !!str 's-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(brace_property_apos_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (brace_property_apos_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                brace_property_apos_form, 'offline', {'--inventory-only'}),
+                brace_property_apos_form)
+        text = ("jobs:\n  offline:\n    runs-on: [-'s-runner, ubuntu-latest]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for embedded_flow_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools['s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools]'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools,'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(embedded_flow_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (embedded_flow_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                embedded_flow_form, 'offline', {'--inventory-only'}),
+                embedded_flow_form)
+        for block_plain_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools, linux, x64\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools[linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(block_plain_form), [],
+                             block_plain_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                block_plain_form, 'offline', {'--inventory-only'}), [],
+                block_plain_form)
+        for embedded_qkey_flow_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools, \"foo\":[linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools[ \"foo\":[linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools{ \"foo\":[linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(embedded_qkey_flow_form),
+                             [], embedded_qkey_flow_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                embedded_qkey_flow_form, 'offline', {'--inventory-only'}),
+                [], embedded_qkey_flow_form)
+        for embedded_qkey_apos_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - tools, \"foo\":'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools[\"foo\":'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools{\"foo\":'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools, \"foo\":{'s-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - tools, \"foo\":&x 's-runner\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(embedded_qkey_apos_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (embedded_qkey_apos_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                embedded_qkey_apos_form, 'offline', {'--inventory-only'}),
+                embedded_qkey_apos_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools\n"
+                "        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: |-\n      ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on:\n      labels: |-\n        ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |-\n        ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on:\n      - >-\n        windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for follow_on_key_form in (
+                "jobs:\n  offline:\n    runs-on:\n      group: linux\n      &k labels: ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      group: linux\n      !!str labels: ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      group: linux\n      &k \"labels\": ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(follow_on_key_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (follow_on_key_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                follow_on_key_form, 'offline', {'--inventory-only'}),
+                follow_on_key_form)
+        for follow_on_group_form in (
+                "jobs:\n  offline:\n    runs-on:\n      labels: windows\n      &k group: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: windows\n      !!str group: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(follow_on_group_form), [],
+                             follow_on_group_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                follow_on_group_form, 'offline', {'--inventory-only'}), [],
+                follow_on_group_form)
+        for indicator_scalar_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools>\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools|\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(indicator_scalar_form), [],
+                             indicator_scalar_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                indicator_scalar_form, 'offline', {'--inventory-only'}), [],
+                indicator_scalar_form)
+        for property_header_form in (
+                "jobs:\n  offline:\n    runs-on:\n      labels: &x >-\n        ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: !!str >-\n        ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(property_header_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (property_header_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                property_header_form, 'offline', {'--inventory-only'}),
+                property_header_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools\n\n"
+                "        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for colon_indicator_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools:>\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools:|\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools:&x >\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools:!x >\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(colon_indicator_form), [],
+                             colon_indicator_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                colon_indicator_form, 'offline', {'--inventory-only'}), [],
+                colon_indicator_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - windows\n      - tools\n"
+                "        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        for nonmarker_owner_form in (
+                "jobs:\n  offline:\n    runs-on: windows-latest\n      - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      windows-latest\n      - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: windows-latest\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels:\n        windows-latest\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        tools\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: >-\n        windows-latest\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(nonmarker_owner_form), [],
+                             nonmarker_owner_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                nonmarker_owner_form, 'offline', {'--inventory-only'}), [],
+                nonmarker_owner_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        tools\n"
+                "      - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for property_only_form in (
+                "jobs:\n  offline:\n    runs-on: &x\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: !!seq\n      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: &x\n        - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: !!seq\n        - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(property_only_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (property_only_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                property_only_form, 'offline', {'--inventory-only'}),
+                property_only_form)
+        for colon_scalar_form in (
+                "jobs:\n  offline:\n    runs-on:\n      windows-latest:x\n      - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        tools:foo\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: >-\n        windows-latest:foo\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(colon_scalar_form), [],
+                             colon_scalar_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                colon_scalar_form, 'offline', {'--inventory-only'}), [],
+                colon_scalar_form)
+        for opaque_body_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        tools\n        labels: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - >-\n        labels: foo\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      labels: >-\n        windows-latest: foo\n        - linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - |-\n        [linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - windows\n      - |-\n        {labels: linux}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(opaque_body_form), [],
+                             opaque_body_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                opaque_body_form, 'offline', {'--inventory-only'}), [],
+                opaque_body_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |-\n        \"unclosed\n"
+                "      - ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for bare_header_form in (
+                "jobs:\n  offline:\n    runs-on:\n      >-\n      windows-latest\n      labels: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      |-\n      windows-latest\n      {labels: linux}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      &x >-\n      windows-latest\n      labels: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      >-\n      - linux\n      windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(bare_header_form), [],
+                             bare_header_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                bare_header_form, 'offline', {'--inventory-only'}), [],
+                bare_header_form)
+        for exact_linux_body_form in (
+                "jobs:\n  offline:\n    runs-on:\n      labels: >-\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      >-\n      linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      - >-\n        linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(exact_linux_body_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (exact_linux_body_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                exact_linux_body_form, 'offline', {'--inventory-only'}),
+                exact_linux_body_form)
+        for quoted_header_form in (
+                "jobs:\n  offline:\n    runs-on:\n      \"my,group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"my[group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"my{group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      'my,group': |-\n        {labels: linux}\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"my &group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(quoted_header_form), [],
+                             quoted_header_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                quoted_header_form, 'offline', {'--inventory-only'}), [],
+                quoted_header_form)
+        for guarded_key_form in (
+                "jobs:\n  offline:\n    runs-on:\n      \"my:&group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"my:!group\": >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      'my:&group': |-\n        {labels: linux}\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on:\n      \"a &b\":&x >-\n        labels: linux\n      labels: windows\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"my &group\": &x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"my:&group\": &x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {\"a &b\":&x \"a, labels: linux\", labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(guarded_key_form), [],
+                             guarded_key_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                guarded_key_form, 'offline', {'--inventory-only'}), [],
+                guarded_key_form)
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - shell:\n          >-\n            bash\n"
+                "        run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    defaults:\n"
+                "      run:\n        shell:\n          >-\n            bash\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for literal_cleanup_form in (
+                "jobs:\n  offline:\n    runs-on:\n      - self-hosted\n      - windows\n      - linux}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [self-hosted, windows, \"'linux'\"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [self-hosted, windows, tools\n        linux]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(literal_cleanup_form), [],
+                             literal_cleanup_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                literal_cleanup_form, 'offline', {'--inventory-only'}), [],
+                literal_cleanup_form)
+        for spaced_label_form in (
+                "jobs:\n  offline:\n    runs-on: [self-hosted, windows, \" linux \"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [self-hosted, windows, ' linux ']\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: [self-hosted, windows, \"linux \"]\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(spaced_label_form), [],
+                             spaced_label_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                spaced_label_form, 'offline', {'--inventory-only'}), [],
+                spaced_label_form)
+        for nextline_indicator_form in (
+                "jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - shell:\n          >- # comment\n            bash\n"
+                "        run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - shell:\n          &x >-\n            bash\n"
+                "        run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(nextline_indicator_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (nextline_indicator_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                nextline_indicator_form, 'offline', {'--inventory-only'}),
+                nextline_indicator_form)
+        for escaped_key_form in (
+                "jobs:\n  offline:\n    runs-on: {\"my\\\"group\": [linux], labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {'bob''s': [linux], labels: windows}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            self.assertEqual(_executor_problems(escaped_key_form), [],
+                             escaped_key_form)
+            self.assertEqual(_equivalence_suffix_problems(
+                escaped_key_form, 'offline', {'--inventory-only'}), [],
+                escaped_key_form)
+        text = ("jobs:\n  offline:\n    runs-on:\n      labels: linux\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for mapping_form in (
+                "jobs:\n  offline:\n    runs-on:\n      labels: ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: {labels: ubuntu-latest}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(mapping_form)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (mapping_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                mapping_form, 'offline', {'--inventory-only'}), mapping_form)
+        for flag_form in ('-bb', '-d'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: python " + flag_form + " tests/\"test_engine.py\"\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: direct suite invocation: tests/test_engine.py'
+                for problem in problems), (flag_form, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python -V tests/\"test_engine.py\"\n")
+        problems = _executor_problems(text)
+        self.assertFalse(any('test_engine.py' in problem
+                             for problem in problems), problems)
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: python tests/run_offline.py\n"
                 "      - run: python -u tests/\"test_engine.py\"\n")
