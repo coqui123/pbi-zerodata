@@ -5,6 +5,8 @@ Run: python tests/test_guard.py
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -14,6 +16,40 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(os.path.dirname(HERE), "pbz", "guard.py")
+
+# PKG-T1-13 accounting records (T14-3). Observe-only in this commit: main() still
+# totals and reports the legacy way; the records and the assertions below witness
+# where the legacy accounting disagrees with the checks actually evaluated.
+_RECORDS: list[tuple[str, str]] = []
+
+
+def _record(name: str, status: str) -> None:
+    _RECORDS.append((name, status))
+
+
+def _collect(name: str, ok: bool) -> None:
+    _record(name, "pass" if ok else "fail")
+    if not ok:
+        print(f"FAIL accounting: {name}")
+
+
+def _tally_since(mark: int) -> tuple[int, int, int]:
+    """(failures, checks, skips) among records added since mark; checks excludes skips."""
+    new = _RECORDS[mark:]
+    fails = sum(1 for _, s in new if s == "fail")
+    skips = sum(1 for _, s in new if s == "skip")
+    return fails, len(new) - skips, skips
+
+
+def _block_assert(label: str, mark: int, counted: int, expected: int) -> None:
+    """Collecting per-block assertion: the block produced `expected` condition records
+    and its counted contribution is also `expected`."""
+    new = _RECORDS[mark:]
+    ok = len(new) == expected and counted == expected
+    _collect(f"block accounting: {label}",
+             ok)
+    if not ok:
+        print(f"FAIL accounting detail: {label}: {len(new)} records, {counted} counted, expected {expected}")
 
 
 
@@ -89,7 +125,268 @@ def pre(tool: str, tool_input: dict, cwd: str) -> dict:
             "session_id": "t", "transcript_path": None}
 
 
+def _probe_summary_seams() -> bool:
+    summary_line = globals().get("_summary_line")
+    exit_code = globals().get("_exit_code")
+    failing = [("a", "pass"), ("b", "pass"), ("c", "pass"), ("d", "fail")]
+    skipping = [("a", "pass"), ("b", "pass"), ("c", "pass"), ("d", "skip"), ("e", "skip")]
+    # Every literal expectation is evaluated in its own protected call: a missing
+    # or raising seam fails only its own expectations and never suppresses the rest.
+    def line(recs):
+        if summary_line is None:
+            raise LookupError("_summary_line missing")
+        return summary_line(recs)
+
+    def code(recs):
+        if exit_code is None:
+            raise LookupError("_exit_code missing")
+        return exit_code(recs)
+
+    expectations = [
+        ("failing tally line", lambda: line(failing) == "3/4 passed, 0 skipped"),
+        ("failing tally exit", lambda: code(failing) == 1),
+        ("passes-plus-skips tally line", lambda: line(skipping) == "3/5 passed, 2 skipped"),
+        ("passes-plus-skips tally exit", lambda: code(skipping) == 0),
+    ]
+    ok = True
+    for label, thunk in expectations:
+        try:
+            holds = bool(thunk())
+        except Exception as exc:
+            print(f"FAIL accounting probe summary seams: {label}: {type(exc).__name__}")
+            ok = False
+            continue
+        if not holds:
+            print(f"FAIL accounting probe summary seams: {label}")
+            ok = False
+    # derived failures identity on synthetic records
+    for recs in (failing, skipping):
+        total = len(recs)
+        passed = sum(1 for _, s in recs if s == "pass")
+        skips = sum(1 for _, s in recs if s == "skip")
+        derived_failures = total - passed - skips
+        if passed + derived_failures + skips != total:
+            print("FAIL accounting probe summary seams: derived failures identity")
+            ok = False
+    return ok
+
+
+def _probe_log_junction_skip() -> bool:
+    import _junction
+    original = _junction.make_junction
+    _junction.make_junction = lambda *a, **k: False
+    try:
+        mark = len(_RECORDS)
+        res = _log_junction()
+    finally:
+        _junction.make_junction = original
+    try:
+        fails, checks, skips = res
+        triple_ok = (fails, checks, skips) == (0, 0, 1)
+    except (TypeError, ValueError):
+        triple_ok = False
+    new = _RECORDS[mark:]
+    return triple_ok and len(new) == 1 and new[0][1] == "skip"
+
+
+def _probe_containment() -> bool:
+    module = sys.modules[__name__]
+    eval_case = getattr(module, "_eval_case", None)
+    eval_ss = getattr(module, "_eval_session_start", None)
+    import types
+    real_run = subprocess.run
+
+    def fake(out_bytes=b"", returncode=0, exc=None):
+        def _run(*a, **k):
+            if exc is not None:
+                raise exc
+            return types.SimpleNamespace(returncode=returncode, stdout=out_bytes, stderr=b"")
+        return _run
+
+    ok = True
+
+    def scenario(label, helper, stub, call, want_record, want_status, want_ret,
+                 want_diag=(), forbid_diag=()):
+        """One isolated containment scenario: a missing helper fails this scenario
+        alone (nothing is called), a raising call fails this scenario alone, and
+        the scenario asserts the recorded identity, the status, the return value,
+        and the printed diagnostic."""
+        nonlocal ok
+        if helper is None:
+            print(f"FAIL accounting probe containment: {label}: missing seam")
+            ok = False
+            return
+        subprocess.run = stub
+        buf = io.StringIO()
+        mark = len(_RECORDS)
+        try:
+            with contextlib.redirect_stdout(buf):
+                ret = call()
+        except Exception as exc:
+            print(f"FAIL accounting probe containment: {label}: raised {type(exc).__name__}")
+            ok = False
+            return
+        finally:
+            subprocess.run = real_run
+        new = _RECORDS[mark:]
+        diag = buf.getvalue()
+        good = (len(new) == 1 and new[0] == (want_record, want_status) and ret == want_ret
+                and all(w in diag for w in want_diag)
+                and all(w not in diag for w in forbid_diag))
+        if not good:
+            print(f"FAIL accounting probe containment: {label}: records={new} ret={ret} diag={diag!r}")
+            ok = False
+
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Read",
+             "tool_input": {"file_path": "x"}, "cwd": "ws", "session_id": "t", "transcript_path": None}
+    scenario("timeout", eval_case, fake(exc=subprocess.TimeoutExpired("cmd", 60)),
+             lambda: eval_case("probe timeout", event, None, "claude"),
+             "probe timeout [claude]", "fail", False, want_diag=("infrastructure", "TimeoutExpired", "probe timeout", "[claude]"))
+    scenario("nonzero exit", eval_case, fake(out_bytes=b"{}", returncode=1),
+             lambda: eval_case("probe nonzero", event, None, "claude"),
+             "probe nonzero [claude]", "fail", False, want_diag=("infrastructure", "AssertionError", "probe nonzero", "[claude]"))
+    scenario("invalid utf-8", eval_case, fake(out_bytes=b"\xff\xfe"),
+             lambda: eval_case("probe utf8", event, None, "claude"),
+             "probe utf8 [claude]", "fail", False, want_diag=("infrastructure", "UnicodeDecodeError", "probe utf8", "[claude]"))
+    scenario("malformed json", eval_case, fake(out_bytes=b"{not json"),
+             lambda: eval_case("probe json", event, None, "claude"),
+             "probe json [claude]", "fail", False, want_diag=("infrastructure", "JSONDecodeError", "probe json", "[claude]"))
+    scenario("non-object json", eval_case, fake(out_bytes=b"[]"),
+             lambda: eval_case("probe shape", event, None, "claude"),
+             "probe shape [claude]", "fail", False, want_diag=("infrastructure", "malformed", "probe shape", "[claude]"))
+    scenario("deny without reason", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"permissionDecision": "deny"}}'),
+             lambda: eval_case("probe reason", event, None, "claude"),
+             "probe reason [claude]", "fail", False, want_diag=("infrastructure", "malformed", "probe reason", "[claude]"))
+    scenario("empty stdout is a valid allow", eval_case, fake(out_bytes=b""),
+             lambda: eval_case("probe empty", event, None, "claude"),
+             "probe empty [claude]", "pass", True, forbid_diag=("infrastructure",))
+    scenario("well-formed denial", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}}'),
+             lambda: eval_case("probe denial", event, "Script blocked", "claude"),
+             "probe denial [claude]", "pass", True, forbid_diag=("infrastructure",))
+    ss_event = {"hook_event_name": "SessionStart", "cwd": "ws", "source": "startup"}
+    scenario("malformed sessionstart", eval_ss, fake(out_bytes=b"[]"),
+             lambda: eval_ss("probe sessionstart ws", "ws", ss_event, True),
+             "probe sessionstart ws", "fail", False, want_diag=("infrastructure", "malformed", "sessionstart ws"))
+    return ok
+
+
+def _tally_invariant(cases, helper_returns, helper_added, legacy_checks,
+                     legacy_failures, legacy_total, loop_records,
+                     printed_line_pass, printed_line_fail) -> bool:
+    """End-of-main accounting assertions, computed over the records present BEFORE
+    the "tally invariant" record itself is appended. Collecting: prints a FAIL line
+    per failed sub-assertion and returns the aggregate."""
+    ok = True
+
+    def check(name, cond):
+        nonlocal ok
+        if not cond:
+            ok = False
+            print(f"FAIL accounting invariant: {name}")
+
+    from collections import Counter
+
+    # Standalone identity: the suite's claimed count of evaluated non-skip checks,
+    # excluding the meta records, equals the decision table plus every component.
+    standalone = [r for r in _RECORDS if r[0].startswith("standalone ")]
+    phantom = 1 if any(n == "log junction unavailable" and s == "skip" for n, s in _RECORDS) else 0
+    accounted_total = legacy_total - phantom
+    expected_total = (len(cases) * 2 + len(standalone)
+                      + legacy_checks["memo"] + legacy_checks["link"]
+                      + legacy_checks["log"] - phantom + legacy_checks["link_shell"])
+    check("standalone identity", accounted_total == expected_total)
+    check("five standalone records by name",
+          Counter(n for n, _ in standalone) == Counter({
+              "standalone skill junctions": 1, "standalone hook canon": 1,
+              "standalone sessionstart ws": 1, "standalone sessionstart other": 1,
+              "standalone sessionstart synthetic": 1}))
+    check("self-check record present", any(n == "accounting self-checks" for n, _ in _RECORDS))
+
+    # Fixed split-block multiplicities and the upstream-skip rule, in both
+    # directions: either no designated early-return skip and two records from each
+    # pair, or exactly one designated skip and no pair records at all.
+    closure = [r for r in _RECORDS if r[0].startswith("memo closure:")]
+    check("closure multiplicity", len(closure) == 3)
+    pair1 = [r for r in _RECORDS if r[0].startswith("link pair 1:")]
+    pair2 = [r for r in _RECORDS if r[0].startswith("link pair 2:")]
+    designated = [r for r in _RECORDS if r == ("link dotdot unavailable", "skip")]
+    check("link pair multiplicity or upstream skip",
+          (not designated and len(pair1) == 2 and len(pair2) == 2)
+          or (len(designated) == 1 and not pair1 and not pair2))
+
+    # Exactly-once decision-table coverage: the whole multiset of records the loop
+    # added, compared unfiltered against the expected case/agent identities.
+    expected_ids = Counter(f"{name} [{agent}]" for name, _e, _x in cases for agent in ("claude", "codex"))
+    actual_ids = Counter(n for n, _s in loop_records)
+    check("decision-table exactly-once coverage", actual_ids == expected_ids)
+
+    # Helper triples equal the records added during each helper call.
+    for key in ("memo", "link", "log", "link_shell"):
+        try:
+            hf, hc, hs = helper_returns[key]
+            triple = (hf, hc, hs)
+        except (TypeError, ValueError):
+            triple = None
+        check(f"helper triple: {key}", triple is not None and triple == helper_added[key])
+
+    # Summary: the line main will actually print (the pass-candidate line when every
+    # other sub-assertion held, the fail-candidate line otherwise) equals an
+    # independent rendering of the final tally, records plus this invariant's own
+    # record, whose status counts satisfy the tally arithmetic identity.
+    def _ind(final):
+        passed = sum(1 for _, s in final if s == "pass")
+        skips = sum(1 for _, s in final if s == "skip")
+        return f"{passed}/{len(final)} passed, {skips} skipped"
+
+    def _identity(final):
+        counts = Counter(s for _, s in final)
+        return (set(counts) <= {"pass", "fail", "skip"}
+                and counts["pass"] + counts["fail"] + counts["skip"] == len(final))
+
+    if ok:
+        final = _RECORDS + [("tally invariant", "pass")]
+        check("summary line matches independent tally",
+              printed_line_pass == _ind(final) and _identity(final))
+    else:
+        final = _RECORDS + [("tally invariant", "fail")]
+        check("summary line matches independent tally",
+              printed_line_fail == _ind(final) and _identity(final))
+    return ok
+
+
+def _accounting_self_checks() -> bool:
+    """Probes for the accounting seams, isolated from the suite tally and output.
+
+    Runs against a snapshot of the records with stdout captured; the snapshot is
+    restored and the captured output discarded, so only this function's aggregate
+    outcome (recorded by main as "accounting self-checks") enters the tally.
+    Every sub-check is individually wrapped: a raising sub-check records a failed
+    sub-check and the rest still run.
+    """
+    snapshot = list(_RECORDS)
+    buf = io.StringIO()
+    results: dict[str, bool] = {}
+
+    def sub(name, fn):
+        try:
+            results[name] = bool(fn())
+        except Exception as exc:  # a probe must never abort the suite
+            results[name] = False
+            print(f"FAIL accounting probe {name}: {type(exc).__name__}")
+
+    with contextlib.redirect_stdout(buf):
+        sub("summary seams", _probe_summary_seams)
+        sub("log junction skip", _probe_log_junction_skip)
+        sub("containment and shapes", _probe_containment)
+    _RECORDS[:] = snapshot
+    return all(results.values()) and len(results) == 3
+
+
 def main() -> int:
+    _RECORDS.clear()
+    _collect("accounting self-checks", _accounting_self_checks())
     tmp = tempfile.mkdtemp(prefix="pbzguard-")
     d = build(tmp)
     ws, syn, other = d["ws"], d["syn"], d["other"]
@@ -182,6 +479,7 @@ def main() -> int:
         ("python heredoc engine anywhere", pre("Bash", {"command": "python - <<'PY'\nimport pyadomd\nPY"}, other), "engine"),
     ]
 
+    _loop_mark = len(_RECORDS)
     failures = 0
     for name, event, expect in cases:
         for agent in ("claude", "codex"):
@@ -190,6 +488,7 @@ def main() -> int:
             if not ok:
                 failures += 1
                 print(f"FAIL [{agent}] {name}: expected {expect!r}, got {got!r}")
+    loop_records = list(_RECORDS[_loop_mark:])
 
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "install"))
     import install as pbz_install
@@ -198,34 +497,69 @@ def main() -> int:
                       for rel in (os.path.join(".agents", "skills"),
                                   os.path.join(".claude", "skills"),
                                   os.path.join(".codex", "skills"))}
-    if linked != expected_links:
+    _links_ok = linked == expected_links
+    if not _links_ok:
         failures += 1
         print(f"FAIL skill junctions: {sorted(linked)}")
-    if os.path.normcase(pbz_install.CANON) != os.path.normcase(j(home, ".agents", "skills", "powerbi-zerodata")):
+    _record("standalone skill junctions", "pass" if _links_ok else "fail")
+    _canon_ok = os.path.normcase(pbz_install.CANON) == os.path.normcase(j(home, ".agents", "skills", "powerbi-zerodata"))
+    if not _canon_ok:
         failures += 1
         print("FAIL hook canon is not the agents skill junction")
+    _record("standalone hook canon", "pass" if _canon_ok else "fail")
 
     ss = run({"hook_event_name": "SessionStart", "cwd": ws, "source": "startup"})
+    _f0 = failures
     if not (ss and "ZERO-DATA" in ss["hookSpecificOutput"]["additionalContext"]):
         failures += 1
         print("FAIL sessionstart ws")
+    _record("standalone sessionstart ws", "fail" if failures > _f0 else "pass")
+    _f0 = failures
     if run({"hook_event_name": "SessionStart", "cwd": other, "source": "startup"}) is not None:
         failures += 1
         print("FAIL sessionstart other")
+    _record("standalone sessionstart other", "fail" if failures > _f0 else "pass")
+    _f0 = failures
     if run({"hook_event_name": "SessionStart", "cwd": syn, "source": "startup"}) is not None:
         failures += 1
         print("FAIL sessionstart synthetic")
+    _record("standalone sessionstart synthetic", "fail" if failures > _f0 else "pass")
 
-    memo_failures, memo_checks = _private_root_memo()
+    _mark = len(_RECORDS)
+    memo_result = _private_root_memo()
+    memo_failures, memo_checks = memo_result[0], memo_result[1]
     failures += memo_failures
-    link_failures, link_checks = _link_dotdot()
+    memo_added = _tally_since(_mark)
+    _mark = len(_RECORDS)
+    link_result = _link_dotdot()
+    link_failures, link_checks = link_result[0], link_result[1]
     failures += link_failures
-    log_failures, log_checks = _log_junction()
+    link_added = _tally_since(_mark)
+    _mark = len(_RECORDS)
+    log_result = _log_junction()
+    log_failures, log_checks = log_result[0], log_result[1]
     failures += log_failures
-    link_shell_failures, link_shell_checks = _new_item_link_outside()
+    log_added = _tally_since(_mark)
+    _mark = len(_RECORDS)
+    link_shell_result = _new_item_link_outside()
+    link_shell_failures, link_shell_checks = link_shell_result[0], link_shell_result[1]
     failures += link_shell_failures
+    link_shell_added = _tally_since(_mark)
     total = len(cases) * 2 + 3 + memo_checks + link_checks + log_checks + link_shell_checks
-    print(f"{total - failures}/{total} passed")
+    legacy_line = f"{total - failures}/{total} passed"
+    _collect("tally invariant", _tally_invariant(
+        cases,
+        helper_returns={"memo": memo_result, "link": link_result,
+                        "log": log_result,
+                        "link_shell": link_shell_result},
+        helper_added={"memo": memo_added, "link": link_added, "log": log_added,
+                      "link_shell": link_shell_added},
+        legacy_checks={"memo": memo_checks, "link": link_checks, "log": log_checks,
+                       "link_shell": link_shell_checks},
+        legacy_failures=failures, legacy_total=total, loop_records=loop_records,
+        printed_line_pass=legacy_line, printed_line_fail=legacy_line))
+    print(legacy_line)
+    failures += sum(1 for _, s in _RECORDS if s == "fail")
     return 1 if failures else 0
 
 
@@ -576,6 +910,8 @@ def _private_root_memo() -> tuple[int, int]:
                     failures += 1
 
         # Incomplete closure must not authorize memo reuse.
+        _closure_mark = len(_RECORDS)
+        _closure_counted = checks
         checks += 1
         incomplete_root = os.path.join(tmp, "incomplete-store")
         os.makedirs(incomplete_root, exist_ok=True)
@@ -591,17 +927,23 @@ def _private_root_memo() -> tuple[int, int]:
             guard._PRIVATE["roots"] = ["/poison"]
             os.environ["PBZ_PRIVATE_ROOT"] = incomplete_root
             denied = guard.global_denied(guard.norm(incomplete_note))
+            _record("memo closure: denial under poisoned memo", "pass" if denied else "fail")
             if not denied:
                 print("FAIL incomplete closure failed to deny private note")
                 failures += 1
-            if guard._PRIVATE["stamp"] is not None:
+            _stamp_cached = guard._PRIVATE["stamp"] is not None
+            _record("memo closure: no stamp cached", "fail" if _stamp_cached else "pass")
+            if _stamp_cached:
                 print("FAIL incomplete closure cached a stamp")
                 failures += 1
         guard._PRIVATE["stamp"] = None
-        if not guard.global_denied(guard.norm(incomplete_note)):
+        _denied_restored = guard.global_denied(guard.norm(incomplete_note))
+        _record("memo closure: denial after restore", "pass" if _denied_restored else "fail")
+        if not _denied_restored:
             print("FAIL incomplete-store not denied after restoring closure")
             failures += 1
         checks += 1
+        _block_assert("memo incomplete closure", _closure_mark, checks - _closure_counted, 3)
 
         # readlink failure on an alias must not authorize a complete memo.
         chain_rl = os.path.join(tmp, "readlink-fail")
@@ -768,14 +1110,20 @@ def _link_dotdot() -> tuple[int, int]:
             return failures, checks
         links.append(jump)
         via_model = os.path.join(tmp, "jump", "..", "ws", "Sales.SemanticModel", "definition", "model.tmdl")
+        _pair1_mark = len(_RECORDS)
+        _pair1_counted = checks
         checks += 1
-        if not os.path.isfile(via_model):
+        _opened_model = os.path.isfile(via_model)
+        if not _opened_model:
             failures += 1
             print("FAIL junction path did not open the model")
+        _record("link pair 1: junction path opens the model", "pass" if _opened_model else "fail")
         reason = guard.classify_path(via_model)
         if reason != "definition":
             failures += 1
             print(f"FAIL classify model through junction: {reason}")
+        _record("link pair 1: classify model through junction", "pass" if reason == "definition" else "fail")
+        _block_assert("link pair 1", _pair1_mark, checks - _pair1_counted, 2)
         private = os.path.join(tmp, "private")
         os.makedirs(private)
         secret = os.path.join(private, "state.json")
@@ -786,13 +1134,20 @@ def _link_dotdot() -> tuple[int, int]:
         guard._PRIVATE["stamp"] = None
         try:
             via_private = os.path.join(tmp, "jump", "..", "private", "state.json")
+            _pair2_mark = len(_RECORDS)
+            _pair2_counted = checks
             checks += 1
-            if not os.path.isfile(via_private):
+            _opened_private = os.path.isfile(via_private)
+            if not _opened_private:
                 failures += 1
                 print("FAIL junction path did not open the private file")
-            if not guard.global_denied(guard.norm(via_private)):
+            _record("link pair 2: junction path opens the private file", "pass" if _opened_private else "fail")
+            _denied_private = guard.global_denied(guard.norm(via_private))
+            _record("link pair 2: private file through junction denied", "pass" if _denied_private else "fail")
+            if not _denied_private:
                 failures += 1
                 print("FAIL private file through junction was not denied")
+            _block_assert("link pair 2", _pair2_mark, checks - _pair2_counted, 2)
         finally:
             guard._PRIVATE["stamp"] = None
             if previous_private is None:
@@ -904,6 +1259,7 @@ def _log_junction() -> tuple[int, int]:
         link = os.path.join(private, "guard-log")
         if not make_junction(None, link, outside):
             print("SKIP")
+            _record("log junction unavailable", "skip")
             return 0, 1
         links.append(link)
         guard.log(None, "agent", "tool", "deny")

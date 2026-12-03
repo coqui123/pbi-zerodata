@@ -2174,12 +2174,345 @@ Console.WriteLine("truncation seams acceptance passed");
            and {k: v for k, v in tv["properties"].items() if k not in ("resolution_errors_total", "resolution_errors_truncated")} == tv_base_properties)
 
 
+def test_numeric_boundaries(tmp: Path) -> None:
+    """Offline .NET acceptance: exact J.Int boundaries, memory budget seams (Memory.OptionalCaps/PhaseDeadline/QueryTimeoutSeconds) and per-query timeout plumbing.
+
+    Requires the Windows .NET SDK; no Desktop connection. Source checks then confirm that both optional
+    memory phases share one clock and that every dispatch passes its allocation.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "numeric-boundaries"
+    helper.mkdir()
+    artifacts = tmp / "numeric-boundaries-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "NumericBoundaries.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+using System.Text.Json.Nodes;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+// PKG-T1-13: exact J.Int boundaries (E14-1) and the memory verb's shared budget seams (E03-3).
+// Collecting checks: one hosted run reports every failing label before the single Assert at the end.
+var t113Failures = new List<string>();
+void T113(bool ok, string label) { if (!ok) t113Failures.Add(label); }
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+// Exact-signature resolution, as in the truncation seams acceptance: a missing or mismatched seam
+// resolves to null, so its checks fail as collected labels instead of crashing the harness.
+static MethodInfo? Resolve(Type type, string name, BindingFlags flags, Type ret, params Type[] ps) =>
+    type.GetMethods(flags).FirstOrDefault(m => m.Name == name && !m.IsGenericMethodDefinition
+        && m.ReturnType == ret && m.GetParameters().Select(p => p.ParameterType).SequenceEqual(ps));
+
+// E14-1: J.Int on one JSON value: the integer (invariant culture), "null", BAD_REQUEST, or a throw
+// marker for any other exception.
+static string Probe(string literal)
+{
+    var o = JsonNode.Parse("{\"x\":" + literal + "}")!.AsObject();
+    try { var v = J.Int(o, "x"); return v.HasValue ? v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "null"; }
+    catch (Exception e) { return e.GetType().Name == "BadRequestException" ? "BAD_REQUEST" : "<throw:" + e.GetType().Name + ">"; }
+}
+static string ProbeAbsent()
+{
+    var o = JsonNode.Parse("{}")!.AsObject();
+    try { var v = J.Int(o, "x"); return v.HasValue ? v.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "null"; }
+    catch (Exception e) { return e.GetType().Name == "BadRequestException" ? "BAD_REQUEST" : "<throw:" + e.GetType().Name + ">"; }
+}
+// Defect inputs: non-integers inside the old 1e-9 tolerance, and exact values at the ends of the int range.
+T113(Probe("1.0000000001") == "BAD_REQUEST", "E14-1: 1.0000000001 rejected");
+T113(Probe("5e-324") == "BAD_REQUEST", "E14-1: 5e-324 rejected");
+T113(Probe("1.5") == "BAD_REQUEST", "E14-1: 1.5 rejected");
+T113(Probe("2147483647.0") == "2147483647", "E14-1: 2147483647.0 accepted");
+T113(Probe("-2147483647.0") == "-2147483647", "E14-1: -2147483647.0 accepted");
+T113(Probe("-2147483648.0") == "-2147483648", "E14-1: -2147483648.0 accepted");
+T113(Probe("2147483646.9999999999") == "2147483647", "E14-1: 2147483646.9999999999 parses to exactly 2147483647.0 and is accepted");
+T113(Probe("2147483648.0") == "BAD_REQUEST", "E14-1: 2147483648.0 rejected");
+T113(Probe("-2147483649.0") == "BAD_REQUEST", "E14-1: -2147483649.0 rejected");
+// Controls: behavior that must not change.
+T113(Probe("5") == "5", "E14-1 control: 5");
+T113(Probe("5.0") == "5", "E14-1 control: 5.0");
+T113(Probe("1e2") == "100", "E14-1 control: 1e2");
+T113(Probe("-0.0") == "0", "E14-1 control: -0.0");
+T113(Probe("2147483646.0") == "2147483646", "E14-1 control: 2147483646.0");
+T113(Probe("2147483647") == "2147483647", "E14-1 control: 2147483647");
+T113(Probe("-2147483648") == "-2147483648", "E14-1 control: -2147483648");
+T113(Probe("9007199254740993") == "BAD_REQUEST", "E14-1 control: 9007199254740993 rejected");
+T113(Probe("\"5\"") == "BAD_REQUEST", "E14-1 control: string rejected");
+T113(Probe("true") == "BAD_REQUEST", "E14-1 control: boolean rejected");
+T113(Probe("null") == "null", "E14-1 control: null field");
+T113(ProbeAbsent() == "null", "E14-1 control: absent field");
+// Class-level: 4194303.9999999993 parses to a non-integer double within 1e-9 of 4194304.
+T113(Probe("4194303.9999999993") == "BAD_REQUEST", "class: J.Int 4194303.9999999993 rejected");
+
+// E03-3 seams: OptionalCaps(T) gives the (predicates, integrity, total) caps, PhaseDeadline(start, cap,
+// total) a phase's deadline on the shared clock, and QueryTimeoutSeconds(remaining, T) the whole seconds
+// one query may use.
+var capsM = Resolve(typeof(Memory), "OptionalCaps", SF, typeof((double, double, double)), typeof(int));
+var deadlineM = Resolve(typeof(Memory), "PhaseDeadline", SF, typeof(double), typeof(double), typeof(double), typeof(double));
+var allocM = Resolve(typeof(Memory), "QueryTimeoutSeconds", SF, typeof(int), typeof(double), typeof(int));
+T113(capsM != null, "S1: Memory.OptionalCaps seam present");
+T113(deadlineM != null, "S1: Memory.PhaseDeadline seam present");
+T113(allocM != null, "S1: Memory.QueryTimeoutSeconds seam present");
+
+static (double, double, double)? Caps(MethodInfo? m, int t)
+{
+    if (m is null) return null;
+    try { var r = m.Invoke(null, new object?[] { t })!; var ty = r.GetType();
+        return ((double)ty.GetField("Item1")!.GetValue(r)!, (double)ty.GetField("Item2")!.GetValue(r)!, (double)ty.GetField("Item3")!.GetValue(r)!); }
+    catch (TargetInvocationException) { return null; }
+}
+static double? Deadline(MethodInfo? m, double a, double b, double c)
+{
+    if (m is null) return null;
+    try { return (double)m.Invoke(null, new object?[] { a, b, c })!; } catch (TargetInvocationException) { return null; }
+}
+static int? Alloc(MethodInfo? m, double r, int t)
+{
+    if (m is null) return null;
+    try { return (int)m.Invoke(null, new object?[] { r, t })!; } catch (TargetInvocationException) { return null; }
+}
+
+T113(Caps(capsM, 1) == (30.0, 15.0, 45.0), "E03-3 caps: T=1");
+T113(Caps(capsM, 45) == (225.0, 90.0, 315.0), "E03-3 caps: T=45");
+T113(Caps(capsM, 60) == (300.0, 120.0, 420.0), "E03-3 caps: T=60");
+T113(Caps(capsM, 90) == (450.0, 180.0, 630.0), "E03-3 caps: T=90");
+T113(Caps(capsM, 3600) == (900.0, 300.0, 1200.0), "E03-3 caps: T=3600");
+T113(Deadline(deadlineM, 0, 225, 315) == 225.0, "E03-3 PhaseDeadline: (0, 225, 315)");
+T113(Deadline(deadlineM, 400, 180, 630) == 580.0, "E03-3 PhaseDeadline: (400, 180, 630)");
+T113(Deadline(deadlineM, 500, 180, 630) == 630.0, "class: PhaseDeadline(500, 180, 630) total cap binds");
+T113(Alloc(allocM, 30.5, 60) == 30, "E03-3 QueryTimeoutSeconds: (30.5, 60)");
+T113(Alloc(allocM, 0.5, 60) == 0, "E03-3 QueryTimeoutSeconds: (0.5, 60)");
+T113(Alloc(allocM, 0.999, 60) == 0, "E03-3 QueryTimeoutSeconds: (0.999, 60)");
+T113(Alloc(allocM, 1.0, 60) == 1, "E03-3 QueryTimeoutSeconds: (1.0, 60)");
+T113(Alloc(allocM, 500, 60) == 60, "E03-3 QueryTimeoutSeconds: (500, 60)");
+T113(Alloc(allocM, 45, 30) == 30, "E03-3 QueryTimeoutSeconds: (45, 30)");
+T113(Alloc(allocM, 120, 3600) == 120, "E03-3 QueryTimeoutSeconds: (120, 3600)");
+T113(Alloc(allocM, 90.0, 45) == 45, "E03-3 QueryTimeoutSeconds: (90.0, 45)");
+T113(Alloc(allocM, 89.2, 45) == 45, "E03-3 QueryTimeoutSeconds: (89.2, 45)");
+T113(Alloc(allocM, 44.2, 45) == 44, "class: QueryTimeoutSeconds(44.2, 45) floor at T=45");
+
+// S2: Conn.Rows, Table and Row1 take an optional per-query timeout (int?, default null) as their last parameter.
+static bool HasOptionalTimeout(MethodInfo m)
+{
+    var ps = m.GetParameters();
+    return ps.Length > 0 && ps[ps.Length - 1].ParameterType == typeof(int?)
+        && ps[ps.Length - 1].HasDefaultValue && ps[ps.Length - 1].DefaultValue is null;
+}
+T113(typeof(Conn).GetMethods().Where(m => m.Name == "Rows").Any(HasOptionalTimeout), "S2: Conn.Rows optional timeout parameter");
+T113(typeof(Conn).GetMethods().Where(m => m.Name == "Table").Any(HasOptionalTimeout), "S2: Conn.Table optional timeout parameter");
+T113(typeof(Conn).GetMethods().Where(m => m.Name == "Row1").Any(HasOptionalTimeout), "S2: Conn.Row1 optional timeout parameter");
+
+if (t113Failures.Count > 0)
+{
+    foreach (var f in t113Failures) Console.WriteLine("numeric boundaries failure: " + f);
+    Console.WriteLine("numeric boundaries failures: " + t113Failures.Count);
+    return 1;
+}
+Console.WriteLine("numeric boundaries acceptance passed");
+return 0;
+''', "utf-8")
+    label = "offline numeric boundaries: exact J.Int values, budget seams and dispatch plumbing"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    last_labels: list[str] = []
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "NumericBoundaries.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            break
+        out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
+        # The harness prints one line per collected failure; surface each as its own
+        # expect below (the runner truncates long detail values, which would hide
+        # the tail of the list if it were passed through as one detail string).
+        last_labels = [l[len("numeric boundaries failure: "):] for l in out_lines
+                       if l.startswith("numeric boundaries failure: ")]
+        failure_count = next((int(l.rsplit(" ", 1)[1]) for l in out_lines
+                              if l.startswith("numeric boundaries failures: ")), None)
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"numeric boundaries acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "failures": failure_count,
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"numeric boundaries build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+    for lab in last_labels:
+        expect(f"numeric boundaries check: {lab}", False)
+
+    # S3-S9: the shared clock, the budget wiring and the per-query timeout plumbing live in method
+    # bodies that reflection cannot see, so they are checked in the engine sources.
+    memory_src = (S / "engine" / "Memory.cs").read_text("utf-8")
+    connect_src = (S / "engine" / "Connect.cs").read_text("utf-8")
+
+    def _cs_body(src: str, signature: str) -> str:
+        # Brace-matched body after the first occurrence of signature; "" when the method is missing or
+        # its braces never balance, so a missing method fails its checks instead of crashing the run.
+        try:
+            j = src.index("{", src.index(signature))
+        except ValueError:
+            return ""
+        depth = 0
+        for k in range(j, len(src)):
+            if src[k] == "{":
+                depth += 1
+            elif src[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[j:k + 1]
+        return ""
+
+    run_body = _cs_body(memory_src, "public static JsonObject Run(Req req, Ctx ctx)")
+    integrity_body = _cs_body(memory_src, "static RiMaps RunIntegrity")
+    predicates_body = _cs_body(memory_src, "static Dictionary<ColumnMeta, bool> RunPredicates")
+    rows_body = _cs_body(connect_src, "public List<object?[]> Rows(string text")
+    table_body = _cs_body(connect_src, "public (List<string> Columns, List<object?[]> Rows) Table(string text")
+    row1_body = _cs_body(connect_src, "public object?[] Row1(string text")
+
+    # S3: Memory.Run starts the only stopwatch and hands the shared clock and the caps to both phases.
+    expect("S3: RunIntegrity starts no stopwatch",
+           bool(integrity_body) and "Stopwatch.StartNew" not in integrity_body, {"body_found": bool(integrity_body)})
+    expect("S3: RunPredicates starts no stopwatch",
+           bool(predicates_body) and "Stopwatch.StartNew" not in predicates_body, {"body_found": bool(predicates_body)})
+    expect("S3: Memory.Run starts exactly one shared stopwatch", run_body.count("Stopwatch.StartNew()") == 1,
+           {"count": run_body.count("Stopwatch.StartNew()")})
+    expect("S3: shared clock and caps passed to both phases",
+           re.search(r"var clock = Stopwatch\.StartNew\(\);", run_body) is not None
+           and re.search(r"RunPredicates\(conn, ctx, chosen, clock, caps\)", run_body) is not None
+           and re.search(r"RunIntegrity\(conn, ctx, ids, clock, caps\)", run_body) is not None,
+           {"body_found": bool(run_body)})
+    def _cs_signature(src: str, prefix: str) -> str:
+        # The full parameter list after prefix, with balanced parentheses (the caps
+        # parameter is a named tuple, so a [^)]* pattern would stop at its close).
+        try:
+            i = src.index(prefix)
+            j = src.index("(", i)
+        except ValueError:
+            return ""
+        depth = 0
+        for k in range(j, len(src)):
+            if src[k] == "(":
+                depth += 1
+            elif src[k] == ")":
+                depth -= 1
+                if depth == 0:
+                    return src[j:k + 1]
+        return ""
+
+    integrity_sig = _cs_signature(memory_src, "static RiMaps RunIntegrity")
+    predicates_sig = _cs_signature(memory_src, "static Dictionary<ColumnMeta, bool> RunPredicates")
+    expect("S3: both phase signatures accept the shared Stopwatch and the caps",
+           "Stopwatch clock" in integrity_sig and "Total) caps" in integrity_sig
+           and "Stopwatch clock" in predicates_sig and "Total) caps" in predicates_sig,
+           {"integrity": integrity_sig, "predicates": predicates_sig})
+
+    # S4: each phase deadline is PhaseDeadline over its own caps fields: predicates start at 0,
+    # integrity at the shared clock reading taken when the integrity phase starts.
+    expect("S4: Memory.Run computes caps via OptionalCaps",
+           re.search(r"var caps = OptionalCaps\(ctx\.TimeoutSec\);", run_body) is not None,
+           {"body_found": bool(run_body)})
+    expect("S4: predicates deadline from PhaseDeadline at phase start 0",
+           re.search(r"double deadline = PhaseDeadline\(0, caps\.Predicates, caps\.Total\);", predicates_body) is not None,
+           {"body_found": bool(predicates_body)})
+    expect("S4: integrity deadline from PhaseDeadline at its phase start",
+           re.search(r"double deadline = PhaseDeadline\(clock\.Elapsed\.TotalSeconds, caps\.Integrity, caps\.Total\);",
+                     integrity_body) is not None,
+           {"body_found": bool(integrity_body)})
+    _dl = integrity_body.find("double deadline = PhaseDeadline(")
+    _loop = integrity_body.find("foreach")
+    expect("S4: integrity deadline is assigned before the relationship loop",
+           0 <= _dl < _loop, {"deadline_at": _dl, "loop_at": _loop})
+
+    # S5/S6: at each dispatch site the allocation is the phase deadline minus a fresh shared-clock
+    # reading, capped by the request timeout, computed after the query assignment is complete; a
+    # zero allocation breaks before the dispatch without a reset, and the dispatch passes it.
+    alloc_rx = re.compile(r"(?:int|var)\s+(\w+)\s*=\s*QueryTimeoutSeconds\(\s*deadline\s*-\s*clock\.Elapsed\.TotalSeconds\s*,"
+                          r"\s*ctx\.TimeoutSec\s*\)")
+
+    def _site(body: str, dispatch: str, label: str, construction: tuple[str, ...]) -> None:
+        alloc = alloc_rx.search(body)
+        var = alloc.group(1) if alloc else None
+        assign = body.find("string q = ")
+        assign_end = body.find(";", assign) if assign >= 0 else -1
+        statement = body[assign:assign_end] if assign >= 0 and assign_end >= 0 else ""
+        expect(f"S5: {label} allocation form and order",
+               alloc is not None and assign_end >= 0 and alloc.start() > assign_end
+               and all(part in statement for part in construction),
+               {"allocation": var, "assignment_complete": assign_end >= 0, "statement": statement})
+        after = body[alloc.end():] if alloc else ""
+        call = re.search(dispatch.replace("VAR", re.escape(var)), after) if var else None
+        expect(f"S5/S6: {label} dispatch passes the allocation", call is not None, {"allocation": var})
+        gap = after[:call.start()] if call else ""
+        expect(f"S6: {label} zero allocation breaks without reset",
+               call is not None and "conn.Reset()" not in gap
+               and re.search(r"if\s*\(\s*" + re.escape(var) + r"\s*==\s*0\s*\)\s*break;", gap) is not None,
+               {"allocation": var, "dispatch_found": call is not None})
+
+    fallback_at = predicates_body.find("foreach (var c in cols)")
+    grouped_body = predicates_body[:fallback_at] if fallback_at >= 0 else predicates_body
+    fallback_body = predicates_body[fallback_at:] if fallback_at >= 0 else ""
+    _site(integrity_body, r"conn\.Row1\(q,\s*VAR\)", "integrity", ("EVALUATE ROW(", "COUNTROWS"))
+    _site(grouped_body, r"conn\.Table\(q,\s*1,\s*VAR\)", "grouped", ("EVALUATE ROW(", 'string.Join(", ", parts)'))
+    _site(fallback_body, r"conn\.Row1\(q,\s*VAR\)", "fallback", ("EVALUATE ROW(", "PredicateExpr(c)"))
+
+    # S7/S8: Row1 forwards its timeout; Rows and Table apply it to the command timeout and pass it
+    # to the guard, and the null path keeps the existing guard call (no seconds argument).
+    expect("S7: Conn.Row1 forwards its timeout to Rows",
+           re.search(r"Rows\(text,\s*1,\s*timeoutSec\)", row1_body) is not None, {"body_found": bool(row1_body)})
+    for name, body in (("Rows", rows_body), ("Table", table_body)):
+        expect(f"S8: Conn.{name} applies the timeout to CommandTimeout",
+               re.search(r"cmd\.CommandTimeout = timeoutSec \?\? _ctx\.TimeoutSec;"
+                         r"|cmd\.CommandTimeout = timeoutSec\.HasValue \? timeoutSec\.Value : _ctx\.TimeoutSec;", body) is not None,
+               {"body_found": bool(body)})
+        expect(f"S8: Conn.{name} passes the timeout to Guard and keeps the null guard path",
+               re.search(r"timeoutSec\.HasValue \? _ctx\.Guard\(work, timeoutSec\.Value\) : _ctx\.Guard\(work\)", body) is not None,
+               {"body_found": bool(body)})
+
+    # S9: per loop site, the coarse deadline check and break remain, and each catch keeps its own
+    # timeout recovery (reset, then break or continue as at the base).
+    coarse_rx = r"clock\.Elapsed\.TotalSeconds >= deadline\) break;"
+    timeout_rx = r"ErrorClass\.TIMEOUT\)\s*\{\s*try \{ conn\.Reset\(\); \} catch \{ \}\s*%s;"
+    expect("S9: RunIntegrity resets exactly once", integrity_body.count("conn.Reset()") == 1,
+           {"count": integrity_body.count("conn.Reset()")})
+    expect("S9: RunPredicates resets exactly twice", predicates_body.count("conn.Reset()") == 2,
+           {"count": predicates_body.count("conn.Reset()")})
+    expect("S9: integrity loop keeps its coarse deadline check",
+           len(re.findall(coarse_rx, integrity_body)) == 1, {"count": len(re.findall(coarse_rx, integrity_body))})
+    expect("S9: grouped loop keeps its coarse deadline check",
+           len(re.findall(coarse_rx, grouped_body)) == 1, {"count": len(re.findall(coarse_rx, grouped_body))})
+    expect("S9: fallback loop keeps its coarse deadline check",
+           len(re.findall(coarse_rx, fallback_body)) == 1, {"count": len(re.findall(coarse_rx, fallback_body))})
+    for _region, _dispatch, _label in ((integrity_body, "conn.Row1(", "integrity"),
+                                       (grouped_body, "conn.Table(", "grouped"),
+                                       (fallback_body, "conn.Row1(", "fallback")):
+        _coarse = _region.find("clock.Elapsed.TotalSeconds >= deadline")
+        _call = _region.find(_dispatch)
+        expect(f"S9: {_label} coarse check precedes its dispatch",
+               0 <= _coarse < _call, {"coarse_at": _coarse, "dispatch_at": _call})
+    expect("S9: integrity TIMEOUT branch resets then breaks",
+           re.search(timeout_rx % "break", integrity_body) is not None, {"body_found": bool(integrity_body)})
+    expect("S9: grouped TIMEOUT branch resets then continues",
+           re.search(timeout_rx % "continue", grouped_body) is not None, {"body_found": bool(grouped_body)})
+    expect("S9: fallback TIMEOUT branch resets then breaks",
+           re.search(timeout_rx % "break", fallback_body) is not None, {"body_found": bool(fallback_body)})
+
+
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
+    test_numeric_boundaries(tmp)
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")
