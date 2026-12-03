@@ -987,6 +987,70 @@ def _workflow_env(fields, indent):
     return {key: value for key, (value, _) in _workflow_fields(lines, indent).items()}
 
 
+def _shell_family(value):
+    word = _strip_properties(_flow_strip_comments(value)).strip() \
+        .strip('"').strip("'").lower()
+    if not word:
+        return ''
+    first = word.split()[0].replace('\\', '/').rsplit('/', 1)[-1]
+    if first.endswith('.exe'):
+        first = first[:-4]
+    if first in ('bash', 'sh'):
+        return 'bash'
+    if first in ('pwsh', 'powershell'):
+        return 'pwsh'
+    return first
+
+
+def _defaults_shell(fields):
+    if 'defaults' not in fields:
+        return ''
+    value, lines = fields['defaults']
+    value = _strip_properties(_flow_strip_comments(value)).strip()
+    if value.startswith('{'):
+        pairs = _flow_mapping(_flow_strip_comments(value))
+        run_value = pairs.get('run', '').strip()
+        if run_value.startswith('{'):
+            inner = _flow_mapping(_flow_strip_comments(run_value))
+            return _shell_family(inner.get('shell', ''))
+        return ''
+    substantive = [len(line) - len(line.lstrip()) for line in lines
+                   if line.strip() and not line.lstrip().startswith('#')
+                   and not _is_property_only(line)]
+    if not substantive:
+        return ''
+    sub = _workflow_fields(lines, substantive[0])
+    if 'run' not in sub:
+        return ''
+    run_value, run_lines = sub['run']
+    run_value = _strip_properties(_flow_strip_comments(run_value)).strip()
+    if run_value.startswith('{'):
+        inner = _flow_mapping(_flow_strip_comments(run_value))
+        return _shell_family(inner.get('shell', ''))
+    sub_indents = [len(line) - len(line.lstrip()) for line in run_lines
+                   if line.strip() and not line.lstrip().startswith('#')
+                   and not _is_property_only(line)]
+    if not sub_indents:
+        return ''
+    inner = _workflow_fields(run_lines, sub_indents[0])
+    if 'shell' not in inner:
+        return ''
+    return _shell_family(inner['shell'][0])
+
+
+def _runner_shell(fields):
+    value, lines = fields.get('runs-on', ('', []))
+    text = (_flow_strip_comments(value) + '\n'
+            + '\n'.join(_flow_strip_comments(line) for line in lines)).lower()
+    if '${{' in text:
+        return ''
+    if 'ubuntu' in text or 'macos' in text:
+        return 'bash'
+    if 'windows' in text:
+        return 'pwsh'
+    return ''
+
+
 def _is_property_position(text, i):
     following = i
     j = i - 1
@@ -1645,6 +1709,9 @@ def _workflow_steps(text):
                     f'unsupported alias field key: {_field_key}')
         inherited = {**workflow_env, **_workflow_env(fields, _field_indent + 2)}
         env = {key: inherited[key] for key in ('PBZ_CI_CONTROLS',) if key in inherited}
+        job_shell = _defaults_shell(fields) \
+            or _defaults_shell(workflow) \
+            or _runner_shell(fields)
         steps_value, step_lines = fields.get('steps', ('', []))
         _flow_value = _strip_properties(_flow_strip_comments(steps_value)).strip()
         if _flow_value.startswith('['):
@@ -1678,10 +1745,10 @@ def _workflow_steps(text):
                 flow_run = _flow_scalar(pairs['run'])
                 if flow_run.startswith('*'):
                     raise ValueError(f'unsupported alias run value: {flow_run[:60]}')
-                flow_shell = _flow_scalar(pairs['shell']).strip().lower() \
+                flow_shell = _shell_family(_flow_scalar(pairs['shell'])) \
                     if 'shell' in pairs else ''
                 steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run,
-                                  shell=flow_shell))
+                                  shell=flow_shell or job_shell))
 
         if steps_value:
             if not (steps_value.startswith('[') and steps_value.endswith(']')):
@@ -2287,10 +2354,8 @@ def _workflow_steps(text):
                     raise ValueError(f'unsupported alias run value: {run[:60]}')
                 shell = ''
                 if 'shell' in step_fields:
-                    shell = _strip_properties(
-                        _flow_strip_comments(step_fields['shell'][0])
-                    ).strip().strip('"').strip("'").lower()
-                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell))
+                    shell = _shell_family(step_fields['shell'][0])
+                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell or job_shell))
     return steps
 
 
@@ -7585,6 +7650,104 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertEqual(_executor_problems(text), [])
         self.assertEqual(_equivalence_suffix_problems(
             text, 'offline', {'--inventory-only'}), [])
+        for inherited in (
+                "jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run:\n        shell: bash\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "defaults:\n  run:\n    shell: bash\n"
+                "jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n",
+                "jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"
+                "        shell: bash --noprofile --norc -e -o pipefail {0}\n",
+                "jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n"):
+            problems = _executor_problems(inherited)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (inherited, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                inherited, 'offline', {'--inventory-only'}), inherited)
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest  # was ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: ${{ matrix.os }}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: ${{ matrix.ubuntu_runner }}\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run:\n        shell: bash\n"
+                "    steps: [{run: 'python tests\\ci_equivalence.py --inventory-only'}]\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults: {run: {shell: bash}}\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run: {shell: bash}\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        for shell_form in ('sh', '/usr/bin/bash', 'bash.exe'):
+            text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests\\ci_equivalence.py --inventory-only\n"
+                    "        shell: " + shell_form + "\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (shell_form, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                text, 'offline', {'--inventory-only'}), shell_form)
+        text = ("jobs:\n  offline:\n    runs-on: macos-latest\n    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("defaults:\n  run:\n    shell: pwsh\n"
+                "jobs:\n  offline:\n    runs-on: windows-latest\n"
+                "    defaults:\n      run:\n        shell: bash\n"
+                "    steps:\n"
+                "      - run: python tests\\ci_equivalence.py --inventory-only\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: python tests/run_offline.py\n"
                 "      - run: python -u tests/\"test_engine.py\"\n")
