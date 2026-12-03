@@ -229,6 +229,11 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
                     msg = (f"visual {vid} on page {pid} whose $schema declaration is missing or unusable; "
                            "its properties are masked in the mirror and were not checked")
                 add("warning", "UNSUPPORTED_SCHEMA", vrel, msg)
+            elif masked_input and state == "unsupported":
+                add("info", "UNSUPPORTED_SCHEMA", vrel,
+                    f"visual {vid} on page {pid} declares visualContainer schema {version}, "
+                    "which this build does not model; it was checked best-effort and is "
+                    "editable with pbz edit")
             if not masked and v.get("name") != vid:
                 add("error", "VISUAL_NAME_MISMATCH", vrel, f"visual name must equal its folder name ({vid})")
             pos = v.get("position")

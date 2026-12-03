@@ -1199,11 +1199,12 @@ def _recover(ws, project, transaction_id: str | None = None, *, _owns_lock=False
             else "RECOVERED" if results or stale_lock or _claimed_stale else "NOTHING_TO_RECOVER", "transactions": results}
 
 
-_SCOPED_HINT = ("visualContainer 2.13.0 visuals accept one verified edit, a new position.width number on a "
-                "table visual; revert the other changes in the mirror or make them in Power BI Desktop")
+_UNSUPPORTED_HINT = ("the visual declares a visualContainer schema this build does not model; a push "
+                     "must keep the $schema declaration bytes and a parseable candidate; revert the "
+                     "change in the mirror or make it in Power BI Desktop")
 
 
-def _scoped_candidate(text: str):
+def _candidate_root(text: str):
     """Parsed root of a push candidate, or None: no parse, not an object, or a non-ASCII number spelling."""
     try:
         root = pbir.parse_json(text)
@@ -1211,121 +1212,31 @@ def _scoped_candidate(text: str):
         return None
     if not isinstance(root, pbir.JObj):
         return None
-    for node in tokens._nodes(root):
+    stack = [root]
+    while stack:
+        node = stack.pop()
         if isinstance(node, pbir.JLit) and node.raw not in ("true", "false", "null") \
                 and not tokens.ASCII_NUMBER_RE.fullmatch(node.raw):
             return None
+        if isinstance(node, pbir.JObj):
+            stack.extend(value for _, value in node.pairs)
+        elif isinstance(node, pbir.JArr):
+            stack.extend(node.items)
     return root
 
 
-def _value_at(root, path: tuple):
-    node = root
-    for name in path:
-        node = node.get(name) if isinstance(node, pbir.JObj) else None
-    return node
-
-
-def _path_at(root, offset: int) -> tuple:
-    """Path of the deepest node whose span holds `offset`; the root path when no member does.
-
-    A member key's own span resolves to that member's path; whitespace between nodes resolves
-    to the enclosing container.
+def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], files: dict,
+                       new_real: dict) -> dict | None:
+    """The generic guard for a changed visual whose real file declares an unmodeled
+    visualContainer version (state "unsupported"). The real file must not have drifted
+    since pull, the detokenized candidate must parse as a JSON object with ASCII number
+    spellings only, and the candidate's $schema bytes must equal the real file's.
+    Every other change is carried, whether it came from pbz edit, style, or a direct
+    edit of the mirror file. Known-version and unrecognized visuals get no guard here.
     """
-    path, node = (), root
-    while True:
-        if isinstance(node, pbir.JObj):
-            for key, child in node.pairs:
-                if key.start <= offset < key.end:
-                    return path + (key.value,)
-                if child.start <= offset < child.end:
-                    path += (key.value,)
-                    node = child
-                    break
-            else:
-                return path
-        elif isinstance(node, pbir.JArr):
-            for index, child in enumerate(node.items):
-                if child.start <= offset < child.end:
-                    path += (index,)
-                    node = child
-                    break
-            else:
-                return path
-        else:
-            return path
-
-
-def _first_difference(real: str, real_span, cand: str, cand_span) -> int | None:
-    """Real-text offset of the first difference outside the two width spans (the whole texts without them).
-
-    The prefix pair is compared before the suffix pair. An offset at a segment end maps to the byte before.
-    """
-    if real_span and cand_span:
-        pairs = ((real[:real_span[0]], cand[:cand_span[0]], 0), (real[real_span[1]:], cand[cand_span[1]:], real_span[1]))
-    else:
-        pairs = ((real, cand, 0),)
-    for ours, theirs, base in pairs:
-        if ours != theirs:
-            index = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
-            return base + (index if index < len(ours) else index - 1)
-    return None
-
-
-def _scoped_refusal(real_text: str, real_bom: bytes, real_root, mirror_text: str, cand_text: str,
-                    cand_bom: bytes, model=None) -> dict | None:
-    """Refusal fields for one 2.13.0 visual, or None when its real bytes change only as verified."""
-    mirror_root, cand_root = _scoped_candidate(mirror_text), _scoped_candidate(cand_text)
-    if mirror_root is None or cand_root is None:
-        return {"reason": "unparseable_candidate"}
-    if cand_text == real_text and cand_bom == real_bom:
-        return None
-    if cand_bom != real_bom:
-        return {"paths": [tokens._scoped_path((), real_root)]}
-    width = ("position", "width")
-    real_w, mirror_w, cand_w = (_value_at(root, width) for root in (real_root, mirror_root, cand_root))
-
-    def numeric(node):
-        return isinstance(node, pbir.JLit) and bool(tokens.ASCII_NUMBER_RE.fullmatch(node.raw))
-
-    diff = pbir.changed_paths(real_root, real_text, cand_root, cand_text)
-    if diff and set(diff) == {width}:
-        # A sole width replacement, once or twice over (a respelled key whose
-        # value also changed records the path for both, per the total diff).
-        # Step (5) before the authorization refusal: with numeric spans on both
-        # sides, an outside-width byte difference reports its own path, never
-        # position.width; only a clean backstop reaches the width checks.
-        if numeric(real_w) and numeric(cand_w):
-            spans = ((real_w.start, real_w.end), (cand_w.start, cand_w.end))
-            offset = _first_difference(real_text, spans[0], cand_text, spans[1])
-            if offset is not None:
-                return {"paths": [tokens._scoped_path(_path_at(real_root, offset), real_root, model)]}
-        visual = real_root.get("visual")
-        kind = visual.get("visualType") if isinstance(visual, pbir.JObj) else None
-        if not (isinstance(kind, pbir.JStr) and kind.value == tokens.SCOPED_VERIFIED_EDITS[width]
-                and numeric(real_w) and numeric(mirror_w) and tokens._scoped_number(cand_w)):
-            return {"paths": [tokens._scoped_path(width, real_root, model)]}
-        return None
-    elif diff:
-        return {"paths": list(dict.fromkeys(tokens._scoped_path(path, real_root, model) for path in diff))}
-    # Byte backstop: identical outside the width scalars, whitespace and formatting included.
-    spans = ((real_w.start, real_w.end), (cand_w.start, cand_w.end)) if numeric(real_w) and numeric(cand_w) \
-        else (None, None)
-    offset = _first_difference(real_text, spans[0], cand_text, spans[1])
-    if offset is None:
-        return None
-    return {"paths": [tokens._scoped_path(_path_at(real_root, offset), real_root, model)]}
-
-
-def _scoped_guard(ws: Workspace, project: Project, changed: list[str], files: dict,
-                  captured_mirror: dict, new_real: dict) -> dict | None:
-    """Refuse a push that changes a visualContainer 2.13.0 visual outside the verified edit set.
-
-    Eligibility comes from the current real file only. Paths name no member inside an opaque subtree.
-    """
-    model, model_loaded = None, False
     for rel in changed:
         if rel.rsplit("/", 1)[-1].lower() != "visual.json" or not tokens._report_document(rel):
-            continue  # the same document predicate pull applies before the scoped route
+            continue  # the same document predicate pull applies before tokenizing
         try:
             raw = _checked_raw(_real_path(ws, rel), ws.root)
         except PbzError:
@@ -1334,23 +1245,25 @@ def _scoped_guard(ws: Workspace, project: Project, changed: list[str], files: di
             return {"verb": "push", "project": project.name, "result": "CONFLICT", "files": [rel],
                     "hint": "real files changed since pull (Desktop save?). Run `pbz pull --rebase`."}
         try:
-            real_text, real_bom = _split_bom(raw)
+            real_text, _real_bom = _split_bom(raw)
             real_root = pbir.parse_json(real_text)
         except (UnicodeDecodeError, pbir.JsonError):
-            continue  # not recognizable as 2.13.0; the existing flows govern this file
-        if tokens._pbir_declared_schema(rel, real_root) != tokens.SCOPED_PBIR_SCHEMA:
+            continue  # not recognizable; the existing flows govern this file
+        state, _version = tokens.visual_schema_state(real_root.get("$schema"))
+        if state != "unsupported":
             continue
-        if not model_loaded:
-            model_loaded = True
-            try:
-                model = real_model(project)
-            except Exception:
-                model = None
-        refusal = _scoped_refusal(real_text, real_bom, real_root, captured_mirror[rel][0], *new_real[rel],
-                                   model)
-        if refusal is not None:
-            return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel, **refusal,
-                    "hint": _SCOPED_HINT}
+        cand_text = new_real[rel][0]
+        cand_root = _candidate_root(cand_text)
+        if cand_root is None:
+            return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel,
+                    "reason": "unparseable_candidate", "hint": _UNSUPPORTED_HINT}
+        real_schema = real_root.get("$schema")
+        cand_schema = cand_root.get("$schema")
+        real_slice = real_text[real_schema.start:real_schema.end] if real_schema is not None else None
+        cand_slice = cand_text[cand_schema.start:cand_schema.end] if cand_schema is not None else None
+        if cand_slice != real_slice:
+            return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel,
+                    "paths": ["$schema"], "hint": _UNSUPPORTED_HINT}
     return None
 
 
@@ -1427,7 +1340,7 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
     if unknown_all:
         return {"verb": "push", "project": project.name, "result": "UNKNOWN_TOKEN",
                 "tokens": sorted(set(unknown_all))}
-    refused = _scoped_guard(ws, project, ch["changed"], files, captured_mirror, new_real)
+    refused = _unsupported_guard(ws, project, ch["changed"], files, new_real)
     if refused:
         return refused
     # Candidate bytes and the preconditions they were read against, before validation.
