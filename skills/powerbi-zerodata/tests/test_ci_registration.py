@@ -2325,6 +2325,11 @@ def _command_segments(line):
             buf.append(ch)
             i += 1
             continue
+        if ch == '\\' and i + 1 < len(line):
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
         if ch in ';|&':
             _prev_op = False
             if buf and buf[-1] in '><':
@@ -2366,15 +2371,19 @@ def _ends_continued(line):
     return True
 
 
-def _invocations(run):
-    found = []
+def _logical_lines(run):
     lines = []
     for line in _command_lines(run):
         if lines and _ends_continued(lines[-1]):
             lines[-1] = lines[-1][:-1] + line
         else:
             lines.append(line)
-    for line in lines:
+    return lines
+
+
+def _invocations(run):
+    found = []
+    for line in _logical_lines(run):
         for segment in _command_segments(_strip_run_comment(line)):
             found.extend(_segment_invocations(segment))
     return found
@@ -2610,6 +2619,15 @@ def _is_runner(run):
     return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run))
 
 
+def _has_controls_arg(run):
+    return any(arg == '--controls' or arg.startswith('--controls=')
+               for _script, args in _invocations(run) for arg in args)
+
+
+def _has_controls_reference(run):
+    return '--controls' in run or _has_controls_arg(run)
+
+
 def _has_rollout(args):
     return any(arg == '--rollout' or arg.startswith('--rollout=') for arg in args)
 
@@ -2630,7 +2648,7 @@ def _executor_problems(text):
         job, run = step['job'], step['run']
         if _is_executor(run):
             executor_jobs.add(job)
-        for line in _command_lines(run):
+        for line in _logical_lines(run):
             for segment in _command_segments(_strip_run_comment(line)):
                 seg_invocations = _segment_invocations(segment)
                 seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
@@ -6766,6 +6784,9 @@ def _operator_cut(tok):
             in_single = True
             i += 1
             continue
+        if ch == '\\' and i + 1 < len(tok):
+            i += 2
+            continue
         if ch in ';|><&':
             return i
         i += 1
@@ -7256,6 +7277,34 @@ class CiRegistrationTests(unittest.TestCase):
         problems = _executor_problems(text)
         self.assertTrue(any(problem == 'offline: missing executor invocation'
                             for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py --shards-only evidence\\;v2 --rollout\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', '--shards-only'))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python \\\n"
+                "          tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python \\\n"
+                "          other/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('unrecognised executor reference' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python \\\n"
+                "          other/run_off\\\n"
+                "          line.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: unrecognised executor reference: run_offline.py'
+            for problem in problems), problems)
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: |\n"
                 "          python tests/ci_equivalence.py $'\\'' \"--roll\\\n"
@@ -12952,9 +13001,24 @@ class CiRegistrationTests(unittest.TestCase):
             for step in _workflow_steps((root / '.github/workflows' / name).read_text()):
                 if not _is_executor(step['run']):
                     continue
-                self.assertNotIn('--controls', step['run'])
+                self.assertFalse(_has_controls_reference(step['run']),
+                                 step['run'])
                 self.assertNotIn('PBZ_CI_CONTROLS', step['run'])
                 self.assertIn('PBZ_CI_CONTROLS', step['env'])
+        assigned = 'opt=--controls\npython tests/run_offline.py "$opt" cfg'
+        self.assertFalse(_has_controls_arg(assigned))
+        self.assertTrue(_has_controls_reference(assigned))
+        quoted = 'python tests/run_offline.py --con"tro"ls cfg'
+        self.assertNotIn('--controls', quoted)
+        self.assertTrue(_has_controls_arg(quoted))
+        self.assertTrue(_has_controls_reference(quoted))
+        attached = "python tests/run_offline.py --controls=ci/alternate.json"
+        self.assertTrue(_has_controls_arg(attached))
+        self.assertTrue(_has_controls_reference(attached))
+        quoted_attached = 'python tests/run_offline.py --con"tro"ls=ci/alternate.json'
+        self.assertNotIn('--controls', quoted_attached)
+        self.assertTrue(_has_controls_arg(quoted_attached))
+        self.assertTrue(_has_controls_reference(quoted_attached))
 
     def test_workflow_discovers_multiline_run_with_env(self):
         text = """jobs:
