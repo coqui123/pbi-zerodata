@@ -2441,6 +2441,11 @@ def _executor_problems(text):
     job = None
     in_run = False
     _run_indent = None
+    _nest_container = None
+    _comment_run = None
+    _comment_container = None
+    _comment_block = None
+    _active_stack = []
     _in_jobs = False
     _jobs_flow = False
     _section_kind = None
@@ -2725,11 +2730,98 @@ def _executor_problems(text):
         if job in ('vendor-validator', 'live-synth'):
             continue
         _scope = _run_key_scope(line)
+        _nested_key = False
+        if not _inside and (_stripped == '-'
+                            or _stripped.startswith('- ')
+                            or _stripped.startswith('-\t')):
+            _nest_container = None
+            if _ind is not None:
+                while _active_stack and _active_stack[-1][0] >= _ind + 2:
+                    _active_stack.pop()
+        if not _inside and _is_mapping_key_line(line):
+            _ktext = _stripped
+            _kbody = _ktext[2:].lstrip() \
+                if _ktext.startswith('- ') else _ktext
+            _keff = _ind + (len(_ktext) - len(_kbody)) \
+                if _ind is not None else None
+            if _ktext.startswith('- '):
+                _nest_container = None
+            if _nest_container is not None and _keff is not None \
+                    and _keff <= _nest_container:
+                _nest_container = None
+            _nested_key = _nest_container is not None \
+                and _keff is not None and _keff > _nest_container
+            if _keff is not None and _ktext[:1] not in ('{', '['):
+                _kkey, _kvalue = _field_key_value(_strip_properties(_kbody))
+                while _active_stack and _active_stack[-1][0] >= _keff:
+                    _active_stack.pop()
+                if not _strip_properties(
+                        _flow_strip_comments(_kvalue)).strip():
+                    _active_stack.append((_keff, _kkey))
+                if not _nested_key and not _strip_properties(
+                        _flow_strip_comments(_kvalue)).strip():
+                    _nest_container = _keff
+        _comment_line = _stripped.startswith('#')
+        _content_col = None
+        _comment_nested = False
+        _comment_scalar = False
+        if _comment_line:
+            _hash = line.index('#')
+            _rest = line[_hash + 1:]
+            _content_col = _hash + 1 + (len(_rest) - len(_rest.lstrip()))
+            if _rest.strip():
+                if _comment_run is not None \
+                        and _content_col <= _comment_run[0]:
+                    _comment_run = None
+                if not _inside:
+                    if _comment_block is not None \
+                            and _content_col <= _comment_block:
+                        _comment_block = None
+                    _comment_scalar = _comment_block is not None
+                    if not _comment_scalar:
+                        _ctext0 = line[_content_col:]
+                        _cdash = _ctext0.startswith('- ')
+                        _cbody0 = _ctext0[2:].lstrip() if _cdash else _ctext0
+                        _ckcol = _content_col + (len(_ctext0) - len(_cbody0))
+                        if _flow_strip_comments(_ctext0).strip() == '-':
+                            _comment_container = None
+                        elif _cdash or _is_mapping_key_line(_ctext0):
+                            if _cdash:
+                                _comment_container = None
+                            if _comment_container is not None \
+                                    and _ckcol <= _comment_container:
+                                _comment_container = None
+                            _comment_nested = _comment_container is not None \
+                                and _ckcol > _comment_container
+                            if not _cdash and _ind is not None:
+                                _eff_ind = _content_col - 2 if _ind > 0 \
+                                    else _content_col - 1
+                                for _acol, _akey in reversed(_active_stack):
+                                    if _acol < _eff_ind:
+                                        if _akey in ('env', 'with'):
+                                            _comment_nested = True
+                                        break
+                            _cvalue0 = _strip_properties(
+                                _flow_strip_comments(_field_key_value(
+                                    _strip_properties(_cbody0))[1]))
+                            if not _comment_nested \
+                                    and _is_mapping_key_line(_ctext0) \
+                                    and _cbody0[:1] not in ('{', '[') \
+                                    and not _strip_properties(
+                                        _flow_strip_comments(
+                                            _cvalue0)).strip():
+                                _comment_container = _ckcol
+                            if _cvalue0[:1] in ('|', '>'):
+                                _comment_block = _ckcol
+        else:
+            _comment_run = None
+            _comment_container = None
+            _comment_block = None
         if _stripped.startswith('#') and _run_indent is not None \
                 and _ind is not None and _ind <= _run_indent:
             in_run = False
             _run_indent = None
-        if not _inside and _scope == 'line':
+        if not _inside and _scope == 'line' and not _nested_key:
             in_run = True
             _run_indent = _run_key_column(line)
         elif not _inside and _is_mapping_key_line(line):
@@ -2739,9 +2831,39 @@ def _executor_problems(text):
         if in_run and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
             _matched = True
         elif not in_run and not _inside and _scope == 'comment' \
+                and not _comment_nested and not _comment_scalar \
                 and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py',
                               line[len(_flow_strip_comments(line)):]):
             _matched = True
+        elif not in_run and not _inside and _comment_line \
+                and _comment_run is not None and _comment_run[1] == job \
+                and _content_col is not None \
+                and _content_col > _comment_run[0] \
+                and re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
+            _matched = True
+        if _comment_line and not _inside and not _comment_scalar \
+                and _scope == 'comment':
+            _ctext = line[len(_flow_strip_comments(line)):].strip()
+            if _ctext.startswith('#'):
+                _ctext = _ctext[1:].lstrip()
+            if _ctext.startswith('- '):
+                _ctext = _ctext[2:].lstrip()
+            if _ctext.startswith('? '):
+                _ctext = _ctext[2:].lstrip()
+            _ckey, _cvalue = _field_key_value(_strip_properties(_ctext))
+            _cvalue = _strip_properties(_flow_strip_comments(_cvalue))
+            if _ckey == 'run' and _cvalue[:1] in ('|', '>') \
+                    and not _comment_nested and _content_col is not None:
+                _craw = line[_content_col:]
+                _adv = 0
+                for _pfx in ('- ', '? '):
+                    if _craw.startswith(_pfx):
+                        _adv += 2
+                        _craw = _craw[2:]
+                        _adv += len(_craw) - len(_craw.lstrip())
+                        _craw = _craw.lstrip()
+                _adv += len(_craw) - len(_strip_properties(_craw))
+                _comment_run = (_content_col + _adv, job)
         if _matched:
             problem = f'{job}: direct suite invocation: {line.strip()}'
             if (_in_jobs and _section_kind is None) \
@@ -6496,6 +6618,210 @@ class CiRegistrationTests(unittest.TestCase):
                             for problem in problems), problems)
         self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          run: tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          run: tests/test_engine.py\n"
+                "        run: python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('offline: direct suite invocation')
+                            for problem in problems), problems)
+        for spelling in ("      # - run: |\n"
+                         "          # python tests/test_engine.py\n",
+                         "      # - run: |\n"
+                         "      #     python tests/test_engine.py\n",
+                         "#       - run: |\n"
+                         "#           python tests/test_engine.py\n",
+                         "      # - run: python tests/test_engine.py\n"):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    + spelling)
+            problems = _executor_problems(text)
+            self.assertTrue(any('tests/test_engine.py' in problem
+                                for problem in problems), (spelling, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      # - run: |\n"
+                "          # echo hello\n"
+                "# python tests/test_engine.py mentioned in a comment\n"
+                "          # python tests/test_other.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - env:\n"
+                "          LABEL: |\n"
+                "            -\n"
+                "          run: tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        # - run: |\n"
+                "        #     echo hello\n"
+                "        #   name: tests/test_engine.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "        # - run: |\n"
+                "        #     python tests/test_engine.py\n"
+                "        #   name: done\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      -\n"
+                "        run: python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('run: python tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      -   env:\n"
+                "            run: tests/test_alpha.py\n"
+                "          run: python tests/test_beta.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('run: python tests/test_beta.py' in problem
+                            for problem in problems), problems)
+        self.assertFalse(any('test_alpha' in problem
+                             for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      -   # step\n"
+                "        run: python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('run: python tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "#       - run: |\n"
+                "#\n"
+                "#           python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        # env:\n"
+                "        #   run: |\n"
+                "        #     tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        # run: |\n"
+                "        #     python tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      # - # step\n"
+                "      #     run: |\n"
+                "      #       python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - &first\n"
+                "        run: python tests/test_engine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('run: python tests/test_engine.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env: &shared\n"
+                "          run: tests/test_alpha.py\n"
+                "        run: python tests/test_beta.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('run: python tests/test_beta.py' in problem
+                            for problem in problems), problems)
+        self.assertFalse(any('test_alpha' in problem
+                             for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        # env: &shared\n"
+                "        #   run: tests/test_engine.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          KEEP: value\n"
+                "          # run: |\n"
+                "          #   python tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          KEEP: value\n"
+                "        # run: |\n"
+                "        #   python tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_alpha.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        # env:\n"
+                "        #   LABEL: |\n"
+                "        #     -\n"
+                "        #   run: tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        for header in ("# - run: &command |\n", "# - run: !!str |\n"):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      " + header +
+                    "      #     python tests/test_engine.py\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any('tests/test_engine.py' in problem
+                                for problem in problems), (header, problems))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        # env:\n"
+                "        #   LABEL: &lbl |\n"
+                "        #     -\n"
+                "        #   run: tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          KEEP: value\n"
+                "#         run: |\n"
+                "#           python tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "# run: |\n"
+                "#     python tests/test_alpha.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_alpha.py' in problem
+                            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          KEEP: value\n"
+                "        #   run: |\n"
+                "        #     python tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - name: Example\n"
+                "        env:\n"
+                "          KEEP: value\n"
+                "        # run: |\n"
+                "        #     python tests/test_alpha.py\n"
+                "        run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any('tests/test_alpha.py' in problem
+                            for problem in problems), problems)
         text = ("jobs:\n    serial:\n        steps:\n"
                 "            - run: python tests/run_offline.py\n"
                 "# Live jobs\n"
