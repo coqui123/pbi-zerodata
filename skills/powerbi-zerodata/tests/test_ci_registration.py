@@ -2571,10 +2571,10 @@ def _segment_invocations(segment):
                 pending = None
         if len(words) < 2:
             continue
-        executable = _unquote(words[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        executable = _word_unquote(words[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
         if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
             continue
-        script = _unquote(words[1]).replace('\\', '/')
+        script = _word_unquote(words[1]).replace('\\', '/')
         if script.startswith('./'):
             script = script[2:]
         args = [_shell_unquote(word) for word in words[2:]]
@@ -2667,7 +2667,11 @@ def _executor_problems(text):
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
-        for line in run.split('\n'):
+        seen_lines = set()
+        for line in list(run.split('\n')) + _logical_lines(run):
+            if line in seen_lines:
+                continue
+            seen_lines.add(line)
             if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
     for job, _ in _workflow_jobs(text):
@@ -3146,6 +3150,7 @@ def _strip_run_comment(line):
     out = []
     in_single = False
     in_double = False
+    at_word_start = True
     i = 0
     while i < len(line):
         ch = line[i]
@@ -3168,21 +3173,31 @@ def _strip_run_comment(line):
         if ch == '`' and i + 1 < len(line):
             out.append(ch)
             out.append(line[i + 1])
+            at_word_start = False
             i += 2
             continue
         if ch == '"':
             in_double = True
             out.append(ch)
+            at_word_start = False
             i += 1
             continue
         if ch == "'":
             in_single = True
             out.append(ch)
+            at_word_start = False
             i += 1
             continue
-        if ch == '#' and (i == 0 or line[i - 1] in ' \t'):
+        if ch == '\\' and i + 1 < len(line):
+            out.append(ch)
+            out.append(line[i + 1])
+            at_word_start = False
+            i += 2
+            continue
+        if ch == '#' and at_word_start:
             break
         out.append(ch)
+        at_word_start = ch in ' \t'
         i += 1
     return ''.join(out)
 
@@ -3220,6 +3235,11 @@ def _run_tokens(line):
             in_single = True
             buf.append(ch)
             i += 1
+            continue
+        if ch == '\\' and i + 1 < len(line):
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
             continue
         if ch in ' \t':
             if buf:
@@ -6414,7 +6434,8 @@ def _command_lines(text, _carry=None):
                     i = _end
                     continue
             if ch == '#' and not (frames and frames[-1][0] == 'param') \
-                    and (i == 0 or raw[i - 1] in ' \t;|&()<>'):
+                    and (i == 0 or (raw[i - 1] in ' \t;|&()<>'
+                                    and not _is_escaped(raw, i - 1))):
                 # A comment after a separator: the rest of the
                 # line is comment text, so no quote, frame, or
                 # case state may change after this point.
@@ -6500,7 +6521,8 @@ def _command_lines(text, _carry=None):
                     i = _end
                     continue
             if ch == '#' and not (frames and frames[-1][0] == 'param') \
-                    and (not out or out[-1] in ' \t'):
+                    and (not out or (out[-1] in ' \t'
+                                     and not _is_escaped(raw, i - 1))):
                 commented = True
                 break
             if frames and frames[-1][0] == 'cmd' and ch in 'ce' \
@@ -6797,6 +6819,12 @@ def _unquote(tok):
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
         return tok[1:-1]
     return tok
+
+
+def _word_unquote(tok):
+    if '"' in tok or "'" in tok:
+        return _shell_unquote(tok)
+    return _unquote(tok)
 
 
 def _equivalence_suffix_problems(text, job, expected):
@@ -7283,7 +7311,7 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(problem == 'offline: missing executor invocation'
                             for problem in problems), problems)
         self.assertTrue(_equivalence_suffix_problems(
-            text, 'offline', '--shards-only'))
+            text, 'offline', {'--shards-only'}))
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: |\n"
                 "          python \\\n"
@@ -7305,6 +7333,47 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(
             problem == 'offline: unrecognised executor reference: run_offline.py'
             for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/ci_equivalence.py\n"
+                "      - run: |\n"
+                "          python tests/test_en\\\n"
+                "          gine.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: python tests/test_engine.py'
+            for problem in problems), problems)
+        escaped_space = ("jobs:\n  offline:\n    steps:\n"
+                         "      - run: python tests/ci_equivalence.py --evidence my\\ --inventory-only\n")
+        self.assertTrue(_equivalence_suffix_problems(
+            escaped_space, 'offline', {'--inventory-only'}))
+        separate = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: python tests/ci_equivalence.py --evidence my --inventory-only\n")
+        self.assertEqual(_equivalence_suffix_problems(
+            separate, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py --inventory-only --evidence report\\ #1 --rollout\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem == 'offline: missing executor invocation'
+                            for problem in problems), problems)
+        self.assertTrue(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}))
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: |\n"
+                "          python tests/ci_equivalence.py --inventory-only --evidence report # --rollout\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_invocations('python tests/"ci_equivalence.py" --inventory-only'),
+                         [('tests/ci_equivalence.py', ['--inventory-only'])])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: py\"th\"on tests/ci_equivalence.py --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/\"ci_equivalence.py\" --inventory-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_equivalence_suffix_problems(
+            text, 'offline', {'--inventory-only'}), [])
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: |\n"
                 "          python tests/ci_equivalence.py $'\\'' \"--roll\\\n"
