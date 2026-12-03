@@ -112,6 +112,8 @@ public static class Memory
             ctx.LogText("memory: storage not attributed (storage ids only)" + (st.Truncated ? ", rows truncated" : "") + "\n" +
                         string.Join("\n", st.UnattributedIds));
 
+        var caps = OptionalCaps(ctx.TimeoutSec);
+        var clock = Stopwatch.StartNew();
         string predicateState = "OFF";
         var results = new Dictionary<ColumnMeta, bool>();
         if (predicates)
@@ -122,16 +124,38 @@ public static class Memory
                 .Where(c => PredicateKey(c) != null && (small || st.SizeOf(c) >= PredicateMinBytes))
                 .ToList();
             var chosen = wanted.OrderByDescending(st.SizeOf).ThenBy(c => c.Key, StringComparer.Ordinal).Take(MaxPredicateColumns).ToList();
-            results = RunPredicates(conn, ctx, chosen);
+            results = RunPredicates(conn, ctx, chosen, clock, caps);
             predicateState = results.Count == wanted.Count ? "DONE" : "PARTIAL";
         }
-        var ri = RunIntegrity(conn, ctx, ids);
+        var ri = RunIntegrity(conn, ctx, ids, clock, caps);
         return Ctx.Ok("memory", Build(ids, st, results, predicateState, ctx.Strict, ri));
     }
 
     /// <summary>A partial (truncated) storage total is a lower bound, so it can never establish
     /// that a model is small; truncated storage gets the conservative large-model policy.</summary>
     internal static bool IsSmallModel(long totalBytes, bool truncated) => !truncated && totalBytes < SmallModelBytes;
+
+    /// <summary>The optional analysis phases' caps for a request timeout: the predicates cap, the
+    /// integrity cap, and the section total (their sum), all in seconds.</summary>
+    internal static (double Predicates, double Integrity, double Total) OptionalCaps(int timeoutSec)
+    {
+        double predicates = Math.Clamp(timeoutSec * 5.0, 30.0, 900.0);
+        double integrity = Math.Clamp(timeoutSec * 2.0, 15.0, 300.0);
+        return (predicates, integrity, predicates + integrity);
+    }
+
+    /// <summary>A phase's deadline on the shared section clock: its own cap measured from the
+    /// phase's start, bounded by the section total cap.</summary>
+    internal static double PhaseDeadline(double phaseStartElapsed, double phaseCap, double totalCap)
+        => Math.Min(phaseStartElapsed + phaseCap, totalCap);
+
+    /// <summary>Whole seconds one query may still use: 0 (do not dispatch) when less than a
+    /// second remains, otherwise the remaining whole seconds capped by the request timeout.</summary>
+    internal static int QueryTimeoutSeconds(double remainingSeconds, int timeoutSec)
+    {
+        if (remainingSeconds < 1) return 0;
+        return Math.Min((int)Math.Floor(remainingSeconds), timeoutSec);
+    }
 
     // ------------------------------------------------------------------ metadata
 
@@ -402,15 +426,14 @@ public static class Memory
     /// Counts stay in this process and leave only as Buckets.Count. No key samples and no min/max.
     /// A query that errors is omitted; it does not fail the verb.
     /// </summary>
-    static RiMaps RunIntegrity(Conn conn, Ctx ctx, Ids ids)
+    static RiMaps RunIntegrity(Conn conn, Ctx ctx, Ids ids, Stopwatch clock, (double Predicates, double Integrity, double Total) caps)
     {
         var maps = new RiMaps();
         var skippedCols = new HashSet<ColumnMeta>();
-        var clock = Stopwatch.StartNew();
-        double budget = Math.Clamp(ctx.TimeoutSec * 2.0, 15.0, 300.0);
+        double deadline = PhaseDeadline(clock.Elapsed.TotalSeconds, caps.Integrity, caps.Total);
         foreach (var rel in ids.Relationships.Values)
         {
-            if (clock.Elapsed.TotalSeconds >= budget) break;
+            if (clock.Elapsed.TotalSeconds >= deadline) break;
             if (!rel.Active || rel.Private || rel.From == null || rel.To == null) continue;
             if (!ids.Imported.Contains(rel.From.Table) || !ids.Imported.Contains(rel.To.Table)) continue;
             try
@@ -418,7 +441,9 @@ public static class Memory
                 string table = Dax.QTable(rel.From.Table.Name);
                 string keyed = "NOT (" + rel.From.BlankPredicate + ")";
                 string q = "EVALUATE ROW(\"n\", COUNTROWS(FILTER(" + table + ", " + keyed + " && ISBLANK(RELATED(" + rel.To.Ref + ")))))";
-                long n = ColumnStats.L(conn.Row1(q)[0]);
+                int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
+                if (alloc == 0) break;
+                long n = ColumnStats.L(conn.Row1(q, alloc)[0]);
                 if (n < 0) n = 0;
                 maps.Rel[rel.Id] = n;
                 if (!skippedCols.Contains(rel.From))
@@ -465,14 +490,13 @@ public static class Memory
     }
 
     /// <summary>One ROW query per table; on an error, one query per column. Errors and timeouts omit the predicate.</summary>
-    static Dictionary<ColumnMeta, bool> RunPredicates(Conn conn, Ctx ctx, List<ColumnMeta> chosen)
+    static Dictionary<ColumnMeta, bool> RunPredicates(Conn conn, Ctx ctx, List<ColumnMeta> chosen, Stopwatch clock, (double Predicates, double Integrity, double Total) caps)
     {
         var results = new Dictionary<ColumnMeta, bool>();
-        var clock = Stopwatch.StartNew();
-        double budget = Math.Clamp(ctx.TimeoutSec * 5.0, 30.0, 900.0);
+        double deadline = PhaseDeadline(0, caps.Predicates, caps.Total);
         foreach (var group in chosen.GroupBy(c => c.Table))
         {
-            if (clock.Elapsed.TotalSeconds >= budget) break;
+            if (clock.Elapsed.TotalSeconds >= deadline) break;
             var cols = group.OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
             try
             {
@@ -482,7 +506,10 @@ public static class Memory
                     parts.Add("\"p" + i.ToString(CultureInfo.InvariantCulture) + "\"");
                     parts.Add(PredicateExpr(cols[i]));
                 }
-                var (names, rows) = conn.Table("EVALUATE ROW(" + string.Join(", ", parts) + ")", 1);
+                string q = "EVALUATE ROW(" + string.Join(", ", parts) + ")";
+                int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
+                if (alloc == 0) break;
+                var (names, rows) = conn.Table(q, 1, alloc);
                 if (rows.Count == 1)
                     for (int i = 0; i < names.Count; i++)
                     {
@@ -503,10 +530,13 @@ public static class Memory
                 }
                 foreach (var c in cols)
                 {
-                    if (clock.Elapsed.TotalSeconds >= budget) break;
+                    if (clock.Elapsed.TotalSeconds >= deadline) break;
                     try
                     {
-                        if (conn.Row1("EVALUATE ROW(\"p\", " + PredicateExpr(c) + ")")[0] is bool b) results[c] = b;
+                        string q = "EVALUATE ROW(\"p\", " + PredicateExpr(c) + ")";
+                        int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
+                        if (alloc == 0) break;
+                        if (conn.Row1(q, alloc)[0] is bool b) results[c] = b;
                     }
                     catch (Exception ex2)
                     {
