@@ -2565,7 +2565,7 @@ def _segment_invocations(segment):
         if first_parts[0][0] != 'word':
             if not ('>' in first_parts[0][1] or '<' in first_parts[0][1]):
                 continue
-            if re.fullmatch(r'[<>][0-9]*[+-]?', tokens[0]):
+            if re.fullmatch(r'>(?:[0-9]+[+-]?|[+-])', tokens[0]):
                 continue
             expect_target = True
         words = []
@@ -3183,13 +3183,28 @@ def _strip_run_comment(line):
     out = []
     in_single = False
     in_double = False
+    in_ansi = False
     at_word_start = True
     i = 0
     while i < len(line):
         ch = line[i]
+        if in_ansi:
+            out.append(ch)
+            if ch == '\\' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi = False
+            i += 1
+            continue
         if in_double:
             out.append(ch)
             if ch == '`' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '\\' and i + 1 < len(line):
                 out.append(line[i + 1])
                 i += 2
                 continue
@@ -3202,6 +3217,13 @@ def _strip_run_comment(line):
             if ch == "'":
                 in_single = False
             i += 1
+            continue
+        if ch == '$' and i + 1 < len(line) and line[i + 1] == "'":
+            in_ansi = True
+            out.append(ch)
+            out.append(line[i + 1])
+            at_word_start = False
+            i += 2
             continue
         if ch == '`' and i + 1 < len(line):
             out.append(ch)
@@ -7477,10 +7499,26 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertTrue(_equivalence_suffix_problems(
                 text, 'offline', {'--inventory-only'}), spelling)
         for spelling in ('>out python tests/run_offline.py',
-                         'python tests/run_offline.py >out'):
+                         'python tests/run_offline.py >out',
+                         '> out.log python tests/run_offline.py',
+                         '< in.txt python tests/run_offline.py',
+                         '>-1 python tests/run_offline.py'):
             text = ("jobs:\n  offline:\n    steps:\n"
                     "      - run: " + spelling + "\n")
             self.assertEqual(_executor_problems(text), [], spelling)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: > out.log python tests/\"test_engine.py\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: tests/test_engine.py'
+            for problem in problems), problems)
+        self.assertEqual(_invocations('python tests/run_offline.py --note "a\\" #b"'),
+                         [('tests/run_offline.py', ['--note', 'a" #b'])])
+        self.assertEqual(_invocations("python tests/run_offline.py --note $'a\\' #b'"),
+                         [('tests/run_offline.py', ['--note', "a' #b"])])
+        self.assertTrue(_has_controls_reference(
+            'python tests/ci_equivalence.py --note "a\\" #b" --con"tro"ls'))
         self.assertEqual(_invocations('py\\thon tests/run_offline.py'),
                          [('tests/run_offline.py', [])])
         self.assertEqual(_invocations('python tests/run_off\\line.py'),
