@@ -29,6 +29,28 @@ def _query_ok(ws, project, dax, max_rows=500):
     return {"columns": ["v"], "rows": [[1]], "truncated": False}
 
 
+def _decoded_strings(value, _depth=0):
+    """Every string value in a decoded JSON structure, re-decoding any
+    string that itself parses as JSON (depth bound 4)."""
+    out = []
+    if isinstance(value, str):
+        out.append(value)
+        if _depth < 4:
+            try:
+                inner = json.loads(value)
+            except ValueError:
+                inner = None
+            if isinstance(inner, (dict, list, str)):
+                out.extend(_decoded_strings(inner, _depth + 1))
+    elif isinstance(value, dict):
+        for v in value.values():
+            out.extend(_decoded_strings(v, _depth))
+    elif isinstance(value, list):
+        for v in value:
+            out.extend(_decoded_strings(v, _depth))
+    return out
+
+
 class SynthtestHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -174,11 +196,11 @@ class SynthtestHonestyTests(unittest.TestCase):
                         with patch("pbz.common.replace_bytes", real_replace):
                             return real_write(path, text, bom, root=root, **kw)
                     self.assertEqual(path, cache)
-                    raise OSError(SECRET)
+                    raise OSError(SECRET + PNG.decode("latin1"))
 
                 def bad_restore(path, data, *, root=None, **_kw):
                     calls.append(("replace_bytes", path))
-                    raise OSError(SECRET)
+                    raise OSError(SECRET + PNG.decode("latin1"))
 
                 def fake_bounded(command, cwd=None, env=None, timeout=None, mid=0):
                     fake_bounded.calls.append(command)
@@ -207,8 +229,30 @@ class SynthtestHonestyTests(unittest.TestCase):
                 self.assertIn(("write_text", cache), calls)
                 self.assertIn(("replace_bytes", reg), calls)
                 self.assertIn("RECOVERY_REQUIRED", text)
-                for banned in (SECRET, self.ws.private, self.ws.root, "OSError", ".pbz-restore", PNG.decode("latin1")):
-                    self.assertNotIn(banned, text)
+                banned = (SECRET, "PNG-BYTES-NOT-A-PATH", self.ws.private, self.ws.root,
+                          json.dumps(self.ws.private)[1:-1], json.dumps(self.ws.root)[1:-1],
+                          "OSError", ".pbz-restore", PNG.decode("latin1"))
+                surfaces = [text]
+                if via_mcp:
+                    raw_fields = [c.get("text", "") for c in mcp_out.get("content", [])
+                                  if isinstance(c, dict)]
+                    surfaces.append("\n".join(raw_fields))
+                    decoded = []
+                    for field in raw_fields:
+                        try:
+                            decoded.extend(_decoded_strings(json.loads(field)))
+                        except ValueError:
+                            pass
+                    surfaces.append("\n".join(decoded))
+                else:
+                    try:
+                        surfaces.append("\n".join(_decoded_strings(json.loads(text))))
+                    except ValueError:
+                        pass
+                self.assertIn("RECOVERY_REQUIRED", surfaces[-1])
+                for surface in surfaces:
+                    for needle in banned:
+                        self.assertNotIn(needle, surface)
 
 
 if __name__ == "__main__":

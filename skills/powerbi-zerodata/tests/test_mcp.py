@@ -17,7 +17,15 @@ import time
 import tracemalloc
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import builtins  # noqa: E402
+import contextlib  # noqa: E402
+import errno  # noqa: E402
+import io  # noqa: E402
+import signal  # noqa: E402
+import stat  # noqa: E402
+import types  # noqa: E402
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -25,6 +33,7 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
 from pbz import mcp  # noqa: E402
+from pbz import dpapi  # noqa: E402
 
 CLI = os.path.join(SKILL, "pbz", "cli.py")
 
@@ -519,6 +528,70 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _parse_pid_record(raw):
+    """The complete-record rule: a PID record counts only when the raw
+    content ends with a newline and the stripped content is a positive
+    integer. Anything else is no record."""
+    if not raw or not raw.endswith("\n"):
+        return None
+    text = raw.strip()
+    if not text.isdigit():
+        return None
+    pid = int(text)
+    return pid if pid > 0 else None
+
+
+def _kill_pid_quietly(pid):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+class _PartialWriter:
+    """Wraps a real handle; writes a prefix, runs the optional
+    mid-write hook, then raises."""
+
+    def __init__(self, handle, on_partial=None):
+        self._handle = handle
+        self._on_partial = on_partial
+
+    def write(self, data):
+        self._handle.write(data[:4])
+        self._handle.flush()
+        if self._on_partial is not None:
+            self._on_partial()
+        raise OSError("partial write boom")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._handle.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+def _partial_fdopen(real_fdopen, on_partial=None):
+    def fake(fd, *args, **kwargs):
+        return _PartialWriter(real_fdopen(fd, *args, **kwargs),
+                              on_partial)
+    return fake
+
+
+def _partial_open(real_open, on_partial=None):
+    def fake(*args, **kwargs):
+        return _PartialWriter(real_open(*args, **kwargs), on_partial)
+    return fake
+
+
 class OutputBudgetTests(unittest.TestCase):
     def run_child(self, code, timeout=5, mid=0):
         return mcp._bounded_output([sys.executable, "-c", code], os.getcwd(), os.environ.copy(), timeout, mid)
@@ -593,28 +666,65 @@ assert peak < 2000000, peak
             self.assertIn("recover", body["recovery"])
 
     def test_timeout_kills_descendant_with_inherited_stdout(self):
+        holder = {}
+
+        def cleanup():
+            pid = holder.get("pid")
+            if pid and not holder.get("dead"):
+                _kill_pid_quietly(pid)
+
+        self.addCleanup(cleanup)
         with tempfile.TemporaryDirectory() as tmp:
             pidfile = str(Path(tmp, "child.pid"))
+            verdictfile = str(Path(tmp, "ready.txt"))
             child = (
                 "import os, time; from pathlib import Path; "
-                f"Path({pidfile!r}).write_text(str(os.getpid())); time.sleep(30)"
+                f"Path({pidfile!r}).write_text(str(os.getpid()) + chr(10)); "
+                "time.sleep(30)"
             )
-            parent = (
-                "import subprocess, sys, time; "
-                f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
-            )
-            _code, raw, error = self.run_child(parent, timeout=0.15)
+            parent = "\n".join([
+                "import subprocess, sys, time",
+                "from pathlib import Path",
+                f"subprocess.Popen([sys.executable, '-c', {child!r}])",
+                "deadline = time.monotonic() + 8",
+                "verdict = 'not-ready'",
+                "while time.monotonic() < deadline:",
+                "    try:",
+                f"        raw = Path({pidfile!r}).read_text()",
+                "    except OSError:",
+                "        raw = ''",
+                "    if raw.endswith(chr(10)) and raw.strip().isdigit() "
+                "and int(raw.strip()) > 0:",
+                "        verdict = 'ready'",
+                "        break",
+                "    time.sleep(0.05)",
+                f"Path({verdictfile!r}).write_text(verdict)",
+                "time.sleep(30)",
+            ])
+            started = time.monotonic()
+            try:
+                _code, raw, error = self.run_child(parent, timeout=10)
+            finally:
+                pid = None
+                try:
+                    pid = _parse_pid_record(Path(pidfile).read_text())
+                except OSError:
+                    pid = None
+                if pid:
+                    holder["pid"] = pid
             self.assertEqual((raw, error), (b"", "TIMEOUT"))
-            deadline = time.time() + 3
-            while not Path(pidfile).exists() and time.time() < deadline:
+            self.assertEqual(Path(verdictfile).read_text(), "ready")
+            self.assertIsNotNone(holder.get("pid"))
+            pid = holder["pid"]
+            deadline = time.monotonic() + 3
+            while _pid_alive(pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            if not Path(pidfile).exists():
-                return
-            pid = int(Path(pidfile).read_text())
-            gone = time.time() + 3
-            while _pid_alive(pid) and time.time() < gone:
-                time.sleep(0.05)
+            if not _pid_alive(pid):
+                holder["dead"] = True
             self.assertFalse(_pid_alive(pid))
+            self.assertLess(time.monotonic() - started, 20)
+
+
 
     def test_decoded_limit(self):
         with patch.object(mcp, "DECODED_LIMIT", 10):
@@ -1760,6 +1870,440 @@ class CatalogBuilderTests(unittest.TestCase):
         self.assertIn('--bogus', report['error'])
 
 
+class LifecycleReportTests(unittest.TestCase):
+    """R01-2: runner infrastructure failures still produce reports,
+    and report publication is atomic."""
+
+    def _execute_harness(self, scanner):
+        import run_offline
+        entry = run_offline.load()[0]
+
+        def child(argv, **kw):
+            kw["stdout"].write(b"ok\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(run_offline, "identity", return_value={}), \
+                patch.object(run_offline.subprocess, "check_output",
+                             return_value="fixture"), \
+                patch.dict(os.environ, {}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return run_offline.execute([entry], output=tmp, run=child,
+                                       scanner=scanner)
+
+    def test_offline_scanner_failure_still_returns_failure_report(self):
+        scanner = Mock(side_effect=RuntimeError("scan boom"))
+        report = self._execute_harness(scanner)
+        self.assertEqual(report["scan"], {"ok": False, "completed": False,
+                                          "error": "RuntimeError"})
+        self.assertEqual(report["error"], "RuntimeError")
+        self.assertEqual(len(report["executed"]), 1)
+        self.assertEqual(report["executed"][0]["exit_code"], 0)
+        self.assertIn("finished", report)
+        self.assertFalse(report["ok"])
+
+    def test_offline_log_cleanup_failure_does_not_escape(self):
+        scanner = Mock(return_value={"completed": True, "ok": True})
+        real_unlink = Path.unlink
+
+        def unlink_boom(self, missing_ok=False):
+            if self.suffix == ".log":
+                raise OSError("unlink boom")
+            return real_unlink(self, missing_ok=missing_ok)
+
+        import run_offline
+        entry = run_offline.load()[0]
+
+        def child(argv, **kw):
+            kw["stdout"].write(b"ok\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(run_offline, "identity", return_value={}), \
+                patch.object(run_offline.subprocess, "check_output",
+                             return_value="fixture"), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(Path, "unlink", unlink_boom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            report = run_offline.execute([entry], output=tmp, run=child,
+                                         scanner=scanner)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["cleanup_errors"], ["OSError"])
+
+    def test_runner_report_publication_is_atomic(self):
+        import run_offline
+        import run_posix
+        for module in (run_offline, run_posix):
+            publish = getattr(module, "_publish_report")
+            with self.subTest(module=module.__name__), \
+                    tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp, "report.json")
+                target.write_text("prior\n", encoding="utf-8")
+                if os.name == "posix":
+                    os.chmod(target, 0o640)
+                control = Path(tmp, "control.txt")
+                control.write_text("new-report\n", encoding="utf-8")
+                expected_bytes = control.read_bytes()
+                control.unlink()
+                publish(target, "new-report\n")
+                self.assertEqual(target.read_bytes(), expected_bytes)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                                 ["report.json"])
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode),
+                                     0o640)
+                with patch("os.replace",
+                           side_effect=OSError("replace boom")):
+                    with self.assertRaises(OSError):
+                        publish(target, "other\n")
+                self.assertEqual(target.read_bytes(), expected_bytes)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                                 ["report.json"])
+                real_fdopen, real_open = os.fdopen, builtins.open
+                prior_bytes = target.read_bytes()
+                observed = []
+
+                def read_live_target():
+                    with real_open(target, "rb") as handle:
+                        observed.append(handle.read())
+
+                with patch("os.fdopen",
+                           _partial_fdopen(real_fdopen,
+                                           read_live_target)), \
+                        patch("builtins.open",
+                              _partial_open(real_open,
+                                            read_live_target)):
+                    with self.assertRaises(OSError):
+                        publish(target, "partial\n")
+                self.assertTrue(observed)
+                self.assertEqual(set(observed), {prior_bytes})
+                self.assertEqual(target.read_bytes(), prior_bytes)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                                 ["report.json"])
+                fresh = Path(tmp, "fresh.json")
+                publish(fresh, "x\n")
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(fresh.stat().st_mode),
+                                     0o644)
+
+    def test_offline_main_publishes_atomically(self):
+        import run_offline
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp, "serial.json")
+            report_path.write_text("prior\n", encoding="utf-8")
+            argv = ["run_offline.py", "--report", str(report_path)]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(run_offline, "load", return_value=[]), \
+                    patch.object(run_offline, "controls",
+                                 side_effect=lambda entries, path:
+                                 (entries, {})), \
+                    patch.object(run_offline, "execute",
+                                 return_value={"ok": True}):
+                self.assertEqual(run_offline.main(), 0)
+            expected = run_offline.redact(
+                json.dumps({"ok": True}, indent=2)) + "\n"
+            control = Path(tmp, "control.txt")
+            control.write_text(expected, encoding="utf-8")
+            self.assertEqual(report_path.read_bytes(),
+                             control.read_bytes())
+            control.unlink()
+            report_path.write_text("prior2\n", encoding="utf-8")
+            prior2_bytes = report_path.read_bytes()
+            with patch.object(sys, "argv", argv), \
+                    patch.object(run_offline, "load", return_value=[]), \
+                    patch.object(run_offline, "controls",
+                                 side_effect=lambda entries, path:
+                                 (entries, {})), \
+                    patch.object(run_offline, "execute",
+                                 return_value={"ok": True}), \
+                    patch("os.replace",
+                          side_effect=OSError("replace boom")):
+                with self.assertRaises(OSError):
+                    run_offline.main()
+            self.assertEqual(report_path.read_bytes(), prior2_bytes)
+            failed = {"ok": False,
+                      "executed": [{"id": "x", "exit_code": 0,
+                                    "error": None}],
+                      "scan": {"ok": False, "completed": False,
+                               "error": "RuntimeError"},
+                      "error": "RuntimeError", "finished": 1.0}
+            with patch.object(sys, "argv", argv), \
+                    patch.object(run_offline, "load", return_value=[]), \
+                    patch.object(run_offline, "controls",
+                                 side_effect=lambda entries, path:
+                                 (entries, {})), \
+                    patch.object(run_offline, "execute",
+                                 return_value=failed):
+                self.assertEqual(run_offline.main(), 1)
+            published = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(published["executed"][0]["id"], "x")
+            self.assertEqual(published["scan"],
+                             {"ok": False, "completed": False,
+                              "error": "RuntimeError"})
+
+    def _posix_main_apparatus(self, tmp, report_path):
+        import run_posix
+        tests_json = Path(tmp, "tests.json")
+        tests_json.write_text(
+            json.dumps({"tests": list(run_posix.REQUIRED_IDS)}),
+            encoding="utf-8")
+        captured = {}
+        real_mkdtemp = tempfile.mkdtemp
+
+        def mkdtemp_spy(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            captured["shim"] = path
+            return path
+
+        class DummyCase(unittest.TestCase):
+            def __init__(self, test_id):
+                super().__init__("runTest")
+                self._test_id = test_id
+
+            def id(self):
+                return self._test_id
+
+            def runTest(self):
+                pass
+
+        class FakeLoader:
+            def __init__(self):
+                self.errors = []
+
+            def loadTestsFromName(self, name):
+                return unittest.TestSuite([DummyCase(name)])
+
+        return tests_json, captured, mkdtemp_spy, FakeLoader
+
+    def _run_posix_main(self, report_path, tests_json, captured,
+                        mkdtemp_spy, FakeLoader, extra_patches=()):
+        import run_posix
+        env = dict(os.environ)
+        try:
+            with patch.object(run_posix.unittest, "TestLoader",
+                              FakeLoader), \
+                    patch.object(tempfile, "mkdtemp", mkdtemp_spy), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                for patcher in extra_patches:
+                    patcher.start()
+                try:
+                    return run_posix.main(
+                        ["--report", str(report_path),
+                         "--tests", str(tests_json)])
+                finally:
+                    for patcher in reversed(extra_patches):
+                        patcher.stop()
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+            shim = captured.get("shim")
+            if shim and Path(shim).exists():
+                shutil.rmtree(shim)
+
+    def test_posix_main_publishes_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp, "posix.json")
+            report_path.write_text("prior\n", encoding="utf-8")
+            tests_json, captured, mkdtemp_spy, FakeLoader = \
+                self._posix_main_apparatus(tmp, report_path)
+            prior_bytes = report_path.read_bytes()
+            with self.assertRaises(OSError):
+                self._run_posix_main(
+                    report_path, tests_json, captured, mkdtemp_spy,
+                    FakeLoader,
+                    extra_patches=[patch(
+                        "os.replace",
+                        side_effect=OSError("replace boom"))])
+            self.assertEqual(report_path.read_bytes(), prior_bytes)
+            rc = self._run_posix_main(report_path, tests_json, captured,
+                                      mkdtemp_spy, FakeLoader)
+            self.assertEqual(rc, 0)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+
+    def test_posix_cleanup_failure_still_writes_failure_report(self):
+        import run_posix
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp, "posix.json")
+            report_path.write_text("stale\n", encoding="utf-8")
+            tests_json, captured, mkdtemp_spy, FakeLoader = \
+                self._posix_main_apparatus(tmp, report_path)
+            class ShimStub:
+                def rmtree(self, *args, **kwargs):
+                    raise OSError("rmtree boom")
+
+                def __getattr__(self, name):
+                    return getattr(shutil, name)
+
+            stub_shutil = ShimStub()
+            rc = self._run_posix_main(
+                report_path, tests_json, captured, mkdtemp_spy,
+                FakeLoader,
+                extra_patches=[patch.object(run_posix, "shutil",
+                                            stub_shutil)])
+            self.assertEqual(rc, 1)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertEqual(
+                report["tests"],
+                [{"id": i, "outcome": "passed"}
+                 for i in run_posix.REQUIRED_IDS])
+            self.assertEqual(report["error"],
+                             "shim cleanup failed: rmtree boom")
+
+
+class ProtectedWriteLifecycleTests(unittest.TestCase):
+    """A-dpapi-1: protected writes are staged per-writer and cleaned
+    up on every failure path."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"PBZ_FAKE_DPAPI": "1",
+                                      "PBZ_TEST_HARNESS": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    @staticmethod
+    def _files_under(root):
+        return sorted(str(p.relative_to(root))
+                      for p in Path(root).rglob("*") if p.is_file())
+
+    def test_write_protected_failure_leaves_no_staging_residue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = str(Path(tmp, "sub", "key.bin"))
+            with patch.object(dpapi, "protect",
+                              side_effect=OSError("protect boom")):
+                with self.assertRaises(OSError):
+                    dpapi.write_protected(target, b"data")
+            self.assertFalse(Path(target).exists())
+            self.assertEqual(self._files_under(tmp), [])
+            real_fdopen, real_open = os.fdopen, builtins.open
+            with patch("os.fdopen", _partial_fdopen(real_fdopen)), \
+                    patch("builtins.open", _partial_open(real_open)):
+                with self.assertRaises(OSError):
+                    dpapi.write_protected(target, b"data")
+            self.assertFalse(Path(target).exists())
+            self.assertEqual(self._files_under(tmp), [])
+            captured = {}
+            real_mkstemp = tempfile.mkstemp
+
+            def mkstemp_spy(*args, **kwargs):
+                fd, name = real_mkstemp(*args, **kwargs)
+                captured["fd"] = fd
+                return fd, name
+
+            try:
+                with patch.object(tempfile, "mkstemp", mkstemp_spy), \
+                        patch("os.fdopen",
+                              side_effect=OSError("fdopen boom")):
+                    with self.assertRaises(OSError):
+                        dpapi.write_protected(target, b"data")
+                self.assertIn("fd", captured)
+                try:
+                    os.fstat(captured["fd"])
+                except OSError as exc:
+                    self.assertEqual(exc.errno, errno.EBADF)
+                else:
+                    self.fail("raw staging descriptor was left open")
+                self.assertFalse(Path(target).exists())
+                self.assertEqual(self._files_under(tmp), [])
+            finally:
+                leaked = captured.get("fd")
+                if leaked is not None:
+                    try:
+                        os.fstat(leaked)
+                    except OSError:
+                        pass
+                    else:
+                        os.close(leaked)
+
+    def test_concurrent_writers_share_no_staging_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = str(Path(tmp, "key.bin"))
+            real_replace = os.replace
+            state = {"calls": 0, "timed_out": False}
+            a_staged = threading.Event()
+            release_a = threading.Event()
+
+            def gated_replace(src, dst):
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    a_staged.set()
+                    if not release_a.wait(timeout=10):
+                        state["timed_out"] = True
+                return real_replace(src, dst)
+
+            errors = {}
+
+            def writer(name, payload):
+                try:
+                    dpapi.write_protected(target, payload)
+                except Exception as exc:
+                    errors[name] = exc
+
+            thread_a = threading.Thread(target=writer,
+                                        args=("a", b"AAAA"))
+            thread_b = threading.Thread(target=writer,
+                                        args=("b", b"BBBB"))
+            with patch("os.replace", gated_replace):
+                started_threads = []
+                try:
+                    thread_a.start()
+                    started_threads.append(thread_a)
+                    self.assertTrue(a_staged.wait(timeout=5))
+                    thread_b.start()
+                    started_threads.append(thread_b)
+                    thread_b.join(timeout=10)
+                finally:
+                    release_a.set()
+                    for thread in started_threads:
+                        thread.join(timeout=10)
+            self.assertFalse(state["timed_out"])
+            self.assertFalse(thread_a.is_alive())
+            self.assertFalse(thread_b.is_alive())
+            self.assertEqual(errors, {})
+            self.assertIn(dpapi.read_protected(target),
+                          (b"AAAA", b"BBBB"))
+            self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                             ["key.bin"])
+
+    def test_write_failure_preserves_value_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = str(Path(tmp, "key.bin"))
+            dpapi.write_protected(target, b"v1")
+            self.assertEqual(dpapi.read_protected(target), b"v1")
+            with patch("os.replace",
+                       side_effect=OSError("replace boom")):
+                with self.assertRaises(OSError):
+                    dpapi.write_protected(target, b"v2")
+            self.assertEqual(dpapi.read_protected(target), b"v1")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                             ["key.bin"])
+            dpapi.write_protected(target, b"v3")
+            self.assertEqual(dpapi.read_protected(target), b"v3")
+        import run_offline
+        import run_posix
+        for module in (run_offline, run_posix):
+            publish = getattr(module, "_publish_report")
+            with self.subTest(module=module.__name__), \
+                    tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp, "report.json")
+                publish(target, "v1\n")
+                v1_bytes = target.read_bytes()
+                with patch("os.replace",
+                           side_effect=OSError("replace boom")):
+                    with self.assertRaises(OSError):
+                        publish(target, "v2\n")
+                self.assertEqual(target.read_bytes(), v1_bytes)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()],
+                                 ["report.json"])
+                control = Path(tmp, "control.txt")
+                control.write_text("v3\n", encoding="utf-8")
+                v3_bytes = control.read_bytes()
+                control.unlink()
+                publish(target, "v3\n")
+                self.assertEqual(target.read_bytes(), v3_bytes)
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -1770,7 +2314,8 @@ def main() -> int:
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
                                 for cls in (OutputBudgetTests, GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
-                                            RewriteStrictForwardingTests)])
+                                            RewriteStrictForwardingTests, LifecycleReportTests,
+                                            ProtectedWriteLifecycleTests)])
     check(unittest.TextTestRunner().run(suite).wasSuccessful(), "budget / git hook fixtures")
     tmp = tempfile.mkdtemp(prefix="pbzmcp-")
     root = os.path.join(tmp, "ws")
