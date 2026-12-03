@@ -80,20 +80,37 @@ class InputGateTests(unittest.TestCase):
 
     def test_unknown_pbir_schema_tokenizes_payload(self):
         body = {
+            "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/9.9.9/schema.json",
+            "name": "p1",
+            "displayName": "SECRET PAYLOAD",
+        }
+        text = json.dumps(body)
+        out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, self.clf, self.tm)
+        self.assertNotIn("SECRET PAYLOAD", out)
+        self.assertNotIn('"p1"', out)
+        self.assertIn("$schema", out)
+        self.assertIn("«payload:schema#", out)
+        back, unknown = tokens.detokenize_pbir(out, self.tm)
+        self.assertEqual(unknown, [])
+        self.assertEqual(json.loads(back)["displayName"], "SECRET PAYLOAD")
+
+    def test_unmodeled_visual_container_schema_reads_generically(self):
+        # PKG-N-16: a recognized visualContainer declaration takes the standard walk
+        # whatever its version, so an unmodeled version keeps its structure readable
+        # (screened like any known version) instead of masking the whole object.
+        body = {
             "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/9.9.9/schema.json",
             "name": "v1",
             "visual": {"visualType": "card", "title": "SECRET PAYLOAD"},
         }
         text = json.dumps(body)
         out = tokens.tokenize_pbir(text, "definition/pages/p/visuals/v/visual.json", None, self.clf, self.tm)
-        self.assertNotIn("SECRET PAYLOAD", out)
-        self.assertNotIn('"card"', out)
-        self.assertNotIn('"v1"', out)
-        self.assertIn("$schema", out)
-        self.assertIn("«payload:schema#", out)
+        self.assertIn('"card"', out)
+        self.assertIn('"v1"', out)
+        self.assertNotIn("«payload:schema#", out)
         back, unknown = tokens.detokenize_pbir(out, self.tm)
         self.assertEqual(unknown, [])
-        self.assertEqual(json.loads(back)["visual"]["title"], "SECRET PAYLOAD")
+        self.assertEqual(back, text)
 
     def test_schema_members_are_independent(self):
         text = '{"$schema":918273,"$schema":true,"title":"CANARY-NAME"}'
