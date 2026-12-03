@@ -1998,12 +1998,24 @@ def _workflow_steps(text):
                 raise ValueError('unsupported merge key in step mapping: <<')
             if any(key.startswith('*') for key in step_fields):
                 raise ValueError('unsupported alias key in step mapping')
+            _state = _boundary_state()
+            _boundary_feed(_state, ' ' * step_indent + dash_content,
+                           step_indent, True)
             for line in body:
-                if not line.strip() or len(line) - len(line.lstrip()) not in alias_indents:
-                    continue
-                node = _strip_properties(_flow_strip_comments(line.strip())).strip()
-                if re.match(r'\*\S+\s*:', node):
-                    raise ValueError(f'unsupported alias key in step mapping: {node[:60]}')
+                _ind = len(line) - len(line.lstrip()) if line.strip() else None
+                _inside = _state['in_single'] or _state['in_double'] \
+                    or _state['depth'] > 0 \
+                    or (_state['block'] is not None
+                        and (_ind is None or _ind > _state['block'])) \
+                    or (_state['plain'] is not None
+                        and (_ind is None or _ind > _state['plain']))
+                if not _inside and line.strip() and _ind in alias_indents:
+                    node = _strip_properties(
+                        _flow_strip_comments(line.strip())).strip()
+                    if re.match(r'\*\S+\s*:', node):
+                        raise ValueError(
+                            f'unsupported alias key in step mapping: {node[:60]}')
+                _boundary_feed(_state, line, step_indent, False)
             if 'run' not in step_fields:
                 continue
             run, run_lines = step_fields['run']
@@ -2290,11 +2302,37 @@ def _executor_problems(text):
     # direct-suite diagnostics for forms the structural pass misses,
     # including commented block headers and commands on the following
     # line.
+    _jobs_lines = _workflow_fields(text.split('\n'), 0).get('jobs', ('', []))[1]
+    _job_names = {name for name, _ in _workflow_jobs(text)}
+    _substantive = [line for line in _jobs_lines
+                    if line.strip() and not line.lstrip().startswith('#')
+                    and not _is_property_only(line)]
+    _job_indent = (len(_substantive[0]) - len(_substantive[0].lstrip())) \
+        if _substantive else 2
     job = None
     in_run = False
+    _in_jobs = False
+    _state = _boundary_state()
     for line in text.split('\n'):
-        if line.startswith('  ') and not line.startswith('   ') and line.endswith(':'):
-            job = line.strip().rstrip(':')
+        _stripped = line.strip()
+        _ind = len(line) - len(line.lstrip()) if _stripped else None
+        _inside = _state['in_single'] or _state['in_double'] \
+            or _state['depth'] > 0 \
+            or (_state['block'] is not None
+                and (_ind is None or _ind > _state['block'])) \
+            or (_state['plain'] is not None
+                and (_ind is None or _ind > _state['plain']))
+        if _ind == 0 and _stripped and not _stripped.startswith('#') \
+                and not _inside \
+                and (':' in _stripped or _state['plain'] is None):
+            _in_jobs = _field_key_value(_strip_properties(line))[0] == 'jobs'
+            job = None
+        if _in_jobs and not _inside and _ind == _job_indent \
+                and _stripped and not _stripped.startswith('#'):
+            _key, _ = _field_key_value(_strip_properties(_stripped))
+            if _key in _job_names:
+                job = _key
+        _boundary_feed(_state, line, 0, False)
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
@@ -6019,6 +6057,95 @@ class CiRegistrationTests(unittest.TestCase):
                                      for step in steps), 1, (name, job))
             self.assertEqual(_equivalence_suffix_problems(text, equivalence_job, expected_suffixes),
                              [], (name, equivalence_job))
+        for exempt in ('vendor-validator', 'live-synth'):
+            text = ("jobs:\n    serial:\n        steps:\n"
+                    "            - run: python tests/run_offline.py\n"
+                    "    " + exempt + ":\n        steps:\n"
+                    "            - run: python tests/test_example.py\n")
+            self.assertEqual(_executor_problems(text), [], exempt)
+        text = ("jobs:\n    serial:\n        steps:\n"
+                "            - run: python tests/run_offline.py\n"
+                "    other:\n        steps:\n"
+                "            - run: python tests/test_example.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('other: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any(problem.startswith('None:')
+                             for problem in problems), problems)
+        text = ("jobs:\n    serial:\n        steps:\n"
+                "            - run: python tests/run_offline.py\n"
+                "# Live jobs\n"
+                "    vendor-validator:\n        steps:\n"
+                "            - run: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "  vendor-validator:\n    steps:\n"
+                "      - name: \"two line\n"
+                "name\"\n"
+                "        run: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "  vendor-validator:\n"
+                "    needs: [serial,\n"
+                "serial]\n"
+                "    steps:\n"
+                "      - run: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  vendor-validator:\n    steps:\n"
+                "      - name: \"two line\n"
+                "name\"\n"
+                "        # - run: python tests/test_example.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("&section jobs:\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "  vendor-validator:\n    steps:\n"
+                "      # - run: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("&section jobs:\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "  other:\n    steps:\n"
+                "      # - run: python tests/test_example.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('other: direct suite invocation')
+                            for problem in problems), problems)
+        text = ("jobs:\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "  &vv vendor-validator:\n    steps:\n"
+                "      # - run: python tests/test_example.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n"
+                "  vendor-validator:\n    steps:\n"
+                "      - run: python tests/test_example.py\n"
+                "  &other other:\n    steps:\n"
+                "      # - run: python tests/test_example.py\n"
+                "  serial:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('other: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any('vendor-validator' in problem
+                             for problem in problems), problems)
+        text = ("jobs:\n    vendor-validator:\n        steps:\n"
+                "            - run: python tests/test_example.py\n"
+                "# Live jobs\n"
+                "    other:\n        steps:\n"
+                "            # - run: python tests/test_example.py\n"
+                "    serial:\n        steps:\n"
+                "            - run: python tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(problem.startswith('other: direct suite invocation')
+                            for problem in problems), problems)
+        self.assertFalse(any('vendor-validator' in problem
+                             for problem in problems), problems)
+        self.assertFalse(any(problem.startswith('None:')
+                             for problem in problems), problems)
 
     def test_executor_rejects_a_commented_runner_reference(self):
         run = 'Write-Output "ok" # note; python tests/run_offline.py'
@@ -12380,6 +12507,16 @@ class CiRegistrationTests(unittest.TestCase):
                                 "      - run: echo ok\n")
         self.assertEqual([(step['job'], step['run']) for step in steps],
                          [('other', 'echo ok')])
+        steps = _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                                "      - name: 'check\n"
+                                "        *run_key : literal text'\n"
+                                "        run: echo ok\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('offline', 'echo ok')])
+        with self.assertRaisesRegex(ValueError, 'unsupported alias key in step mapping: \\*run_key'):
+            _workflow_steps("jobs:\n  offline:\n    steps:\n"
+                            "      - name: check\n"
+                            "        *run_key : python tests/test_example.py\n")
         with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
             _workflow_steps("name: &job_id other\n"
                             "on: push\n"
