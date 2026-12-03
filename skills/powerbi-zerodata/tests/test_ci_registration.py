@@ -545,11 +545,32 @@ def _workflow_jobs(text):
             _idx += 1
         for job, val in _flow_mapping(
                 _flow_strip_comments(_joined)).items():
+            if job.startswith('*'):
+                raise ValueError(f'unsupported alias job key: {job}')
             yield job, (val, [])
         if any(line.strip() and not line.lstrip().startswith('#')
                for line in jobs[_idx:]):
             raise ValueError('unsupported content after flow jobs mapping')
         return
+    _substantive = [line for line in jobs
+                    if line.strip() and not line.lstrip().startswith('#')
+                    and not _is_property_only(line)]
+    if _substantive:
+        _key_indent = len(_substantive[0]) - len(_substantive[0].lstrip())
+        _state = _boundary_state()
+        for line in jobs:
+            _indent = len(line) - len(line.lstrip()) if line.strip() else None
+            _inside = _state['in_single'] or _state['in_double'] \
+                or _state['depth'] > 0 \
+                or (_state['block'] is not None
+                    and (_indent is None or _indent > _state['block'])) \
+                or (_state['plain'] is not None
+                    and (_indent is None or _indent > _state['plain']))
+            if not _inside and _indent == _key_indent \
+                    and re.match(r'\*[^ \t]*\s*:', line.strip()):
+                raise ValueError(
+                    f'unsupported alias job key: {line.strip()[:60]}')
+            _boundary_feed(_state, line, _key_indent, False)
     yield from _workflow_fields(jobs, 2).items()
 
 
@@ -12195,6 +12216,40 @@ class CiRegistrationTests(unittest.TestCase):
                                 "      - \"run\": python tests/test_engine.py\n")
         self.assertEqual([(step['job'], step['run']) for step in steps],
                          [('vendor-validator', 'python tests/test_engine.py')])
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &job_id other\n"
+                            "on: push\n"
+                            "jobs:\n  serial:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  *job_id : {runs-on: ubuntu-latest, steps: [{\"run\": python tests/test_tools.py}]}\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &job_id other\n"
+                            "jobs: {serial: {steps: [{run: 'python tests/run_offline.py'}]}, *job_id: {steps: [{run: 'python tests/test_tools.py'}]}}\n")
+        steps = _workflow_steps("jobs:\n  serial:\n"
+                                "    name: \"hello\n"
+                                "  *job_id : world\"\n"
+                                "    steps:\n"
+                                "      - run: python tests/run_offline.py\n")
+        self.assertEqual([(step['job'], step['run']) for step in steps],
+                         [('serial', 'python tests/run_offline.py')])
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &job_id other\n"
+                            "jobs:\n"
+                            " &jobs_anchor\n"
+                            "  serial:\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  *job_id : {steps: [{run: python tests/test_tools.py}]}\n")
+        with self.assertRaisesRegex(ValueError, 'unsupported alias job key'):
+            _workflow_steps("name: &job_id other\n"
+                            "on: push\n"
+                            "jobs:\n  serial:\n"
+                            "    name: \"hello\n"
+                            " world\"\n"
+                            "    steps:\n"
+                            "      - run: python tests/run_offline.py\n"
+                            "  *job_id : {runs-on: ubuntu-latest, steps: [{\"run\": python tests/test_tools.py}]}\n")
         steps = _workflow_steps("jobs:\n  other: {steps: [{run: 'python tests/run_offline.py'}]}\n")
         self.assertEqual([(step['job'], step['run']) for step in steps],
                          [('other', 'python tests/run_offline.py')])
