@@ -21,7 +21,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import common, dpapi, findreplace, handoff, layout, mirror, pbircheck, rename, style, tokens, validate  # noqa: E402
+from pbz import common, dpapi, findreplace, handoff, layout, mirror, pbir, pbircheck, rename, style, tokens, validate  # noqa: E402
 
 SECRETS = ["Jane Doe", "jane.doe@example.invalid", "Zed Quill", "918273", "CANARY-BLOB", "$1,234,567",
            "Ana Ruiz", "ana.ruiz@example.invalid"]
@@ -866,13 +866,22 @@ def generic_binding_labels(check):
             config = doc.get("filterConfig")
             filters = config.get("filters", []) if isinstance(config, dict) else []
             check(len(filters) == len(columns), f"{label}: filter remains readable")
-            for entry in filters:
+            # Tokens are defined on the raw text: a label carrying an escaped character
+            # (the JSON-escape case) decodes to a character TOKEN_RE excludes, so the
+            # site is checked on its raw slice, not on the decoded value.
+            root = pbir.parse_json(text)
+            for entry in root.get("filterConfig").get("filters").items:
                 try:
-                    site = entry["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
-                except (KeyError, IndexError, TypeError):
-                    site = None
-                check(isinstance(site, str) and bool(tokens.TOKEN_RE.fullmatch(site)),
-                      f"{label}: every bound site holds a full literal token, got {site!r}")
+                    node = entry.get("filter").get("Where").items[0].get("Condition")
+                    node = node.get("In").get("Values").items[0].items[0].get("Literal").get("Value")
+                    raw = text[node.start:node.end]
+                    token = raw[1:-1]
+                    if token.startswith("'") and token.endswith("'"):
+                        token = token[1:-1]
+                except (AttributeError, IndexError, TypeError):
+                    token = ""
+                check(bool(tokens.TOKEN_RE.fullmatch(token)),
+                      f"{label}: every bound site holds a full literal token, got {token!r}")
             check(scoped_round_trip(ws, text, authored), f"{label}: reopens and round-trips byte-identically")
 
 
