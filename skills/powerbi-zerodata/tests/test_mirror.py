@@ -289,6 +289,7 @@ def main() -> int:
     generic_edit_scenarios(check)
     masked_form_scenarios(check)
     edit_resolution_scenarios(check)
+    grow_to_fit_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -436,6 +437,12 @@ def push_visual(ws, project, **kwargs):
     with patch("pbz.mirror.desktop.processes", return_value=[]), \
             patch("pbz.mirror.validate.run_stage", return_value=[]):
         return mirror.push(ws, project, **kwargs)
+
+
+def preflight_visual(ws, project, **kwargs):
+    with patch("pbz.mirror.desktop.processes", return_value=[]), \
+            patch("pbz.mirror.validate.run_stage", return_value=[]):
+        return mirror.preflight(ws, project, **kwargs)
 
 
 def replace_once(text, before, after):
@@ -2732,6 +2739,131 @@ def test_edit_resolution_scenarios():
             failures.append(message)
 
     edit_resolution_scenarios(check)
+    assert not failures, "\n".join(failures)
+
+
+def grow_to_fit_scenarios(check):
+    """PKG-N-17: `pbz style --set columnHeaders.columnAdjustment=growToFit` on a 2.13.0 (unmodeled)
+    tableEx reaches the real file through preflight and push. The default entry is updated in place or
+    created, selector entries stay as authored, an escaped $schema spelling survives the style write,
+    and mirror edits bundled with the style set keep the generic guard's outcomes. No preflight or push
+    result discloses the bound literal."""
+    from pbz.common import PbzError
+
+    def lit(value):
+        return {"expr": ledger_literal(value)}
+
+    grow = lit("'growToFit'")
+    created = [{"properties": {"columnAdjustment": grow}}]
+    variance = {"selector": {"metadata": "Ledger.Variance"},
+                "properties": {"fontColor": {"solid": {"color": lit("'#112233'")}}}}
+    only = [str(scoped_rel("k_tbl")).replace("\\", "/")]
+
+    def table(headers=None):
+        body = ledger_visual()
+        if headers is not None:
+            body["visual"]["objects"]["columnHeaders"] = headers
+        return body
+
+    def attempt(ws, project, value="growToFit"):
+        try:
+            style.run(ws, project, page="p1", visual="k_tbl", sets=[f"columnHeaders.columnAdjustment={value}"])
+        except PbzError as err:
+            return err.code
+        return None
+
+    @contextmanager
+    def styled(label, authored):
+        with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+            mirror.pull(ws, project)
+            code = attempt(ws, project)
+            check(code is None, f"{label}: the style set succeeds, got {code}")
+            yield root, ws, project
+
+    def carried(label, root, ws, project, expected):
+        pre = preflight_visual(ws, project, only=only)
+        check(pre.get("result") == "PREFLIGHT_OK", f"{label}: preflight passes: {pre}")
+        result = push_visual(ws, project)
+        check(result.get("result") == "PUSHED", f"{label}: push carries the style set: {result}")
+        real = (root / scoped_rel()).read_bytes().decode("utf-8")
+        check(json.loads(real) == expected, f"{label}: the real file holds the expected document")
+        check(LEDGER_CANARY in real, f"{label}: the real file keeps the bound literal")
+        check(LEDGER_CANARY not in json.dumps(pre) and LEDGER_CANARY not in json.dumps(result),
+              f"{label}: the preflight and push results do not disclose the bound literal")
+
+    # ------------------------------------------------ the default entry is updated or created
+    for n, name, headers, outcome in (
+            (1, "existing headers", [{"properties": {"wordWrap": lit("true")}}, variance],
+             [{"properties": {"wordWrap": lit("true"), "columnAdjustment": grow}}, variance]),
+            (2, "replacement", [{"properties": {"wordWrap": lit("true"), "columnAdjustment": lit("'fitToContent'")}}],
+             [{"properties": {"wordWrap": lit("true"), "columnAdjustment": grow}}]),
+            (3, "creation absent", None, created),
+            (4, "creation selector-only", [variance], [variance, *created])):
+        label = f"N-17 case {n} {name}"
+        with styled(label, visual_text(table(headers))) as (root, ws, project):
+            carried(label, root, ws, project, table(outcome))
+
+    # ------------------------------------------------ an escaped $schema spelling survives the style write
+    label = "N-17 case 5 escaped $schema"
+    escaped = SCOPED_SCHEMA.replace("/", "\\/")
+    authored = replace_once(visual_text(table()), SCOPED_SCHEMA, escaped)
+    with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+        mirror.pull(ws, project)
+        check(escaped in published_visual(ws), f"{label}: the mirror publishes the escaped spelling")
+        code = attempt(ws, project)
+        check(code is None, f"{label}: the style set succeeds, got {code}")
+        text = published_visual(ws)
+        check(escaped in text, f"{label}: the style write keeps the escaped $schema spelling")
+        check(SCOPED_SCHEMA not in text, f"{label}: the style write does not respell $schema plainly")
+        carried(label, root, ws, project, table(created))
+        check(escaped.encode() in (root / scoped_rel()).read_bytes(),
+              f"{label}: the real file keeps the escaped spelling")
+
+    # ------------------------------------------------ mirror edits bundled with the style set
+    for n, name, before, after, refusal in (
+            (6, "bundled $schema relabel", "/2.13.0/", "/2.10.0/", {"paths": ["$schema"]}),
+            (7, "bundled corrupted candidate", '"width": 920.75', '"width": 920.75.5',
+             {"reason": "unparseable_candidate"})):
+        label = f"N-17 case {n} {name}"
+        with styled(label, visual_text(table())) as (root, ws, project):
+            write(str(Path(ws.mirror) / scoped_rel()), replace_once(published_visual(ws), before, after))
+            tree = read_tree(project.report_dir)
+            results = {"preflight": preflight_visual(ws, project, only=only), "push": push_visual(ws, project)}
+            for step, result in results.items():
+                check(result.get("result") == "UNSUPPORTED" and all(result.get(k) == v for k, v in refusal.items()),
+                      f"{label}: {step} refuses with {refusal}: {result}")
+                check(LEDGER_CANARY not in json.dumps(result),
+                      f"{label}: the {step} result does not disclose the bound literal")
+            check(read_tree(project.report_dir) == tree, f"{label}: the real report is unchanged")
+
+    label = "N-17 case 8 bundled unrelated change"
+    with styled(label, visual_text(table())) as (root, ws, project):
+        write(str(Path(ws.mirror) / scoped_rel()),
+              replace_once(published_visual(ws), '"height": 300.5', '"height": 301.5'))
+        expected = table(created)
+        expected["position"]["height"] = 301.5
+        carried(label, root, ws, project, expected)
+
+    # ------------------------------------------------ vocabulary control
+    label = "N-17 case 9 vocabulary control"
+    with ledger_workspace({"k_tbl": visual_text(table())}) as (_, ws, project):
+        mirror.pull(ws, project)
+        before = (Path(ws.mirror) / scoped_rel()).read_bytes()
+        code = attempt(ws, project, "bogus")
+        check(code == "BAD_REQUEST", f"{label}: an unknown member is refused with BAD_REQUEST, got {code}")
+        check((Path(ws.mirror) / scoped_rel()).read_bytes() == before,
+              f"{label}: the refusal leaves the mirror unchanged")
+
+
+def test_grow_to_fit_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    grow_to_fit_scenarios(check)
     assert not failures, "\n".join(failures)
 
 
