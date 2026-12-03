@@ -2291,12 +2291,27 @@ def _command_segments(line):
     buf = []
     in_single = False
     in_double = False
+    in_ansi = False
     i = 0
     while i < len(line):
         ch = line[i]
+        if in_ansi:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi = False
+            i += 1
+            continue
         if in_double:
             buf.append(ch)
             if ch == '`' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '\\' and i + 1 < len(line):
                 buf.append(line[i + 1])
                 i += 2
                 continue
@@ -2309,6 +2324,12 @@ def _command_segments(line):
             if ch == "'":
                 in_single = False
             i += 1
+            continue
+        if ch == '$' and i + 1 < len(line) and line[i + 1] == "'":
+            in_ansi = True
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
             continue
         if ch == '`' and i + 1 < len(line):
             buf.append(ch)
@@ -2538,10 +2559,16 @@ def _segment_invocations(segment):
         if len(tokens) < 2:
             continue
         first_parts = _token_parts(tokens[0])
-        if not first_parts or first_parts[0][0] != 'word':
+        if not first_parts:
             continue
-        words = []
         expect_target = False
+        if first_parts[0][0] != 'word':
+            if not ('>' in first_parts[0][1] or '<' in first_parts[0][1]):
+                continue
+            if re.fullmatch(r'[<>][0-9]*[+-]?', tokens[0]):
+                continue
+            expect_target = True
+        words = []
         pending = None
         stop = False
         parts_seq = [first_parts] + [_token_parts(tok) for tok in tokens[1:]]
@@ -2571,7 +2598,7 @@ def _segment_invocations(segment):
                 pending = None
         if len(words) < 2:
             continue
-        executable = _word_unquote(words[0]).replace('\\', '/').rsplit('/', 1)[-1].lower()
+        executable = _word_unquote(words[0], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
         if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
             continue
         script = _word_unquote(words[1]).replace('\\', '/')
@@ -2674,6 +2701,12 @@ def _executor_problems(text):
             seen_lines.add(line)
             if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
+        for script, _args in _invocations(run):
+            if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', script) \
+                    and not any(problem.startswith(
+                        f'{job}: direct suite invocation:')
+                        and script in problem for problem in problems):
+                problems.append(f'{job}: direct suite invocation: {script}')
     for job, _ in _workflow_jobs(text):
         if job in {'offline', 'serial', 'shard', 'reference', 'aggregate'} and job not in executor_jobs:
             problems.append(f'{job}: missing executor invocation')
@@ -3207,12 +3240,27 @@ def _run_tokens(line):
     buf = []
     in_single = False
     in_double = False
+    in_ansi = False
     i = 0
     while i < len(line):
         ch = line[i]
+        if in_ansi:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi = False
+            i += 1
+            continue
         if in_double:
             buf.append(ch)
             if ch == '`' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '\\' and i + 1 < len(line):
                 buf.append(line[i + 1])
                 i += 2
                 continue
@@ -3225,6 +3273,12 @@ def _run_tokens(line):
             if ch == "'":
                 in_single = False
             i += 1
+            continue
+        if ch == '$' and i + 1 < len(line) and line[i + 1] == "'":
+            in_ansi = True
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
             continue
         if ch == '"':
             in_double = True
@@ -3256,7 +3310,7 @@ def _run_tokens(line):
         i += 1
     if buf:
         tokens.append(''.join(buf))
-    if in_single or in_double:
+    if in_single or in_double or in_ansi:
         raise ValueError('unbalanced quotes')
     return tokens
 
@@ -6779,14 +6833,26 @@ def _command_lines(text, _carry=None):
 def _operator_cut(tok):
     in_single = False
     in_double = False
+    in_ansi = False
     i = 0
     while i < len(tok):
         ch = tok[i]
-        if not in_single and not in_double and ch == '`':
+        if not in_single and not in_double and not in_ansi and ch == '`':
             i += 2
+            continue
+        if in_ansi:
+            if ch == '\\' and i + 1 < len(tok):
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi = False
+            i += 1
             continue
         if in_double:
             if ch == '`':
+                i += 2
+                continue
+            if ch == '\\' and i + 1 < len(tok):
                 i += 2
                 continue
             if ch == '"':
@@ -6797,6 +6863,10 @@ def _operator_cut(tok):
             if ch == "'":
                 in_single = False
             i += 1
+            continue
+        if ch == '$' and i + 1 < len(tok) and tok[i + 1] == "'":
+            in_ansi = True
+            i += 2
             continue
         if ch == '"':
             in_double = True
@@ -6821,8 +6891,13 @@ def _unquote(tok):
     return tok
 
 
-def _word_unquote(tok):
+def _word_unquote(tok, executable=False):
     if '"' in tok or "'" in tok:
+        return _shell_unquote(tok)
+    if '/' in tok and '\\' in tok:
+        return _shell_unquote(tok)
+    if executable and tok.count('\\') == 1 and ':' not in tok \
+            and not tok.startswith('.'):
         return _shell_unquote(tok)
     return _unquote(tok)
 
@@ -7369,6 +7444,55 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertEqual(_executor_problems(text), [])
         self.assertEqual(_equivalence_suffix_problems(
             text, 'offline', {'--inventory-only'}), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python tests/\"test_props.py\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: tests/test_props.py'
+            for problem in problems), problems)
+        self.assertFalse(any('missing executor' in problem
+                             for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    steps:\n"
+                "      - run: python tests/test_props.py\n"
+                "  offline:\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python tests/\"test_props.py\"\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem.startswith('serial: direct suite invocation:')
+            and 'tests/test_props.py' in problem
+            for problem in problems), problems)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: tests/test_props.py'
+            for problem in problems), problems)
+        for spelling in ('python tests/ci_equivalence.py --inventory-only --evidence "report\\";v2" --rollout',
+                         "python tests/ci_equivalence.py --inventory-only --evidence $'report\\';v2' --rollout"):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: " + spelling + "\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in problems), (spelling, problems))
+            self.assertTrue(_equivalence_suffix_problems(
+                text, 'offline', {'--inventory-only'}), spelling)
+        for spelling in ('>out python tests/run_offline.py',
+                         'python tests/run_offline.py >out'):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: " + spelling + "\n")
+            self.assertEqual(_executor_problems(text), [], spelling)
+        self.assertEqual(_invocations('py\\thon tests/run_offline.py'),
+                         [('tests/run_offline.py', [])])
+        self.assertEqual(_invocations('python tests/run_off\\line.py'),
+                         [('tests/run_offline.py', [])])
+        self.assertEqual(_invocations('python tests\\ci_equivalence.py'),
+                         [('tests/ci_equivalence.py', [])])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: py\\thon tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: python tests/run_off\\line.py\n")
+        self.assertEqual(_executor_problems(text), [])
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - run: python tests/\"ci_equivalence.py\" --inventory-only\n")
         self.assertEqual(_executor_problems(text), [])
