@@ -1680,10 +1680,13 @@ def _runner_family(fields):
         while item.endswith('}') and flow_depth > 0:
             flow_depth -= 1
             item = item[:-1].strip()
+        item = _strip_properties(item).strip()
         candidate = item
+        keyed = False
         if item.startswith(('"', "'")):
             quoted = _quoted_key(item)
             if quoted is not None:
+                keyed = True
                 scope = _yaml_unquote(
                     item[0] + quoted[0] + item[0]).lower()
                 if scope != 'labels':
@@ -1692,6 +1695,7 @@ def _runner_family(fields):
         else:
             key = re.match(r'^([^:\s]+)\s*:\s+(\S.*)$', item)
             if key:
+                keyed = True
                 scope = key.group(1).lower()
                 if scope != 'labels':
                     continue
@@ -1701,7 +1705,10 @@ def _runner_family(fields):
                 if bare:
                     scope = bare.group(1).lower()
                     continue
+        if not keyed and scope is not None and scope != 'labels':
+            continue
         candidate = candidate.strip().strip('{}[],').strip()
+        candidate = _strip_properties(candidate).strip()
         if len(candidate) >= 2 and candidate[0] == candidate[-1] \
                 and candidate[0] in ('"', "'"):
             candidate = _yaml_unquote(candidate)
@@ -8024,6 +8031,54 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(
                 _executor_problems(text.replace('PYTHON', 'python')),
                 [], flow)
+        inline_group = ("jobs:\n  serial:\n    runs-on:\n"
+                        "      labels: ubuntu-latest\n"
+                        "      group: macos\n"
+                        "    steps:\n"
+                        "      - run: PYTHON tests/run_offline.py\n")
+        inline_problems = _executor_problems(inline_group)
+        self.assertEqual(
+            _workflow_steps(inline_group)[0].get('runner'), 'linux')
+        for variant in (
+                'labels: ubuntu-latest\n      group:\n        macos',
+                'labels: ubuntu-latest\n      group:\n        "macos"',
+                'labels: ubuntu-latest\n      group:\n        - macos'):
+            text = ("jobs:\n  serial:\n    runs-on:\n      "
+                    + variant + "\n    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0].get('runner'), 'linux', variant)
+            self.assertEqual(_executor_problems(text), inline_problems,
+                             variant)
+        text = ("jobs:\n  serial:\n"
+                "    runs-on: {labels: ubuntu-latest, group: [macos]}\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0].get('runner'), 'linux')
+        self.assertEqual(_executor_problems(text), inline_problems)
+        plain_labels = ("jobs:\n  serial:\n    runs-on:\n"
+                        "      labels: ubuntu-latest\n"
+                        "    steps:\n"
+                        "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(
+            _workflow_steps(plain_labels)[0].get('runner'), 'linux')
+        plain_problems = _executor_problems(plain_labels)
+        for anchored in ('{&k labels: ubuntu-latest}',
+                         '{labels: &v ubuntu-latest}',
+                         '&k {labels: ubuntu-latest}'):
+            text = ("jobs:\n  serial:\n    runs-on: " + anchored + "\n"
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0].get('runner'), 'linux', anchored)
+            self.assertEqual(_executor_problems(text), plain_problems,
+                             anchored)
+        text = ("jobs:\n  serial:\n    runs-on:\n"
+                "      labels: &v ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0].get('runner'), 'linux')
+        self.assertEqual(_executor_problems(text), plain_problems)
         text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - run: PYTHON tests/run_offline.py\n")
         problems = _executor_problems(text)
