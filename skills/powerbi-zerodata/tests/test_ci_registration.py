@@ -1510,6 +1510,45 @@ def _quoted_key(item):
     return None
 
 
+_DOUBLE_QUOTED_ESCAPES = {
+    '0': '\0', 'a': '\a', 'b': '\b', 't': '\t', 'n': '\n', 'v': '\v',
+    'f': '\f', 'r': '\r', 'e': '\x1b', '"': '"', '/': '/', '\\': '\\',
+    'N': '\x85', '_': '\xa0', 'L': '\u2028', 'P': '\u2029',
+}
+
+
+def _yaml_unquote(text):
+    if len(text) < 2 or text[0] != text[-1] or text[0] not in ('"', "'"):
+        return text
+    body = text[1:-1]
+    if text[0] == "'":
+        return body.replace("''", "'")
+    decoded = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != '\\' or index + 1 >= len(body):
+            decoded.append(char)
+            index += 1
+            continue
+        nxt = body[index + 1]
+        if nxt in _DOUBLE_QUOTED_ESCAPES:
+            decoded.append(_DOUBLE_QUOTED_ESCAPES[nxt])
+            index += 2
+            continue
+        width = {'x': 2, 'u': 4, 'U': 8}.get(nxt)
+        digits = body[index + 2:index + 2 + width] if width else ''
+        if width and len(digits) == width \
+                and all(c in '0123456789abcdefABCDEF' for c in digits) \
+                and int(digits, 16) <= 0x10FFFF:
+            decoded.append(chr(int(digits, 16)))
+            index += 2 + width
+            continue
+        decoded.append(char)
+        index += 1
+    return ''.join(decoded)
+
+
 def _runner_shell(fields):
     value, lines = fields.get('runs-on', ('', []))
     text = (_flow_strip_comments(value) + '\n'
@@ -1570,7 +1609,7 @@ def _runner_shell(fields):
                 continue
         item = _strip_properties(item).strip()
         if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
-            item = item[1:-1]
+            item = _yaml_unquote(item)
         if item:
             labels.append(item)
     if any(item == 'linux' or item == 'ubuntu' or item.startswith('ubuntu-')
@@ -1638,7 +1677,7 @@ def _runner_family(fields):
         candidate = candidate.strip().strip('{}[],').strip()
         if len(candidate) >= 2 and candidate[0] == candidate[-1] \
                 and candidate[0] in ('"', "'"):
-            candidate = candidate[1:-1]
+            candidate = _yaml_unquote(candidate)
         _classify(candidate)
     if exact_linux:
         return 'linux'
@@ -3355,6 +3394,11 @@ def _suite_candidates(script, args, runner=''):
         while any(pair in candidate for pair, _ in dot_pairs):
             for pair, separator in dot_pairs:
                 candidate = candidate.replace(pair, separator)
+        while '//' in candidate:
+            candidate = candidate.replace('//', '/')
+        if runner == 'windows':
+            while '\\\\' in candidate:
+                candidate = candidate.replace('\\\\', '\\')
         normalized.append(candidate)
     return normalized
 
@@ -3392,8 +3436,15 @@ _EQUIVALENCE_SCRIPTS = ('tests/ci_equivalence.py',
                         'skills/powerbi-zerodata/tests/ci_equivalence.py')
 
 
-def _is_runner(run, shell=''):
-    return any(script in _RUNNER_SCRIPTS for script, _ in _invocations(run, shell))
+def _is_runner(run, shell='', runner=''):
+    return any(script in _RUNNER_SCRIPTS
+               for script, _ in _invocations(run, shell, runner))
+
+
+def _runner_count(steps, job):
+    return sum(step['job'] == job and _is_runner(
+        step['run'], step.get('shell', ''), step.get('runner', ''))
+        for step in steps)
 
 
 def _has_controls_arg(run, shell=''):
@@ -3455,7 +3506,8 @@ def _executor_problems(text):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
         for script, _args in _invocations(run, shell, runner):
             for candidate in _suite_candidates(script, _args, runner):
-                if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', candidate) \
+                if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', candidate,
+                             re.IGNORECASE if runner == 'windows' else 0) \
                         and not any(problem.startswith(
                             f'{job}: direct suite invocation:')
                             and candidate in problem for problem in problems):
@@ -7779,8 +7831,7 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(_executor_problems(text), [], name)
             steps = _workflow_steps(text)
             for job in runner_jobs:
-                self.assertEqual(sum(step['job'] == job and _is_runner(step['run'])
-                                     for step in steps), 1, (name, job))
+                self.assertEqual(_runner_count(steps, job), 1, (name, job))
             self.assertEqual(_equivalence_suffix_problems(text, equivalence_job, expected_suffixes),
                              [], (name, equivalence_job))
         for exempt in ('vendor-validator', 'live-synth'):
@@ -7798,6 +7849,63 @@ class CiRegistrationTests(unittest.TestCase):
                             for problem in problems), problems)
         self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: PYTHON tests/\"run_\"offline.py\n"
+                "      - run: python tests/ci_equivalence.py --serial-only\n")
+        self.assertEqual(_executor_problems(text), [])
+        for spelling, expected in (('PYTHON', 0), ('python', 1)):
+            steps = _workflow_steps(text.replace('PYTHON', spelling))
+            self.assertEqual(_runner_count(steps, 'serial'),
+                             expected, spelling)
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python tests//test_props.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: direct suite invocation: '
+            'tests/test_props.py' for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python TESTS/TEST_PROPS.PY\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem.startswith('offline: direct suite invocation:')
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python TESTS/TEST_PROPS.PY\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python tests\\\\test_props.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem.startswith('offline: direct suite invocation:')
+            for problem in problems), problems)
+        for spelling in ('tests/\\test_props.py', 'tests\\/test_props.py'):
+            text = ("jobs:\n  offline:\n    runs-on: windows-latest\n"
+                    "    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: python " + spelling + "\n")
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem.startswith('offline: direct suite invocation:')
+                for problem in problems), (spelling, problems))
+        escaped = ('jobs:\n  offline:\n    runs-on: "ubuntu\\x2dlatest"\n'
+                   "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        plain = escaped.replace('"ubuntu\\x2dlatest"', 'ubuntu-latest')
+        self.assertEqual(_executor_problems(escaped),
+                         _executor_problems(plain))
+        self.assertTrue(_executor_problems(escaped))
+        self.assertEqual(_workflow_steps(escaped),
+                         _workflow_steps(plain))
+        out_of_range = ('jobs:\n  offline:\n'
+                        '    runs-on: "ubuntu\\U00110000latest"\n'
+                        "    steps:\n"
+                        "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(out_of_range)[0].get('runner'),
+                         '')
+        self.assertEqual(_executor_problems(out_of_range), [])
         text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - run: PYTHON tests/run_offline.py\n")
         problems = _executor_problems(text)
