@@ -298,9 +298,12 @@ class CiRegistrationTests(unittest.TestCase):
                 kwargs['stdout'].write(b'raw private log')
                 return subprocess.CompletedProcess(argv, 0)
             with patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='sha'), contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(RuntimeError, 'scanner'):
-                    run_offline.execute([self.entries[0]], output=tmp, run=child,
-                                        scanner=unittest.mock.Mock(side_effect=RuntimeError('scanner')))
+                report = run_offline.execute([self.entries[0]], output=tmp, run=child,
+                                             scanner=unittest.mock.Mock(side_effect=RuntimeError('scanner')))
+            self.assertEqual(report['scan'], {'ok': False, 'completed': False, 'error': 'RuntimeError'})
+            self.assertEqual(report['error'], 'RuntimeError')
+            self.assertFalse(report['ok'])
+            self.assertEqual(report['executed'][0]['exit_code'], 0)
             self.assertEqual(list(Path(tmp).glob('*.log')), [])
 
     def test_controls_are_workflow_environment_data(self):

@@ -170,7 +170,14 @@ def main() -> int:
     check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
 
 
-    # ---------------------------------------------------------------- PKG-N-02: opaque visual distinction
+    # ---------------------------------------------------------------- PKG-N-16: unmodeled version is readable
+    # v_opaque declares visualContainer 2.99.0, a version this build has no model for. It is an ordinary
+    # readable visual: style shows it, refuses a catalog miss the way it would for a 2.10.0 table, and a
+    # page sweep writes to it. Every expectation below is the outcome for the identical body at 2.10.0
+    # (base code, read from style.run/_show/targets): show yields one formatting row set for the visual
+    # with no properties (objects is empty), labels.show refuses with BAD_REQUEST "table has no
+    # formatting property labels.show", and the container.border.show sweep changes the visual.
+    # v_broken, v_missing and zz-absent are controls and stay NOT_FOUND.
     tmp2 = tempfile.mkdtemp(prefix="pbzstyle-n02-")
     root2 = os.path.join(tmp2, "ws")
     test_parity.build(root2)
@@ -193,19 +200,142 @@ def main() -> int:
     ws2.private = os.path.join(tmp2, "private")
     project2 = ws2.project()
     mirror.pull(ws2, project2)
-    refused(style.run, ws2, project2, "p1", "v_opaque", show=True, code="UNSUPPORTED_SCHEMA")
     lab = {v["id"]: v["label"] for v in layout.run(ws2, project2, page="p1")["pages"][0]["visuals"]}
-    refused(style.run, ws2, project2, "p1", lab["v_opaque"], show=True, code="UNSUPPORTED_SCHEMA")
+    for ref in ("v_opaque", lab.get("v_opaque")):
+        try:
+            shown = style.run(ws2, project2, "p1", ref, show=True).get("formatting")
+        except PbzError as e:
+            check(False, f"N-16 style: show {ref} on the unmodeled-version visual refused: {e.code} {e.detail}")
+            continue
+        check(isinstance(shown, list) and len(shown) == 1 and shown[0].get("visual") == "v_opaque"
+              and shown[0].get("type") == "table" and shown[0].get("label") == lab.get("v_opaque")
+              and shown[0].get("properties") == [],
+              f"N-16 style: show {ref} does not cover the unmodeled-version visual: {shown}")
     mpath = os.path.join(project2.mirror_report, "definition", "pages", "p1", "visuals", "v_opaque", "visual.json")
     before_bytes = open(mpath, "rb").read()
-    refused(style.run, ws2, project2, "p1", "v_opaque", sets=["labels.show=true"], code="UNSUPPORTED_SCHEMA")
-    check(open(mpath, "rb").read() == before_bytes, "N-02 style: a refused set wrote to the opaque visual")
+    refused(style.run, ws2, project2, "p1", "v_opaque", sets=["labels.show=true"], code="BAD_REQUEST")
+    check(open(mpath, "rb").read() == before_bytes, "N-16 style: a refused set wrote to the readable visual")
     r = style.run(ws2, project2, "p1", None, sets=["container.border.show=true"], all_=True)
-    check(bool(r["changed"]), f"N-02 style: the page sweep changed nothing readable: {r}")
-    check(open(mpath, "rb").read() == before_bytes, "N-02 style: the page sweep wrote to the opaque visual")
+    check(bool(r["changed"]), f"N-16 style: the page sweep changed nothing readable: {r}")
+    check(any(c.get("visual") == "v_opaque" for c in r["changed"]),
+          f"N-16 style: the page sweep skipped the unmodeled-version visual: {r}")
+    check(open(mpath, "rb").read() != before_bytes, "N-16 style: the page sweep did not write to the readable visual")
     refused(style.run, ws2, project2, "p1", "v_broken", show=True, code="NOT_FOUND")
     refused(style.run, ws2, project2, "p1", "v_missing", show=True, code="NOT_FOUND")
     refused(style.run, ws2, project2, "p1", "zz-absent", show=True, code="NOT_FOUND")
+
+    # ---------------------------------------------------------------- PKG-N-17: ambiguous entries, $schema spelling
+    # More than one formatting entry matching the requested selector is refused (REFUSED) for a set, an
+    # unset, a series selector and the page canvas, and nothing is written. A page sweep skips the
+    # ambiguous property and still commits the visual's other changes. A style write keeps the raw
+    # spelling of the $schema string the file declares.
+    tmp3 = tempfile.mkdtemp(prefix="pbzstyle-n17-")
+    root3 = os.path.join(tmp3, "ws")
+    test_parity.build(root3)
+    vdir3 = os.path.join(root3, "Parity.Report", "definition", "pages", "p1", "visuals")
+
+    def put3(vid, doc):
+        os.makedirs(os.path.join(vdir3, vid), exist_ok=True)
+        with open(os.path.join(vdir3, vid, "visual.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc, indent=2))
+
+    def table_doc(name, headers):
+        return {"$schema": f"{schema}/visualContainer/2.10.0/schema.json", "name": name,
+                "position": {"x": 10, "y": 20, "z": 0, "width": 300, "height": 200},
+                "visual": {"visualType": "tableEx",
+                           "query": {"queryState": {"Values": {"projections": [
+                               {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total Sales"}},
+                                "queryRef": "Sales.Total Sales"}]}}},
+                           "objects": {"columnHeaders": headers}}}
+
+    amb = [{"properties": {"wordWrap": lit("true")}}, {"properties": {"wordWrap": lit("false")}}]
+    put3("v_amb", table_doc("v_amb", amb))
+    put3("v_series", table_doc("v_series", [{"selector": {"metadata": "Sales.Total Sales"},
+                                             "properties": {"wordWrap": lit("true")}} for _ in range(2)]))
+    put3("v_clean", table_doc("v_clean", [{"properties": {"wordWrap": lit("true")}}]))
+    put3("v_esc", table_doc("v_esc", [{"properties": {"wordWrap": lit("true")}}]))
+    ws3 = common.Workspace(root3)
+    ws3.private = os.path.join(tmp3, "private")
+    project3 = ws3.project()
+    mirror.pull(ws3, project3)
+    grow = ["columnHeaders.columnAdjustment=growToFit"]
+
+    def vpath(vid):
+        return os.path.join(project3.mirror_report, "definition", "pages", "p1", "visuals", vid, "visual.json")
+
+    def objects(vid):
+        return json.load(open(vpath(vid), encoding="utf-8"))["visual"]["objects"]
+
+    before_bytes = open(vpath("v_amb"), "rb").read()
+    refused(style.run, ws3, project3, "p1", "v_amb", sets=grow, code="REFUSED")
+    check(open(vpath("v_amb"), "rb").read() == before_bytes, "N-17 case 10: a refused ambiguous set wrote to the visual")
+    before_bytes = open(vpath("v_amb"), "rb").read()
+    refused(style.run, ws3, project3, "p1", "v_amb", unsets=["columnHeaders.wordWrap"], code="REFUSED")
+    check(open(vpath("v_amb"), "rb").read() == before_bytes,
+          "N-17 case 11: a refused ambiguous unset wrote to the visual")
+    before_bytes = open(vpath("v_series"), "rb").read()
+    refused(style.run, ws3, project3, "p1", "v_series", sets=grow, series="[Total Sales]", code="REFUSED")
+    check(open(vpath("v_series"), "rb").read() == before_bytes,
+          "N-17 case 12: a refused ambiguous series set wrote to the visual")
+
+    before_bytes = open(vpath("v_amb"), "rb").read()
+    r = style.run(ws3, project3, "p1", None, sets=grow, all_=True)
+    clean = [e for e in objects("v_clean")["columnHeaders"] if not e.get("selector")]
+    check(any(c["visual"] == "v_clean" for c in r["changed"]) and len(clean) == 1
+          and clean[0]["properties"].get("columnAdjustment") == lit("'growToFit'"),
+          f"N-17 case 13: the sweep did not set growToFit on the unambiguous visual: {r}")
+    reasons = {s["visual"]: s for s in r.get("skipped", [])}.get("v_amb", {}).get("reasons", [])
+    check(len(reasons) == 1 and "entries match" in reasons[0],
+          f"N-17 case 13: the sweep did not skip the ambiguous visual with one reason: {r}")
+    check(open(vpath("v_amb"), "rb").read() == before_bytes, "N-17 case 13: the sweep wrote to the ambiguous visual")
+    r2 = style.run(ws3, project3, "p1", None, sets=["values.fontSize=12", *grow], all_=True)
+    amb_objects = objects("v_amb")
+    check(any("fontSize" in (e.get("properties") or {}) for e in amb_objects.get("values", [])),
+          f"N-17 case 13: the second sweep did not commit values.fontSize to the ambiguous visual: {amb_objects}")
+    check(amb_objects.get("columnHeaders") == amb,
+          f"N-17 case 13: the ambiguous columnHeaders entries changed: {amb_objects.get('columnHeaders')}")
+    reasons = {s["visual"]: s for s in r2.get("skipped", [])}.get("v_amb", {}).get("reasons", [])
+    check(any("entries match" in reason for reason in reasons),
+          f"N-17 case 13: the second sweep did not report the ambiguous visual: {r2}")
+
+    # "background.color" is _canvas_key's ("background", "color"): page.json objects.background.
+    pj = os.path.join(project3.mirror_report, "definition", "pages", "p1", "page.json")
+    pdoc = json.load(open(pj, encoding="utf-8"))
+    pdoc.setdefault("objects", {})["background"] = [
+        {"properties": {"color": {"solid": {"color": lit("'#000000'")}}}},
+        {"properties": {"color": {"solid": {"color": lit("'#111111'")}}}}]
+    with open(pj, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pdoc, indent=2))
+    before_bytes = open(pj, "rb").read()
+    refused(style.run_canvas, ws3, project3, "p1", sets=["background.color=#112233"], code="REFUSED")
+    check(open(pj, "rb").read() == before_bytes, "N-17 case 14: a refused ambiguous canvas set wrote to page.json")
+
+    helper = getattr(style, "_preserve_schema_spelling", None)
+    check(helper is not None, "N-17 case 15: style._preserve_schema_spelling exists")
+    if helper is not None:
+        src = '{"$schema": "https:\\/\\/example.com\\/x\\/schema.json", "a": 1}'
+        ser = '{"$schema": "https://example.com/x/schema.json", "a": 1}'
+        dup = '{"$schema": "https:\\/\\/example.com\\/x\\/schema.json", "$schema": "https://example.com/x/schema.json"}'
+        other = '{"$schema": "https://other.example.com/y", "a": 1}'
+        check(helper(src, ser) == src, "N-17 case 15: the helper splices the escaped literal")
+        check(helper('{"a": 1}', ser) == ser, "N-17 case 15: no source declaration: unchanged")
+        check(helper('{"$schema": 5, "a": 1}', ser) == ser, "N-17 case 15: non-string source declaration: unchanged")
+        check(helper(dup, ser) == ser, "N-17 case 15: duplicate-key source: unchanged")
+        check(helper(src, other) == other, "N-17 case 15: unequal decoded values: unchanged")
+        check(helper(src, '{"a": 1}') == '{"a": 1}', "N-17 case 15: serialized without declaration: unchanged")
+        check(helper(src, '{"$schema": 7, "a": 1}') == '{"$schema": 7, "a": 1}',
+              "N-17 case 15: non-string serialized declaration: unchanged")
+    # The case-13 sweeps already wrote v_esc; a values.fontSize set rewrites it whatever its current state.
+    decl = f"{schema}/visualContainer/2.10.0/schema.json"
+    escaped = '"' + decl.replace("/", "\\/") + '"'
+    text = open(vpath("v_esc"), encoding="utf-8").read()
+    with open(vpath("v_esc"), "w", encoding="utf-8") as fh:
+        fh.write(text.replace(f'"{decl}"', escaped, 1))
+    style.run(ws3, project3, "p1", "v_esc", sets=["values.fontSize=12"])
+    text = open(vpath("v_esc"), encoding="utf-8").read()
+    check(escaped in text, "N-17 case 15: the style write respelled the escaped $schema literal")
+    check(any("fontSize" in (e.get("properties") or {}) for e in json.loads(text)["visual"]["objects"].get("values", [])),
+          "N-17 case 15: values.fontSize did not land on the escaped-schema visual")
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))

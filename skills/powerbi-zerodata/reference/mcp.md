@@ -54,6 +54,7 @@ A star marks a required argument. Names are the tool fields, not the CLI flags.
 | `push` | `reload`, `dry_run`, `only` |
 | `revert` | `paths`, `object` |
 | `style` | `page`, `visual`, `set`, `unset`, `type`, `all`, `series`, `state`, `show`, `list`, `object`, `canvas` |
+| `edit` | `page*`, `visual*`, `path*`, `value`, `show` |
 | `image` | `action*`, `target`, `name` |
 | `visual` | `action*`, `target`, `as`, `roles`, `replace` |
 | `consumers` | `action*`, `target`, `register`, `depth`, `kind`, `label`, `objects`, `model_names` |
@@ -127,6 +128,8 @@ A star marks a required argument. Names are the tool fields, not the CLI flags.
 `memscrub` returns replacement counts only. `--show` and `--apply` are not MCP arguments.
 `zip` is mirror-only: it runs `pbz zip mirror` into the workspace root. The `main` and `both` targets
 and `--out` are not MCP arguments, so the real dashboard is never archived through MCP.
+`edit` is mirror-only: it replaces one value in a mirror visual by path (same JSON type and shape,
+bytes outside the value preserved); publishing still requires `push`.
 Listing stored cross-filter modes is `pbz interaction <page> --show` on the CLI, not an MCP argument.
 
 Each call runs `python -I pbz/cli.py --workspace <ws> <verb> ...` in a child process. `<ws>` is

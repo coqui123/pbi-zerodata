@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import errno
 import json
-import math
 import os
 import re
 import tempfile
@@ -846,19 +845,14 @@ KNOWN_PBIR_SCHEMA = {
     "page": frozenset({"2.1.0"}),
     "visualContainer": frozenset({"2.4.0", "2.10.0"}),
 }
-# Reviewed but not blanket-known: only this declaration takes the scoped route below, which exposes the
-# table that follows and keeps everything else opaque.
-SCOPED_PBIR_SCHEMA = ("visualContainer", "2.13.0")
-SCOPED_LIT_SUFFIX = "@2130"
-
-
 def visual_schema_state(schema_value) -> tuple[str, str | None]:
     """Classify a visual.json $schema value: (state, version).
 
     The value is stripped, then must full-match PBIR_SCHEMA_RE with kind "visualContainer"
     (the same parsing rule as _pbir_declared_schema). A matching
-    version in KNOWN_PBIR_SCHEMA["visualContainer"] is "known"; the SCOPED_PBIR_SCHEMA
-    version is "scoped"; any other matching version is "unsupported" (version returned).
+    version in KNOWN_PBIR_SCHEMA["visualContainer"] is "known"; any other matching
+    version is "unsupported" (version returned): recognized but not modeled by this
+    build, and read generically like any other visual.
     Anything else (missing, not a string, not a full Fabric definition URL, or naming
     another file kind) is "unrecognized" (version None). Pure; never raises.
     """
@@ -870,8 +864,6 @@ def visual_schema_state(schema_value) -> tuple[str, str | None]:
     if match is None or match.group(1) != "visualContainer":
         return "unrecognized", None
     kind, version = match.groups()
-    if (kind, version) == SCOPED_PBIR_SCHEMA:
-        return "scoped", version
     if version in KNOWN_PBIR_SCHEMA["visualContainer"]:
         return "known", version
     return "unsupported", version
@@ -879,96 +871,20 @@ def visual_schema_state(schema_value) -> tuple[str, str | None]:
 
 def visual_masked(state: str, keys) -> bool:
     """True when a document with this declared state is in whole-object masked form:
-    state is "unsupported" or "unrecognized" and none of the structural keys
-    ("name", "position", "visual", "visualGroup") is among the document's readable keys."""
-    return state in ("unsupported", "unrecognized") and not any(
-        key in keys for key in ("name", "position", "visual", "visualGroup"))
+    state is "unsupported" or "unrecognized", none of the structural keys
+    ("name", "position", "visual", "visualGroup") is among the document's readable keys,
+    and every other member key is a tokenizer placeholder. A readable document that
+    merely lacks structural members is not masked. A document with no non-$schema
+    members at all (the schema-only limiting case) is masked: there is no readable
+    member to diagnose."""
+    keys = list(keys)
+    if state not in ("unsupported", "unrecognized"):
+        return False
+    if any(key in keys for key in ("name", "position", "visual", "visualGroup")):
+        return False
+    return all(key == "$schema" or TOKEN_RE.fullmatch(key) is not None for key in keys)
 
 
-# Exposure table (default deny). Per level, member name -> rule: "opaque" (the value is one token, the name
-# stays readable), "string" / "bool" (a scalar slot of that literal kind, else the value is opaque),
-# "number" (a finite ASCII JSON number within the bound, else name and value are tokenized), "whole" (the
-# subtree goes through the standard walk under the vocabulary rule), "entries" (an array of entry
-# objects), or the next structured level. A name missing from its level is tokenized with its value.
-SCOPED_EXPOSURE = {
-    "root": {"$schema": "string", "name": "string", "position": "position", "visual": "visual",
-             "visualGroup": "opaque", "filterConfig": "whole", "isHidden": "bool",
-             "parentGroupName": "string", "howCreated": "string", "annotations": "opaque"},
-    "position": dict.fromkeys(("x", "y", "z", "height", "width", "tabOrder", "angle"), "number"),
-    "visual": {"visualType": "string", "autoSelectVisualType": "bool", "query": "whole", "objects": "objects",
-               "expansionStates": "opaque", "syncGroup": "opaque", "visualContainerObjects": "opaque",
-               "drillFilterOtherVisuals": "bool"},
-    "objects": {"values": "entries", "columnFormatting": "entries"},
-    "entry": {"selector": "whole", "properties": "properties"},
-    "properties": dict.fromkeys(("backColor", "backColorPrimary", "backColorSecondary", "fontColor",
-                                 "fontColorPrimary", "fontColorSecondary"), "whole"),
-}
-# Vocabulary V: the only member names allowed inside a whole-exposed subtree (the direct members of
-# visual.query.queryState, data role names, are exempt). Schema property names of semanticQuery 1.4.0,
-# filterConfiguration 1.3.0, formattingObjectDefinitions 1.5.0 and visualConfiguration 2.8.0, plus solid,
-# expr, EndsWith, columns, values, value and decomposedIdentities (handled by the shipped walkers), without
-# expansionStates, syncGroup and visualContainerObjects.
-# The exact 302-name list extracted mechanically from the published schemas for the design gate
-# (gate packet attachment vocab-v.txt): the union of the four schemas' property names, plus the seven
-# shipped-code-attested names, minus expansionStates, syncGroup and visualContainerObjects.
-SCOPED_VOCABULARY = frozenset("""
-    $ref $schema AIInformation Aggregation Algorithm AllRolesRef
-    Amount And Annotations AnyValue ApplyCalculationGroupTo Arithmetic
-    Between Cases ColorId Column Columns Comparison
-    ComparisonKind Condition Conditional Contains Count DataType
-    DateAdd DateSpan DefaultValue DefaultValueOverridesAncestors Dependencies Direction
-    Discretize EndsWith Entity Exclusive Exists Expression
-    ExpressionContentCache ExpressionName Expressions FillRule FilteredEval Filters
-    Floor Format From Function GroupBy GroupRef
-    GroupedColumns Groupings Groups Hierarchy HierarchyLevel In
-    IncludeAllTypes Input ItemCount ItemName K Keys
-    Language Left Level Literal LowerBound Max
-    Measure Min Name NativeColumn NativeMeasure NativeReferenceName
-    NativeVisualCalculation Not Now Operator Or OrderBy
-    Output PackageName PackageType Parameters Percent Percentile
-    PointsPerSparkline Property PropertyVariationSource ProposedName Query ResourcePackageItem
-    Right Role RoleRef Schema Scope ScopedEval
-    Select SelectRef Size Source SourceRef SparklineData
-    StartsWith Subquery Subtotal SummaryValueRef Table Target
-    ThemeDataColor TimeUnit Top Transform TransformOutputRoleRef TransformTableRef
-    Type UnrecognizedIdentifiers UpperBound Value Values Version
-    VisualShape VisualTopN Where actionFontColor active alignment
-    allowBinnedLineSample allowOverlappingPointsSample altText angle autoSelectVisualType background
-    baseQueryName bold bookmark border bottom children
-    color columns customTotalMetadata customizeSpacing data dataFunction
-    dataViewWildcard decomposedIdentities description direction disabled disabledTooltip
-    displayName divider drillFilterOtherVisuals drillthroughSection dropShadow enabledTooltip
-    expr field fieldChanges fieldParameters filter filterChanges
-    filterSortOrder filters fontColor fontFamily fontSize foreground
-    format general groupName heading height hidden
-    hierarchyMatching highlightMatching howCreated id identityKeys identityValues
-    ignorePadding index isCollapsed isDefaultSort isDrillDisabled isHiddenInViewMode
-    isInvertedSelectionMode isLocked isLockedInViewMode isPinned isToggled italic
-    keepLayerOrder left length levels lockAspect matchingOption
-    metadata method name nativeQueryRef navigationSection objects
-    options order ordinal padding parameterExpr position
-    preset projections properties qna query queryRef
-    queryRefs queryState radius requireSingleSelect restatement right
-    roles root scopeId section selector sentenceTemplate
-    shadowBlur shadowDistance shadowSpread show showAll showChartSpecificTooltips
-    showCommentButton showCopilotSummaryButton showCopyVisualImageButton showDefaultTooltip showDrillDownExpandButton showDrillDownLevelButton
-    showDrillRoleSelector showDrillToggleButton showDrillUpButton showFilterRestatementButton showFocusModeButton showFollowVisualButton
-    showOptionsMenu showPersonalizeVisualButton showPinButton showSeeDataLayoutToggleButton showSentenceFormat showSetAlertButton
-    showSmartNarrativeButton showTooltipButton showTooltipFieldsOnly showValuesInBold showVisualErrorButton showVisualInformationButton
-    showVisualWarningButton solid sort sortDefinition sortDirection spaceAboveDivider
-    spaceAbovePlotArea spaceAboveSubtitle spaceBelowSubTitle spaceBelowTitle spaceBelowTitleArea spacing
-    style stylePreset subTitle suppressDefaultTooltip text themedBackground
-    themedTitleFontColor themedValueFontColor title titleFontColor titleWrap tooltip
-    tooltipPlaceholderText top total transparency type underline
-    value valueFontColor values verticalSpacing visualHeader visualHeaderTooltip
-    visualLink visualTooltip visualType webUrl width wildcard
-    x y
-""".split())
-# Verified write set for 2.13.0: path -> the visual type it is verified for. Only a numeric replacement
-# of an existing numeric value passes the push guard (mirror.py).
-SCOPED_VERIFIED_EDITS = {("position", "width"): "tableEx"}
-SCOPED_NUMBER_BOUND = 1e305
-SCOPED_PLACEHOLDER = "*"
 # pbir._NUM_RE accepts any Unicode digit; a JSON number has ASCII digits only.
 ASCII_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
@@ -1272,15 +1188,16 @@ def tokenize_pbir(text: str, relpath: str, model, clf, tm: TokenMap) -> str:
         root = pbir.parse_json(text)
     except pbir.JsonError:
         raise PbzError("REFUSED", "malformed report JSON") from None
-    # Unknown versions of report.json, page.json, and visual.json are opaque.
+    # Unknown versions of report.json and page.json are opaque, as is any unrecognized
+    # declaration. A recognized visualContainer declaration takes the standard walk
+    # below whatever its version: reads are generic, with no per-version modeling.
     # Other report JSON keeps its structure and is screened by the literal walk.
     if _report_document(relpath):
         if not isinstance(root, pbir.JObj):
             raise PbzError("REFUSED", "malformed report JSON")
         declared = _pbir_declared_schema(relpath, root)
-        if declared == SCOPED_PBIR_SCHEMA:
-            return _tokenize_scoped(text, root, model, clf, tm)
-        if declared is UNRECOGNIZED or (declared is not None and declared[1] not in KNOWN_PBIR_SCHEMA[declared[0]]):
+        if declared is UNRECOGNIZED or (declared is not None and declared[0] != "visualContainer"
+                                        and declared[1] not in KNOWN_PBIR_SCHEMA[declared[0]]):
             return _opaque_unknown_object(text, root, tm)
     edits: list[tuple[int, int, str]] = []
     handled: set[int] = set()
@@ -1435,519 +1352,6 @@ def _free_text_edits(text, node, value, clf, tm, edits, numbers, avoid=(), pii_o
             continue
         edits.append((node.start + 1 + rs, node.start + 1 + re_,
                       tm.raw(lab, inner_raw[rs:re_], "pbir_inner", value[s:e])))
-
-
-# ---------------------------------------------------------------- PBIR visualContainer 2.13.0 (scoped)
-
-_CLASSIFY_FAILED = object()  # the classifier raised on this value; the site fails closed to opaque
-
-def _nodes(node):
-    """Every value node of a parsed or pruned tree, in document order."""
-    yield node
-    if isinstance(node, pbir.JObj):
-        for _key, value in node.pairs:
-            yield from _nodes(value)
-    elif isinstance(node, pbir.JArr):
-        for value in node.items:
-            yield from _nodes(value)
-
-
-def _scoped_number(node) -> bool:
-    """A JSON number literal in the ASCII grammar, finite as a double, magnitude within the bound."""
-    if not isinstance(node, pbir.JLit) or not ASCII_NUMBER_RE.fullmatch(node.raw):
-        return False
-    value = float(node.raw)
-    return math.isfinite(value) and abs(value) <= SCOPED_NUMBER_BOUND
-
-
-def _scoped_vocabulary(node, roles=None) -> bool:
-    """Every member name in a whole-exposed subtree is in V. The direct members of `roles` are exempt."""
-    if isinstance(node, pbir.JObj):
-        return all((node is roles or key.value in SCOPED_VOCABULARY) and _scoped_vocabulary(value, roles)
-                   for key, value in node.pairs)
-    if isinstance(node, pbir.JArr):
-        return all(_scoped_vocabulary(value, roles) for value in node.items)
-    return True
-
-
-def _scoped_view(root: pbir.JObj, forced: set):
-    """Pruned view of a 2.13.0 visual: exposed members only, on the original leaf nodes and spans.
-
-    Returns (view, opaque spans, whole-exposed subtrees). A key span is opaque together with its value
-    when the name is not allowlisted. Value spans in `forced` are opaque as well.
-    """
-    opaque: list[tuple[int, int]] = []
-    whole: list = []
-
-    def member(level, key, node):
-        rule = SCOPED_EXPOSURE[level].get(key.value)
-        span = (node.start, node.end)
-        if rule is None or (rule == "number" and not _scoped_number(node)):
-            opaque.extend(((key.start, key.end), span))
-            return None
-        if span in forced or rule == "opaque" \
-                or (rule == "string" and not isinstance(node, pbir.JStr)) \
-                or (rule == "bool" and not (isinstance(node, pbir.JLit) and node.raw in ("true", "false"))):
-            opaque.append(span)
-            return None
-        if rule in ("string", "bool", "number"):
-            return node
-        if rule == "whole":
-            state = node.get("queryState") if level == "visual" and isinstance(node, pbir.JObj) else None
-            if not _scoped_vocabulary(node, state if isinstance(state, pbir.JObj) else None):
-                opaque.append(span)
-                return None
-            whole.append(node)
-            return node
-        if rule == "entries":
-            if not isinstance(node, pbir.JArr):
-                opaque.append(span)
-                return None
-            items = []
-            for item in node.items:
-                props = item.get("properties") if isinstance(item, pbir.JObj) else None
-                if isinstance(item, pbir.JObj) and (props is None or isinstance(props, pbir.JObj)):
-                    items.append(members(item, "entry"))
-                else:
-                    opaque.append((item.start, item.end))
-            return pbir.JArr(items, node.start, node.end)
-        if not isinstance(node, pbir.JObj):
-            opaque.append(span)
-            return None
-        return members(node, rule)
-
-    def members(node, level):
-        pairs = []
-        for key, value in node.pairs:
-            kept = member(level, key, value)
-            if kept is not None:
-                pairs.append((key, kept))
-        return pbir.JObj(pairs, node.start, node.end)
-
-    return members(root, "root"), opaque, whole
-
-
-def _scoped_literal(raw: str):
-    """decode_literal when its match consumes the whole Value and the conversion succeeds, else None."""
-    m = pbir.LIT_RE.match(raw)
-    if m is None or m.end() != len(raw):
-        return None
-    try:
-        return pbir.decode_literal(raw)
-    except ValueError:
-        return None
-
-
-def _scoped_failures(view, whole: list, model):
-    """(literal sites, spans to force opaque) for one pruned view.
-
-    Each failure opaques its smallest enclosing whole-exposed subtree (at a structural level, the value
-    itself): a JLit json cannot convert (walk_literals reads JLit values), and a literal site the walk
-    does not yield, or yields with an encoding decode_literal does not fully consume and convert.
-    """
-    def enclosing(node):
-        sub = next((s for s in whole if s.start <= node.start and node.end <= s.end), node)
-        return sub.start, sub.end
-
-    bad = set()
-    for node in _nodes(view):
-        if isinstance(node, pbir.JLit):
-            try:
-                json.loads(node.raw)
-            except ValueError:
-                bad.add(enclosing(node))
-    if bad:
-        return None, bad
-    sites = pbir.walk_literals(view, model)
-    visited = {(s.node.start, s.node.end) for s in sites if _scoped_literal(s.raw) is not None}
-    for node in _nodes(view):
-        lit = node.get("Literal") if isinstance(node, pbir.JObj) else None
-        val = lit.get("Value") if isinstance(lit, pbir.JObj) else None
-        if isinstance(val, pbir.JStr) and (val.start, val.end) not in visited:
-            bad.add(enclosing(val))
-    return sites, bad
-
-
-def _string_tokens(view):
-    """Key and value strings of a pruned view."""
-    for node in _nodes(view):
-        if isinstance(node, pbir.JStr):
-            yield node
-        elif isinstance(node, pbir.JObj):
-            yield from (key for key, _value in node.pairs)
-
-
-def _scoped_map(text: str, node):
-    """_decode_map of one JSON string, or None when it raises or disagrees with the parser's value."""
-    try:
-        decoded, pos = _decode_map(text[node.start + 1:node.end - 1])
-    except ValueError:
-        return None
-    return (decoded, pos) if decoded == node.value else None
-
-
-def _utf8(text: str) -> bool:
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _payload_text(text: str) -> bool:
-    """A data: URI, or a base64 marker in any letter case."""
-    return bool(DATA_URI_RE.match(text)) or "base64," in text.lower()
-
-
-def _representable(tok: str) -> bool:
-    """The quoted token matches the full-token matcher, parses back to itself, and encodes as UTF-8."""
-    quoted = '"' + tok + '"'
-    if not FULL_JSON_TOKEN_RE.fullmatch(quoted) or not _utf8(tok):
-        return False
-    try:
-        return json.loads(quoted) == tok
-    except ValueError:
-        return False
-
-
-def _label_parts(label: str) -> list:
-    """The label plus every bracket-delimited component of a Table[Column] label.
-
-    A flattened label can nest brackets (an index-derived column name carrying its own
-    brackets), so every segment is payload-tested, not just the first split.
-    """
-    return [label, *(part for part in re.split(r"[\[\]]", label) if part)]
-
-
-def _scoped_lit(tm: TokenMap, label: str, value, vtype: str, raw: str, column: tuple) -> str:
-    """A literal record under the scoped label suffix, or an exact-span raw token labelled "lit".
-
-    The raw token is used when a binding component or the label carries payload text, the decoded value
-    cannot be stored as UTF-8, the existing record holds another spelling, or the token would not embed.
-    """
-    suffixed = label + SCOPED_LIT_SUFFIX
-    exact = not any(_payload_text(part) for part in (*column, *_label_parts(label))) \
-        and (not isinstance(value, str) or _utf8(value))
-    if exact:
-        tok = tm.data["keys"].get(TokenMap.lit_key(suffixed, value, vtype))
-        if tok:
-            exact = tm.get(tok)["raws"].get("pbir_full", raw) == raw
-        else:
-            tok = f"«{suffixed}#{tm.data['next'].get(suffixed, 0) + 1}»"
-        exact = exact and _representable(tok)
-    return tm.lit(suffixed, value, vtype, "pbir_full", raw) if exact else tm.raw("lit", raw, "pbir_full")
-
-
-def _tokenize_scoped(text: str, root: pbir.JObj, model, clf, tm: TokenMap) -> str:
-    """visualContainer 2.13.0: the standard walk over the exposure table's pruned view.
-
-    Edits are collected as (start, end, mint) descriptors without touching the token map. Any descriptor
-    inside an opaque span is dropped; the opaque spans then mint first, in document order, and the
-    remaining descriptors in collection order.
-    """
-    forced: set = set()
-    while True:
-        view, structural, whole = _scoped_view(root, forced)
-        sites, bad = _scoped_failures(view, whole, model)
-        if not bad:
-            break
-        forced |= bad
-    opaque = set(structural)
-    descs: list = []
-    handled: set[int] = set()
-
-    def raw_desc(start, end, label, raw, ctx, value=None):
-        if value is not None and not _utf8(value):
-            value = None  # the map is saved as UTF-8: keep the source spelling only
-        quote = '"' if ctx == "pbir_full" else ""
-        return start, end, lambda: quote + tm.raw(label, raw, ctx, value) + quote
-
-    def whole_uri(node):
-        return raw_desc(node.start, node.end, data_uri_label(node.value.strip("'")),
-                        text[node.start:node.end], "pbir_full")
-
-    def lit(node, label, value, vtype, column):
-        raw = text[node.start:node.end]
-        return node.start, node.end, lambda: '"' + _scoped_lit(tm, label, value, vtype, raw, column) + '"'
-
-    def uris(node):
-        """Embedded base64 URIs, the marker tested on the decoded string. None: offsets unmappable."""
-        if "base64," not in node.value.lower():
-            return []
-        mapped = _scoped_map(text, node)
-        if mapped is None:
-            return None
-        decoded, pos = mapped
-        inner_raw = text[node.start + 1:node.end - 1]
-        return [raw_desc(node.start + 1 + pos[m.start()], node.start + 1 + pos[m.end()],
-                         data_uri_label(m.group(0)), inner_raw[pos[m.start()]:pos[m.end()]], "pbir_inner")
-                for m in EMBEDDED_B64_URI_RE.finditer(decoded)]
-
-    def free(node, value, numbers, avoid, pii_only=False):
-        """Free-text descriptors inside one string, as _free_text_edits. None: offsets unmappable."""
-        if not isinstance(value, str) or not value:
-            return []
-        mapped = _scoped_map(text, node)
-        mapping = _value_to_decoded(mapped[0], value) if mapped else None
-        if mapping is None:
-            return None
-        pos = mapped[1]
-        try:
-            spans = clf.free_text(value, numbers=numbers)
-        except (UnicodeEncodeError, OverflowError):
-            return None  # the classifier cannot handle this string (encoding or overflow): fail closed
-        if pii_only:
-            spans = [span for span in spans if _pii_kept(value, span)]
-        inner_raw = text[node.start + 1:node.end - 1]
-        out = []
-        for s, e, lab in spans:
-            if s < 0 or e >= len(mapping) or mapping[s] < 0 or mapping[e] >= len(pos):
-                continue
-            rs, re_ = pos[mapping[s]], pos[mapping[e]]
-            if not _overlaps(node.start + 1 + rs, node.start + 1 + re_, avoid):
-                span_raw, span_value = inner_raw[rs:re_], value[s:e]
-
-                def mint_inner(lab=lab, span_raw=span_raw, span_value=span_value):
-                    # The label rules ride on scoped minting (5.1), decided at
-                    # mint time. A label carrying payload text (in itself or a
-                    # binding component) falls back to the fixed label "lit".
-                    # Otherwise scoped minting is separated like scoped literal
-                    # minting: a NEW record goes under the "@2130" label suffix,
-                    # so it never advances a counter the legacy route shares (a
-                    # legacy token at the 300-char matcher boundary must keep
-                    # its number and round-trip). An existing record, suffixed
-                    # or not, is reused only if the actual token embeds safely.
-                    val = span_value if _utf8(span_value) else None
-                    chosen = None
-                    if not any(_payload_text(part) for part in _label_parts(lab)):
-                        suffixed = lab + SCOPED_LIT_SUFFIX
-                        existing = tm.data["keys"].get(f"raw\0{lab}\0{sha(span_raw)}\0pbir_inner")
-                        own = tm.data["keys"].get(f"raw\0{suffixed}\0{sha(span_raw)}\0pbir_inner")
-                        if existing is not None and _representable(existing):
-                            chosen = lab
-                        elif own is not None and _representable(own):
-                            chosen = suffixed
-                        elif existing is None and own is None and _representable(
-                                f"«{suffixed}#{tm.data['next'].get(suffixed, 0) + 1}»"):
-                            chosen = suffixed
-                        # A record exists but does not embed safely: the fixed
-                        # "lit" fallback, never a fresh suffixed allocation.
-                    return tm.raw(chosen or "lit", span_raw, "pbir_inner", val)
-
-                out.append((node.start + 1 + rs, node.start + 1 + re_, mint_inner))
-        return out
-
-    def literal_text(node, value, spans, bound):
-        """Deneb, URI and free-text descriptors for an unflagged string literal, as the shipped walk."""
-        if spans:
-            mapped = _scoped_map(text, node)
-            if mapped is None:
-                return None
-            pos, raw_full = mapped[1], text[node.start:node.end]
-            deneb = [raw_desc(node.start + pos[s] + 1, node.start + pos[e] + 1, "payload:deneb",
-                              raw_full[pos[s] + 1:pos[e] + 1], "pbir_inner") for s, e in spans]
-            found = uris(node)
-            if found is None:
-                return None
-            found = [u for u in found if not _overlaps(u[0], u[1], deneb)]
-            rest = free(node, value, False, deneb + found)
-            return None if rest is None else deneb + found + rest
-        found = uris(node)
-        if found is None or bound:
-            return found
-        rest = free(node, value, False, found)
-        return None if rest is None else found + rest
-
-    masked_sites: set = set()  # phase-1 sites replaced whole (mask, URI, or opaque): inert for textRuns
-    for site in sites:
-        node = site.node
-        handled.add(node.start)
-        value, vtype = pbir.decode_literal(site.raw)
-
-        def classify():
-            if vtype not in ("string", "int", "double", "bool", "datetime"):
-                return None
-            clf_vtype = "string" if vtype == "string" else "number" if vtype in ("int", "double") else vtype
-            try:
-                return clf.literal(value, clf_vtype, site.column)
-            except (UnicodeEncodeError, OverflowError):
-                # The index HMAC lookup cannot encode this value, or strict
-                # numeric handling overflows on it (1e400D): fail closed.
-                return _CLASSIFY_FAILED
-
-        def masked(label):
-            record_vtype = "datetimeoffset" if vtype == "datetime" and site.raw.startswith("datetimeoffset'") \
-                else vtype
-            return lit(node, label, value, record_vtype, site.column or ())
-
-        if site.column is not None:
-            # Scoped ordering rule (5.1): the BOUND classifier is evaluated
-            # before the Deneb branch; a label is one whole-site mask and no
-            # partial edits are collected for that site.
-            label = classify()
-            if label is _CLASSIFY_FAILED:
-                opaque.add((node.start, node.end))
-                masked_sites.add(node.start)
-                continue
-            if label:
-                descs.append(masked(label))
-                masked_sites.add(node.start)
-                continue
-        if vtype != "string" or not isinstance(value, str):
-            if site.column is None:
-                label = classify()
-                if label is _CLASSIFY_FAILED:
-                    opaque.add((node.start, node.end))
-                    masked_sites.add(node.start)
-                elif label:
-                    descs.append(masked(label))
-                    masked_sites.add(node.start)
-            continue
-        if DATA_URI_RE.match(value):
-            descs.append(whole_uri(node))
-            masked_sites.add(node.start)
-            continue
-        spans = _deneb_values_spans(site.raw)
-        if spans is _DENEB_MALFORMED:
-            descs.append(raw_desc(node.start, node.end, "payload:deneb", text[node.start:node.end], "pbir_full"))
-            masked_sites.add(node.start)
-            continue
-        if not spans and site.column is None:
-            # Shipped order for unbound sites: the classifier is consulted
-            # only after the Deneb branch, as on known versions (5.1).
-            label = classify()
-            if label is _CLASSIFY_FAILED:
-                opaque.add((node.start, node.end))
-                masked_sites.add(node.start)
-                continue
-            if label:
-                descs.append(masked(label))
-                masked_sites.add(node.start)
-                continue
-        found = literal_text(node, value, spans, site.column is not None)
-        if found is None:
-            opaque.add((node.start, node.end))
-            masked_sites.add(node.start)
-        else:
-            descs += found
-    # The shipped '"textRuns"' substring test, per surviving string token on its raw spelling.
-    # A string replaced whole (a mask, a whole-URI token, or the mapping-fallback opaque
-    # token) does not survive, so its occurrence is inert (5.1). Phase-2 survival is probed
-    # with the same mapping and classification decisions the collection below makes; the
-    # probe only collects descriptors, it mints nothing.
-    pending = [(key, node) for key, node in pbir.string_nodes(view) if node.start not in handled]
-
-    def survives(key, node):
-        # Survival is decided ONLY by flag-independent outcomes: pruning, a
-        # whole-URI mask, or a mapping/classification failure that makes the
-        # string one opaque token. Free-text coverage never decides it: the
-        # applied free-text spans for a "value" string themselves depend on
-        # the flag (number screening), so keying survival to them has no
-        # fixed point; shipped behavior for a surviving string with inner
-        # free-text edits is that its occurrence activates.
-        if DATA_URI_RE.match(node.value):
-            return False
-        found = uris(node)
-        if found is None:
-            return False
-        if key in STRUCTURAL_KEYS:
-            rest = free(node, node.value, False, found, pii_only=True) if key in ("name", "url", "path") else []
-        else:
-            rest = free(node, node.value, False, found)
-        return rest is not None
-
-    survival = {node.start: survives(key, node) for key, node in pending}
-    text_runs = any(text[n.start:n.end] == '"textRuns"' or text[n.start:n.end].endswith('\\"textRuns"')
-                    for n in _string_tokens(view)
-                    if n.start not in masked_sites and survival.get(n.start, True))
-    for key, node in pending:
-        if node.start in handled:
-            continue
-        if DATA_URI_RE.match(node.value):
-            descs.append(whole_uri(node))
-            continue
-        found = uris(node)
-        if found is None:
-            rest = None
-        elif key in STRUCTURAL_KEYS:
-            rest = free(node, node.value, False, found, pii_only=True) if key in ("name", "url", "path") else []
-        else:
-            rest = free(node, node.value, key == "value" and text_runs, found)
-        if rest is None:
-            opaque.add((node.start, node.end))
-        else:
-            descs += found + rest
-    edits = [(s, e, '"' + tm.raw("payload:schema", text[s:e], "pbir_full") + '"') for s, e in sorted(opaque)]
-    kept = [desc for desc in descs if not _overlaps(desc[0], desc[1], edits)]
-    edits += [(s, e, mint()) for s, e, mint in kept]
-    return apply_edits(text, edits)
-
-
-def _whole_survives(node, level, model) -> bool:
-    """The pull decision for one whole-exposed subtree: the vocabulary rule and the completeness
-    rule both pass, so the subtree was published whole rather than as one opaque token."""
-    state = node.get("queryState") if level == "visual" and isinstance(node, pbir.JObj) else None
-    if not _scoped_vocabulary(node, state if isinstance(state, pbir.JObj) else None):
-        return False
-    for sub in _nodes(node):
-        if isinstance(sub, pbir.JLit):
-            try:
-                json.loads(sub.raw)
-            except ValueError:
-                return False
-    visited = {(s.node.start, s.node.end) for s in pbir.walk_literals(node, model)
-               if _scoped_literal(s.raw) is not None}
-    for sub in _nodes(node):
-        lit = sub.get("Literal") if isinstance(sub, pbir.JObj) else None
-        val = lit.get("Value") if isinstance(lit, pbir.JObj) else None
-        if isinstance(val, pbir.JStr) and (val.start, val.end) not in visited:
-            return False
-    return True
-
-
-def _scoped_path(path: tuple, real, model=None) -> str:
-    """Privacy-safe rendering of a push refusal path against the real document.
-
-    A member name is verbatim only where the exposure table exposes it at that position; inside a
-    whole-exposed subtree names render as the placeholder and array indexes stay verbatim; from an opaque
-    member down every component is the placeholder. The root path is the placeholder alone.
-    """
-    if not path:
-        return SCOPED_PLACEHOLDER
-    parts, level, node = [], "root", real
-    for part in path:
-        if isinstance(part, int):
-            node = node.items[part] if isinstance(node, pbir.JArr) and part < len(node.items) else None
-            if level == "entries":
-                props = node.get("properties") if isinstance(node, pbir.JObj) else None
-                well = isinstance(node, pbir.JObj) and (props is None or isinstance(props, pbir.JObj))
-                shown = well  # a non-structured entry is an opaque member, index included
-                level = "entry" if well else "opaque"
-            else:
-                shown = level == "whole"
-                if level != "whole":
-                    level = "opaque"
-        else:
-            node = node.get(part) if isinstance(node, pbir.JObj) else None
-            rule = SCOPED_EXPOSURE.get(level, {}).get(part)
-            shown = rule is not None and rule != "opaque"
-            if rule == "whole":
-                # A subtree the pull made opaque (vocabulary rule or completeness
-                # fallback) is one token: nothing below it renders, indexes included.
-                try:
-                    level = "whole" if _whole_survives(node, level, model) else "opaque"
-                except Exception:
-                    level = "opaque"
-            elif rule is None and level == "whole":
-                level = "whole"
-            elif rule == "entries":
-                level = "entries" if isinstance(node, pbir.JArr) else "opaque"
-            elif rule in SCOPED_EXPOSURE:
-                level = rule if isinstance(node, pbir.JObj) else "opaque"
-            else:
-                level = "opaque"
-        parts.append(str(part) if shown else SCOPED_PLACEHOLDER)
-    return ".".join(parts)
 
 
 def detokenize_pbir(text: str, tm: TokenMap) -> tuple[str, list[str]]:

@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from canary_scan import CAN, redact, scan
@@ -108,15 +110,53 @@ def execute(entries, *, shard='serial', output=None, roots=None, run=None, scann
         report['error'] = type(exc).__name__
     finally:
         try:
-            report['scan'] = scanner([ROOT, output, *(roots or [])])
+            try:
+                report['scan'] = scanner([ROOT, output, *(roots or [])])
+            except Exception as exc:
+                report['scan'] = {'ok': False, 'completed': False,
+                                   'error': type(exc).__name__}
+                report.setdefault('error', type(exc).__name__)
             report['finished'] = time.time()
             report['ok'] = (len(report['executed']) == len(entries) and
                             not report.get('error') and
                             all(r['exit_code'] == 0 and r['error'] is None for r in report['executed']) and report['scan']['ok'])
         finally:
             for log in logs:
-                log.unlink(missing_ok=True)
+                try:
+                    log.unlink(missing_ok=True)
+                except OSError as exc:
+                    report.setdefault('cleanup_errors',
+                                      []).append(type(exc).__name__)
     return report
+
+
+def _publish_report(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        raw_fd = fd
+        try:
+            handle = os.fdopen(raw_fd, "w", encoding="utf-8")
+            raw_fd = None
+        finally:
+            if raw_fd is not None:
+                try:
+                    os.close(raw_fd)
+                except OSError:
+                    pass
+        with handle:
+            handle.write(text)
+        if path.exists():
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main():
@@ -143,7 +183,7 @@ def main():
         (path.parent / 'planted-canary.txt').write_text(CAN['canary-strings'][0], encoding='utf-8')
     report = execute(entries, shard=args.shard if args.shard is not None else 'serial',
                      output=path.parent / path.stem, roots=args.output_root, expected_failures=expected_failures)
-    path.write_text(redact(json.dumps(report, indent=2)) + '\n', encoding='utf-8')
+    _publish_report(path, redact(json.dumps(report, indent=2)) + '\n')
     return 0 if report['ok'] else 1
 
 
