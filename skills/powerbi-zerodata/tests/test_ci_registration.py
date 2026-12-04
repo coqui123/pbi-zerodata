@@ -1552,7 +1552,7 @@ def _yaml_unquote(text):
 def _runner_shell(fields):
     value, lines = fields.get('runs-on', ('', []))
     text = (_flow_strip_comments(value) + '\n'
-            + '\n'.join(_flow_strip_comments(line) for line in lines)).lower()
+            + '\n'.join(_flow_strip_comments(line) for line in lines))
     if '${{' in text:
         return ''
     labels = []
@@ -1574,6 +1574,7 @@ def _runner_shell(fields):
 
     for item, opaque in _label_items(text):
         if opaque:
+            item = item.lower()
             if scope is not None and scope != 'labels':
                 continue
             if item.strip() == 'linux':
@@ -1592,7 +1593,7 @@ def _runner_shell(fields):
         if item.startswith(('"', "'")):
             quoted = _quoted_key(item)
             if quoted is not None:
-                scope = quoted[0]
+                scope = quoted[0].lower()
                 if scope != 'labels':
                     continue
                 item = quoted[1]
@@ -1601,7 +1602,7 @@ def _runner_shell(fields):
         else:
             key = re.match(r'^([^:\s]+)\s*:(?:\s+|$)', item)
             if key:
-                scope = key.group(1)
+                scope = key.group(1).lower()
                 if scope != 'labels':
                     continue
                 item = item[key.end():]
@@ -1610,6 +1611,7 @@ def _runner_shell(fields):
         item = _strip_properties(item).strip()
         if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
             item = _yaml_unquote(item)
+        item = item.lower()
         if item:
             labels.append(item)
     if any(item == 'linux' or item == 'ubuntu' or item.startswith('ubuntu-')
@@ -1641,7 +1643,7 @@ def _runner_family(fields):
         if indicator is not None and (indicator.start() == 0
                                       or line[indicator.start() - 1].isspace()):
             body_indent = indent
-    text = '\n'.join(kept).lower()
+    text = '\n'.join(kept)
     exact_linux = False
     exact_macos = False
     prefix_linux = False
@@ -1649,6 +1651,7 @@ def _runner_family(fields):
 
     def _classify(candidate):
         nonlocal exact_linux, exact_macos, prefix_linux, prefix_macos
+        candidate = candidate.lower()
         if candidate in ('linux', 'ubuntu'):
             exact_linux = True
         elif candidate == 'macos':
@@ -1667,11 +1670,16 @@ def _runner_family(fields):
             item = item[2:].strip()
         item = _strip_properties(item).strip()
         candidate = item
-        if not (len(item) >= 2 and item[0] == item[-1]
-                and item[0] in ('"', "'")):
+        if item.startswith(('"', "'")):
+            quoted = _quoted_key(item)
+            if quoted is not None:
+                if quoted[0].lower() != 'labels':
+                    continue
+                candidate = quoted[1].strip()
+        else:
             key = re.match(r'^([^:\s]+)\s*:\s+(\S.*)$', item)
             if key:
-                if key.group(1) != 'labels':
+                if key.group(1).lower() != 'labels':
                     continue
                 candidate = key.group(2).strip()
         candidate = candidate.strip().strip('{}[],').strip()
@@ -7906,6 +7914,33 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertEqual(_workflow_steps(out_of_range)[0].get('runner'),
                          '')
         self.assertEqual(_executor_problems(out_of_range), [])
+        for spelling in ('"ubuntu\\U0000002dlatest"',
+                         '"\\x55buntu-latest"'):
+            variant = escaped.replace('"ubuntu\\x2dlatest"', spelling)
+            self.assertEqual(_executor_problems(variant),
+                             _executor_problems(plain), spelling)
+            self.assertEqual(_workflow_steps(variant),
+                             _workflow_steps(plain), spelling)
+        text = ("jobs:\n  serial:\n    runs-on:\n"
+                "      \"labels\": \"ubuntu-latest\"\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0].get('runner'), 'linux')
+        self.assertEqual(_runner_count(steps, 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on:\n"
+                "      \"labels\": ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0].get('runner'), 'linux')
+        self.assertEqual(_runner_count(steps, 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
         text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - run: PYTHON tests/run_offline.py\n")
         problems = _executor_problems(text)
