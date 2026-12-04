@@ -63,7 +63,7 @@ public static class J
         {
             if (v.TryGetValue<int>(out var i)) return i;
             if (v.TryGetValue<long>(out var l) && l >= int.MinValue && l <= int.MaxValue) return (int)l;
-            if (v.TryGetValue<double>(out var d) && Math.Abs(d - Math.Round(d)) < 1e-9 && Math.Abs(d) < int.MaxValue) return (int)Math.Round(d);
+            if (v.TryGetValue<double>(out var d) && d == Math.Truncate(d) && d >= int.MinValue && d <= int.MaxValue) return (int)d;
         }
         throw new BadRequestException(name + " must be an integer");
     }

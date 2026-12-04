@@ -389,17 +389,18 @@ public sealed class Conn : IDisposable
     }
 
     /// <summary>Runs a statement and returns rows (values stay inside the process).</summary>
-    public List<object?[]> Rows(string text, int maxRows)
+    public List<object?[]> Rows(string text, int maxRows, int? timeoutSec = null)
     {
         var c = Raw;
-        return _ctx.Guard(() =>
+        Func<List<object?[]>> work = () =>
         {
             using var cmd = c.CreateCommand();
             cmd.CommandText = text;
-            cmd.CommandTimeout = _ctx.TimeoutSec;
+            cmd.CommandTimeout = timeoutSec ?? _ctx.TimeoutSec;
             using var r = cmd.ExecuteReader();
             return Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: false).Rows;
-        });
+        };
+        return timeoutSec.HasValue ? _ctx.Guard(work, timeoutSec.Value) : _ctx.Guard(work);
     }
 
     /// <summary>Rows with a truncation flag: after collecting maxRows rows it advances the reader
@@ -442,19 +443,20 @@ public sealed class Conn : IDisposable
     }
 
     /// <summary>Runs a query and returns column names plus rows.</summary>
-    public (List<string> Columns, List<object?[]> Rows) Table(string text, int maxRows = int.MaxValue)
+    public (List<string> Columns, List<object?[]> Rows) Table(string text, int maxRows = int.MaxValue, int? timeoutSec = null)
     {
         var c = Raw;
-        return _ctx.Guard(() =>
+        Func<(List<string> Columns, List<object?[]> Rows)> work = () =>
         {
             using var cmd = c.CreateCommand();
             cmd.CommandText = text;
-            cmd.CommandTimeout = _ctx.TimeoutSec;
+            cmd.CommandTimeout = timeoutSec ?? _ctx.TimeoutSec;
             using var r = cmd.ExecuteReader();
             var cols = Enumerable.Range(0, r.FieldCount).Select(r.GetName).ToList();
             var rows = Connect.Accumulate(r.Read, () => MaterializeRow(r), maxRows, probe: false).Rows;
             return (cols, rows);
-        });
+        };
+        return timeoutSec.HasValue ? _ctx.Guard(work, timeoutSec.Value) : _ctx.Guard(work);
     }
 
     /// <summary>Table with a truncation flag; same probe behavior as <see cref="RowsFlagged"/>.</summary>
@@ -474,9 +476,9 @@ public sealed class Conn : IDisposable
     }
 
     /// <summary>First row of a query (EVALUATE ROW(...)); throws when the query returns no row.</summary>
-    public object?[] Row1(string text)
+    public object?[] Row1(string text, int? timeoutSec = null)
     {
-        var rows = Rows(text, 1);
+        var rows = Rows(text, 1, timeoutSec);
         if (rows.Count == 0) throw new EngineException(ErrorClass.OTHER, "query returned no row");
         return rows[0];
     }
