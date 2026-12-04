@@ -3167,8 +3167,18 @@ def _suite_candidates(script, args):
             if word in ('-X', '-W'):
                 index += 2
                 continue
+            if word == '--check-hash-based-pycs':
+                index += 2
+                continue
+            if word.startswith('--check-hash-based-pycs='):
+                index += 1
+                continue
+            if re.fullmatch(r'-[uBbEsSOqvxIPdi]*[WX]', word):
+                index += 2
+                continue
             if word.startswith('-X') or word.startswith('-W') \
-                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]+', word):
+                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]+', word) \
+                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]*[WX][\s\S]+', word):
                 index += 1
                 continue
             break
@@ -7614,6 +7624,16 @@ class CiRegistrationTests(unittest.TestCase):
                             for problem in problems), problems)
         self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
+        for option_form in ("python -uWignore tests/te'st_probe'.py",
+                            "python -uW ignore tests/te'st_probe'.py",
+                            "python -uW'ignore:some message' tests/te'st_probe'.py",
+                            "python --check-hash-based-pycs always tests/te'st_probe'.py"):
+            text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: " + option_form + "\n")
+            problems = _executor_problems(text)
+            self.assertIn('offline: direct suite invocation: tests/test_probe.py',
+                          problems, (option_form, problems))
         text = ("jobs:\n  offline:\n    steps:\n"
                 "      - name: Example\n"
                 "        env:\n"
