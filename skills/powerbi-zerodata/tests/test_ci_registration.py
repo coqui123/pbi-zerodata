@@ -3714,11 +3714,37 @@ def _logical_lines(run):
     return lines
 
 
+_CONSTRUCT_OPENERS = ('if', 'for', 'while', 'until', 'case', '(')
+_CONSTRUCT_CLOSERS = ('fi', 'done', 'esac', ')')
+
+
+def _segment_first_word(segment):
+    match = re.match(r'\s*(\S+)', segment)
+    return match.group(1) if match else ''
+
+
 def _invocations(run, shell='', runner=''):
     found = []
+    terminated = False
+    depth = 0
     for line in _logical_lines(run):
-        for segment in _command_segments(_strip_run_comment(line)):
-            found.extend(_segment_invocations(segment, shell, runner))
+        if terminated:
+            break
+        segments = _command_segments(_strip_run_comment(line))
+        for index, segment in enumerate(segments):
+            if terminated:
+                break
+            first = _segment_first_word(segment)
+            if first in _CONSTRUCT_CLOSERS:
+                depth = max(0, depth - 1)
+            seg_found, seg_terminated = _segment_invocations(
+                segment, shell, runner)
+            found.extend(seg_found)
+            conditional = index > 0 and segments[index - 1] == ''
+            if seg_terminated and depth == 0 and not conditional:
+                terminated = True
+            if first in _CONSTRUCT_OPENERS:
+                depth += 1
     return found
 
 
@@ -3861,8 +3887,17 @@ def _shell_unquote(tok):
     return ''.join(out)
 
 
+def _is_current_dir(path):
+    if path.startswith('/'):
+        return False
+    parts = path.split('/')
+    return any(part == '.' for part in parts) and all(
+        part in ('', '.') for part in parts)
+
+
 def _segment_invocations(segment, shell='', runner=''):
     found = []
+    terminated = False
     for line in [segment]:
         try:
             tokens = _run_tokens(_strip_run_comment(line))
@@ -3912,12 +3947,111 @@ def _segment_invocations(segment, shell='', runner=''):
             continue
         start = 0
         if shell == 'bash':
+            before_assignments = start
             while start < len(words) - 1 \
                     and re.match(r'[A-Za-z_][A-Za-z0-9_]*\+?=', words[start]):
                 start += 1
             skip_segment = False
+            via_exec = False
+            via_exec_env = False
+            chdir_blocks = False
+            time_allowed = start == before_assignments
             while start < len(words):
                 word = _shell_unquote(words[start])
+                if word == 'builtin':
+                    nxt = start + 1
+                    if nxt < len(words) \
+                            and _shell_unquote(words[nxt]) == '--':
+                        nxt += 1
+                    if nxt >= len(words) or _shell_unquote(
+                            words[nxt]) not in ('command', 'exec',
+                                                'builtin'):
+                        skip_segment = True
+                        break
+                    start = nxt
+                    continue
+                if word == 'time' and time_allowed \
+                        and words[start] == 'time':
+                    nxt = start + 1
+                    if nxt < len(words) and words[nxt] == '-p':
+                        nxt += 1
+                    if nxt < len(words) and words[nxt] == '--':
+                        nxt += 1
+                    before_assignments = nxt
+                    while nxt < len(words) and re.match(
+                            r'[A-Za-z_][A-Za-z0-9_]*\+?=',
+                            words[nxt]):
+                        nxt += 1
+                    if nxt > before_assignments:
+                        time_allowed = False
+                    start = nxt
+                    continue
+                if word == 'env':
+                    nxt = start + 1
+                    rejected = False
+                    chdir_seen = False
+                    while nxt < len(words):
+                        peek = _shell_unquote(words[nxt])
+                        if peek in ('-i', '--ignore-environment'):
+                            nxt += 1
+                            continue
+                        if peek == '-':
+                            nxt += 1
+                            break
+                        if peek in ('-u', '--unset', '--chdir'):
+                            operand = _shell_unquote(words[nxt + 1]) \
+                                if nxt + 1 < len(words) else ''
+                            if peek != '--chdir' and (
+                                    not operand or '=' in operand):
+                                rejected = True
+                                break
+                            if peek == '--chdir':
+                                if chdir_seen:
+                                    rejected = True
+                                    break
+                                chdir_seen = True
+                                if not _is_current_dir(operand):
+                                    chdir_blocks = True
+                            nxt += 2
+                            continue
+                        unset_eq = re.fullmatch(r'--unset=(.+)', peek)
+                        chdir_eq = re.fullmatch(r'--chdir=(.+)', peek)
+                        u_attached = re.fullmatch(r'-u(.+)', peek)
+                        if unset_eq is not None \
+                                or u_attached is not None:
+                            operand = (unset_eq or u_attached).group(1)
+                            if '=' in operand:
+                                rejected = True
+                                break
+                            nxt += 1
+                            continue
+                        if chdir_eq is not None:
+                            if chdir_seen:
+                                rejected = True
+                                break
+                            chdir_seen = True
+                            if not _is_current_dir(chdir_eq.group(1)):
+                                chdir_blocks = True
+                            nxt += 1
+                            continue
+                        if peek == '--':
+                            nxt += 1
+                            break
+                        if peek.startswith('-'):
+                            rejected = True
+                        break
+                    while nxt < len(words) and re.match(
+                            r'[^=]*=',
+                            _shell_unquote(words[nxt])):
+                        nxt += 1
+                    if rejected:
+                        skip_segment = True
+                        break
+                    start = nxt
+                    if start < len(words) and _shell_unquote(
+                            words[start]) == 'env':
+                        continue
+                    break
                 if word not in ('command', 'exec'):
                     break
                 nxt = start + 1
@@ -3947,10 +4081,20 @@ def _segment_invocations(segment, shell='', runner=''):
                     skip_segment = True
                     break
                 start = nxt
+                time_allowed = False
                 if word == 'exec':
+                    via_exec = True
+                    if start < len(words) and _shell_unquote(
+                            words[start]) == 'env':
+                        via_exec_env = True
+                        continue
                     break
-            if skip_segment:
+            if via_exec_env:
+                terminated = True
+            if skip_segment or chdir_blocks:
                 continue
+            if via_exec and (start < len(words) or via_exec_env):
+                terminated = True
             if len(words) - start < 2:
                 continue
         if shell == 'bash' and runner == 'linux':
@@ -3959,7 +4103,9 @@ def _segment_invocations(segment, shell='', runner=''):
             executable = _shell_unquote(words[start]).rsplit('/', 1)[-1].lower()
         else:
             executable = _word_unquote(words[start], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
-        if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
+        if executable not in ('py', 'py.exe') \
+                and not re.fullmatch(
+                    r'python([0-9]+(\.[0-9]+)?)?(\.exe)?', executable):
             continue
         if shell == 'bash':
             script = _shell_unquote(words[start + 1])
@@ -3969,7 +4115,7 @@ def _segment_invocations(segment, shell='', runner=''):
             script = script[2:]
         args = [_shell_unquote(word) for word in words[start + 2:]]
         found.append((script, args))
-    return found
+    return found, terminated
 
 
 def _suite_candidates(script, args, runner=''):
@@ -4096,9 +4242,25 @@ def _executor_problems(text):
         runner = step.get('runner', '')
         if _is_executor(run, shell, runner):
             executor_jobs.add(job)
+        terminated = False
+        depth = 0
         for line in _logical_lines(run):
-            for segment in _command_segments(_strip_run_comment(line)):
-                seg_invocations = _segment_invocations(segment, shell, runner)
+            if terminated:
+                break
+            segments = _command_segments(_strip_run_comment(line))
+            for index, segment in enumerate(segments):
+                if terminated:
+                    break
+                first = _segment_first_word(segment)
+                if first in _CONSTRUCT_CLOSERS:
+                    depth = max(0, depth - 1)
+                seg_invocations, seg_terminated = _segment_invocations(
+                    segment, shell, runner)
+                conditional = index > 0 and segments[index - 1] == ''
+                if seg_terminated and depth == 0 and not conditional:
+                    terminated = True
+                if first in _CONSTRUCT_OPENERS:
+                    depth += 1
                 seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
                                   if script in _RUNNER_SCRIPTS or script in _EQUIVALENCE_SCRIPTS}
                 seg_unrecognised = {name for name in ('run_offline.py', 'ci_equivalence.py')
@@ -9481,6 +9643,371 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(
             problem == 'serial: missing executor invocation'
             for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          false && exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          if false; then\n"
+                "          exec true\n          fi\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: X=1 time builtin command python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env 'A B=1' python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env -u=X python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env --chdir=. python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for repeated in ('env --chdir=. --chdir=. python3',
+                         'env --chdir=. --chdir . python3',
+                         'env --chdir . --chdir=. python3'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + repeated
+                    + " tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                repeated)
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: " + repeated
+                    + " tests/'test_props'.py\n")
+            self.assertEqual(_executor_problems(text), [], repeated)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env --chdir=/ python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          function f {\n"
+                "          exec true\n          }\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          f() {\n"
+                "          exec true\n          }\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          function f {\n"
+                "          exec true\n          }\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env ' A=1' python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env '=1' python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: env '=1' python3 "
+                "tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env -- '-X=1' python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: time X=1 time builtin command python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: time python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: time time builtin command python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: time time python3 "
+                "tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env --chdir=./. python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for dot_path in ('.//.', './/'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: env --chdir=" + dot_path
+                    + " python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], dot_path)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                dot_path)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: env --chdir=.// python3 "
+                "tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        for absolute in ('/.', '/./', '//.//'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: env --chdir=" + absolute
+                    + " python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                absolute)
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: env --chdir=" + absolute
+                    + " python3 tests/'test_props'.py\n")
+            self.assertEqual(_executor_problems(text), [], absolute)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: exec python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for prefix in ('env', 'builtin command', 'time'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: " + prefix
+                    + " python3 tests/'test_props'.py\n")
+            self.assertEqual(
+                _executor_problems(text),
+                ['serial: direct suite invocation: tests/test_props.py'],
+                prefix)
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + prefix
+                    + " python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], prefix)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                prefix)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python3.12 tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python3.12 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for uncredited in ('builtin python3', 'builtin env python3',
+                           'builtin time python3',
+                           'env -0 python3', 'env exec python3'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + uncredited
+                    + " tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                uncredited)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (uncredited, problems))
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: builtin -- command python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env - python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          env exec true || :\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env -- X=1 python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env X=1 -i python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec env python3 "
+                "tests/run_offline.py\n"
+                "          python3 tests/'test_props'.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec env -i\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for uncredited in ("'time' builtin command python3",
+                           'time -p -p python3',
+                           'env - -i python3'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + uncredited
+                    + " tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                uncredited)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: env --split-string true python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec env -0\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for quoted_time in ("time '-p' python3", "time '--' python3",
+                            "time 'X=1' python3"):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + quoted_time
+                    + " tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                quoted_time)
+        for credited in ('time X=1 python3',
+                         'env A.B=1 python3',
+                         'env -uX python3',
+                         'env --ignore-environment python3'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + credited
+                    + " tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], credited)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                credited)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: time -- python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: command time builtin command python3 "
+                "tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python.12 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
         inline_group = ("jobs:\n  serial:\n    runs-on:\n"
                         "      labels: ubuntu-latest\n"
                         "      group: macos\n"
