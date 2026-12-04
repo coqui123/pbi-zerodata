@@ -3915,6 +3915,27 @@ def _segment_invocations(segment, shell='', runner=''):
             while start < len(words) - 1 \
                     and re.match(r'[A-Za-z_][A-Za-z0-9_]*\+?=', words[start]):
                 start += 1
+            if start < len(words) and _shell_unquote(
+                    words[start]).rsplit('/', 1)[-1] == 'command':
+                nxt = start + 1
+                seen_p = False
+                rejected = False
+                while nxt < len(words):
+                    peek = _shell_unquote(words[nxt])
+                    if peek == '-p' and not seen_p:
+                        seen_p = True
+                        nxt += 1
+                        continue
+                    if peek == '--':
+                        nxt += 1
+                        break
+                    if peek.startswith('-'):
+                        rejected = True
+                        break
+                    break
+                if rejected:
+                    continue
+                start = nxt
             if len(words) - start < 2:
                 continue
         if shell == 'bash' and runner == 'linux':
@@ -3955,12 +3976,12 @@ def _suite_candidates(script, args, runner=''):
             if word.startswith('--check-hash-based-pycs='):
                 index += 1
                 continue
-            if re.fullmatch(r'-[uBbEsSOqvxIPdi]*[WX]', word):
+            if re.fullmatch(r'-[uBbEsSOqvxIPdiR]*[WX]', word):
                 index += 2
                 continue
             if word.startswith('-X') or word.startswith('-W') \
-                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]+', word) \
-                    or re.fullmatch(r'-[uBbEsSOqvxIPdi]*[WX][\s\S]+', word):
+                    or re.fullmatch(r'-[uBbEsSOqvxIPdiR]+', word) \
+                    or re.fullmatch(r'-[uBbEsSOqvxIPdiR]*[WX][\s\S]+', word):
                 index += 1
                 continue
             break
@@ -9316,6 +9337,54 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertEqual(_executor_problems(text), [])
         self.assertEqual(
             _runner_count(_workflow_steps(text), 'serial'), 1)
+        for flag in ('-R', '-uR'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "      - run: python " + flag
+                    + " tests/'test_props'.py\n")
+            self.assertEqual(
+                _executor_problems(text),
+                ['serial: direct suite invocation: tests/test_props.py'],
+                flag)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: command python tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: command python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: command -v python tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for prefix in ('command -p', 'command --', 'command -p --'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: " + prefix
+                    + " python tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], prefix)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                prefix)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: command -- python tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
         inline_group = ("jobs:\n  serial:\n    runs-on:\n"
                         "      labels: ubuntu-latest\n"
                         "      group: macos\n"
