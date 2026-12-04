@@ -1549,9 +1549,550 @@ def _yaml_unquote(text):
     return ''.join(decoded)
 
 
+def _explicit_key_join(text):
+    def analysis(current):
+        spans = []
+        bodies = []
+        flow_at = [0] * (len(current) + 1)
+        key_start = [False] * (len(current) + 1)
+        depth = 0
+        quote = None
+        start = 0
+        token_start = True
+        body_min = None
+        body_bound = None
+        body_digit = None
+        body_governing = 0
+        sep_colon_at = None
+        token_began_at = None
+        last_key_column = None
+        prev_key_line = False
+        prev_key_indent = 0
+        seen_content = False
+        after_quote = False
+        plain_open = False
+        governing_indent = 0
+        line_content_indent = 0
+        in_property = False
+        verbatim = False
+
+        prev_significant = ''
+
+        def scan(char, index):
+            nonlocal depth, quote, start, token_start, sep_colon_at
+            nonlocal after_quote, plain_open, governing_indent
+            nonlocal in_property, prev_significant, verbatim
+            nonlocal token_began_at, last_key_column
+            flow_at[index] = depth
+            key_start[index] = prev_significant in '{[,'
+            was_after_quote = after_quote
+            if char not in ' \t\n':
+                after_quote = False
+            if in_property and verbatim:
+                if char == '>':
+                    verbatim = False
+                    in_property = False
+                prev_significant = char
+                return 1
+            if in_property and char not in ' \t\n,[]{}':
+                prev_significant = char
+                return 1
+            in_property = False
+            if quote is None and char in '&!' and token_start:
+                in_property = True
+                verbatim = char == '!' \
+                    and current[index + 1:index + 2] == '<'
+                if token_began_at is None:
+                    token_began_at = index
+                prev_significant = char
+                return 1
+            if quote is not None:
+                if quote == '"' and char == '\\':
+                    if index + 1 < len(current):
+                        flow_at[index + 1] = depth
+                        key_start[index + 1] = key_start[index]
+                    prev_significant = current[index + 1:index + 2] \
+                        or char
+                    return 2
+                if char == quote:
+                    if quote == "'" and current[index + 1:index + 2] == "'":
+                        flow_at[index + 1] = depth
+                        key_start[index + 1] = key_start[index]
+                        prev_significant = char
+                        return 2
+                    spans.append((start, index))
+                    quote = None
+                    token_start = False
+                    plain_open = False
+                    after_quote = True
+                if char not in ' \t\n':
+                    prev_significant = char
+                return 1
+            if char in ('"', "'") and token_start:
+                quote = char
+                start = index
+                if token_began_at is None:
+                    token_began_at = index
+                plain_open = False
+            elif char in '{[':
+                if token_start:
+                    depth += 1
+                    plain_open = False
+                    if depth == 1:
+                        if token_began_at is None:
+                            token_began_at = index
+                    else:
+                        token_began_at = None
+                else:
+                    token_start = False
+                    plain_open = True
+            elif char in '}]':
+                if depth > 0:
+                    depth -= 1
+                    plain_open = False
+                    after_quote = True
+                    if depth > 0:
+                        token_began_at = None
+                else:
+                    plain_open = True
+                token_start = False
+            elif char == ',':
+                if depth > 0:
+                    token_start = True
+                    plain_open = False
+                    token_began_at = None
+                else:
+                    token_start = False
+                    plain_open = True
+            elif char == ':':
+                following = current[index + 1:index + 2]
+                if following in (' ', '\t', '\n', '') or (
+                        depth > 0 and following in ',}]') or (
+                        was_after_quote and depth > 0):
+                    token_start = True
+                    plain_open = False
+                    if depth == 0:
+                        sep_colon_at = index
+                        last_key_column = token_began_at
+                        governing_indent = line_content_indent
+                    token_began_at = None
+                else:
+                    if token_start and token_began_at is None:
+                        token_began_at = index
+                    token_start = False
+            elif char == '\n':
+                pass
+            elif char in ' \t':
+                pass
+            elif char in '?-' and token_start \
+                    and current[index + 1:index + 2] in (' ', '\t', '\n', ''):
+                plain_open = False
+            else:
+                if token_start and token_began_at is None:
+                    token_began_at = index
+                token_start = False
+                plain_open = True
+            if char not in ' \t\n':
+                prev_significant = char
+            return 1
+
+        offset = 0
+        was_body = False
+        for line in current.split('\n'):
+            indent = len(line) - len(line.lstrip(' '))
+            content = line[indent:]
+            is_body = body_min is not None and (
+                not line.strip(' ')
+                or indent >= (body_bound if body_bound is not None
+                              else body_min))
+            if was_body and not is_body:
+                plain_open = False
+            was_body = is_body
+            entry_rest = content
+            dash_column = None
+            while entry_rest.startswith('- '):
+                dash_column = len(line) - len(entry_rest)
+                entry_rest = entry_rest[2:].lstrip(' ')
+            nested_content_indent = len(line) - len(entry_rest)
+            if is_body:
+                if line.strip(' ') and body_bound is None:
+                    body_bound = body_governing + body_digit \
+                        if body_digit else indent
+                bodies.append((offset, offset + len(line)))
+                for index in range(offset, offset + len(line)):
+                    flow_at[index] = depth
+            else:
+                body_min = None
+                body_bound = None
+                body_digit = None
+                continuing = quote is None and plain_open and (
+                    depth > 0 or indent > governing_indent)
+                property_only = bool(line.strip(' ')) and depth == 0 \
+                    and not continuing and not _strip_properties(
+                        line.strip(' \t'))
+                if content.startswith('- ') and depth == 0 \
+                        and not continuing:
+                    line_content_indent = nested_content_indent
+                    if quote is None:
+                        governing_indent = indent
+                        plain_open = False
+                        token_start = True
+                else:
+                    line_content_indent = indent
+                    if quote is None:
+                        token_start = not continuing
+                if quote is None and depth == 0 and (
+                        prev_key_line or not seen_content) and \
+                        re.fullmatch(
+                            r'\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*',
+                            _strip_properties(line.strip(' \t'))):
+                    body_min = prev_key_indent + 1 \
+                        if prev_key_line else 1
+                    body_governing = body_min - 1
+                    digit = re.search(
+                        r'[1-9]', _strip_properties(line.strip(' \t')))
+                    body_digit = int(digit.group(0)) if digit else None
+                sep_colon_at = None
+                token_began_at = None
+                last_key_column = None
+                index = offset
+                while index < offset + len(line):
+                    index += scan(current[index], index)
+                if quote is None and depth == 0 and not continuing \
+                        and dash_column is not None and re.fullmatch(
+                            r'[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*',
+                            _strip_properties(entry_rest)):
+                    body_min = dash_column + 1
+                    body_governing = body_min - 1
+                    digit = re.search(
+                        r'[1-9]', _strip_properties(entry_rest))
+                    body_digit = int(digit.group(0)) if digit else None
+                if line.strip(' ') and not property_only:
+                    seen_content = True
+                    content_indent = line_content_indent
+                    if quote is not None:
+                        pass
+                    elif sep_colon_at is not None:
+                        value = line[sep_colon_at - offset + 1:]
+                        column = sep_colon_at - offset + 1
+                        token_column = None
+                        while True:
+                            lead = len(value) - len(value.lstrip(' \t'))
+                            column += lead
+                            value = value.lstrip(' \t')
+                            if value.startswith('- ') or value == '-' \
+                                    or value.startswith('? ') \
+                                    or value == '?':
+                                token_column = column
+                                column += 1
+                                value = value[1:]
+                                continue
+                            stripped = _strip_properties(value)
+                            if stripped != value:
+                                column += len(value) - len(stripped)
+                                value = stripped
+                                continue
+                            break
+                        if re.fullmatch(
+                                r'[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*',
+                                value):
+                            body_min = token_column + 1 \
+                                if token_column is not None \
+                                else content_indent + 1
+                            if token_column is None \
+                                    and last_key_column is not None:
+                                body_min = last_key_column - offset + 1
+                            body_governing = body_min - 1
+                            digit = re.search(r'[1-9]', value)
+                            body_digit = int(digit.group(0)) \
+                                if digit else None
+                            prev_key_line = False
+                        elif not value or value in ('-', '?'):
+                            prev_key_line = True
+                            prev_key_indent = token_column \
+                                if token_column is not None \
+                                else last_key_column - offset \
+                                if last_key_column is not None \
+                                else content_indent
+                        else:
+                            inner = re.search(r':[ \t]+', value)
+                            if inner is not None and re.fullmatch(
+                                    r'[|>](?:[+-][1-9]?|[1-9][+-]?)?'
+                                    r'[ \t]*',
+                                    _strip_properties(
+                                        value[inner.end():])):
+                                body_min = column + 1
+                                body_governing = body_min - 1
+                                digit = re.search(
+                                    r'[1-9]',
+                                    _strip_properties(
+                                        value[inner.end():]))
+                                body_digit = int(digit.group(0)) \
+                                    if digit else None
+                            prev_key_line = False
+                    elif (entry_rest == '?' or entry_rest.startswith('? ')) \
+                            and quote is None and depth == 0 \
+                            and not continuing:
+                        question_column = len(line) - len(entry_rest)
+                        q_value = entry_rest[1:]
+                        q_column = question_column + 1
+                        token_column = question_column
+                        while True:
+                            lead = len(q_value) \
+                                - len(q_value.lstrip(' \t'))
+                            q_column += lead
+                            q_value = q_value.lstrip(' \t')
+                            if q_value.startswith('- ') \
+                                    or q_value == '-' \
+                                    or q_value.startswith('? ') \
+                                    or q_value == '?':
+                                token_column = q_column
+                                q_column += 1
+                                q_value = q_value[1:]
+                                continue
+                            stripped = _strip_properties(q_value)
+                            if stripped != q_value:
+                                q_column += len(q_value) - len(stripped)
+                                q_value = stripped
+                                continue
+                            break
+                        q_rest = q_value
+                        if re.fullmatch(
+                                r'[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*',
+                                q_rest):
+                            body_min = token_column + 1
+                            body_governing = body_min - 1
+                            digit = re.search(r'[1-9]', q_rest)
+                            body_digit = int(digit.group(0)) \
+                                if digit else None
+                            prev_key_line = False
+                        elif not q_rest or q_rest in ('-', '?'):
+                            prev_key_line = True
+                            prev_key_indent = token_column
+                        else:
+                            prev_key_line = False
+                    elif content.strip(' \t') == '-' and depth == 0 \
+                            and not continuing:
+                        prev_key_line = True
+                        prev_key_indent = indent
+                    elif dash_column is not None and depth == 0 \
+                            and not continuing and (
+                                entry_rest.strip(' \t') == '-'
+                                or not _strip_properties(
+                                    entry_rest.strip(' \t'))):
+                        prev_key_line = True
+                        prev_key_indent = nested_content_indent \
+                            if entry_rest.strip(' \t') == '-' \
+                            else dash_column
+                    else:
+                        prev_key_line = False
+            if offset + len(line) < len(current):
+                scan('\n', offset + len(line))
+            offset += len(line) + 1
+        flow_at[len(current)] = depth
+        key_start[len(current)] = prev_significant in '{[,'
+        if quote is not None:
+            spans.append((start, len(current)))
+        return spans, bodies, flow_at, key_start
+
+    def excluded(spans, bodies, mark):
+        return any(begin <= mark <= end for begin, end in spans) \
+            or any(begin <= mark <= end for begin, end in bodies)
+
+    key = r'("(?:\\.|[^"\\])*"|\'(?:[^\']|\'\')*\'|[^:\s]+)'
+    flow_key = r'("(?:\\.|[^"\\])*"|\'(?:[^\']|\'\')*\'|[^:\s,\[\]{}]+)'
+
+    def _is_indicator(token):
+        return re.fullmatch(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?',
+                            token) is not None
+
+    def apply_flow(pattern, current, build=None):
+        spans, bodies, flow_at, key_start = analysis(current)
+        if build is None:
+            build = lambda match: match.group(1) + ': '
+
+        def replace(match):
+            mark = match.start()
+            if excluded(spans, bodies, mark) or flow_at[mark] <= 0 \
+                    or not key_start[mark] \
+                    or _is_indicator(match.group(1)) \
+                    or match.group(1) in ('-', '?') \
+                    or match.group(1).startswith(('[', '{')) \
+                    or not _strip_properties(match.group(1)) \
+                    or (match.group(1).startswith(('"', "'"))
+                        and '\n' in match.group(1)):
+                return match.group(0)
+            return build(match)
+
+        return re.sub(pattern, replace, current)
+
+    def apply_block(pattern, current, replacement):
+        spans, bodies, flow_at, _key_start = analysis(current)
+
+        def replace(match):
+            mark = match.start() + len(match.group(1))
+            if flow_at[mark] != 0 \
+                    or excluded(spans, bodies, mark) \
+                    or match.group(2) != match.group(4) \
+                    or _is_indicator(match.group(3)) \
+                    or match.group(3) in ('-', '?') \
+                    or match.group(3).startswith(('[', '{')) \
+                    or not _strip_properties(match.group(3)) \
+                    or (match.group(3).startswith(('"', "'"))
+                        and '\n' in match.group(3)):
+                return match.group(0)
+            if match.re.groups >= 6 and match.group(6):
+                return match.group(1) + match.group(3) + ':\n' \
+                    + match.group(4) + ' ' + match.group(5) \
+                    + match.group(6)
+            if match.re.groups >= 6:
+                probe = match.end()
+                while True:
+                    while probe < len(current) \
+                            and current[probe] in ' \t':
+                        probe += 1
+                    if current.startswith('- ', probe) \
+                            or current.startswith('? ', probe):
+                        probe += 2
+                        continue
+                    stripped = _strip_properties(current[probe:])
+                    if stripped != current[probe:]:
+                        probe += len(current[probe:]) - len(stripped)
+                        continue
+                    break
+                end = _flow_chunk_end(current, probe) \
+                    if probe < len(current) else None
+                if end is not None:
+                    tail = current[end:].lstrip(' \t')
+                    if tail.startswith(':') and (
+                            len(tail) == 1 or tail[1] in ' \t\n'):
+                        return match.group(1) + match.group(3) \
+                            + ':\n' + match.group(4) + ' ' \
+                            + match.group(5)
+            return match.group(1) + match.group(3) + replacement
+
+        return re.sub(pattern, replace, current)
+
+    text = apply_flow(r'\?\s+' + flow_key + r'[ \t]+:[ \t]+', text)
+    text = apply_flow(r'\?\s+' + flow_key + r':[ \t]+', text)
+    text = apply_flow(r'\?\s+' + flow_key + r'[ \t]*(?:\n[ \t]*)*\n[ \t]*:[ \t]+',
+                      text)
+    text = apply_flow(r'\?\s+' + flow_key + r'[ \t]*:([ \t]*\n[ \t]*)',
+                      text,
+                      lambda match: match.group(1) + ':'
+                      + match.group(2))
+    text = apply_flow(r'\?\s+' + flow_key
+                      + r'[ \t]*(?:\n[ \t]*)*\n[ \t]*:([ \t]*\n[ \t]*)',
+                      text,
+                      lambda match: match.group(1) + ':'
+                      + match.group(2))
+    text = apply_flow(r'\?\s+("(?:\\.|[^"\\])*"|\'(?:[^\']|\'\')*\')'
+                      r'[ \t]*:(?=\S)',
+                      text,
+                      lambda match: match.group(1) + ':')
+    text = apply_flow(r'\?\s+("(?:\\.|[^"\\])*"|\'(?:[^\']|\'\')*\')'
+                      r'[ \t]*(?:\n[ \t]*)*\n[ \t]*:(?=\S)',
+                      text,
+                      lambda match: match.group(1) + ':')
+    def _flow_chunk_end(text, start):
+        pairs = {'[': ']', '{': '}'}
+        if start >= len(text) or text[start] not in pairs:
+            return None
+        stack = [pairs[text[start]]]
+        quote = None
+        token_start = True
+        after_quote = False
+        in_property = False
+        verbatim = False
+        index = start + 1
+        while index < len(text):
+            char = text[index]
+            was_after_quote = after_quote
+            if char not in ' \t\n':
+                after_quote = False
+            if in_property and verbatim:
+                if char == '>':
+                    verbatim = False
+                    in_property = False
+                index += 1
+                continue
+            if in_property and char not in ' \t\n,[]{}':
+                index += 1
+                continue
+            in_property = False
+            if quote is None and char in '&!' and token_start:
+                in_property = True
+                verbatim = char == '!' \
+                    and text[index + 1:index + 2] == '<'
+                index += 1
+                continue
+            if quote is not None:
+                if quote == '"' and char == '\\':
+                    index += 2
+                    continue
+                if char == quote:
+                    if quote == "'" and text[index + 1:index + 2] == "'":
+                        index += 2
+                        continue
+                    quote = None
+                    token_start = False
+                    after_quote = True
+                index += 1
+                continue
+            if char == '\n':
+                return None
+            if char in ('"', "'") and token_start:
+                quote = char
+            elif char in '[{':
+                stack.append(pairs[char])
+                token_start = True
+            elif char in ']}':
+                if char != stack[-1]:
+                    return None
+                stack.pop()
+                token_start = False
+                if not stack:
+                    return index + 1
+                after_quote = True
+            elif char == ',':
+                token_start = True
+            elif char == ':':
+                following = text[index + 1:index + 2]
+                if following in (' ', '\t', '\n', '') \
+                        or following in ',}]' or was_after_quote:
+                    token_start = True
+            elif char in ' \t':
+                pass
+            elif char in '?-' and token_start \
+                    and text[index + 1:index + 2] in (' ', '\t', '\n', ''):
+                pass
+            else:
+                token_start = False
+            index += 1
+        return None
+
+    prefix = r'((?:^|\n)([ \t]*))'
+    text = apply_block(prefix + r'\?\s+' + key
+                       + r'[ \t]*(?:\n[ \t]*)*\n([ \t]*):([ \t]+)'
+                       + r'(-[ \t]+|-(?=\n|$)|\?[ \t]+|\?(?=\n|$)'
+                       + r'|(?:(?:&[^\s]+|![^\s]+)[ \t]+)+'
+                       + r'[ \t]*:(?:[ \t]+|(?=\n|$))'
+                       + r'|(?:(?:&[^\s]+|![^\s]+)[ \t]+)*'
+                       + r'(?:'
+                       + r'"(?:\\.|[^"\\])*"|\'(?:[^\']|\'\')*\''
+                       + r'|(?:[^:\s"\'&!\[{]|:(?![ \t\n]|$))'
+                       + r'(?:[^:\n]|:(?![ \t\n]|$))*?)'
+                       + r'[ \t]*:(?:[ \t]+|(?=\n|$)))?',
+                       text, ': ')
+    text = apply_block(prefix + r'\?\s+' + key
+                       + r'[ \t]*(?:\n[ \t]*)*\n([ \t]*):(?=\n|$)',
+                       text, ':')
+    return text
+
+
 def _runner_shell(fields):
     value, lines = fields.get('runs-on', ('', []))
-    text = (_flow_strip_comments(value) + '\n'
+    text = _explicit_key_join(_flow_strip_comments(value) + '\n'
             + '\n'.join(_flow_strip_comments(line) for line in lines))
     if '${{' in text:
         return ''
@@ -1644,7 +2185,7 @@ def _runner_family(fields):
         if indicator is not None and (indicator.start() == 0
                                       or line[indicator.start() - 1].isspace()):
             body_indent = indent
-    text = '\n'.join(kept)
+    text = _explicit_key_join('\n'.join(kept))
     exact_linux = False
     exact_macos = False
     prefix_linux = False
@@ -3369,21 +3910,28 @@ def _segment_invocations(segment, shell='', runner=''):
                 pending = None
         if len(words) < 2:
             continue
+        start = 0
+        if shell == 'bash':
+            while start < len(words) - 1 \
+                    and re.match(r'[A-Za-z_][A-Za-z0-9_]*=', words[start]):
+                start += 1
+            if len(words) - start < 2:
+                continue
         if shell == 'bash' and runner == 'linux':
-            executable = _shell_unquote(words[0]).rsplit('/', 1)[-1]
+            executable = _shell_unquote(words[start]).rsplit('/', 1)[-1]
         elif shell == 'bash':
-            executable = _shell_unquote(words[0]).rsplit('/', 1)[-1].lower()
+            executable = _shell_unquote(words[start]).rsplit('/', 1)[-1].lower()
         else:
-            executable = _word_unquote(words[0], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
+            executable = _word_unquote(words[start], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
         if executable not in ('python', 'python3', 'py', 'python.exe', 'python3.exe', 'py.exe'):
             continue
         if shell == 'bash':
-            script = _shell_unquote(words[1])
+            script = _shell_unquote(words[start + 1])
         else:
-            script = _word_unquote(words[1]).replace('\\', '/')
+            script = _word_unquote(words[start + 1]).replace('\\', '/')
         if script.startswith('./'):
             script = script[2:]
-        args = [_shell_unquote(word) for word in words[2:]]
+        args = [_shell_unquote(word) for word in words[start + 2:]]
         found.append((script, args))
     return found
 
@@ -8031,6 +8579,728 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(
                 _executor_problems(text.replace('PYTHON', 'python')),
                 [], flow)
+        ordinary = ("jobs:\n  serial:\n"
+                    "    runs-on: {labels: ubuntu-latest}\n"
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+        ordinary_steps = _workflow_steps(ordinary)
+        ordinary_problems = _executor_problems(ordinary)
+        self.assertEqual(_runner_count(ordinary_steps, 'serial'), 0)
+        for explicit in ('{? labels : ubuntu-latest}',):
+            text = ordinary.replace('{labels: ubuntu-latest}',
+                                    explicit)
+            self.assertEqual(_workflow_steps(text), ordinary_steps,
+                             explicit)
+            self.assertEqual(_executor_problems(text),
+                             ordinary_problems, explicit)
+        text = ("jobs:\n  serial:\n    runs-on:\n      ? labels\n"
+                "      : ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        sequence = ("jobs:\n  serial:\n    runs-on:\n"
+                    "      labels:\n        - ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+        text = ("jobs:\n  serial:\n    runs-on:\n      ? labels\n"
+                "      :\n        - ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text),
+                         _workflow_steps(sequence))
+        self.assertEqual(_executor_problems(text),
+                         _executor_problems(sequence))
+        quoted_value = '{group: "a? k : v", labels: ubuntu-latest}'
+        self.assertEqual(_explicit_key_join(quoted_value),
+                         quoted_value)
+        self.assertEqual(
+            _runner_family({'runs-on': (quoted_value, [])}), 'linux')
+        self.assertEqual(
+            _runner_shell({'runs-on': (quoted_value, [])}), 'bash')
+        comma_value = '{group: "a, ? k : v", labels: ubuntu-latest}'
+        self.assertEqual(_explicit_key_join(comma_value), comma_value)
+        self.assertEqual(
+            _runner_family({'runs-on': (comma_value, [])}), 'linux')
+        self.assertEqual(
+            _runner_shell({'runs-on': (comma_value, [])}), 'bash')
+        space_value = '{group: "a ? k : v", labels: ubuntu-latest}'
+        self.assertEqual(_explicit_key_join(space_value), space_value)
+        self.assertEqual(
+            _runner_family({'runs-on': (space_value, [])}), 'linux')
+        self.assertEqual(
+            _runner_shell({'runs-on': (space_value, [])}), 'bash')
+        text = ordinary.replace('{labels: ubuntu-latest}',
+                                '{? labels: ubuntu-latest}')
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        self.assertEqual(
+            _explicit_key_join('? group\n: foo\nnote: "\n? k\n: v"'),
+            'group: foo\nnote: "\n? k\n: v"')
+        self.assertEqual(
+            _explicit_key_join('? group\n: foo\nnote: "\n? k\n:\n"'),
+            'group: foo\nnote: "\n? k\n:\n"')
+        self.assertEqual(
+            _explicit_key_join(
+                '{? group          :          foo, '
+                'note: "0123456789012345"}\n? labels\n: ubuntu-latest'),
+            '{group: foo, note: "0123456789012345"}\n'
+            'labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('\n      ? labels : ubuntu-latest'),
+            '\n      ? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('group, ? labels: ubuntu-latest'),
+            'group, ? labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('{\n  ? labels : ubuntu-latest\n}'),
+            '{\n  labels: ubuntu-latest\n}')
+        self.assertEqual(
+            _explicit_key_join(
+                'group: |\n  ? labels\n  : ubuntu-latest'),
+            'group: |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team 'blue, ? labels : ubuntu-latest}"),
+            "{group: team 'blue, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: team "blue, labels: "a, ? k : v"}'),
+            '{group: team "blue, labels: "a, ? k : v"}')
+        self.assertEqual(
+            _explicit_key_join(
+                "group: |\n  'hello\n? labels\n: ubuntu-latest"),
+            "group: |\n  'hello\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join('group: |\n  {\n? labels : ubuntu-latest'),
+            'group: |\n  {\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('group: a}\n? labels : ubuntu-latest'),
+            'group: a}\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('group: a{\n? labels : ubuntu-latest'),
+            'group: a{\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team:'blue, ? labels : ubuntu-latest}"),
+            "{group: team:'blue, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: team |\n  , ? labels : ubuntu-latest}'),
+            '{group: team |\n  , labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('?\n  ? labels\n: ubuntu-latest'),
+            '?\n  ? labels\n: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join("group: a, 'blue\n? labels\n: ubuntu-latest"),
+            "group: a, 'blue\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join('group: a, {foo\n? labels : ubuntu-latest'),
+            'group: a, {foo\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: foo- 'blue, ? labels : ubuntu-latest}"),
+            "{group: foo- 'blue, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                "group: what? 'blue\n? labels\n: ubuntu-latest"),
+            "group: what? 'blue\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join('group: what? {foo\n? labels : ubuntu-latest'),
+            'group: what? {foo\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: a:|\n  , ? labels : ubuntu-latest}'),
+            '{group: a:|\n  , labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join("group: :'blue\n? labels\n: ubuntu-latest"),
+            "group: :'blue\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join('group: :{foo\n? labels : ubuntu-latest'),
+            'group: :{foo\n? labels : ubuntu-latest')
+        for quoted in ('"a: |\n  hello"', "'a: |\n  hello'"):
+            self.assertEqual(
+                _explicit_key_join(
+                    'group: ' + quoted + '\n? labels\n: ubuntu-latest'),
+                'group: ' + quoted + '\nlabels: ubuntu-latest',
+                quoted)
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: "a: |\n  hello", ? labels : ubuntu-latest}'),
+            '{group: "a: |\n  hello", labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('"group": |\n  ? labels\n  : ubuntu-latest'),
+            '"group": |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '"group": |\n  \'hello\n? labels\n: ubuntu-latest'),
+            '"group": |\n  \'hello\nlabels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join("team's: |\n  ? labels\n  : ubuntu-latest"),
+            "team's: |\n  ? labels\n  : ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join('group:\n  |\n  ? labels\n  : ubuntu-latest'),
+            'group:\n  |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('\n  |\n  ? labels\n  : ubuntu-latest'),
+            '\n  |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '{"group":"a, ? k : v", ? labels : ubuntu-latest}'),
+            '{"group":"a, ? k : v", labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                "group: team\n  'blue\n? labels\n: ubuntu-latest"),
+            "group: team\n  'blue\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join(
+                'group:\n\n  |\n  ? labels\n  : ubuntu-latest'),
+            'group:\n\n  |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                'group: &id |\n  ? labels\n  : ubuntu-latest'),
+            'group: &id |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '- group: |\n    hi\n  ? labels\n  : ubuntu-latest'),
+            '- group: |\n    hi\n  labels: ubuntu-latest')
+        for punctuated in ('a,', 'a{', 'a}'):
+            self.assertEqual(
+                _explicit_key_join(
+                    'group: ' + punctuated
+                    + "\n  'blue\n? labels\n: ubuntu-latest"),
+                'group: ' + punctuated
+                + "\n  'blue\nlabels: ubuntu-latest",
+                punctuated)
+        self.assertEqual(
+            _explicit_key_join(
+                '\n      - foo\n      - {? labels : ubuntu-latest}'),
+            '\n      - foo\n      - {labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                '\n      - foo\n      - "bar: {? labels : ubuntu-latest}"'),
+            '\n      - foo\n      - "bar: {? labels : ubuntu-latest}"')
+        self.assertEqual(
+            _explicit_key_join('- group: team\n  "a: {? k : v}": 1'),
+            '- group: team\n  "a: {? k : v}": 1')
+        self.assertEqual(
+            _explicit_key_join('-\n  {? labels : ubuntu-latest}'),
+            '-\n  {labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team\n'blue, ? labels : ubuntu-latest}"),
+            "{group: team\n'blue, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                'group:\n  &id |\n  ? labels\n  : ubuntu-latest'),
+            'group:\n  &id |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team\n- 'blue, ? labels : ubuntu-latest}"),
+            "{group: team\n- 'blue, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                "group: team\n  - 'blue\n? labels\n: ubuntu-latest"),
+            "group: team\n  - 'blue\nlabels: ubuntu-latest")
+        self.assertEqual(
+            _explicit_key_join(
+                'group: team\n  - {foo\n? labels : ubuntu-latest'),
+            'group: team\n  - {foo\n? labels : ubuntu-latest')
+        for tagged in ('- !!str |', '- &a !!str |'):
+            self.assertEqual(
+                _explicit_key_join(
+                    tagged + '\n  ? labels\n  : ubuntu-latest'),
+                tagged + '\n  ? labels\n  : ubuntu-latest', tagged)
+        self.assertEqual(
+            _explicit_key_join('-\n  |\n  ? labels\n  : ubuntu-latest'),
+            '-\n  |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: &g "a, ? k : v", ? labels : ubuntu-latest}'),
+            '{group: &g "a, ? k : v", labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                'group:\n    |\n  ? labels\n  : ubuntu-latest'),
+            'group:\n    |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '- - group: |\n      body\n    ? labels\n'
+                '    : ubuntu-latest'),
+            '- - group: |\n      body\n    labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('{? labels\n  : ubuntu-latest}'),
+            '{labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('    |\n  ? labels\n  : ubuntu-latest'),
+            '    |\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '? - |\n    ? labels\n    : ubuntu-latest\n: x'),
+            '? - |\n    ? labels\n    : ubuntu-latest\n: x')
+        for split_value in ('{? labels:\n  ubuntu-latest}',
+                            '{? labels :\n  ubuntu-latest}'):
+            text = ordinary.replace('{labels: ubuntu-latest}',
+                                    split_value)
+            self.assertEqual(_workflow_steps(text), ordinary_steps,
+                             split_value)
+            self.assertEqual(_executor_problems(text),
+                             ordinary_problems, split_value)
+        text = ordinary.replace(
+            '{labels: ubuntu-latest}',
+            '{\n  ? labels\n    :\n      ubuntu-latest\n}')
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        self.assertEqual(
+            _explicit_key_join(
+                '{\n  ? labels\n    :\n      ubuntu-latest\n}'),
+            '{\n  labels:\n      ubuntu-latest\n}')
+        text = ordinary.replace('{labels: ubuntu-latest}',
+                                '{? "labels":"ubuntu-latest"}')
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        for separated in ('{?\n labels : ubuntu-latest}',
+                          '{? "labels" :"ubuntu-latest"}'):
+            text = ordinary.replace('{labels: ubuntu-latest}',
+                                    separated)
+            self.assertEqual(_workflow_steps(text), ordinary_steps,
+                             separated)
+            self.assertEqual(_executor_problems(text),
+                             ordinary_problems, separated)
+        for collection_key in ('? -\n: ubuntu-latest',
+                               '? ?\n: ubuntu-latest'):
+            self.assertEqual(_explicit_key_join(collection_key),
+                             collection_key, collection_key)
+        self.assertEqual(_explicit_key_join('{? [a,b] : v}'),
+                         '{? [a,b] : v}')
+        for multiline_key in ('{? "a\n  b" : x}',
+                              '? "a\n  b"\n: x'):
+            self.assertEqual(_explicit_key_join(multiline_key),
+                             multiline_key, multiline_key)
+        self.assertEqual(
+            _explicit_key_join('{?\n  "labels":"ubuntu-latest"}'),
+            '{"labels":"ubuntu-latest"}')
+        self.assertEqual(
+            _explicit_key_join(
+                '{?\n  labels\n    :\n      ubuntu-latest}'),
+            '{labels:\n      ubuntu-latest}')
+        text = ordinary.replace(
+            '{labels: ubuntu-latest}',
+            '{?\n  labels\n    :\n      ubuntu-latest}')
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        self.assertEqual(_explicit_key_join('{lab? els: ubuntu-latest}'),
+                         '{lab? els: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('{? "labels"\n      :"ubuntu-latest"}'),
+            '{"labels":"ubuntu-latest"}')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: - ubuntu-latest'),
+            'labels:\n  - ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: -\n    ubuntu-latest'),
+            'labels:\n  -\n    ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: ? foo\n  : bar'),
+            'labels:\n  ? foo\n  : bar')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: - |\n    ? k\n    : v'),
+            'labels:\n  - |\n    ? k\n    : v')
+        self.assertEqual(
+            _explicit_key_join(
+                '? labels\n: - - |\n      ? k\n      : v'),
+            'labels:\n  - - |\n      ? k\n      : v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: ? |\n    ? k\n    : v\n  : x'),
+            'labels:\n  ? |\n    ? k\n    : v\n  : x')
+        self.assertEqual(
+            _explicit_key_join(
+                '? labels\n: - ? |\n      ? k\n      : v\n    : x'),
+            'labels:\n  - ? |\n      ? k\n      : v\n    : x')
+        for compact_pending, moved in (
+                ('? labels\n: -\n    |\n    ? k\n    : v',
+                 'labels:\n  -\n    |\n    ? k\n    : v'),
+                ('? labels\n: - &g\n    |\n    ? k\n    : v',
+                 'labels:\n  - &g\n    |\n    ? k\n    : v'),
+                ('? labels\n: ?\n    |\n    ? k\n    : v\n  : x',
+                 'labels:\n  ?\n    |\n    ? k\n    : v\n  : x'),
+                ('? labels\n: ? &g\n    |\n    ? k\n    : v\n  : x',
+                 'labels:\n  ? &g\n    |\n    ? k\n    : v\n  : x')):
+            self.assertEqual(_explicit_key_join(compact_pending),
+                             moved, compact_pending)
+        self.assertEqual(
+            _explicit_key_join('? labels\n: foo: bar'),
+            'labels:\n  foo: bar')
+        self.assertEqual(
+            _explicit_key_join(
+                '? labels\n:  - ubuntu-latest\n   - macos-latest'),
+            'labels:\n   - ubuntu-latest\n   - macos-latest')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: ?\n    foo\n  : bar'),
+            'labels:\n  ?\n    foo\n  : bar')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: a b: bar'),
+            'labels:\n  a b: bar')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: "a: b"'),
+            'labels: "a: b"')
+        self.assertEqual(
+            _explicit_key_join('? ? |\n    ? k\n    : v\n  : x\n: y'),
+            '? ? |\n    ? k\n    : v\n  : x\n: y')
+        self.assertEqual(
+            _explicit_key_join(
+                '? - -\n      |\n      ? k\n      : v\n: x'),
+            '? - -\n      |\n      ? k\n      : v\n: x')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: inner: |\n    hello\n'
+                '  ? labels\n  : ubuntu-latest'),
+            'outer:\n  inner: |\n    hello\n  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('? group\n: &g "a: b"'),
+            'group: &g "a: b"')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: inner: |\n  ? labels\n  : ubuntu-latest'),
+            'outer:\n  inner: |\n  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                'a: "x: |\n    y"\n? labels\n: ubuntu-latest'),
+            'a: "x: |\n    y"\nlabels: ubuntu-latest')
+        for anchored_key, moved in (
+                ('? group\n: &g "a: b": c', 'group:\n  &g "a: b": c'),
+                ('? group\n: !!str "a: b": c',
+                 'group:\n  !!str "a: b": c'),
+                ('? outer\n: &g "a": b', 'outer:\n  &g "a": b')):
+            self.assertEqual(_explicit_key_join(anchored_key),
+                             moved, anchored_key)
+        self.assertEqual(
+            _explicit_key_join('group: |2\n    first\n'
+                               '  ? labels\n  : ubuntu-latest'),
+            'group: |2\n    first\n  ? labels\n  : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '- &a9 |\n    first\n    ? labels\n    : ubuntu-latest'),
+            '- &a9 |\n    first\n    ? labels\n    : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: inner: |2\n    first\n'
+                '  ? labels\n  : ubuntu-latest'),
+            'outer:\n  inner: |2\n    first\n  labels: ubuntu-latest')
+        for digit_form, digit_moved in (
+                ('? outer\n: - |2\n    first\n'
+                 '  - {? labels : ubuntu-latest}',
+                 'outer:\n  - |2\n    first\n'
+                 '  - {labels: ubuntu-latest}'),
+                ('- - |2\n    first\n  - {? labels : ubuntu-latest}',
+                 '- - |2\n    first\n  - {labels: ubuntu-latest}'),
+                ('- ? |2\n    first\n  : {? labels : ubuntu-latest}',
+                 '- ? |2\n    first\n  : {labels: ubuntu-latest}')):
+            self.assertEqual(_explicit_key_join(digit_form),
+                             digit_moved, digit_form)
+        self.assertEqual(
+            _explicit_key_join('? group\n: &g !!str "a: b": c'),
+            'group:\n  &g !!str "a: b": c')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: !!str : ubuntu-latest'),
+            'labels:\n  !!str : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: &a : ubuntu-latest'),
+            'labels:\n  &a : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('&g group: |\n  ? k\n  : v'),
+            '&g group: |\n  ? k\n  : v')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: &g inner: |\n    ? k\n    : v'),
+            'outer:\n  &g inner: |\n    ? k\n    : v')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: inner:\n    |\n  ? labels\n'
+                '  : ubuntu-latest'),
+            'outer:\n  inner:\n    |\n  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: inner:\n    |2\n    first\n'
+                '  ? labels\n  : ubuntu-latest'),
+            'outer:\n  inner:\n    |2\n    first\n'
+            '  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join("? group\n: team's: bar"),
+            "group:\n  team's: bar")
+        self.assertEqual(
+            _explicit_key_join('? !!str\n: ubuntu-latest'),
+            '? !!str\n: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('{? !!str : ubuntu-latest}'),
+            '{? !!str : ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                '? outer\n: a,b: |\n  ? labels\n  : ubuntu-latest'),
+            'outer:\n  a,b: |\n  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: ["a: b"]'),
+            'labels: ["a: b"]')
+        self.assertEqual(
+            _explicit_key_join(
+                '{? "group"\n :"foo, ? k : v", ? labels : ubuntu-latest}'),
+            '{"group":"foo, ? k : v", labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [x]: v'),
+            'labels:\n  [x]: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {x}: v'),
+            'labels:\n  {x}: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: ["x]: y"]'),
+            'labels: ["x]: y"]')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {x: "}: y"}'),
+            'labels: {x: "}: y"}')
+        for indicator in ('- ', '? '):
+            self.assertEqual(
+                _explicit_key_join(
+                    '? labels\n: ' + indicator + '[x]: v'),
+                'labels:\n  ' + indicator + '[x]: v', indicator)
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [{a: b}]: v'),
+            'labels:\n  [{a: b}]: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {a: [b]}: v'),
+            'labels:\n  {a: [b]}: v')
+        for prop in ('&g ', '!!seq '):
+            self.assertEqual(
+                _explicit_key_join('? labels\n: ' + prop + '[x]: v'),
+                'labels:\n  ' + prop + '[x]: v', prop)
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [a\\]\nfoo]: bar'),
+            'labels: [a\\]\nfoo]: bar')
+        self.assertEqual(
+            _explicit_key_join("? labels\n: [team's]: v"),
+            "labels:\n  [team's]: v")
+        self.assertEqual(
+            _explicit_key_join("? labels\n: [foo:'bar]: v"),
+            "labels:\n  [foo:'bar]: v")
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [foo:"bar]: v'),
+            'labels:\n  [foo:"bar]: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {"a":"}b"}: v'),
+            'labels:\n  {"a":"}b"}: v')
+        self.assertEqual(
+            _explicit_key_join("? labels\n: {'a':'}b'}: v"),
+            "labels:\n  {'a':'}b'}: v")
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {"a":"}: y"}'),
+            'labels: {"a":"}: y"}')
+        for prefixed in ('[&a "x]y"]', '[!!str "x]y"]', '[? "a]b"]'):
+            self.assertEqual(
+                _explicit_key_join('? labels\n: ' + prefixed + ': v'),
+                'labels:\n  ' + prefixed + ': v', prefixed)
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [{a}:"}x"]: v'),
+            'labels:\n  [{a}:"}x"]: v')
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: {[a]:"a, ? k : v"}, ? labels : ubuntu-latest}'),
+            '{group: {[a]:"a, ? k : v"}, labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: !<tag:example.org,2026:x> "a, ? k : v", '
+                '? labels : ubuntu-latest}'),
+            '{group: !<tag:example.org,2026:x> "a, ? k : v", '
+            'labels: ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [[a]:"]x"]: v'),
+            'labels:\n  [[a]:"]x"]: v')
+        self.assertEqual(
+            _explicit_key_join("? labels\n: {a: team's}: v"),
+            "labels:\n  {a: team's}: v")
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [a"b]: v'),
+            'labels:\n  [a"b]: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: [[[x]]]: v'),
+            'labels:\n  [[[x]]]: v')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: {a: {b: [c]}}: v'),
+            'labels:\n  {a: {b: [c]}}: v')
+        for scalar_header, header_moved in (
+                ('? outer\n: [x]: |\n  ? labels\n  : ubuntu-latest',
+                 'outer:\n  [x]: |\n  labels: ubuntu-latest'),
+                ('? outer\n: [x]: |2\n    first\n'
+                 '  ? labels\n  : ubuntu-latest',
+                 'outer:\n  [x]: |2\n    first\n'
+                 '  labels: ubuntu-latest'),
+                ('? outer\n: [x]:\n    |\n  ? labels\n'
+                 '  : ubuntu-latest',
+                 'outer:\n  [x]:\n    |\n  labels: ubuntu-latest')):
+            self.assertEqual(_explicit_key_join(scalar_header),
+                             header_moved, scalar_header)
+        self.assertEqual(_explicit_key_join('[? a,b: c]'),
+                         '[? a,b: c]')
+        self.assertEqual(_explicit_key_join('[? a,{b: c}]'),
+                         '[? a,{b: c}]')
+        self.assertEqual(
+            _explicit_key_join('{\n ? a,labels\n : ubuntu-latest}'),
+            '{\n ? a,labels\n : ubuntu-latest}')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: x{z: |\n  ? sibling\n  : x'),
+            'labels:\n  x{z: |\n  sibling: x')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: x}z: |\n  ? sibling\n  : x'),
+            'labels:\n  x}z: |\n  sibling: x')
+        for leading_colon, colon_moved in (
+                ('? outer\n: :foo: |\n  ? labels\n  : ubuntu-latest',
+                 'outer:\n  :foo: |\n  labels: ubuntu-latest'),
+                ('? outer\n: :foo: |2\n    first\n'
+                 '  ? labels\n  : ubuntu-latest',
+                 'outer:\n  :foo: |2\n    first\n'
+                 '  labels: ubuntu-latest'),
+                ('? outer\n: :foo:\n    |\n  ? labels\n'
+                 '  : ubuntu-latest',
+                 'outer:\n  :foo:\n    |\n  labels: ubuntu-latest')):
+            self.assertEqual(_explicit_key_join(leading_colon),
+                             colon_moved, leading_colon)
+        self.assertEqual(
+            _explicit_key_join('? labels\n: foo:bar: baz'),
+            'labels:\n  foo:bar: baz')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: http://example: baz'),
+            'labels:\n  http://example: baz')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: http://example'),
+            'labels: http://example')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: :foo: bar'),
+            'labels:\n  :foo: bar')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: :foo:'),
+            'labels:\n  :foo:')
+        self.assertEqual(
+            _explicit_key_join('? labels\n: :foo'),
+            'labels: :foo')
+        text = ("jobs:\n  serial:\n    runs-on:\n      ? labels\n"
+                "      : -\n        ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text),
+                         _workflow_steps(sequence))
+        self.assertEqual(_executor_problems(text),
+                         _executor_problems(sequence))
+        sequence = ("jobs:\n  serial:\n    runs-on:\n"
+                    "      labels:\n        - ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+        text = ("jobs:\n  serial:\n    runs-on:\n      ? labels\n"
+                "      : - ubuntu-latest\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text),
+                         _workflow_steps(sequence))
+        self.assertEqual(_executor_problems(text),
+                         _executor_problems(sequence))
+        self.assertEqual(
+            _explicit_key_join('? labels\n\n: ubuntu-latest'),
+            'labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('{? labels\n\n  : ubuntu-latest}'),
+            '{labels: ubuntu-latest}')
+        for blanked in ('? labels\n\n      : ubuntu-latest',):
+            text = ("jobs:\n  serial:\n    runs-on:\n      "
+                    + blanked + "\n    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+            self.assertEqual(_workflow_steps(text), ordinary_steps,
+                             blanked)
+            self.assertEqual(_executor_problems(text),
+                             ordinary_problems, blanked)
+        text = ordinary.replace('{labels: ubuntu-latest}',
+                                '{? labels\n\n  : ubuntu-latest}')
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        text = ("jobs:\n  serial:\n    runs-on: {?\n"
+                "      \"labels\":\"ubuntu-latest\"}\n"
+                "    steps:\n      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text), ordinary_steps)
+        self.assertEqual(_executor_problems(text), ordinary_problems)
+        self.assertEqual(
+            _explicit_key_join('? |\n: ubuntu-latest'),
+            '? |\n: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('group: {a: &g}\n? labels : ubuntu-latest'),
+            'group: {a: &g}\n? labels : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join('{a: &g,"? labels : ubuntu-latest": 1}'),
+            '{a: &g,"? labels : ubuntu-latest": 1}')
+        self.assertEqual(
+            _explicit_key_join('a: &g\n{? labels : ubuntu-latest}: 1'),
+            'a: &g\n{labels: ubuntu-latest}: 1')
+        self.assertEqual(
+            _explicit_key_join(
+                '- group:\n    |\n  ? labels\n  : ubuntu-latest'),
+            '- group:\n    |\n  labels: ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '- - |\n    ? labels\n    : ubuntu-latest'),
+            '- - |\n    ? labels\n    : ubuntu-latest')
+        self.assertEqual(
+            _explicit_key_join(
+                '- -\n    |\n    ? labels\n    : ubuntu-latest'),
+            '- -\n    |\n    ? labels\n    : ubuntu-latest')
+        for pending_prefix in ('group:\n  &g', '-\n  &g', '  &g'):
+            self.assertEqual(
+                _explicit_key_join(
+                    pending_prefix
+                    + '\n  |\n  ? labels\n  : ubuntu-latest'),
+                pending_prefix
+                + '\n  |\n  ? labels\n  : ubuntu-latest',
+                pending_prefix)
+        for quoted_body in ('"hello\n? |\n  "',
+                            "'hello\n? |\n  '"):
+            self.assertEqual(
+                _explicit_key_join(
+                    'group: ' + quoted_body + '\n? labels\n: ubuntu-latest'),
+                'group: ' + quoted_body + '\nlabels: ubuntu-latest',
+                quoted_body)
+        self.assertEqual(
+            _explicit_key_join(
+                '{group: "hello\n? |\n  ", ? labels : ubuntu-latest}'),
+            '{group: "hello\n? |\n  ", labels: ubuntu-latest}')
+        for explicit_header, body_prefix in (
+                ('? |', '  '), ('? &g |', '  '), ('?\n  |', '  '),
+                ('? &g\n  |', '  '), ('- ? |', '    ')):
+            self.assertEqual(
+                _explicit_key_join(
+                    explicit_header + '\n' + body_prefix
+                    + '? labels\n' + body_prefix + ': ubuntu-latest'),
+                explicit_header + '\n' + body_prefix
+                + '? labels\n' + body_prefix + ': ubuntu-latest',
+                explicit_header)
+        for pending in ('group: &g', 'group: !!str', '- &g'):
+            self.assertEqual(
+                _explicit_key_join(
+                    pending + '\n  |\n  ? labels\n  : ubuntu-latest'),
+                pending + '\n  |\n  ? labels\n  : ubuntu-latest',
+                pending)
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team's, ? labels : ubuntu-latest}"),
+            "{group: team's, labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join(
+                "{group: team's, note: \"don't, ? k : v\", "
+                "labels: ubuntu-latest}"),
+            "{group: team's, note: \"don't, ? k : v\", "
+            "labels: ubuntu-latest}")
+        self.assertEqual(
+            _explicit_key_join('\n      ? labels: ubuntu-latest'),
+            '\n      ? labels: ubuntu-latest')
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python \"tests\"/test_props.py\n")
+        problems = _executor_problems(text)
+        self.assertEqual(
+            problems,
+            ['serial: direct suite invocation: tests/test_props.py'])
+        assigned = text.replace('python "tests"',
+                                'PYTHONUTF8=1 python "tests"')
+        self.assertEqual(_executor_problems(assigned), problems)
         inline_group = ("jobs:\n  serial:\n    runs-on:\n"
                         "      labels: ubuntu-latest\n"
                         "      group: macos\n"
