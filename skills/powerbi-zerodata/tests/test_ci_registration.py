@@ -1593,7 +1593,8 @@ def _runner_shell(fields):
         if item.startswith(('"', "'")):
             quoted = _quoted_key(item)
             if quoted is not None:
-                scope = quoted[0].lower()
+                scope = _yaml_unquote(
+                    item[0] + quoted[0] + item[0]).lower()
                 if scope != 'labels':
                     continue
                 item = quoted[1]
@@ -1661,8 +1662,11 @@ def _runner_family(fields):
         elif candidate.startswith('macos-'):
             prefix_macos = True
 
+    scope = None
     for item, opaque in _label_items(text):
         if opaque:
+            if scope is not None and scope != 'labels':
+                continue
             _classify(item)
             continue
         item = item.strip()
@@ -1673,15 +1677,23 @@ def _runner_family(fields):
         if item.startswith(('"', "'")):
             quoted = _quoted_key(item)
             if quoted is not None:
-                if quoted[0].lower() != 'labels':
+                scope = _yaml_unquote(
+                    item[0] + quoted[0] + item[0]).lower()
+                if scope != 'labels':
                     continue
                 candidate = quoted[1].strip()
         else:
             key = re.match(r'^([^:\s]+)\s*:\s+(\S.*)$', item)
             if key:
-                if key.group(1).lower() != 'labels':
+                scope = key.group(1).lower()
+                if scope != 'labels':
                     continue
                 candidate = key.group(2).strip()
+            else:
+                bare = re.match(r'^([^:\s]+)\s*:\s*$', item)
+                if bare:
+                    scope = bare.group(1).lower()
+                    continue
         candidate = candidate.strip().strip('{}[],').strip()
         if len(candidate) >= 2 and candidate[0] == candidate[-1] \
                 and candidate[0] in ('"', "'"):
@@ -7940,6 +7952,45 @@ class CiRegistrationTests(unittest.TestCase):
         problems = _executor_problems(text)
         self.assertTrue(any(
             problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        key_problems = {}
+        for key_spelling in ('"lab\\x65ls"', 'labels'):
+            text = ('jobs:\n  offline:\n    runs-on:\n      '
+                    + key_spelling + ': ubuntu-latest\n'
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0].get('runner'), 'linux',
+                             key_spelling)
+            key_problems[key_spelling] = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'offline: missing executor invocation'
+                for problem in key_problems[key_spelling]),
+                (key_spelling, key_problems[key_spelling]))
+        self.assertEqual(key_problems['"lab\\x65ls"'],
+                         key_problems['labels'])
+        group_plain = ("jobs:\n  offline:\n    runs-on:\n"
+                       "      labels: ubuntu-latest\n"
+                       "      group: macos\n"
+                       "    steps:\n"
+                       "      - run: PYTHON tests/run_offline.py\n")
+        group_block = group_plain.replace(
+            'group: macos', 'group: |-\n        macos')
+        self.assertEqual(_workflow_steps(group_block),
+                         _workflow_steps(group_plain))
+        self.assertEqual(_executor_problems(group_block),
+                         _executor_problems(group_plain))
+        self.assertEqual(
+            _workflow_steps(group_plain)[0].get('runner'), 'linux')
+        text = ("jobs:\n  offline:\n    runs-on:\n"
+                "      labels: |-\n        ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        steps = _workflow_steps(text)
+        self.assertEqual(steps[0].get('runner'), 'linux')
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
             for problem in problems), problems)
         text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - run: PYTHON tests/run_offline.py\n")
