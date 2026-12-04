@@ -3094,7 +3094,8 @@ def test_result_guard_battery() -> None:
             ok = sorted(actual) == sorted(wanted)
             expect(f"result guards: {guard} {name}", ok, {"expected": wanted, "actual": actual})
         if name == "faithful":
-            expect("result guards: check_lookup faithful mapping", lookup == by_id(items), lookup)
+            expect("result guards: check_lookup faithful mapping",
+                   lookup == {"eq-status": equality, "uq-email": unique}, lookup)
 
     problems = _grouping_problems({"mismatch": "FEW", "groups": []})
     expect("result guards: quoted grouping rejects empty groups", bool(problems), problems)

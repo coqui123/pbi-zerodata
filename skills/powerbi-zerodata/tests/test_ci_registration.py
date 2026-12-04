@@ -1663,6 +1663,7 @@ def _runner_family(fields):
             prefix_macos = True
 
     scope = None
+    flow_depth = 0
     for item, opaque in _label_items(text):
         if opaque:
             if scope is not None and scope != 'labels':
@@ -1673,6 +1674,12 @@ def _runner_family(fields):
         if item.startswith('- '):
             item = item[2:].strip()
         item = _strip_properties(item).strip()
+        while item.startswith('{'):
+            flow_depth += 1
+            item = item[1:].strip()
+        while item.endswith('}') and flow_depth > 0:
+            flow_depth -= 1
+            item = item[:-1].strip()
         candidate = item
         if item.startswith(('"', "'")):
             quoted = _quoted_key(item)
@@ -7992,6 +7999,31 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(
             problem == 'offline: missing executor invocation'
             for problem in problems), problems)
+        block_text = ("jobs:\n  serial:\n    runs-on:\n"
+                      "      labels: ubuntu-latest\n"
+                      "    steps:\n"
+                      "      - run: PYTHON tests/run_offline.py\n")
+        block_problems = _executor_problems(block_text)
+        for expected_problem in (
+                'serial: unrecognised executor reference: '
+                'run_offline.py',
+                'serial: missing executor invocation'):
+            self.assertIn(expected_problem, block_problems)
+        for flow in ('{labels: ubuntu-latest}',
+                     '{"labels": "ubuntu-latest"}'):
+            text = ("jobs:\n  serial:\n    runs-on: " + flow + "\n"
+                    "    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n")
+            steps = _workflow_steps(text)
+            self.assertEqual(steps[0].get('runner'), 'linux', flow)
+            self.assertEqual(_runner_count(steps, 'serial'), 0, flow)
+            self.assertEqual(_executor_problems(text), block_problems,
+                             flow)
+            steps = _workflow_steps(text.replace('PYTHON', 'python'))
+            self.assertEqual(_runner_count(steps, 'serial'), 1, flow)
+            self.assertEqual(
+                _executor_problems(text.replace('PYTHON', 'python')),
+                [], flow)
         text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
                 "      - run: PYTHON tests/run_offline.py\n")
         problems = _executor_problems(text)
