@@ -1295,23 +1295,89 @@ def _label_items(text):
                 threshold = own_indent if bare_header else own_indent + 1
                 pos = i + 1
                 body = []
+                ends = []
                 last_end = pos
+                append_end = pos
                 while pos <= len(text):
                     end = text.find('\n', pos)
                     if end < 0:
                         end = len(text)
                     line = text[pos:end]
-                    if not line.strip():
+                    if not line.strip(' '):
+                        body.append(line)
+                        ends.append(end)
                         pos = end + 1
+                        append_end = pos
                         continue
-                    if len(line) - len(line.lstrip()) >= threshold:
-                        body.append(line.strip())
+                    if len(line) - len(line.lstrip(' ')) >= threshold:
+                        body.append(line)
+                        ends.append(end)
                         pos = end + 1
                         last_end = pos
+                        append_end = pos
                         continue
                     break
-                if body:
-                    items.append((' '.join(body), True))
+                digit = re.search(r'[1-9]', indicator.group(0))
+                first = next((raw for raw in body if raw.strip(' ')), None)
+                if first is None:
+                    structural = own_indent
+                elif digit:
+                    structural = own_indent + int(digit.group(0))
+                else:
+                    structural = len(first) - len(first.lstrip(' '))
+                contents = []
+                for raw_line in body:
+                    if not raw_line.strip(' '):
+                        if len(raw_line) > structural:
+                            contents.append(' ' * (len(raw_line) - structural))
+                        else:
+                            contents.append('')
+                        continue
+                    line_indent = len(raw_line) - len(raw_line.lstrip(' '))
+                    if line_indent >= structural:
+                        contents.append(raw_line[structural:])
+                    else:
+                        contents.append(raw_line.lstrip(' '))
+                while contents and not contents[-1]:
+                    contents.pop()
+                    ends.pop()
+                if contents:
+                    content_end = ends[-1]
+                    if indicator.group(0).startswith('>'):
+                        parts = []
+                        pending = 0
+                        started = False
+                        prev_more = False
+                        for entry in contents:
+                            if not entry:
+                                pending += 1
+                                continue
+                            more = entry.startswith((' ', '\t'))
+                            if started:
+                                if pending and (prev_more or more):
+                                    parts.append('\n' * (pending + 1))
+                                elif pending:
+                                    parts.append('\n' * pending)
+                                elif prev_more or more:
+                                    parts.append('\n')
+                                else:
+                                    parts.append(' ')
+                            else:
+                                parts.append('\n' * pending)
+                                started = True
+                            parts.append(entry)
+                            prev_more = more
+                            pending = 0
+                        value = ''.join(parts)
+                    else:
+                        value = '\n'.join(contents)
+                    source_breaks = text[content_end:append_end].count('\n') \
+                        if content_end is not None else 0
+                    if '+' in indicator.group(0):
+                        value += '\n' * source_breaks
+                    elif '-' not in indicator.group(0):
+                        value += '\n' if source_breaks else ''
+                    items.append((value, True))
                     i = last_end - 1
                     item_start = last_end
                 else:
@@ -1514,6 +1580,74 @@ def _runner_shell(fields):
     if any(item == 'windows' or item.startswith('windows-')
            for item in labels) or body_pwsh:
         return 'pwsh'
+    return ''
+
+
+def _runner_family(fields):
+    if _runner_shell(fields) == 'pwsh':
+        return 'windows'
+    value, lines = fields.get('runs-on', ('', []))
+    kept = []
+    body_indent = None
+    for raw in (value + '\n' + '\n'.join(lines)).split('\n'):
+        indent = len(raw) - len(raw.lstrip())
+        if body_indent is not None:
+            if not raw.strip() or indent > body_indent:
+                kept.append(raw)
+                continue
+            body_indent = None
+        line = _flow_strip_comments(raw)
+        kept.append(line)
+        indicator = re.search(r'[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*$', line)
+        if indicator is not None and (indicator.start() == 0
+                                      or line[indicator.start() - 1].isspace()):
+            body_indent = indent
+    text = '\n'.join(kept).lower()
+    exact_linux = False
+    exact_macos = False
+    prefix_linux = False
+    prefix_macos = False
+
+    def _classify(candidate):
+        nonlocal exact_linux, exact_macos, prefix_linux, prefix_macos
+        if candidate in ('linux', 'ubuntu'):
+            exact_linux = True
+        elif candidate == 'macos':
+            exact_macos = True
+        elif candidate.startswith('ubuntu-'):
+            prefix_linux = True
+        elif candidate.startswith('macos-'):
+            prefix_macos = True
+
+    for item, opaque in _label_items(text):
+        if opaque:
+            _classify(item)
+            continue
+        item = item.strip()
+        if item.startswith('- '):
+            item = item[2:].strip()
+        item = _strip_properties(item).strip()
+        candidate = item
+        if not (len(item) >= 2 and item[0] == item[-1]
+                and item[0] in ('"', "'")):
+            key = re.match(r'^([^:\s]+)\s*:\s+(\S.*)$', item)
+            if key:
+                if key.group(1) != 'labels':
+                    continue
+                candidate = key.group(2).strip()
+        candidate = candidate.strip().strip('{}[],').strip()
+        if len(candidate) >= 2 and candidate[0] == candidate[-1] \
+                and candidate[0] in ('"', "'"):
+            candidate = candidate[1:-1]
+        _classify(candidate)
+    if exact_linux:
+        return 'linux'
+    if exact_macos:
+        return 'macos'
+    if prefix_linux:
+        return 'linux'
+    if prefix_macos:
+        return 'macos'
     return ''
 
 
@@ -2078,12 +2212,22 @@ def _flow_sequence_items(value):
     return items
 
 
+def _lines_content_tail(lines, tail):
+    end = len(lines)
+    while end > 0 and (not lines[end - 1].strip()
+                       or lines[end - 1].lstrip().startswith('#')):
+        end -= 1
+    return end >= len(tail) and lines[end - len(tail):end] == list(tail)
+
+
 def _workflow_steps(text):
     text = text.removeprefix('\ufeff')
     steps = []
     workflow = _root_fields(text)
     workflow_env = _workflow_env(workflow, _root_indent(text) + 2)
-    for job, (job_value, job_lines) in _workflow_jobs(text):
+    _jobs = list(_workflow_jobs(text))
+    _last_job = _jobs[-1][0] if _jobs else None
+    for job, (job_value, job_lines) in _jobs:
         _field_indent = 4
         fields = {}
         _job_value = _strip_properties(
@@ -2178,6 +2322,20 @@ def _workflow_steps(text):
         job_shell = _defaults_shell(fields) \
             or _defaults_shell(workflow) \
             or _runner_shell(fields)
+        _family_fields = fields
+        _ro_value, _ro_lines = fields.get('runs-on', ('', []))
+        _ro_at_eof = False
+        if _ro_lines and job == _last_job \
+                and next(reversed(fields), None) == 'runs-on' \
+                and next(reversed(workflow), None) == 'jobs':
+            _jobs_lines = workflow.get('jobs', ('', []))[1]
+            _ro_at_eof = _lines_content_tail(_jobs_lines, job_lines) \
+                and _lines_content_tail(job_lines, _ro_lines)
+        if _ro_lines and _ro_lines[-1] != '' and not (
+                _ro_at_eof and not text.endswith('\n')):
+            _family_fields = {
+                **fields, 'runs-on': (_ro_value, [*_ro_lines, ''])}
+        job_runner = _runner_family(_family_fields)
         steps_value, step_lines = fields.get('steps', ('', []))
         _flow_value = _strip_properties(_flow_strip_comments(steps_value)).strip()
         if _flow_value.startswith('['):
@@ -2214,7 +2372,8 @@ def _workflow_steps(text):
                 flow_shell = _shell_family(_flow_scalar(pairs['shell'])) \
                     if 'shell' in pairs else ''
                 steps.append(dict(job=job, env={**env, **flow_env}, run=flow_run,
-                                  shell=flow_shell or job_shell))
+                                  shell=flow_shell or job_shell,
+                                  runner=job_runner))
 
         if steps_value:
             if not (steps_value.startswith('[') and steps_value.endswith(']')):
@@ -2821,7 +2980,7 @@ def _workflow_steps(text):
                 shell = ''
                 if 'shell' in step_fields:
                     shell = _shell_family(_field_scalar(step_fields, 'shell'))
-                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell or job_shell))
+                steps.append(dict(job=job, env={**env, **_workflow_env(step_fields, step_indent + 2)}, run=run, shell=shell or job_shell, runner=job_runner))
     return steps
 
 
@@ -2941,11 +3100,11 @@ def _logical_lines(run):
     return lines
 
 
-def _invocations(run, shell=''):
+def _invocations(run, shell='', runner=''):
     found = []
     for line in _logical_lines(run):
         for segment in _command_segments(_strip_run_comment(line)):
-            found.extend(_segment_invocations(segment, shell))
+            found.extend(_segment_invocations(segment, shell, runner))
     return found
 
 
@@ -3088,7 +3247,7 @@ def _shell_unquote(tok):
     return ''.join(out)
 
 
-def _segment_invocations(segment, shell=''):
+def _segment_invocations(segment, shell='', runner=''):
     found = []
     for line in [segment]:
         try:
@@ -3137,7 +3296,9 @@ def _segment_invocations(segment, shell=''):
                 pending = None
         if len(words) < 2:
             continue
-        if shell == 'bash':
+        if shell == 'bash' and runner == 'linux':
+            executable = _shell_unquote(words[0]).rsplit('/', 1)[-1]
+        elif shell == 'bash':
             executable = _shell_unquote(words[0]).rsplit('/', 1)[-1].lower()
         else:
             executable = _word_unquote(words[0], executable=True).replace('\\', '/').rsplit('/', 1)[-1].lower()
@@ -3154,7 +3315,7 @@ def _segment_invocations(segment, shell=''):
     return found
 
 
-def _suite_candidates(script, args):
+def _suite_candidates(script, args, runner=''):
     candidates = [script]
     if script.startswith('-'):
         sequence = [script, *args]
@@ -3184,7 +3345,18 @@ def _suite_candidates(script, args):
             break
         if index < len(sequence):
             candidates.append(sequence[index])
-    return candidates
+    if runner == 'windows':
+        dot_pairs = (('/./', '/'), ('\\.\\', '\\'),
+                     ('/.\\', '/'), ('\\./', '\\'))
+    else:
+        dot_pairs = (('/./', '/'),)
+    normalized = []
+    for candidate in candidates:
+        while any(pair in candidate for pair, _ in dot_pairs):
+            for pair, separator in dot_pairs:
+                candidate = candidate.replace(pair, separator)
+        normalized.append(candidate)
+    return normalized
 
 
 def _is_descriptor_word(part):
@@ -3237,8 +3409,8 @@ def _has_rollout(args):
     return any(arg == '--rollout' or arg.startswith('--rollout=') for arg in args)
 
 
-def _is_executor(run, shell=''):
-    invocations = _invocations(run, shell)
+def _is_executor(run, shell='', runner=''):
+    invocations = _invocations(run, shell, runner)
     if any(script in _RUNNER_SCRIPTS for script, _ in invocations):
         return True
     return any(script in _EQUIVALENCE_SCRIPTS and not _has_rollout(args)
@@ -3252,11 +3424,12 @@ def _executor_problems(text):
     for step in _workflow_steps(text):
         job, run = step['job'], step['run']
         shell = step.get('shell', '')
-        if _is_executor(run, shell):
+        runner = step.get('runner', '')
+        if _is_executor(run, shell, runner):
             executor_jobs.add(job)
         for line in _logical_lines(run):
             for segment in _command_segments(_strip_run_comment(line)):
-                seg_invocations = _segment_invocations(segment, shell)
+                seg_invocations = _segment_invocations(segment, shell, runner)
                 seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
                                   if script in _RUNNER_SCRIPTS or script in _EQUIVALENCE_SCRIPTS}
                 seg_unrecognised = {name for name in ('run_offline.py', 'ci_equivalence.py')
@@ -3280,8 +3453,8 @@ def _executor_problems(text):
             seen_lines.add(line)
             if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', line):
                 problems.append(f'{job}: direct suite invocation: {line.strip()}')
-        for script, _args in _invocations(run, shell):
-            for candidate in _suite_candidates(script, _args):
+        for script, _args in _invocations(run, shell, runner):
+            for candidate in _suite_candidates(script, _args, runner):
                 if re.search(r'tests[/\\]test_[A-Za-z0-9_]+\.py', candidate) \
                         and not any(problem.startswith(
                             f'{job}: direct suite invocation:')
@@ -7510,7 +7683,8 @@ def _equivalence_suffix_problems(text, job, expected):
     for index, step in enumerate(_workflow_steps(text)):
         if step['job'] != job:
             continue
-        for script, args in _invocations(step['run'], step.get('shell', '')):
+        for script, args in _invocations(step['run'], step.get('shell', ''),
+                                         step.get('runner', '')):
             if script not in _EQUIVALENCE_SCRIPTS:
                 continue
             if _has_rollout(args):
@@ -7624,6 +7798,282 @@ class CiRegistrationTests(unittest.TestCase):
                             for problem in problems), problems)
         self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python tests/./test_props.py\n")
+        problems = _executor_problems(text)
+        self.assertEqual(problems,
+                         ['offline: direct suite invocation: tests/test_props.py'],
+                         problems)
+        self.assertEqual(
+            _suite_candidates('tests/.\\test_props.py', [], 'windows'),
+            ['tests/test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests/.\\test_props.py', [], 'linux'),
+            ['tests/.\\test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests/.\\test_props.py', [], 'macos'),
+            ['tests/.\\test_props.py'])
+        self.assertTrue(_is_executor('PYTHON tests/run_offline.py', 'bash'))
+        self.assertEqual(
+            _suite_candidates('tests\\.\\test_props.py', [], 'linux'),
+            ['tests\\.\\test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests\\.\\test_props.py', [], 'macos'),
+            ['tests\\.\\test_props.py'])
+        text = ("jobs:\n  offline:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python 'tests\\.\\test_props.py'\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "        shell: bash\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _suite_candidates('tests\\.\\test_props.py', [], 'windows'),
+            ['tests\\test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests\\./test_props.py', [], 'windows'),
+            ['tests\\test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests\\./test_props.py', [], 'linux'),
+            ['tests\\./test_props.py'])
+        self.assertEqual(
+            _suite_candidates('tests\\./test_props.py', [], 'macos'),
+            ['tests\\./test_props.py'])
+        text = ("jobs:\n  offline:\n"
+                "    runs-on: [self-hosted, linux, macos-builder]\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n"
+                "    runs-on: [self-hosted, macos, ubuntu-builder]\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n"
+                "    runs-on: [self-hosted, macos, pool:linux]\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      labels: macos-latest\n"
+                "    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), 'macos')
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n  builder') if opaque],
+            ['macos builder'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- |-\n  macos\n  builder') if opaque],
+            ['macos\nbuilder'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n    builder\n  tail') if opaque],
+            ['macos\n  builder\ntail'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n\n    builder\n  tail') if opaque],
+            ['macos\n\n  builder\ntail'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n    builder\n\n  tail') if opaque],
+            ['macos\n  builder\n\ntail'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n  \tbuilder\n  tail') if opaque],
+            ['macos\n\tbuilder\ntail'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n\n  \tbuilder\n  tail') if opaque],
+            ['macos\n\n\tbuilder\ntail'])
+        self.assertEqual(
+            [item for item, opaque in _label_items(
+                '\n- >-\n  macos\n  \tbuilder\n\n  tail') if opaque],
+            ['macos\n\tbuilder\n\ntail'])
+        text = ("jobs:\n  offline:\n    runs-on: |-\n      linux \n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), '')
+        self.assertEqual(_executor_problems(text), [])
+        for header in ('|', '|+', '>'):
+            self.assertEqual(
+                [item for item, opaque in _label_items(
+                    '\n- ' + header + '\n  linux') if opaque],
+                ['linux'], header)
+            self.assertEqual(
+                [item for item, opaque in _label_items(
+                    '\n- ' + header + '\n  linux\n') if opaque],
+                ['linux\n'], header)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), 'linux')
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        for header in ('|', '|+', '>', '>+', '|-', '>-'):
+            self.assertEqual(
+                [item for item, opaque in _label_items(
+                    '\n- ' + header + '\n  linux\n    ') if opaque],
+                ['linux\n  '], header)
+            self.assertEqual(
+                [item for item, opaque in _label_items(
+                    '\n- ' + header + '\n  linux\n    \n') if opaque],
+                ['linux\n  '] if header.endswith('-') else ['linux\n  \n'],
+                header)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - ubuntu-builder\n"
+                "      - |\n        macos\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), 'linux')
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux\n")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), '')
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux\n"
+                "permissions: read-all")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), '')
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux\n"
+                "description: |\n      linux")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), '')
+        self.assertEqual(_executor_problems(text), [])
+        text = ("description: |\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux\n"
+                "jobs:\n  offline:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux")
+        self.assertEqual(_workflow_steps(text)[0].get('runner'), 'linux')
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  first:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux\n"
+                "  second:\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n"
+                "    runs-on: |\n      linux")
+        self.assertEqual(
+            [step.get('runner') for step in _workflow_steps(text)],
+            ['', 'linux'])
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'second: unrecognised executor reference: '
+            'run_offline.py' for problem in problems), problems)
+        self.assertFalse(any(
+            problem.startswith('first:') for problem in problems),
+            problems)
+        for suffix in ('\n# eof', '\n   '):
+            text = ("jobs:\n  offline:\n    steps:\n"
+                    "      - run: PYTHON tests/run_offline.py\n"
+                    "    runs-on: |\n      linux") + suffix
+            self.assertEqual(
+                _workflow_steps(text)[0].get('runner'), '', suffix)
+            self.assertEqual(_executor_problems(text), [], suffix)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        linux \n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |2-\n          linux\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - \"labels: linux\"\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |-\n        macos\n"
+                "      - ubuntu-builder\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |\n        macos\n"
+                "      - ubuntu-builder\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        \tlinux\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n\n        linux\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        linux\n        \t\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        linux\n          \n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |\n"
+                "        ubuntu-latest\n      - macos-builder\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        \"linux\"\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - macos-latest\n"
+                "      - |-\n        linux # pool\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on:\n      - |-\n        ubuntu\n"
+                "      - macos-builder\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'offline: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  offline:\n    runs-on: macos-latest\n    steps:\n"
+                "      - run: PYTHON tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        text = ("jobs:\n  offline:\n    runs-on: macos-latest\n    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: python 'tests\\.\\test_props.py'\n")
+        self.assertEqual(_executor_problems(text), [])
+        for spelling, candidate in (
+                ("python 'tests\\.\\test_props.py'", 'tests\\test_props.py'),
+                ("python 'tests/.\\test_props.py'", 'tests/test_props.py'),
+                ("python 'tests\\./test_props.py'", 'tests\\test_props.py')):
+            text = ("jobs:\n  offline:\n    runs-on: windows-latest\n    steps:\n"
+                    "      - run: python tests/run_offline.py\n"
+                    "        shell: bash\n"
+                    "      - run: " + spelling + "\n"
+                    "        shell: bash\n")
+            problems = _executor_problems(text)
+            self.assertEqual(
+                problems,
+                ['offline: direct suite invocation: ' + candidate],
+                (spelling, problems))
         for option_form in ("python -uWignore tests/te'st_probe'.py",
                             "python -uW ignore tests/te'st_probe'.py",
                             "python -uW'ignore:some message' tests/te'st_probe'.py",
