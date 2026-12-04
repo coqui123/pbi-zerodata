@@ -3913,7 +3913,7 @@ def _segment_invocations(segment, shell='', runner=''):
         start = 0
         if shell == 'bash':
             while start < len(words) - 1 \
-                    and re.match(r'[A-Za-z_][A-Za-z0-9_]*=', words[start]):
+                    and re.match(r'[A-Za-z_][A-Za-z0-9_]*\+?=', words[start]):
                 start += 1
             if len(words) - start < 2:
                 continue
@@ -9301,6 +9301,21 @@ class CiRegistrationTests(unittest.TestCase):
         assigned = text.replace('python "tests"',
                                 'PYTHONUTF8=1 python "tests"')
         self.assertEqual(_executor_problems(assigned), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: TAG+=x python tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: TAG+=x python tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
         inline_group = ("jobs:\n  serial:\n    runs-on:\n"
                         "      labels: ubuntu-latest\n"
                         "      group: macos\n"
