@@ -49,6 +49,200 @@ def make_pbiviz(path: str, guid: str = GUID, evil: bool = False) -> None:
             z.writestr("../escape.txt", "x")
 
 
+def check_registration_conflict(check) -> None:
+    """A-visuals-2: planning a registration that report.json lists twice with different kinds refuses
+    exactly like resolve(), and a kind mismatch keeps its existing detail."""
+    guid = "pbzConflictVisual0000000001"
+    data = {"publicCustomVisuals": [guid],
+            "resourcePackages": [{"name": guid, "type": "CustomVisual",
+                                  "items": [{"name": f"{guid}.pbiviz.json", "path": f"{guid}.pbiviz.json",
+                                             "type": "CustomVisualMetadata"}]}]}
+    text = json.dumps(data, indent=2)
+    reg = visuals._registrations_from(data)
+    check(reg.get(guid) == {"kind": "public", "conflict": True}, f"conflict fixture: {reg.get(guid)}")
+    try:
+        out = visuals._plan_registration_text(text, b"", reg, guid, "public", "")
+        check(False, f"A-visuals-2: conflicting registration planned as {out[1]!r}")
+    except PbzError as e:
+        check(e.code == "CONFLICT" and e.detail == f"{guid} is registered twice with different kinds: fix report.json first",
+              f"A-visuals-2: {e.code} {e.detail}")
+    try:
+        visuals._plan_registration_text(text, b"", reg, guid, "private", "")
+        check(False, "A-visuals-2 control: kind mismatch was not refused")
+    except PbzError as e:
+        check(e.code == "CONFLICT" and e.detail == f"{guid} is already registered as public",
+              f"A-visuals-2 control: {e.code} {e.detail}")
+    clean = {"publicCustomVisuals": [guid]}
+    out = visuals._plan_registration_text(json.dumps(clean), b"", visuals._registrations_from(clean), guid, "public", "")
+    check(out == (guid, "present", None), f"A-visuals-2 control: non-conflicting plan {out}")
+
+
+_PBIR_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+
+
+def _pbir_report(root: str, *, tooltips=None) -> str:
+    """A well-formed report directory: one page p1 with one card visual v1."""
+    rd = os.path.join(root, "Stub.Report")
+    d = os.path.join(rd, "definition")
+
+    def put(path, obj):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as h:
+            h.write(obj if isinstance(obj, str) else json.dumps(obj, indent=2))
+
+    put(os.path.join(rd, "definition.pbir"),
+        {"version": "4.0", "datasetReference": {"byPath": {"path": "../Stub.SemanticModel"}}})
+    put(os.path.join(d, "version.json"), {"$schema": f"{_PBIR_SCHEMA}/versionMetadata/1.0.0/schema.json", "version": "2.0.0"})
+    put(os.path.join(d, "report.json"), {"$schema": f"{_PBIR_SCHEMA}/report/3.3.0/schema.json", "settings": {}})
+    put(os.path.join(d, "pages", "pages.json"), {"$schema": f"{_PBIR_SCHEMA}/pagesMetadata/1.1.0/schema.json",
+                                                 "pageOrder": ["p1"], "activePageName": "p1"})
+    put(os.path.join(d, "pages", "p1", "page.json"),
+        {"$schema": f"{_PBIR_SCHEMA}/page/2.1.0/schema.json", "name": "p1", "displayName": "Page One",
+         "displayOption": "FitToPage", "height": 720, "width": 1280})
+    body = {"visualType": "card"}
+    if tooltips is not None:
+        body["visualContainerObjects"] = {"visualTooltip": tooltips}
+    put(os.path.join(d, "pages", "p1", "visuals", "v1", "visual.json"),
+        {"$schema": f"{_PBIR_SCHEMA}/visualContainer/2.4.0/schema.json", "name": "v1",
+         "position": {"x": 0, "y": 0, "z": 0, "height": 100, "width": 100}, "visual": body})
+    return rd
+
+
+def check_pbircheck_roots(check) -> None:
+    """A-pbircheck-1: non-object roots of definition.pbir, page.json and visual.json are named error
+    findings and the run continues; missing and unreadable documents keep today's results; a PbzError
+    from a read propagates unchanged; _tooltip_sections is total."""
+    import shutil
+    tmp = tempfile.mkdtemp(prefix="pbzvis-pbircheck-")
+    page_where, visual_where = "definition/pages/p1", "definition/pages/p1/visuals/v1"
+    # Page and visual roots include truthy non-objects: amendment 1 brings images.scan's
+    # `(doc or {}).get` reads of the same documents into this finding's scope.
+    sites = {
+        "definition.pbir": (lambda rd: os.path.join(rd, "definition.pbir"), "PBIR_NO_DATASET_REFERENCE",
+                            "definition.pbir", "missing or unreadable definition.pbir",
+                            "definition.pbir is not a JSON object", ("[1, 2]", "null", '"text"', "7", "[]")),
+        "page.json": (lambda rd: os.path.join(rd, "definition", "pages", "p1", "page.json"), "PAGE_JSON_MISSING",
+                      page_where, "page folder without page.json", "page.json is not a JSON object",
+                      ("[]", "null", '""', "0", "false", "[1, 2]", '"text"', "7")),
+        "visual.json": (lambda rd: os.path.join(rd, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
+                        "VISUAL_JSON_MISSING", visual_where, "visual folder without visual.json",
+                        "visual.json is not a JSON object", ("[]", "null", '""', "0", "false", "[1, 2]", '"text"', "7")),
+    }
+    n = [0]
+
+    def fresh(**kw):
+        n[0] += 1
+        return _pbir_report(os.path.join(tmp, str(n[0])), **kw)
+
+    def run(rd, label):
+        try:
+            return pbircheck.run(rd)
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-pbircheck-1 {label}: run() raised {type(e).__name__}")
+            return None
+
+    def coded(found, code):
+        return [{k: f[k] for k in ("severity", "code", "where", "message")} for f in found if f["code"] == code]
+
+    try:
+        named = {"PBIR_NO_DATASET_REFERENCE", "PAGE_JSON_MISSING", "VISUAL_JSON_MISSING", "TOOLTIP_PAGE_MISSING"}
+        control = run(fresh(), "well-formed control")
+        if control is not None:
+            check(not [f for f in control if f["severity"] == "error" or f["code"] in named],
+                  f"A-pbircheck-1 well-formed control: {control}")
+        for name, (path_of, code, where, missing_msg, not_object_msg, roots) in sites.items():
+            # parsed roots that are not a JSON object, null included
+            for root_text in roots:
+                rd = fresh()
+                with open(path_of(rd), "w", encoding="utf-8") as h:
+                    h.write(root_text)
+                found = run(rd, f"{name} root {root_text}")
+                if found is not None:
+                    check(coded(found, code) == [{"severity": "error", "code": code, "where": where,
+                                                  "message": not_object_msg}],
+                          f"A-pbircheck-1 {name} root {root_text}: {coded(found, code)}")
+            # missing document: today's finding
+            rd = fresh()
+            os.remove(path_of(rd))
+            found = run(rd, f"{name} missing")
+            if found is not None:
+                check(coded(found, code) == [{"severity": "error", "code": code, "where": where, "message": missing_msg}],
+                      f"A-pbircheck-1 {name} missing: {coded(found, code)}")
+            # unreadable document: today's result (the reference is reported, a page or visual is not)
+            rd = fresh()
+            with open(path_of(rd), "w", encoding="utf-8") as h:
+                h.write("{")
+            found = run(rd, f"{name} unreadable")
+            if found is not None:
+                want = ([{"severity": "error", "code": code, "where": where, "message": missing_msg}]
+                        if name == "definition.pbir" else [])
+                check(coded(found, code) == want, f"A-pbircheck-1 {name} unreadable: {coded(found, code)}")
+            # a PbzError from the read propagates out of run() unchanged
+            rd = fresh()
+            target = os.path.normcase(os.path.abspath(path_of(rd)))
+            boom = PbzError("UNSAFE_PATH", "refusing to read through a link")
+            real_read = pbircheck.read_definition_text
+
+            def guarded(path, *a, **kw):
+                if os.path.normcase(os.path.abspath(str(path))) == target:
+                    raise boom
+                return real_read(path, *a, **kw)
+
+            try:
+                with patch.object(pbircheck, "read_definition_text", side_effect=guarded):
+                    pbircheck.run(rd)
+                check(False, f"A-pbircheck-1 {name}: a PbzError from the read did not propagate")
+            except PbzError as e:
+                check(e is boom, f"A-pbircheck-1 {name}: read refusal changed to {e.code} {e.detail}")
+            except Exception as e:  # noqa: BLE001
+                check(False, f"A-pbircheck-1 {name}: read refusal became {type(e).__name__}")
+
+        # a non-object page root does not stop the run: a second page is still checked
+        rd = fresh()
+        with open(sites["page.json"][0](rd), "w", encoding="utf-8") as h:
+            h.write("[]")
+        p2 = os.path.join(rd, "definition", "pages", "p2")
+        os.makedirs(os.path.join(p2, "visuals", "w1"))
+        with open(os.path.join(p2, "page.json"), "w", encoding="utf-8") as h:
+            h.write(json.dumps({"name": "p2", "displayName": "Page Two", "height": 720, "width": 1280}))
+        with open(os.path.join(p2, "visuals", "w1", "visual.json"), "w", encoding="utf-8") as h:
+            h.write(json.dumps({"name": "WRONG", "position": {"x": 0, "y": 0, "width": 10, "height": 10},
+                                "visual": {"visualType": "card"}}))
+        found = run(rd, "page continuation")
+        if found is not None:
+            check(any(f["code"] == "VISUAL_NAME_MISMATCH" and f["where"] == "definition/pages/p2/visuals/w1/visual.json"
+                      for f in found), f"A-pbircheck-1: run did not continue past a non-object page: {found}")
+
+        # coercion sites fall back safely
+        for rel in (("definition", "report.json"), ("definition", "bookmarks", "bookmarks.json")):
+            rd = fresh()
+            path = os.path.join(rd, *rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as h:
+                h.write("[1, 2]")
+            run(rd, f"{'/'.join(rel)} array root")
+
+        # a string entry in a visualTooltip list is skipped; the real entry is still checked
+        tip = {"properties": {"section": {"expr": {"Literal": {"Value": "'Nowhere Page'"}}}}}
+        found = run(fresh(tooltips=["junk", tip]), "visualTooltip string entry")
+        if found is not None:
+            check([(f["code"], f["where"]) for f in found if f["code"] == "TOOLTIP_PAGE_MISSING"]
+                  == [("TOOLTIP_PAGE_MISSING", visual_where + "/visual.json")],
+                  f"A-pbircheck-1 visualTooltip string entry: {found}")
+        lit = lambda v: {"expr": {"Literal": {"Value": v}}}  # noqa: E731
+        node = {"visual": {"visualContainerObjects": {"visualTooltip": [
+            "junk", 5, None, ["nested"], {"properties": "text"}, {"properties": {"section": "text"}},
+            {"properties": {"section": {"expr": [1]}}}, {"properties": {"section": {"expr": {"Literal": "text"}}}},
+            {"properties": {"section": lit("'Tip Page'")}}]}}}
+        try:
+            got = pbircheck._tooltip_sections(node)
+            check(got == ["Tip Page"], f"A-pbircheck-1 _tooltip_sections: {got}")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-pbircheck-1 _tooltip_sections raised {type(e).__name__}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main(*, refusal_witness=True) -> int:
     fails: list[str] = []
     outputs: list = []
@@ -68,6 +262,9 @@ def main(*, refusal_witness=True) -> int:
         except PbzError as e:
             outputs.append({"refused": str(e), "detail": e.detail})
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+
+    check_registration_conflict(check)
+    check_pbircheck_roots(check)
 
     tmp = tempfile.mkdtemp(prefix="pbzvis-")
     root = os.path.join(tmp, "ws")

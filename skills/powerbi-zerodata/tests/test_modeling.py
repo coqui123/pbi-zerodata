@@ -154,6 +154,26 @@ def test_region_index(check):
     check(ratio < 2.5, f"region scaling ratio {ratio:.3f} exceeds 2.5")
 
 
+def check_param_types(check):
+    """A-modeling-4: every PARAM_TYPES member is usable as a parameter type; a non-member is refused."""
+    check("int64" in md.PARAM_TYPES, "fixture: int64 is an allowlisted parameter type")
+    try:
+        text = md._fn_text("AddOne", "(x: int64)", "x + 1", "\n", "tag")
+        check("(x: int64) => x + 1" in text, f"int64 parameter text: {text!r}")
+    except PbzError as e:
+        check(False, f"A-modeling-4: int64 parameter refused: {e.code} {e.detail}")
+    try:
+        md._fn_text("AddOne", "(x: int64 val)", "x + 1", "\n", "tag")
+    except PbzError as e:
+        check(False, f"A-modeling-4: int64 with a subtype refused: {e.code} {e.detail}")
+    for params in ("(x: bogus)", "(x: int64z)", "(x: 64int)", "(x: int64 bogus)"):
+        try:
+            md._fn_text("AddOne", params, "x + 1", "\n", "tag")
+            check(False, f"A-modeling-4: {params} should fail with BAD_REQUEST")
+        except PbzError as e:
+            check(e.code == "BAD_REQUEST", f"A-modeling-4: {params}: {e.code} (want BAD_REQUEST)")
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -174,6 +194,8 @@ def main() -> int:
             check(False, f"{fn.__name__} {args[2:]} should fail with {code}")
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+
+    check_param_types(check)
 
     def pushed(label):
         res = mirror.push(ws, project)

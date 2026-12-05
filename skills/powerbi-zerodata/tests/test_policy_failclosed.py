@@ -745,5 +745,56 @@ class PolicyFailClosedTests(unittest.TestCase):
             self.assertEqual(policy.security_values_ok(sample), guard.security_values_ok(sample))
 
 
+class EngineUnionClosedTests(unittest.TestCase):
+    """A-engine-2: oneOf needs exactly one match; constraints beside a union validate the value as given
+    and never change the matched option's projection."""
+
+    def _closed(self, value, schema, defs=None):
+        from pbz import engine
+        return engine._closed(value, schema, defs or {})
+
+    def test_a_oneof_double_match_is_refused(self):
+        with self.assertRaises(ValueError):
+            self._closed(3, {"oneOf": [{"type": "integer"}, {"type": "number"}]})
+
+    def test_b_sibling_required_checks_the_original_value(self):
+        schema = {"anyOf": [{"type": "object", "properties": {"a": {"type": "integer"}}}], "required": ["b"]}
+        self.assertEqual(self._closed({"a": 1, "b": 2}, schema), {"a": 1})
+        with self.assertRaises(ValueError):
+            self._closed({"a": 1}, schema)
+
+    def test_c_sibling_min_properties(self):
+        with self.assertRaises(ValueError):
+            self._closed({"a": 1}, {"anyOf": [{"type": "object"}], "minProperties": 2})
+
+    def test_d_sibling_property_schema_validates(self):
+        with self.assertRaises(ValueError):
+            self._closed({"b": 3}, {"anyOf": [{"type": "object"}], "properties": {"b": {"type": "string"}}})
+
+    def test_e_passing_sibling_keeps_the_option_projection(self):
+        schema = {"anyOf": [{"type": "object"}], "properties": {"b": {"type": "string"}}}
+        self.assertEqual(self._closed({"b": "ok"}, schema), {})
+
+    def test_f_ordinary_unions_and_group_key_are_unchanged(self):
+        schema = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+        self.assertEqual(self._closed("x", schema), "x")
+        self.assertEqual(self._closed(3, schema), 3)
+        self.assertEqual(self._closed(3, {"oneOf": [{"type": "string"}, {"type": "integer"}]}), 3)
+        with open(os.path.join(SKILL, "engine", "contract.schema.json"), encoding="utf-8") as handle:
+            defs = json.load(handle)["$defs"]
+        group = defs["groupKey"]
+        self.assertEqual(self._closed({"reveal": "North"}, group, defs), {"reveal": "North"})
+        self.assertEqual(self._closed({"blank": True}, group, defs), {"blank": True})
+        for bad in ({}, {"reveal": "North", "blank": True}, {"blank": False}, {"reveal": 3}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self._closed(bad, group, defs)
+        # type lists build an anyOf whose options carry the siblings: unchanged
+        typed = {"type": ["string", "null"], "maxLength": 2}
+        self.assertEqual(self._closed("ab", typed), "ab")
+        self.assertIsNone(self._closed(None, typed))
+        with self.assertRaises(ValueError):
+            self._closed("abc", typed)
+
+
 if __name__ == "__main__":
     unittest.main()

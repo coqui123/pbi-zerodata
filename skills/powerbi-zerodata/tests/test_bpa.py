@@ -388,6 +388,41 @@ def check_omitted_probes(check):
     check(examined == 0 and not hits, "one-direction relationship was examined")
 
 
+def check_regex_compile_refusal(check):
+    """A-ruleset-2: a supported rule whose pattern passes the length and _HEAVY screens but does not
+    compile is refused inside evaluate(): it adds to neither executed nor findings."""
+    from pbz import ruleset, tmdl
+    tmp = tempfile.mkdtemp(prefix="pbzbpa-regex-")
+    try:
+        mdef = os.path.join(tmp, "definition")
+        write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Sales\n")
+        write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1600\n")
+        write(os.path.join(mdef, "tables", "Sales.tmdl"),
+              "table Sales\n\tmeasure 'Sales Amount' = 1\n\tmeasure Total = 2\n"
+              "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n")
+        model = tmdl.load_model(mdef)
+        names = sorted(m.name for t in model.tables.values() for m in t.measures.values())
+        check(names == ["Sales Amount", "Total"], f"regex witness fixture: in-scope measures {names}")
+        document = ruleset.load_document(json.dumps({"Rules": [
+            {"ID": "BAD_RX", "Name": "bad rx", "Scope": "Measure", "Expression": 'Regex.IsMatch(Name, "^Sales(")'},
+            {"ID": "TOTAL", "Name": "total", "Scope": "Measure", "Expression": 'Name = "Total"'},
+        ]}))
+        check([r["status"] for r in document["rules"]] == ["SUPPORTED", "SUPPORTED"],
+              f"regex witness: rules not supported: {document['rules']}")
+        try:
+            result = ruleset.evaluate(model, document)
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-ruleset-2: evaluate() raised {type(e).__name__} for an uncompilable pattern")
+            return
+        check(result["executed"] == 1, f"A-ruleset-2: executed {result['executed']} (the refused rule must not count)")
+        check(not any(f["rule"] == "BAD_RX" for f in result["findings"]),
+              f"A-ruleset-2: refused rule produced findings {result['findings']}")
+        check([(f["rule"], f["object"]) for f in result["findings"]] == [("TOTAL", "Total")],
+              f"A-ruleset-2: control rule findings {result['findings']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _model_score_matches(reported, raw, n):
     return reported == round(raw * math.log10(n), 1)
 
@@ -409,6 +444,7 @@ def main() -> int:
             fails.append(msg)
 
     check_omitted_probes(check)
+    check_regex_compile_refusal(check)
 
     main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
     for p in (main_p, lite_p):

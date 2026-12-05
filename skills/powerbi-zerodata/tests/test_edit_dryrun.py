@@ -196,6 +196,71 @@ class EditDryRunTests(unittest.TestCase):
             if os.path.isfile(path):
                 self.assertNotIn(canary, Path(path).read_text(encoding="utf-8"))
 
+    # ---------------------------------------------------------------- A-filters-2: one page-id rule
+
+    def _page_id_project(self, page_id, visuals=("v1", "v2")):
+        """The fixture with page p1 moved to folder `page_id`, whose document name matches."""
+        ws, project = self._project()
+        pages = os.path.join(project.mirror_report, "definition", "pages")
+        if page_id != "p1":
+            os.rename(os.path.join(pages, "p1"), os.path.join(pages, page_id))
+        _write(os.path.join(pages, "pages.json"), json.dumps({"pageOrder": [page_id]}) + "\n")
+        _write(os.path.join(pages, page_id, "page.json"),
+               json.dumps({"name": page_id, "displayName": "Page", "width": 1280, "height": 720}) + "\n")
+        vdir = os.path.join(pages, page_id, "visuals")
+        for old, new in zip(("v1", "v2"), visuals):
+            if old != new:
+                os.rename(os.path.join(vdir, old), os.path.join(vdir, new))
+            _write(os.path.join(vdir, new, "visual.json"), json.dumps(_visual(new)))
+        return ws, project
+
+    def test_interaction_page_id_digit_and_hyphen_accepted_by_edit_and_show(self):
+        for page_id in ("1page", "page-1"):
+            ws, project = self._page_id_project(page_id)
+            dry = filters.interaction(ws, project, page_id, "v1", "v2", "highlight", dry_run=True)
+            self.assertEqual(dry["result"], "DRY_RUN")
+            self.assertEqual(dry["page"], page_id)
+            applied = filters.interaction(ws, project, page_id, "v1", "v2", "highlight")
+            self.assertEqual(applied["page"], page_id)
+            before = _bytes(ws.mirror)
+            shown = filters.interaction_show(ws, project, page_id)
+            self.assertEqual(shown["page"], page_id)
+            pairs = {(item["source"], item["target"]): item["mode"] for item in shown["pairs"]}
+            self.assertEqual(pairs, {("v1", "v2"): "highlight", ("v2", "v1"): "default"})
+            shown = filters.interaction_show(ws, project, page_id, "v1")
+            self.assertEqual(shown["page"], page_id)
+            self.assertEqual(shown["pairs"], [{"source": "v1", "target": "v2", "mode": "highlight"}])
+            self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_interaction_page_id_underscore_refused_by_edit_and_show(self):
+        page_id = "pg_under"
+        ws, project = self._page_id_project(page_id)
+        before = _bytes(ws.mirror)
+        for dry in (True, False):
+            with self.assertRaises(PbzError) as caught:
+                filters.interaction(ws, project, page_id, "v1", "v2", "highlight", dry_run=dry)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(caught.exception.detail, "identifier")
+            self.assertNotIn(page_id, str(caught.exception))
+        for source in (None, "v1"):
+            with self.assertRaises(PbzError) as caught:
+                filters.interaction_show(ws, project, page_id, source)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(caught.exception.detail, "identifier")
+            self.assertNotIn(page_id, str(caught.exception))
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_interaction_show_still_refuses_hyphenated_visual_id(self):
+        ws, project = self._page_id_project("p1", visuals=("visual-1", "v2"))
+        before = _bytes(ws.mirror)
+        for source in (None, "visual-1", "v2"):
+            with self.assertRaises(PbzError) as caught:
+                filters.interaction_show(ws, project, "p1", source)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(caught.exception.detail, "identifier")
+            self.assertNotIn("visual-1", str(caught.exception))
+        self.assertEqual(_bytes(ws.mirror), before)
+
     def test_interaction_dry_run_unchanged(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
