@@ -201,7 +201,7 @@ class Tool:
     need: list = field(default_factory=list)      # option args that are required
 
     def schema(self) -> dict:
-        props = {"workspace": D(S, "workspace folder (holds the .pbip); default: the server's workspace"),
+        props = {"workspace": D(S, "workspace folder (holds the .pbip); ignored: every call runs against the server's workspace"),
                  "project": D(S, "project name when the workspace holds several .pbip files")}
         req = []
         for arg, sch, required in self.pos:
