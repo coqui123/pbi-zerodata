@@ -49,7 +49,6 @@
     "mismatch": { "enum": ["NONE", "ONE", "FEW", "MANY"] },
     "typeName": { "enum": ["string", "int64", "double", "dateTime", "decimal", "boolean", "binary", "variant", "unknown"] },
     "textClass": { "enum": ["category", "high", "empty"] },
-    "year": { "type": "integer", "minimum": 1, "maximum": 9999 },
     "count": { "type": "integer", "minimum": 0 },
 
     "failure": {
@@ -251,9 +250,7 @@
                     "type": { "$ref": "#/$defs/typeName" },
                     "class": { "$ref": "#/$defs/textClass" },
                     "card_bucket": { "$ref": "#/$defs/countBucket" },
-                    "blank_bucket": { "$ref": "#/$defs/shareBucket" },
-                    "year_min": { "$ref": "#/$defs/year" },
-                    "year_max": { "$ref": "#/$defs/year" }
+                    "blank_bucket": { "$ref": "#/$defs/shareBucket" }
                   }
                 }
               }
@@ -332,9 +329,7 @@
               "has_negatives": { "type": "boolean" },
               "has_future_dates": { "type": "boolean" },
               "blank_bucket": { "$ref": "#/$defs/shareBucket" },
-              "card_bucket": { "$ref": "#/$defs/countBucket" },
-              "year_min": { "$ref": "#/$defs/year" },
-              "year_max": { "$ref": "#/$defs/year" }
+              "card_bucket": { "$ref": "#/$defs/countBucket" }
             }
           }
         }

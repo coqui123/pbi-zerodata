@@ -177,6 +177,36 @@ def probes_used(ws: Workspace) -> int:
         return 0
 
 
+def _saved_doc_problems(doc, project_name=None) -> list:
+    """Problems with a saved memory document under the suite's saved-file check.
+
+    The saved document's key set is exact: the closed body plus the five
+    metadata keys pbz/memory.py writes (verb, project, saved_at, mirror_rev,
+    disclosure). An additional or missing key is a problem, as are a wrong
+    verb or, when the caller supplies it, a wrong project name; the value
+    comparisons below are the suite's long-standing ones.
+    """
+    problems = []
+    want_keys = set(FAKE_CLOSED) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"}
+    if set(doc) != want_keys:
+        problems.append("saved document keys are not the exact saved set")
+    if doc.get("verb") != "memory":
+        problems.append("verb is not memory")
+    if project_name is not None and doc.get("project") != project_name:
+        problems.append("project is not the fixture project")
+    if {k: doc[k] for k in FAKE_CLOSED if k in doc} != FAKE_CLOSED:
+        problems.append("closed body differs on the compared subset")
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", doc.get("saved_at", "")):
+        problems.append("saved_at is not an ISO second stamp")
+    if not re.fullmatch(r"m[0-9a-f]{12}", doc.get("mirror_rev") or ""):
+        problems.append("mirror_rev is not a mirror revision")
+    if doc.get("disclosure") != "shape":
+        problems.append("disclosure is not shape")
+    if numbers(doc):
+        problems.append("saved document holds a number")
+    return problems
+
+
 def test_offline(tmp: Path) -> None:
     expect("detectors: bad_bands flags FAKE", bad_bands(FAKE))
     expect("detectors: numbers flags FAKE", numbers(FAKE))
@@ -201,6 +231,113 @@ def test_offline(tmp: Path) -> None:
     expect("sanity: this test, the wrapper and the engine source hold no canary literal",
            all(TE.canary_hits(p.read_text("utf-8"), TE.FILE_PATTERNS) == 0
                for p in (Path(__file__), S / "pbz" / "memory.py", S / "engine" / "Memory.cs")))
+
+    # PKG-T1-12 (E18-1): the contract forbids calendar-year fields in index and
+    # probe column items, so the schema must not permit them either.
+    idx = {"ok": True, "verb": "index",
+           "tables": [{"table": "T", "columns": [{"column": "C", "type": "int64"}]}]}
+    prb = {"ok": True, "verb": "probe", "table": "T",
+           "columns": [{"column": "C", "type": "int64"}]}
+    expect("schema (E18-1): conforming index and probe responses validate",
+           not list(VALIDATOR.iter_errors(idx)) and not list(VALIDATOR.iter_errors(prb)))
+    idx_year = copy.deepcopy(idx)
+    idx_year["tables"][0]["columns"][0]["year_min"] = 1999
+    prb_year = copy.deepcopy(prb)
+    prb_year["columns"][0]["year_max"] = 2020
+    expect("schema (E18-1): an index column carrying year_min is invalid",
+           list(VALIDATOR.iter_errors(idx_year)) != [])
+    expect("schema (E18-1): a probe column carrying year_max is invalid",
+           list(VALIDATOR.iter_errors(prb_year)) != [])
+
+    # PKG-T1-12 class-level: the same drift class, swept over every column-item
+    # schema under $defs (permission = closure plus absence), plus a sweep for
+    # definitions nothing references.
+    def _all_schemas(node):
+        yield node
+        if isinstance(node, dict):
+            for v in node.values():
+                yield from _all_schemas(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from _all_schemas(v)
+
+    col_items = [n for n in _all_schemas(SCHEMA["$defs"])
+                 if isinstance(n, dict) and isinstance(n.get("properties"), dict)
+                 and "column" in n["properties"]]
+    expect("schema (class): the column-item sweep reaches the index and probe items",
+           len(col_items) == 2, [sorted(n["properties"]) for n in col_items])
+    expect("schema (class): no column item permits a calendar-year field",
+           all(n.get("additionalProperties") is False
+               and "year_min" not in n["properties"] and "year_max" not in n["properties"]
+               for n in col_items),
+           [sorted(n["properties"]) for n in col_items])
+    refs = set()
+    for _path, node in walk(SCHEMA):
+        if isinstance(node, dict) and isinstance(node.get("$ref"), str) \
+                and node["$ref"].startswith("#/$defs/"):
+            refs.add(node["$ref"].split("/")[-1])
+    expect("schema (class): the only unreferenced $defs entry is verb (read directly by the suites)",
+           set(SCHEMA["$defs"]) - refs == {"verb"}, sorted(set(SCHEMA["$defs"]) - refs))
+
+    # PKG-T1-12 (E03-1) wiring complement: RunIntegrity's three early exits and
+    # its error path must reach the RI accumulator's Break()/Error() calls. The
+    # behavioral witness is the engine boundary harness in hosted CI.
+    mem_src = (S / "engine" / "Memory.cs").read_text("utf-8")
+    ri_body = mem_src.split("static RiMaps RunIntegrity", 1)[1].split("\n    static ", 1)[0]
+    expect("engine (E03-1): RunIntegrity marks every early exit incomplete (Break at least 3 times)",
+           ri_body.count(".Break()") >= 3, ri_body.count(".Break()"))
+    expect("engine (E03-1): RunIntegrity routes relationship errors through Error()",
+           ri_body.count(".Error(") >= 1, ri_body.count(".Error("))
+    # The deadline exit is the one exit that cannot call Break() at its own
+    # site (the pinned loop-head statement form); completion is therefore
+    # decided by the visited count: a scan that finishes the loop normally
+    # keeps its aggregates even at or past the deadline, while a zero
+    # allocation or a timeout still marks it incomplete, including on the
+    # final relationship.
+    expect("engine (E03-1): incompleteness is decided by the visited count, not the clock",
+           "int visited = 0;" in ri_body
+           and "if (clock.Elapsed.TotalSeconds >= deadline) break;\n            visited++;" in ri_body
+           and ri_body.index("visited++;") < ri_body.index("continue")
+           and "if (visited < ids.Relationships.Count) agg.Break();\n        agg.Finish();" in ri_body
+           and "if (clock.Elapsed.TotalSeconds >= deadline) agg.Break();" not in ri_body,
+           ri_body.count("visited"))
+
+    # PKG-T1-12 (E07-1): both scrub passages must state the per-token rule.
+    # Meaning-based markers, checked per passage so one correct passage cannot
+    # mask the other.
+    def _norm(text):
+        return re.sub(r"\s+", " ", text.lower())
+
+    def _rule3(text, marker=None):
+        # The rule-3 lines of a numbered rule list, located by the rule
+        # boundaries (a line starting "3." up to the line starting "4."), so a
+        # legitimate rewording of the rule does not break the extraction.
+        if marker is not None:
+            text = text.split(marker, 1)[1].split("\n## ", 1)[0]
+        kept, in3 = [], False
+        for ln in text.splitlines():
+            s = ln.replace("///", "").strip()
+            if s.startswith("3."):
+                in3 = True
+            elif s.startswith("4."):
+                break
+            if in3:
+                kept.append(s)
+        return _norm("\n".join(kept))
+
+    scrub_src = (S / "engine" / "Scrub.cs").read_text("utf-8")
+    summary = scrub_src.split("/// <summary>", 1)[1].split("/// </summary>", 1)[0]
+    header3 = _rule3(summary)
+    contract = (S / "engine" / "CONTRACT.md").read_text("utf-8")
+    rule3 = _rule3(contract, marker="### `message` fields")
+    digit_only = ("entirely digit", "only digits", "solely of digits", "digit-only")
+    for label, text in (("Scrub.cs header rule 3", header3), ("CONTRACT.md rule 3", rule3)):
+        sentences = [s for s in re.split(r"[.;]", text) if s.strip()]
+        n_ok = any(any(p in s for p in digit_only) and "«n»" in s for s in sentences)
+        kept_ok = any("whole" in s and "digit" in s
+                      and ("kept" in s or "allowlist" in s or "known" in s) for s in sentences)
+        expect(f"docs (E07-1): the {label} states the per-token kept-token rule",
+               "token" in text and n_ok and kept_ok, text[:240])
 
     # engine envelopes without Desktop
     pd = str(tmp / "pd")
@@ -257,18 +394,32 @@ def test_offline(tmp: Path) -> None:
 
         memory.engine_call = fake_call
         out = memory.run(ws, project)
+        OUTPUTS.append(("wrapper", json.dumps(out, ensure_ascii=False)))
         expect("wrapper run: verb, project, closed body, saved path",
                out == {"verb": "memory", "project": project.name, **FAKE_CLOSED, "saved": ".pbz/memory.json"}, out)
         req = calls[-1][1]
         expect("wrapper run: request carries private_dir, port, shape tier and predicates",
                calls[-1][0] == "memory" and req.get("private_dir") == ws.private and req.get("port") == 1
                and req.get("disclosure") == "shape" and req.get("predicates") is True, req)
-        doc = json.loads(saved_path.read_text("utf-8"))
+        saved_text = saved_path.read_text("utf-8")
+        OUTPUTS.append(("saved", saved_text))
+        doc = json.loads(saved_text)
         expect("saved file: closed body plus saved_at, mirror_rev and disclosure; no numbers",
-               {k: doc[k] for k in FAKE_CLOSED if k in doc} == FAKE_CLOSED
-               and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", doc.get("saved_at", ""))
-               and re.fullmatch(r"m[0-9a-f]{12}", doc.get("mirror_rev") or "") and doc.get("disclosure") == "shape"
-               and not numbers(doc), doc)
+               not _saved_doc_problems(doc, project.name), _saved_doc_problems(doc, project.name) or doc)
+        # PKG-T1-12 (T45-2): the offline wrapper result and the raw saved-file
+        # text belong in the canary scan set, with their actual payloads, like
+        # the live path registers them.
+        expect("offline outputs: the wrapper result is registered for the canary scan",
+               ("wrapper", json.dumps(out, ensure_ascii=False)) in OUTPUTS,
+               [label for label, _text in OUTPUTS])
+        expect("offline outputs: the saved file text is registered for the canary scan",
+               ("saved", saved_text) in OUTPUTS, [label for label, _text in OUTPUTS])
+        # PKG-T1-12 (T45-2): the saved-document check must not wave through a
+        # document carrying an extra arbitrary field.
+        tampered = dict(doc)
+        tampered["note"] = "an arbitrary string the check must not wave through"
+        expect("saved file: an extra arbitrary field is rejected by the saved-document check",
+               bool(_saved_doc_problems(tampered)), _saved_doc_problems(tampered))
         loaded = memory.load(ws, project)
         expect("load: fresh result is not stale", loaded and loaded.get("stale") is False
                and {k: loaded[k] for k in FAKE_CLOSED} == FAKE_CLOSED, loaded)

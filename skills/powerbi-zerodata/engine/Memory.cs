@@ -424,16 +424,18 @@ public static class Memory
     /// <summary>
     /// Referential integrity for relationship ends that can be tested with COUNTROWS/FILTER/RELATED.
     /// Counts stay in this process and leave only as Buckets.Count. No key samples and no min/max.
-    /// A query that errors is omitted; it does not fail the verb.
+    /// A query that errors is omitted; it does not fail the verb. A scan that ends early
+    /// publishes no column aggregates; the relationship results it gathered still stand.
     /// </summary>
     static RiMaps RunIntegrity(Conn conn, Ctx ctx, Ids ids, Stopwatch clock, (double Predicates, double Integrity, double Total) caps)
     {
-        var maps = new RiMaps();
-        var skippedCols = new HashSet<ColumnMeta>();
+        var agg = new RiAgg<ColumnMeta>();
         double deadline = PhaseDeadline(clock.Elapsed.TotalSeconds, caps.Integrity, caps.Total);
+        int visited = 0;
         foreach (var rel in ids.Relationships.Values)
         {
             if (clock.Elapsed.TotalSeconds >= deadline) break;
+            visited++;
             if (!rel.Active || rel.Private || rel.From == null || rel.To == null) continue;
             if (!ids.Imported.Contains(rel.From.Table) || !ids.Imported.Contains(rel.To.Table)) continue;
             try
@@ -442,18 +444,16 @@ public static class Memory
                 string keyed = "NOT (" + rel.From.BlankPredicate + ")";
                 string q = "EVALUATE ROW(\"n\", COUNTROWS(FILTER(" + table + ", " + keyed + " && ISBLANK(RELATED(" + rel.To.Ref + ")))))";
                 int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
+                if (alloc == 0) agg.Break();
                 if (alloc == 0) break;
                 long n = ColumnStats.L(conn.Row1(q, alloc)[0]);
-                if (n < 0) n = 0;
-                maps.Rel[rel.Id] = n;
-                if (!skippedCols.Contains(rel.From))
-                    maps.Col[rel.From] = AddCap(maps.Col.GetValueOrDefault(rel.From), n);
+                agg.Add(rel.Id, rel.From, n);
             }
             catch (Exception ex)
             {
-                maps.Col.Remove(rel.From);
-                skippedCols.Add(rel.From);
+                agg.Error(rel.From);
                 ctx.LogText("memory ri omitted");
+                if (Errors.Classify(ex) == ErrorClass.TIMEOUT) agg.Break();
                 if (Errors.Classify(ex) == ErrorClass.TIMEOUT)
                 {
                     try { conn.Reset(); } catch { }
@@ -461,14 +461,12 @@ public static class Memory
                 }
             }
         }
+        if (visited < ids.Relationships.Count) agg.Break();
+        agg.Finish();
+        var maps = new RiMaps();
+        foreach (var kv in agg.Rel) maps.Rel[kv.Key] = kv.Value;
+        foreach (var kv in agg.Col) maps.Col[kv.Key] = kv.Value;
         return maps;
-    }
-
-    static long AddCap(long a, long b)
-    {
-        if (b < 0) b = 0;
-        if (a > long.MaxValue - b) return long.MaxValue;
-        return a + b;
     }
 
     // ------------------------------------------------------------------ predicates
