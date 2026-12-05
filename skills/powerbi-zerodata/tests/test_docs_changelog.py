@@ -103,6 +103,8 @@ class DocsChangelogTests(unittest.TestCase):
             ("non-object JSON lines", '["x"]\n"str"\n42\n', [], "INCOMPLETE", 3),
             ("object without stamp", json.dumps({"project": "Parity", "objects": []}) + "\n",
              [], "INCOMPLETE", 1),
+            ("object with mistyped stamp", json.dumps({"project": "Parity", "stamp": 42, "objects": []}) + "\n",
+             [], "INCOMPLETE", 1),
             ("object without objects", json.dumps({"project": "Parity", "stamp": "sx"}) + "\n",
              [], "INCOMPLETE", 1),
             ("objects not strings", _line("Parity", "sx", [1]), [], "INCOMPLETE", 1),
@@ -121,6 +123,21 @@ class DocsChangelogTests(unittest.TestCase):
                 self.assertEqual([row["stamp"] for row in doc["changelog"]], stamps)
                 self.assertEqual(doc["changelog_status"], status)
                 self.assertEqual(doc["changelog_skipped"], skipped)
+
+    def test_kept_entries_cap_objects_and_keep_the_last_20(self):
+        # PKG-T1-12 (T54-4): kept entries cap their objects at 30, and the
+        # changelog keeps only the last 20 kept entries.
+        doc, tmp = _collect(_line("Parity", "wide", [f"obj {i}" for i in range(35)]))
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(len(doc["changelog"]), 1)
+        self.assertEqual(len(doc["changelog"][0]["objects"]), 30)
+        log = "".join(_line("Parity", f"s{i}", ["measure [A]"]) for i in range(1, 26))
+        doc, tmp = _collect(log)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual([row["stamp"] for row in doc["changelog"]],
+                         [f"s{i}" for i in range(6, 26)])
+        self.assertEqual(doc["changelog_status"], "COMPLETE")
+        self.assertEqual(doc["changelog_skipped"], 0)
 
     def test_undecodable_log_file_counts_one_skip(self):
         # PKG-T1-12 (T54-4): a push-log that is not valid UTF-8 hits

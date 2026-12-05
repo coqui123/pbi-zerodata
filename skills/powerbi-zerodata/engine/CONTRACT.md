@@ -46,7 +46,7 @@ errors, TMDL parse errors). Before output it is scrubbed:
 1. Keep text inside `'...'` or `[...]` only if it equals a model object name (table, column,
    measure, hierarchy) known from TMSCHEMA or the TMDL being validated; else replace with `«q»`.
 2. Replace text inside `"..."` with `«q»` always.
-3. Replace every remaining digit run that is not part of a kept identifier with `«n»`. The scrubber classifies whole tokens: a kept token (a known object name or an allowlisted word) is kept whole, digit runs inside it included; a token that is only digits becomes «n»; any other token becomes «w».
+3. Replace every remaining digit run that is not part of a kept identifier with `«n»`. The scrubber classifies whole tokens: a kept token (a known object name or an allowlisted word) is kept whole, digit runs inside it included; a token that is only digits becomes `«n»`; any other token becomes `«w»`.
 4. Truncate to 300 chars.
 
 ## Buckets (shape tier only; omitted when request has `"disclosure": "strict"`)

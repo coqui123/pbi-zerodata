@@ -290,8 +290,10 @@ def test_offline(tmp: Path) -> None:
            ri_body.count(".Error(") >= 1, ri_body.count(".Error("))
     # The deadline exit is the one exit that cannot call Break() at its own
     # site (the pinned loop-head statement form); completion is therefore
-    # decided by the visited count, so a scan that visited every relationship
-    # is complete even when it finishes at or past the deadline.
+    # decided by the visited count: a scan that finishes the loop normally
+    # keeps its aggregates even at or past the deadline, while a zero
+    # allocation or a timeout still marks it incomplete, including on the
+    # final relationship.
     expect("engine (E03-1): incompleteness is decided by the visited count, not the clock",
            "int visited = 0;" in ri_body
            and "if (clock.Elapsed.TotalSeconds >= deadline) break;\n            visited++;" in ri_body
