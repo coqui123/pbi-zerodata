@@ -433,7 +433,7 @@ public static class Memory
         double deadline = PhaseDeadline(clock.Elapsed.TotalSeconds, caps.Integrity, caps.Total);
         foreach (var rel in ids.Relationships.Values)
         {
-            if (clock.Elapsed.TotalSeconds >= deadline) { agg.Break(); break; }
+            if (clock.Elapsed.TotalSeconds >= deadline) break;
             if (!rel.Active || rel.Private || rel.From == null || rel.To == null) continue;
             if (!ids.Imported.Contains(rel.From.Table) || !ids.Imported.Contains(rel.To.Table)) continue;
             try
@@ -442,7 +442,8 @@ public static class Memory
                 string keyed = "NOT (" + rel.From.BlankPredicate + ")";
                 string q = "EVALUATE ROW(\"n\", COUNTROWS(FILTER(" + table + ", " + keyed + " && ISBLANK(RELATED(" + rel.To.Ref + ")))))";
                 int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
-                if (alloc == 0) { agg.Break(); break; }
+                if (alloc == 0) agg.Break();
+                if (alloc == 0) break;
                 long n = ColumnStats.L(conn.Row1(q, alloc)[0]);
                 agg.Add(rel.Id, rel.From, n);
             }
@@ -450,14 +451,15 @@ public static class Memory
             {
                 agg.Error(rel.From);
                 ctx.LogText("memory ri omitted");
+                if (Errors.Classify(ex) == ErrorClass.TIMEOUT) agg.Break();
                 if (Errors.Classify(ex) == ErrorClass.TIMEOUT)
                 {
-                    agg.Break();
                     try { conn.Reset(); } catch { }
                     break;
                 }
             }
         }
+        if (clock.Elapsed.TotalSeconds >= deadline) agg.Break();
         agg.Finish();
         var maps = new RiMaps();
         foreach (var kv in agg.Rel) maps.Rel[kv.Key] = kv.Value;
