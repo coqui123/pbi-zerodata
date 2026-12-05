@@ -6,15 +6,20 @@ Run: python tests/test_improvement_core.py
 from __future__ import annotations
 
 from contextlib import ExitStack
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[1]
@@ -197,7 +202,24 @@ class TransactionTests(unittest.TestCase):
         self.stack.enter_context(patch.object(checks, 'record_authored', return_value=0))
         self.stack.enter_context(patch.object(mirror, '_object_summary', return_value=['synthetic object']))
 
+    def state_snapshot(self, extra=()):
+        targets = {}
+        for rel in self.paths:
+            targets['project:' + rel] = self.root / rel
+            targets['mirror:' + rel] = Path(self.ws.mirror) / rel
+            targets['base:' + rel] = Path(mirror.base_dir(self.ws, self.project)) / rel
+        targets['manifest'] = Path(mirror.manifest_path(self.ws, self.project))
+        for label, path in extra:
+            targets[label] = Path(path)
+        snap = {label: (path.read_bytes() if path.exists() else None) for label, path in targets.items()}
+        snap['pending_recovery'] = bool(mirror.pending_recovery(self.ws, self.project))
+        return snap
+
+    def assert_state_equal(self, before, after):
+        self.assertEqual(before, after)
+
     def test_partial_commit_rolls_back_without_losing_mirror_edits(self):
+        before = self.state_snapshot()
         original = mirror.write_text
         def fail(path, text, bom=b''):
             if Path(path) == self.root / self.paths[1]:
@@ -210,52 +232,83 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual((self.root / rel).read_text(), '{"old":true}')
             self.assertEqual((Path(self.ws.mirror) / rel).read_text(), '{"new":true}')
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+        self.assert_state_equal(before, self.state_snapshot())
 
     def test_manifest_failure_restores_project_and_sync_base(self):
+        before = self.state_snapshot()
         with patch.object(mirror, 'save_manifest', side_effect=OSError('synthetic manifest fault')):
             out = mirror.push(self.ws, self.project)
         self.assertEqual(out['result'], 'ROLLED_BACK')
         for rel in self.paths:
             self.assertEqual((self.root / rel).read_text(), '{"old":true}')
             self.assertEqual((Path(mirror.base_dir(self.ws, self.project)) / rel).read_text(), '{"old":true}')
+        self.assert_state_equal(before, self.state_snapshot())
 
     def test_preflight_while_desktop_dirty_never_mutates_project(self):
+        before = self.state_snapshot()
         with patch.object(mirror.desktop, 'find_instance', return_value={'unsaved': True}):
             out = mirror.preflight(self.ws, self.project)
         self.assertEqual(out['result'], 'PREFLIGHT_OK')
         self.stage_validation.assert_called_once()
         self.assertEqual((self.root / self.paths[0]).read_text(), '{"old":true}')
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+        self.assert_state_equal(before, self.state_snapshot())
 
     def test_interrupted_commit_recovery_and_external_conflict(self):
         rel = self.paths[0]
         after = common.sha('{"new":true}')
-        directory, journal = mirror._begin_transaction(self.ws, self.project, 'synthetic-recovery', [('workspace', rel, after)])
+        base_file = Path(mirror.base_dir(self.ws, self.project)) / rel
+        private_rel = os.path.relpath(base_file, self.ws.private).replace('\\', '/')
+        before = self.state_snapshot()
+        directory, journal = mirror._begin_transaction(self.ws, self.project, 'synthetic-recovery',
+                                                       [('workspace', rel, after), ('private', private_rel, after)])
         (self.root / rel).write_text('{"new":true}', encoding='utf-8')
+        base_file.write_text('{"new":true}', encoding='utf-8')
         self.assertEqual(mirror.push(self.ws, self.project)['result'], 'RECOVERY_REQUIRED')
         self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
         self.assertEqual((self.root / rel).read_text(), '{"old":true}')
+        self.assert_state_equal(before, self.state_snapshot())
         directory, journal = mirror._begin_transaction(self.ws, self.project, 'synthetic-conflict', [('workspace', rel, after)])
         (self.root / rel).write_text('{"external":true}', encoding='utf-8')
+        conflicted = self.state_snapshot()
         result = mirror.recover(self.ws, self.project)
         self.assertEqual(result['result'], 'RECOVERY_REQUIRED')
         self.assertEqual((self.root / rel).read_text(), '{"external":true}')
+        self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+        self.assert_state_equal(conflicted, self.state_snapshot())
 
     def test_success_and_repeated_push_noop(self):
+        intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}
         self.assertEqual(mirror.push(self.ws, self.project)['result'], 'PUSHED')
+        for rel in self.paths:
+            self.assertEqual((self.root / rel).read_bytes(), intended[rel])
+            self.assertEqual((Path(self.ws.mirror) / rel).read_bytes(), intended[rel])
+            self.assertEqual((Path(mirror.base_dir(self.ws, self.project)) / rel).read_bytes(), intended[rel])
+        committed = mirror.load_manifest(self.ws, self.project)
+        for rel in self.paths:
+            self.assertEqual(committed['files'][rel]['real'], common.file_sha(str(self.root / rel)))
+            self.assertEqual(committed['files'][rel]['mirror'], common.file_sha(str(Path(self.ws.mirror) / rel)))
+        settled = self.state_snapshot()
         self.assertEqual(mirror.push(self.ws, self.project)['result'], 'NOTHING_TO_PUSH')
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+        self.assert_state_equal(settled, self.state_snapshot())
 
     def test_added_deleted_files_restore_together(self):
         extra = Path(self.ws.mirror) / 'Synthetic.Report/definition/c.json'
         extra.write_text('{"added":true}', encoding='utf-8')
         (Path(self.ws.mirror) / self.paths[1]).unlink()
+        tracked = (('project:Synthetic.Report/definition/c.json', self.root / 'Synthetic.Report/definition/c.json'),
+                   ('mirror:Synthetic.Report/definition/c.json', extra),
+                   ('base:Synthetic.Report/definition/c.json',
+                    Path(mirror.base_dir(self.ws, self.project)) / 'Synthetic.Report/definition/c.json'))
+        before = self.state_snapshot(tracked)
         with patch.object(mirror, 'save_manifest', side_effect=OSError('synthetic manifest fault')):
             result = mirror.push(self.ws, self.project)
         self.assertEqual(result['result'], 'ROLLED_BACK')
         self.assertFalse((self.root / 'Synthetic.Report/definition/c.json').exists())
         self.assertEqual((self.root / self.paths[1]).read_text(), '{"old":true}')
         self.assertTrue(extra.exists())
+        self.assert_state_equal(before, self.state_snapshot(tracked))
 
     def test_resource_and_registration_roll_back_pending_asset_survives(self):
         item = 'Synthetic000000000000001.png'
@@ -272,14 +325,21 @@ class TransactionTests(unittest.TestCase):
         pending = Path(images._pending_dir(self.ws, self.project)) / item
         pending.parent.mkdir(parents=True)
         pending.write_bytes(b'synthetic-image-fixture')
+        destination = self.root / 'Synthetic.Report/StaticResources/RegisteredResources' / item
+        tracked = (('resource-destination', destination), ('pending-asset', pending),
+                   ('report-project', real), ('report-mirror', proposed), ('report-base', baseline))
+        before = self.state_snapshot(tracked)
         with patch.object(mirror, 'save_manifest', side_effect=OSError('synthetic manifest fault')):
             result = mirror.push(self.ws, self.project)
         self.assertEqual(result['result'], 'ROLLED_BACK')
         self.assertEqual(real.read_text(), '{}')
-        self.assertFalse((self.root / 'Synthetic.Report/StaticResources/RegisteredResources' / item).exists())
+        self.assertFalse(destination.exists())
         self.assertTrue(pending.exists(), 'Staged image was destroyed before a successful commit')
+        self.assertEqual(pending.read_bytes(), b'synthetic-image-fixture')
+        self.assert_state_equal(before, self.state_snapshot(tracked))
 
     def test_stale_commit_lock_requires_explicit_recovery(self):
+        before = self.state_snapshot()
         directory = Path(mirror._transaction_dir(self.ws, self.project))
         directory.mkdir(parents=True)
         lock = directory / '.commit-lock'
@@ -288,10 +348,418 @@ class TransactionTests(unittest.TestCase):
         with patch.object(mirror, '_process_alive', return_value=False):
             self.assertEqual(mirror.recover(self.ws, self.project)['result'], 'RECOVERED')
         self.assertFalse(lock.exists())
+        self.assert_state_equal(before, self.state_snapshot())
 
     def test_path_escape_rejected(self):
         with self.assertRaises(common.PbzError):
             mirror._transaction_path(self.ws, self.project, {'scope': 'workspace', 'path': '../outside'})
+
+
+class InstallerRollbackTests(unittest.TestCase):
+    """R08-2: installer rollback is best-effort across every applied change."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.hooks = self.root / 'hooks'
+        self.hooks.mkdir()
+        self.source = self.root / 'git-hooks'
+        self.source.mkdir()
+        (self.source / 'pre-commit').write_bytes(b'#!/bin/sh\n# pbz pre-commit\n')
+        (self.source / 'pre-push').write_bytes(b'#!/bin/sh\n# pbz pre-push\n')
+        import importlib.util
+        repo_root = SKILL.parents[1]
+        spec = importlib.util.spec_from_file_location(
+            'install_git_hooks', repo_root / 'scripts' / 'install_git_hooks.py')
+        self.installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.installer)
+        hooks = self.hooks
+
+        def run(cmd, **kwargs):
+            if list(cmd[:4]) == ['git', 'config', '--get', 'core.hooksPath']:
+                return SimpleNamespace(returncode=1, stdout='', stderr='')
+            return subprocess.run(cmd, **kwargs)
+
+        def check_output(cmd, **kwargs):
+            if list(cmd[:3]) == ['git', 'rev-parse', '--git-path']:
+                return str(hooks) + '\n'
+            return subprocess.check_output(cmd, **kwargs)
+
+        self._real_subprocess = self.installer.subprocess
+        self.installer.subprocess = SimpleNamespace(run=run, check_output=check_output)
+        self.addCleanup(self._restore_subprocess)
+
+    def _restore_subprocess(self):
+        self.installer.subprocess = self._real_subprocess
+
+    def _fail_replace_on(self, target_name, sabotage=None):
+        real_replace = os.replace
+        state = {'fired': False}
+
+        def fake_replace(src_path, dst_path):
+            if Path(dst_path).name == target_name and not state['fired']:
+                state['fired'] = True
+                if sabotage is not None:
+                    sabotage()
+                raise OSError('synthetic apply fault')
+            return real_replace(src_path, dst_path)
+
+        return patch.object(os, 'replace', fake_replace)
+
+    def _swap_for_directory(self, path):
+        def sabotage():
+            path.unlink()
+            path.mkdir()
+        return sabotage
+
+    def test_rollback_failure_retains_original_error_and_reports_unrestored(self):
+        with self._fail_replace_on('pre-push', self._swap_for_directory(self.hooks / 'pre-commit')):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(OSError) as caught:
+                    self.installer.install(str(self.root), str(self.source), False)
+        self.assertEqual(str(caught.exception), 'synthetic apply fault')
+        self.assertEqual(caught.exception.unrestored, [str(self.hooks / 'pre-commit')])
+        self.assertIn(str(self.hooks / 'pre-commit'), stderr.getvalue())
+        self.assertIn('partially applied', stderr.getvalue())
+
+    def test_rollback_continues_after_a_failed_restoration(self):
+        foreign = {}
+        modes = {}
+        for name in ('pre-commit', 'pre-push'):
+            body = ('#!/bin/sh\n# foreign ' + name + '\n').encode('utf-8')
+            dest = self.hooks / name
+            dest.write_bytes(body)
+            dest.chmod(0o755)
+            foreign[name] = body
+            modes[name] = stat.S_IMODE(dest.stat().st_mode)
+        with self._fail_replace_on('pre-push', self._swap_for_directory(self.hooks / 'pre-push.pbz')):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(OSError) as caught:
+                    self.installer.install(str(self.root), str(self.source), True)
+        self.assertEqual(str(caught.exception), 'synthetic apply fault')
+        self.assertEqual(caught.exception.unrestored, [str(self.hooks / 'pre-push.pbz')])
+        self.assertIn(str(self.hooks / 'pre-push.pbz'), stderr.getvalue())
+        self.assertIn('partially applied', stderr.getvalue())
+        self.assertEqual((self.hooks / 'pre-commit').read_bytes(), foreign['pre-commit'])
+        self.assertEqual(stat.S_IMODE((self.hooks / 'pre-commit').stat().st_mode), modes['pre-commit'])
+        self.assertFalse((self.hooks / 'pre-commit.pbz-host').exists())
+        self.assertFalse((self.hooks / 'pre-commit.pbz').exists())
+        self.assertFalse((self.hooks / 'pre-push.pbz-host').exists())
+        self.assertEqual((self.hooks / 'pre-push').read_bytes(), foreign['pre-push'])
+        self.assertEqual(stat.S_IMODE((self.hooks / 'pre-push').stat().st_mode), modes['pre-push'])
+
+    def test_successful_rollback_is_the_original_behavior(self):
+        with self._fail_replace_on('pre-push'):
+            with self.assertRaises(OSError) as caught:
+                self.installer.install(str(self.root), str(self.source), False)
+        self.assertEqual(str(caught.exception), 'synthetic apply fault')
+        self.assertFalse((self.hooks / 'pre-commit').exists())
+        self.assertFalse((self.hooks / 'pre-push').exists())
+
+    def test_successful_rollback_contract_empty_unrestored_and_no_warning(self):
+        with self._fail_replace_on('pre-push'):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(OSError) as caught:
+                    self.installer.install(str(self.root), str(self.source), False)
+        self.assertEqual(str(caught.exception), 'synthetic apply fault')
+        self.assertEqual(caught.exception.unrestored, [])
+        self.assertNotIn('partially applied', stderr.getvalue())
+
+
+# PKG-T1-11: assembly note: the committed file also adds `import shutil` and
+# `import xml.etree.ElementTree as ET` to the header imports.
+PROGRAM_CS = r'''using PbzEngine;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+
+// PKG-T1-11: executable cases for E06-1 (session attribution), E06-7 (one completion rule),
+// E11-1 (capture-window admission), plus the class-level sweep. Seams are resolved by exact
+// reflection signature, as in the PKG-T1-13 numeric-boundaries harness: a missing seam resolves
+// to null and its checks fail as collected labels instead of crashing, so this harness compiles
+// and runs on the base, where SameSession/Interpret behavior fails on its observable results
+// and the post-fix seams are absent.
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) failures.Add(label); }
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+const BindingFlags IF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+static MethodInfo? Resolve(Type type, string name, BindingFlags flags, Type ret, params Type[] ps) =>
+    type.GetMethods(flags).FirstOrDefault(m => m.Name == name && !m.IsGenericMethodDefinition
+        && m.ReturnType == ret && m.GetParameters().Select(p => p.ParameterType).SequenceEqual(ps));
+
+const string DAX = "EVALUATE ROW(\"x\", 1)";
+const string OTHER = "EVALUATE ROW(\"y\", 2)";
+
+static EngineTrace.Hit Hit(string cls, long duration, string session, string text) => new()
+{
+    Class = cls,
+    Subclass = "",
+    Duration = duration,
+    ObjectName = "",
+    Session = session,
+    Text = text,
+};
+
+// ---- E06-1: SameSession behavior (exists on base) ----
+var sameSession = Resolve(typeof(Perf), "SameSession", SF, typeof(bool), typeof(string), typeof(string));
+T(sameSession != null, "E06-1: SameSession seam present");
+bool? SS(string a, string b)
+{
+    if (sameSession is null) return null;
+    try { return (bool)sameSession.Invoke(null, new object?[] { a, b })!; }
+    catch (TargetInvocationException) { return null; }
+}
+T(SS("", "") == false, "E06-1: empty/empty is not a match");
+T(SS("", "S") == false, "E06-1: empty event session is not a match");
+T(SS("S", "") == false, "E06-1: empty query session is not a match");
+T(SS("  ", "{}") == false, "E06-1: whitespace-only against empty braces is not a match");
+T(SS("{ }", "{ }") == false, "E06-1: brace-contained whitespace is not a session identifier");
+T(SS("  ", "{ }") == false, "E06-1 control: whitespace against brace-contained whitespace is not a match");
+T(SS("{ abc }", "abc") == true, "E06-1: brace-and-space wrapped equality matches");
+T(SS("{abc}", "abc") == true, "E06-1 control: brace-wrapped equality matches");
+T(SS("ABC", "abc") == true, "E06-1 control: case-insensitive equality matches");
+T(SS("abc", "abd") == false, "E06-1 control: distinct sessions do not match");
+T(SS("abc", "abc") == true, "E06-1 control: identical sessions match");
+
+// ---- E06-1 / E06-7: Interpret behavior (exists on base) ----
+var sampleType = typeof(Perf).GetNestedType("Sample", BindingFlags.NonPublic);
+var interpret = sampleType is null ? null
+    : Resolve(typeof(Perf), "Interpret", SF, sampleType, typeof(List<EngineTrace.Hit>), typeof(string));
+T(interpret != null, "Interpret seam present");
+object? Interp(params EngineTrace.Hit[] hits)
+{
+    if (interpret is null) return null;
+    try { return interpret.Invoke(null, new object?[] { new List<EngineTrace.Hit>(hits), DAX }); }
+    catch (TargetInvocationException) { return null; }
+}
+static object? Field(object? sample, string name) =>
+    sample?.GetType().GetField(name, BindingFlags.Public | BindingFlags.Instance)?.GetValue(sample);
+static bool SeIs(object? sample, int expected) => Field(sample, "Se") is int se && se == expected;
+static bool MsIs(object? sample, double expected) => Field(sample, "Ms") is double ms && ms == expected;
+static bool HasEndIs(object? sample, bool expected) => Field(sample, "HasEnd") is bool he && he == expected;
+
+var endS = Hit("QueryEnd", 100, "S", DAX);
+var seSessionless = Hit("VertiPaqSEQueryEnd", 10, "", "");
+var seS = Hit("VertiPaqSEQueryEnd", 20, "S", "");
+var a = Interp(endS, seSessionless, seS);
+T(a != null && SeIs(a, 1), "E06-1: sessionless storage-engine event is not attributed");
+var endNone = Hit("QueryEnd", 100, "", DAX);
+var b = Interp(endNone, Hit("VertiPaqSEQueryEnd", 20, "S", ""));
+T(b != null && HasEndIs(b, true) && MsIs(b, 100.0) && SeIs(b, 0),
+    "E06-1: sessionless end keeps its duration and attributes nothing");
+var c = Interp(Hit("QueryEnd", 100, "S", DAX), Hit("VertiPaqSEQueryEnd", 20, "T", ""));
+T(c != null && SeIs(c, 0), "E06-1 control: foreign-session event is not attributed");
+var d = Interp(Hit("QueryEnd", 500, "S", OTHER), Hit("QueryEnd", 100, "S", DAX));
+T(d != null && MsIs(d, 100.0), "E06-7 control: Interpret selects the text-matching end");
+// Divergence witness: base Run's sawEnd rule accepts any QueryEnd with Duration >= 0; Interpret,
+// the interpretation side of the same verb, rejects an unrelated-only hit list.
+var w = Interp(Hit("QueryEnd", 500, "S", OTHER));
+T(w != null && HasEndIs(w, false), "E06-7 witness: unrelated-only hit list has no interpretive end");
+
+// ---- E06-7: the shared completion predicate (absent on base) ----
+var normalize = Resolve(typeof(Perf), "NormalizeQuery", SF, typeof(string), typeof(string));
+var isCompletion = Resolve(typeof(Perf), "IsCompletion", SF, typeof(bool), typeof(EngineTrace.Hit), typeof(string));
+T(isCompletion != null, "E06-7: IsCompletion seam present");
+string needle = DAX;
+if (normalize != null)
+{
+    try { needle = (string)normalize.Invoke(null, new object?[] { DAX })!; }
+    catch (TargetInvocationException) { }
+}
+bool? IC(EngineTrace.Hit h)
+{
+    if (isCompletion is null) return null;
+    try { return (bool)isCompletion.Invoke(null, new object?[] { h, needle })!; }
+    catch (TargetInvocationException) { return null; }
+}
+T(IC(Hit("QueryEnd", 5, "S", DAX)) == true, "E06-7: matching text with a read duration completes");
+T(IC(Hit("QueryEnd", 5, "S", OTHER)) == false, "E06-7: unrelated text does not complete");
+T(IC(Hit("QueryEnd", EngineTrace.Hit.MissingDuration, "S", DAX)) == false, "E06-7: missing duration does not complete");
+T(IC(Hit("VertiPaqSEQueryEnd", 5, "S", DAX)) == false, "E06-7: a non QueryEnd class does not complete");
+
+// ---- E11-1: capture-window admission (seams absent on base) ----
+var captureToken = Resolve(typeof(EngineTrace), "CaptureToken", IF, typeof(int));
+var admit = Resolve(typeof(EngineTrace), "Admit", IF, typeof(bool), typeof(EngineTrace.Hit), typeof(int));
+T(captureToken != null, "E11-1: CaptureToken seam present");
+T(admit != null, "E11-1: Admit seam present");
+int? Token(EngineTrace t)
+{
+    if (captureToken is null) return null;
+    try { return (int)captureToken.Invoke(t, null)!; }
+    catch (TargetInvocationException) { return null; }
+}
+bool? Adm(EngineTrace t, EngineTrace.Hit h, int token)
+{
+    if (admit is null) return null;
+    try { return (bool)admit.Invoke(t, new object?[] { h, token })!; }
+    catch (TargetInvocationException) { return null; }
+}
+var trace = new EngineTrace();
+T(Token(trace) == -1, "E11-1: no token before the first Arm");
+T(Adm(trace, Hit("QueryEnd", 1, "S", DAX), -1) == false, "E11-1: admission refused before the first Arm");
+trace.Arm();
+int t1 = Token(trace) ?? -999;
+var h1 = Hit("VertiPaqSEQueryEnd", 10, "S", "");
+trace.Collect(0, null);
+T(Adm(trace, h1, t1) == false, "E11-1: a token from a closed window is refused");
+trace.Arm();
+T(Adm(trace, h1, t1) == false, "E11-1: a stale token is refused in the next window");
+int t2 = Token(trace) ?? -999;
+var h2 = Hit("VertiPaqSEQueryEnd", 10, "S", "");
+T(Adm(trace, h2, t2) == true, "E11-1: a current-window token is admitted");
+var got = trace.Collect(0, null);
+T(got.Count == 1 && ReferenceEquals(got[0], h2), "E11-1: Collect returns exactly the admitted hit");
+var trace2 = new EngineTrace();
+trace2.Arm();
+int t3 = Token(trace2) ?? -999;
+trace2.Dispose();
+T(Adm(trace2, Hit("QueryEnd", 1, "S", DAX), t3) == false, "E11-1: admission is refused after Dispose");
+
+// ---- Class-level sweep: window isolation, admission, completion over a snapshot, attribution ----
+var sweep = new EngineTrace();
+sweep.Arm();
+int w1 = Token(sweep) ?? -999;
+var staleHit = Hit("VertiPaqSEQueryEnd", 10, "S", "");
+T(Adm(sweep, staleHit, w1) == true, "class: window 1 admits its own hit");
+var first = sweep.Collect(0, null);
+T(first.Count == 1 && ReferenceEquals(first[0], staleHit), "class: window 1 snapshot holds exactly its hit");
+sweep.Arm();
+T(Adm(sweep, Hit("VertiPaqSEQueryEnd", 10, "S", ""), w1) == false, "class: a window 1 token cannot enter window 2");
+int w2 = Token(sweep) ?? -999;
+var seInSession = Hit("VertiPaqSEQueryEnd", 10, "S", "");
+var seNoSession = Hit("VertiPaqSEQueryEnd", 10, "", "");
+T(Adm(sweep, seInSession, w2) == true, "class: window 2 admits the in-session hit");
+T(Adm(sweep, seNoSession, w2) == true, "class: window 2 admits the sessionless hit (attribution is separate)");
+var snapshot = sweep.Collect(0, null);
+T(snapshot.Count == 2 && snapshot.Contains(seInSession) && snapshot.Contains(seNoSession),
+    "class: window 2 snapshot holds exactly its two admitted hits");
+T(snapshot.All(h => IC(h) == false) && IC(Hit("QueryEnd", 100, "S", DAX)) == true,
+    "class: the completion rule rejects every snapshot member and accepts exactly the appended matching QueryEnd");
+var combined = new List<EngineTrace.Hit>(snapshot) { Hit("QueryEnd", 100, "S", DAX) };
+object? sweepSample = null;
+if (interpret != null)
+{
+    try { sweepSample = interpret.Invoke(null, new object?[] { combined, DAX }); }
+    catch (TargetInvocationException) { }
+}
+T(sweepSample != null && SeIs(sweepSample, 1),
+    "class: interpretation of the isolated snapshot attributes exactly the session-matching event");
+
+if (failures.Count > 0)
+{
+    foreach (var f in failures) Console.WriteLine("concurrency failure: " + f);
+    Console.WriteLine("concurrency failures: " + failures.Count);
+    return 1;
+}
+Console.WriteLine("concurrency acceptance passed");
+return 0;
+'''
+
+
+def _method_body(source, marker):
+    """The named method's text, by the codebase's Allman layout: a member's body ends at
+    the first following line that is exactly four spaces and a closing brace. Returns
+    None when the marker is absent."""
+    start = source.find(marker)
+    if start < 0:
+        return None
+    lines = source[start:].splitlines(keepends=True)
+    body = [lines[0]]
+    for line in lines[1:]:
+        body.append(line)
+        if line.rstrip('\r\n') == '    }':
+            return ''.join(body)
+    return None
+
+
+class EngineWiringSourceTests(unittest.TestCase):
+    """Structural wiring checks (disclosed): reflection cannot see method bodies, so the
+    completion-predicate wiring and the admission call order are checked in source, the
+    same rationale as the PKG-T1-13 S3-S9 checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.perf = (SKILL / 'engine' / 'Perf.cs').read_text(encoding='utf-8')
+        cls.trace = (SKILL / 'engine' / 'Trace.cs').read_text(encoding='utf-8')
+
+    def test_run_and_interpret_use_the_shared_completion_predicate(self):
+        run = _method_body(self.perf, 'public static JsonObject Run(')
+        interpret = _method_body(self.perf, 'static Sample Interpret(')
+        self.assertIsNotNone(run)
+        self.assertIsNotNone(interpret)
+        self.assertGreaterEqual(run.count('IsCompletion'), 2,
+                                'Run must use IsCompletion for the Collect ready predicate and for sawEnd')
+        self.assertIn('IsCompletion', interpret,
+                      'Interpret must select its end event through IsCompletion')
+
+    def test_handle_admission_order_and_single_append(self):
+        handle = _method_body(self.trace, 'void Handle(')
+        self.assertIsNotNone(handle)
+        self.assertIn('CaptureToken', handle, 'Handle must capture a token (absent on base)')
+        self.assertIn('Admit', handle, 'Handle must admit through the seam (absent on base)')
+        self.assertLess(handle.index('CaptureToken'), handle.index('ReadHit'),
+                        'Handle must capture its token before reading the hit')
+        self.assertLess(handle.index('ReadHit'), handle.index('Admit'),
+                        'Handle must admit only after reading the hit')
+        self.assertEqual(self.trace.count('_hits.Add'), 1,
+                         'the capture buffer may be appended only inside Admit')
+        admit = _method_body(self.trace, 'bool Admit(')
+        self.assertIsNotNone(admit)
+        self.assertIn('_hits.Add', admit)
+
+
+@unittest.skipUnless(shutil.which('dotnet'), 'dotnet SDK not on PATH')
+class EngineConcurrencyHarnessTests(unittest.TestCase):
+    """Executable engine cases for E06-1, E06-7, E11-1 and the class-level sweep.
+
+    A temporary .NET project references engine/PbzEngine.csproj and runs Program.cs,
+    following the test_engine.py numeric-boundaries harness shape (PKG-T1-13): seams are
+    resolved by reflection with exact signatures, a missing seam resolves to null and its
+    checks fail as collected labels rather than crashing, so the harness compiles and
+    runs on the base. Hosted CI provides the SDK; without one this test skips.
+    """
+
+    def test_concurrency_acceptance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            tmp = Path(temp)
+            helper = tmp / 'concurrency'
+            helper.mkdir()
+            artifacts = tmp / 'concurrency-artifacts'
+            project = ET.Element('Project', Sdk='Microsoft.NET.Sdk')
+            properties = ET.SubElement(project, 'PropertyGroup')
+            for key, value in {'OutputType': 'Exe', 'TargetFramework': 'net10.0',
+                               'RuntimeIdentifier': 'win-x64', 'ImplicitUsings': 'enable',
+                               'Nullable': 'enable'}.items():
+                ET.SubElement(properties, key).text = value
+            refs = ET.SubElement(project, 'ItemGroup')
+            ET.SubElement(refs, 'ProjectReference', Include=str(SKILL / 'engine' / 'PbzEngine.csproj'))
+            ET.ElementTree(project).write(helper / 'Concurrency.csproj', encoding='unicode')
+            (helper / 'Program.cs').write_text(PROGRAM_CS, encoding='utf-8')
+            labels = []
+            output_tail = ''
+            for _attempt in range(2):
+                proc = subprocess.run(
+                    ['dotnet', 'run', '--project', str(helper / 'Concurrency.csproj'),
+                     '--artifacts-path', str(artifacts),
+                     f'-p:BaseOutputPath={artifacts / "bin"}/'],
+                    capture_output=True, timeout=300)
+                out = proc.stdout.decode('utf-8', 'replace')
+                labels = [line[len('concurrency failure: '):] for line in out.splitlines()
+                          if line.startswith('concurrency failure: ')]
+                if proc.returncode == 0:
+                    self.assertIn('concurrency acceptance passed', out)
+                    return
+                output_tail = (out + proc.stderr.decode('utf-8', 'replace'))[-2000:]
+                if labels:
+                    break
+            if labels:
+                self.fail('concurrency harness failures:\n' + '\n'.join(labels))
+            self.fail('concurrency harness produced no verdict; output tail:\n' + output_tail)
 
 
 if __name__ == '__main__':
