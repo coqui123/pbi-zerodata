@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -104,12 +105,20 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
             if previous is None or previous[0] != body or stat.S_IMODE(previous[1]) != stat.S_IMODE(mode):
                 replace_file(dest, body, mode)
                 applied.append((dest, previous))
-    except OSError:
+    except OSError as error:
+        unrestored: list[str] = []
         for dest, previous in reversed(applied):
-            if previous is None:
-                dest.unlink()
-            else:
-                replace_file(dest, *previous)
+            try:
+                if previous is None:
+                    dest.unlink()
+                else:
+                    replace_file(dest, *previous)
+            except OSError:
+                unrestored.append(str(dest))
+        error.unrestored = unrestored
+        if unrestored:
+            print("warning: hook installation may be partially applied; "
+                  f"could not restore: {', '.join(unrestored)}", file=sys.stderr)
         raise
     return [str(hooks / name) for name in NAMES]
 

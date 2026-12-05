@@ -77,6 +77,7 @@ public static class Perf
             trace = EngineTrace.TryStart(server, Events, ctx);
 
             var samples = new List<Sample>(runs);
+            string needle = NormalizeQuery(dax);
             bool collected = trace != null && trace.Started;
             for (int i = 0; i < runs; i++)
             {
@@ -88,7 +89,7 @@ public static class Perf
                 {
                     hits = trace == null
                         ? new List<EngineTrace.Hit>()
-                        : trace.Collect(1500, h => h.Class == "QueryEnd");
+                        : trace.Collect(1500, h => IsCompletion(h, needle));
                 }
                 catch (Exception ex)
                 {
@@ -98,7 +99,7 @@ public static class Perf
                 }
                 bool sawEnd = false;
                 foreach (var h in hits)
-                    if (h.Class == "QueryEnd" && h.Duration >= 0)
+                    if (IsCompletion(h, needle))
                     {
                         sawEnd = true;
                         break;
@@ -233,8 +234,7 @@ public static class Perf
         EngineTrace.Hit? end = null;
         foreach (var h in hits)
         {
-            if (h.Class != "QueryEnd" || h.Duration == EngineTrace.Hit.MissingDuration) continue;
-            if (QueryTextMatches(h.Text, needle) && (end == null || h.Duration > end.Duration)) end = h;
+            if (IsCompletion(h, needle) && (end == null || h.Duration > end.Duration)) end = h;
         }
         if (end == null)
         {
@@ -294,9 +294,16 @@ public static class Perf
 
     static bool SameSession(string eventSession, string querySession)
     {
-        if (querySession.Length == 0 || eventSession.Length == 0) return true;
-        return string.Equals(NormalizeSession(eventSession), NormalizeSession(querySession), StringComparison.OrdinalIgnoreCase);
+        string a = NormalizeSession(eventSession).Trim();
+        string b = NormalizeSession(querySession).Trim();
+        if (a.Length == 0 || b.Length == 0) return false;
+        return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     }
+
+    static bool IsCompletion(EngineTrace.Hit hit, string needle) =>
+        hit.Class == "QueryEnd"
+        && hit.Duration != EngineTrace.Hit.MissingDuration
+        && QueryTextMatches(hit.Text, needle);
 
     static string NormalizeSession(string s) => s.Trim().Trim('{', '}');
 
