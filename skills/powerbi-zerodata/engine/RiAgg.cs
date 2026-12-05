@@ -42,11 +42,12 @@ public sealed class RiAgg<TCol> where TCol : notnull
     /// no time left to dispatch another query, or a query timed out).</summary>
     public void Break() => Complete = false;
 
-    /// <summary>Ends the scan and settles the aggregates for publication.</summary>
+    /// <summary>Ends the scan and settles the aggregates for publication. An
+    /// incomplete scan publishes no column aggregates at all: a partial sum
+    /// would read as a complete count. Relationship results are unaffected.</summary>
     public void Finish()
     {
-        // Seam-commit semantics: the aggregates are published exactly as
-        // accumulated, complete or not. The PKG-T1-12 fix changes this.
+        if (!Complete) Col.Clear();
     }
 
     static long AddCap(long a, long b)

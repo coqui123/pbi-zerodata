@@ -424,7 +424,8 @@ public static class Memory
     /// <summary>
     /// Referential integrity for relationship ends that can be tested with COUNTROWS/FILTER/RELATED.
     /// Counts stay in this process and leave only as Buckets.Count. No key samples and no min/max.
-    /// A query that errors is omitted; it does not fail the verb.
+    /// A query that errors is omitted; it does not fail the verb. A scan that ends early
+    /// publishes no column aggregates; the relationship results it gathered still stand.
     /// </summary>
     static RiMaps RunIntegrity(Conn conn, Ctx ctx, Ids ids, Stopwatch clock, (double Predicates, double Integrity, double Total) caps)
     {
