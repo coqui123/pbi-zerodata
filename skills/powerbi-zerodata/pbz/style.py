@@ -497,9 +497,10 @@ def run(ws, project, page: str | None = None, visual: str | None = None, sets: l
                     if state not in allowed:
                         raise PbzError("BAD_REQUEST", f"{t['type']}.{obj} has states {', '.join(allowed) or 'none'}")
                     selector = dict(selector or {}, id=state)
-                bucket = body.setdefault(section, {}) if op == "set" else body.get(section) or {}
-                entries = bucket.setdefault(obj, []) if op == "set" else bucket.get(obj) or []
-                e = _entry(entries, selector, op == "set")
+                if op == "set":
+                    # Non-creating lookup first: the ambiguity refusal keeps its original precedence
+                    # over the clash check and encode(), and nothing is created yet.
+                    e = _entry((body.get(section) or {}).get(obj) or [], selector, False)
                 if op == "set" and code == "image":
                     # {"image": {name, url, scaling}}: Microsoft's validator reads a nested key that is also a
                     # property of the same object (plotArea.url, fillCustom.url) as misplaced and rejects it
@@ -511,17 +512,28 @@ def run(ws, project, page: str | None = None, visual: str | None = None, sets: l
                                                       f"here ({obj} also has a {', '.join(clash)} property); set this "
                                                       "image in Desktop")
                 if op == "set":
-                    e.setdefault("properties", {})[prop] = encode(code, raw, model, image_ref=img)
+                    # Every fallible step (the clash check above and encode here) completes before any
+                    # structure is created, so a refused op leaves no empty section, bucket, or entry.
+                    value = encode(code, raw, model, image_ref=img)
+                    bucket = body.setdefault(section, {})
+                    entries = bucket.setdefault(obj, [])
+                    if e is None:
+                        e = _entry(entries, selector, True)
+                    e.setdefault("properties", {})[prop] = value
                     done.append(f"{'container.' if section == 'visualContainerObjects' else ''}{obj}.{prop}")
-                elif e is not None and prop in (e.get("properties") or {}):
-                    del e["properties"][prop]
-                    if not e["properties"] and set(e) <= {"properties", "selector"}:
-                        entries.remove(e)
-                    if not entries:
-                        bucket.pop(obj, None)
-                    if not bucket:
-                        body.pop(section, None)
-                    done.append(f"-{'container.' if section == 'visualContainerObjects' else ''}{obj}.{prop}")
+                elif op != "set":
+                    bucket = body.get(section) or {}
+                    entries = bucket.get(obj) or []
+                    e = _entry(entries, selector, False)
+                    if e is not None and prop in (e.get("properties") or {}):
+                        del e["properties"][prop]
+                        if not e["properties"] and set(e) <= {"properties", "selector"}:
+                            entries.remove(e)
+                        if not entries:
+                            bucket.pop(obj, None)
+                        if not bucket:
+                            body.pop(section, None)
+                        done.append(f"-{'container.' if section == 'visualContainerObjects' else ''}{obj}.{prop}")
             except PbzError as err:
                 if len(tg) == 1:
                     raise

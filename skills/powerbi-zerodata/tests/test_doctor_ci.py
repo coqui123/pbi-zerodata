@@ -4484,6 +4484,32 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
                 (False, "CONFLICTING_EVIDENCE"),
             )
 
+    def test_live_evidence_duplicate_key_line_is_not_accepted(self):
+        sha = "d" * 40
+        # An otherwise qualifying line whose "result" key appears twice (FAIL, then PASS).
+        dup = '{"revision": "%s", "case": "case-a", "result": "FAIL", "result": "PASS"}' % sha
+        log_dir = self.test_root / ".pbz" / "private"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "evidence.log").write_text(dup + "\n", encoding="utf-8")
+        self.assertEqual(doctor._live_acceptance(dup + "\n", sha), "absent")
+        with patch.object(sys, "platform", "linux"):
+            self.assertEqual(
+                doctor.get_desktop_evidence(self.test_root, expected_sha=sha),
+                (None, "UNAVAILABLE"),
+            )
+        with patch.object(sys, "platform", "win32"):
+            self.assertEqual(
+                doctor.get_desktop_evidence(self.test_root, expected_sha=sha),
+                (False, "NOT_RUN"),
+            )
+        # Control: the same line without the duplicate key qualifies.
+        text = self._evidence_log([self._rec(sha, "case-a", "PASS")])
+        self.assertEqual(doctor._live_acceptance(text, sha), "verified")
+        self.assertEqual(
+            doctor.get_desktop_evidence(self.test_root, expected_sha=sha),
+            (True, None),
+        )
+
     def test_public_launcher_writes_no_bytecode(self):
         repo = self.test_root / "launcher"
         repo.mkdir()

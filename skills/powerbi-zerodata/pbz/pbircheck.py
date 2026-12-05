@@ -19,6 +19,25 @@ def _load(path: str):
         return None  # unreadable JSON is reported by the field-reference check
 
 
+def _load_outcome(path: str):
+    """(root, True) on a successful parse, (None, False) when unreadable. Like _load, a PbzError
+    from the read propagates unchanged; unlike _load, a parsed root is reported even when it is
+    None (a JSON null), so callers can distinguish a non-object document from an unreadable one."""
+    try:
+        return pbir.to_py(pbir.parse_json(read_definition_text(path)[0])), True
+    except PbzError:
+        raise
+    except (OSError, UnicodeDecodeError, pbir.JsonError):
+        return None, False
+
+
+def _doc(path: str):
+    """The document at path if its root is a JSON object, else None (absent, unreadable, or a
+    non-object root all read as no document)."""
+    doc = _load(path)
+    return doc if isinstance(doc, dict) else None
+
+
 def _tooltip_sections(v) -> list[str]:
     """Page names a visual's report-page tooltip points at (visualTooltip.section literal)."""
     out = []
@@ -28,8 +47,13 @@ def _tooltip_sections(v) -> list[str]:
             for k, x in n.items():
                 if k == "visualTooltip" and isinstance(x, list):
                     for entry in x:
-                        props = (entry or {}).get("properties") or {}
-                        lit = (((props.get("section") or {}).get("expr") or {}).get("Literal") or {}).get("Value")
+                        if not isinstance(entry, dict):
+                            continue
+                        props = entry.get("properties")
+                        section = props.get("section") if isinstance(props, dict) else None
+                        expr = section.get("expr") if isinstance(section, dict) else None
+                        literal = expr.get("Literal") if isinstance(expr, dict) else None
+                        lit = literal.get("Value") if isinstance(literal, dict) else None
                         if isinstance(lit, str) and lit.startswith("'") and lit.endswith("'"):
                             out.append(lit[1:-1].replace("''", "'"))
                 else:
@@ -61,7 +85,7 @@ def _custom_visuals(add, ddir: str, report_dir: str, instances: dict, has_packag
     """Registration of custom visuals (as Microsoft's validator reads it) and data roles of every
     visual whose capabilities are known (built-in catalog)."""
     from . import visuals
-    report = _load(os.path.join(ddir, "report.json")) or {}
+    report = _doc(os.path.join(ddir, "report.json")) or {}
     reg: dict[str, str] = {}
     for g in report.get("publicCustomVisuals") or []:
         if isinstance(g, str) and g:
@@ -173,9 +197,11 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
 
     ddir = os.path.join(report_dir, "definition")
     pbir_file = os.path.join(report_dir, "definition.pbir")
-    ref = _load(pbir_file) if os.path.exists(pbir_file) else None
-    if ref is None:
+    ref, ref_parsed = _load_outcome(pbir_file) if os.path.exists(pbir_file) else (None, False)
+    if not ref_parsed:
         add("error", "PBIR_NO_DATASET_REFERENCE", "definition.pbir", "missing or unreadable definition.pbir")
+    elif not isinstance(ref, dict):
+        add("error", "PBIR_NO_DATASET_REFERENCE", "definition.pbir", "definition.pbir is not a JSON object")
     elif not isinstance(ref.get("datasetReference"), dict) or not (
             ref["datasetReference"].get("byPath") or ref["datasetReference"].get("byConnection")):
         add("error", "PBIR_NO_DATASET_REFERENCE", "definition.pbir", "datasetReference needs byPath or byConnection")
@@ -195,10 +221,13 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
     tooltip_refs: list[tuple[str, str]] = []
     for pid in page_ids:
         rel = f"definition/pages/{pid}/page.json"
-        page = _load(os.path.join(pages_dir, pid, "page.json"))
-        if page is None:
+        page, page_parsed = _load_outcome(os.path.join(pages_dir, pid, "page.json"))
+        if not page_parsed:
             if not os.path.exists(os.path.join(pages_dir, pid, "page.json")):
                 add("error", "PAGE_JSON_MISSING", f"definition/pages/{pid}", "page folder without page.json")
+            continue
+        if not isinstance(page, dict):
+            add("error", "PAGE_JSON_MISSING", f"definition/pages/{pid}", "page.json is not a JSON object")
             continue
         if page.get("name") != pid:
             add("error", "PAGE_NAME_MISMATCH", rel, f"page name must equal its folder name ({pid})")
@@ -213,10 +242,13 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
         groups, parents = set(), {}
         for vid in vids:
             vrel = f"definition/pages/{pid}/visuals/{vid}/visual.json"
-            v = _load(os.path.join(vdir, vid, "visual.json"))
-            if v is None:
+            v, v_parsed = _load_outcome(os.path.join(vdir, vid, "visual.json"))
+            if not v_parsed:
                 if not os.path.exists(os.path.join(vdir, vid, "visual.json")):
                     add("error", "VISUAL_JSON_MISSING", f"definition/pages/{pid}/visuals/{vid}", "visual folder without visual.json")
+                continue
+            if not isinstance(v, dict):
+                add("error", "VISUAL_JSON_MISSING", f"definition/pages/{pid}/visuals/{vid}", "visual.json is not a JSON object")
                 continue
             state, version = tokens.visual_schema_state(v.get("$schema"))
             masked = masked_input and tokens.visual_masked(state, v.keys())
@@ -292,7 +324,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
                 f"slicers in sync group {grp} bind different fields: {', '.join(sorted(members))}")
     names = {}
     for pid in page_ids:
-        page = _load(os.path.join(pages_dir, pid, "page.json")) or {}
+        page = _doc(os.path.join(pages_dir, pid, "page.json")) or {}
         names[pid] = pid
         if page.get("displayName"):
             names[page["displayName"]] = pid
@@ -322,7 +354,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
     if os.path.isdir(bdir):
         files = {f[:-len(".bookmark.json")] for f in list_names(bdir) if f.endswith(".bookmark.json")}
         listed = set()
-        bm = _load(os.path.join(bdir, "bookmarks.json")) if os.path.exists(os.path.join(bdir, "bookmarks.json")) else None
+        bm = _doc(os.path.join(bdir, "bookmarks.json")) if os.path.exists(os.path.join(bdir, "bookmarks.json")) else None
         for it in (bm or {}).get("items") or []:
             if not isinstance(it, dict):
                 continue
@@ -387,7 +419,7 @@ def _links(add, ddir: str, page_ids: list, links: list) -> None:
         return
     kinds = {}
     for pid in page_ids:
-        p = _load(os.path.join(ddir, "pages", pid, "page.json")) or {}
+        p = _doc(os.path.join(ddir, "pages", pid, "page.json")) or {}
         kinds[pid] = ((p.get("pageBinding") or {}).get("type") if isinstance(p.get("pageBinding"), dict) else None)
     bdir = os.path.join(ddir, "bookmarks")
     marks = {f[:-len(".bookmark.json")] for f in list_names(bdir) if f.endswith(".bookmark.json")} if os.path.isdir(bdir) else set()

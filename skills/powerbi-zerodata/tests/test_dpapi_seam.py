@@ -158,6 +158,90 @@ class DpapiSeamTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('callsites ok', child.stdout)
 
+    # ---------------------------------------------------------------- T56-2: the fake's rejection branch
+
+    _FAKE_LOADER = '''
+        import importlib.util, os, sys
+        path = os.path.join(os.getcwd(), "tests", "_fake_dpapi.py")
+        spec = importlib.util.spec_from_file_location("_fake_dpapi_direct", path)
+        fake = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fake)
+    '''
+
+    def test_fake_provider_rejects_malformed_envelopes(self):
+        cases = {
+            'arbitrary': 'b"arbitrary \\x00\\xff bytes"',
+            'unrelated_prefix': 'b"OTHERPFX\\x00payload"',
+            'truncated_magic': 'fake.MAGIC[:-1] + b"payload"',
+            'truncated_magic_only': 'fake.MAGIC[:4]',
+            'changed_prefix_byte': 'bytes([fake.MAGIC[0] ^ 1]) + fake.MAGIC[1:] + b"payload"',
+        }
+        for name, expr in cases.items():
+            child = self._child(self._FAKE_LOADER + f'''
+        try:
+            fake.unprotect({expr})
+        except ValueError as e:
+            assert str(e) == "data was not protected by the test fake DPAPI provider", str(e)
+            print("rejected")
+        else:
+            print("accepted")
+            sys.exit(4)
+    ''', {})
+            self.assertEqual(child.returncode, 0, f'{name}: {child.stdout}{child.stderr}')
+            self.assertIn('rejected', child.stdout, name)
+
+    def test_fake_provider_bare_magic_is_empty_payload(self):
+        child = self._child(self._FAKE_LOADER + '''
+        assert fake.MAGIC == b"PBZFAKE1\\x00", fake.MAGIC
+        assert fake.unprotect(fake.MAGIC) == b"", fake.unprotect(fake.MAGIC)
+        assert fake.protect(b"") == fake.MAGIC
+        assert fake.protect(b"payload") == fake.MAGIC + b"payload"
+        print("bare magic ok")
+    ''', {})
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn('bare magic ok', child.stdout)
+
+    def test_enabled_seam_is_the_fake_prefix_transform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self._child('''
+                import ctypes
+                class _Boom:
+                    def __getattr__(self, name):
+                        raise AttributeError("windll sabotaged")
+                ctypes.windll = _Boom()
+                import os, sys
+                from pbz import dpapi
+                MAGIC = b"PBZFAKE1\\x00"
+                assert dpapi.protect(b"payload") == MAGIC + b"payload"
+                assert dpapi.unprotect(MAGIC + b"payload") == b"payload"
+                assert dpapi.unprotect(MAGIC) == b""
+                for bad in (b"payload", MAGIC[:-1] + b"payload", MAGIC[:-1]):
+                    try:
+                        dpapi.unprotect(bad)
+                    except ValueError:
+                        pass
+                    else:
+                        raise SystemExit(f"accepted {bad!r}")
+                path = os.path.join(sys.argv[1], "blob.bin")
+                returned = dpapi.write_protected(path, b"payload")
+                with open(path, "rb") as handle:
+                    stored = handle.read()
+                assert stored == MAGIC + b"payload", stored
+                assert returned == stored, returned
+                assert dpapi.read_protected(path) == b"payload"
+                with open(path, "wb") as handle:
+                    handle.write(b"payload")
+                try:
+                    dpapi.read_protected(path)
+                except ValueError:
+                    pass
+                else:
+                    raise SystemExit("read_protected accepted an unprefixed file")
+                print("seam ok")
+            ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertIn('seam ok', child.stdout)
+
     def test_import_pbz_cli_succeeds(self):
         child = self._child('''
             import pbz.cli

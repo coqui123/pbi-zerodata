@@ -138,6 +138,17 @@ def _value(prop: str, raw: str, model, kind: str, node) -> str | None:
             raise PbzError("BAD_REQUEST", "a column cannot sort by itself")
         if col.sort_by and col.sort_by.lower() == node.name.lower():
             raise PbzError("BAD_REQUEST", f"{col.name} already sorts by {node.name}: the sort would loop")
+        seen = {col.name.lower()}
+        cursor = col
+        while cursor.sort_by:
+            nxt = model.column(table, cursor.sort_by)
+            if nxt is None or nxt.name.lower() in seen:
+                break
+            if nxt.name.lower() == node.name.lower():
+                raise PbzError("BAD_REQUEST", f"sorting {node.name} by {col.name} would loop: "
+                                              f"{col.name} reaches {node.name} through its sort-by chain")
+            seen.add(nxt.name.lower())
+            cursor = nxt
         return tmdl_name(col.name)
     raise PbzError("UNSUPPORTED", prop)
 
