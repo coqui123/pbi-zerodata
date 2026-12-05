@@ -18,33 +18,115 @@ from pbz import common, docs, mirror  # noqa: E402
 SECRET = "SECRET_CHANGELOG_LINE_9f3a"
 
 
+def _render_problems(doc, md=None, html=None):
+    """Problems with the rendered changelog content, or [] when it is honest.
+
+    Current form (PKG-T1-12): the document dump and the two renders are
+    concatenated and checked as one string, so one representation can mask
+    another's omission. The honesty cases below exercise this check directly.
+    """
+    if md is None:
+        md = docs.render_md(doc)
+    if html is None:
+        html = docs.render_html(doc)
+    rendered = json.dumps(doc) + md + html
+    wants = [row["stamp"] for row in doc["changelog"]]
+    if doc.get("changelog_status") == "INCOMPLETE":
+        wants.append("INCOMPLETE")
+    problems = [f"{want!r} missing from the rendered output" for want in wants if want not in rendered]
+    problems += [f"{bad!r} leaked into the rendered output" for bad in (SECRET, "not-json") if bad in rendered]
+    return problems
+
+
+def _collect(log_text):
+    """A Parity workspace with its mirror pulled and the given push-log content
+    (no file at all when log_text is None). Returns (doc, tmp); the caller owns
+    tmp's cleanup."""
+    tmp = tempfile.TemporaryDirectory()
+    root = os.path.join(tmp.name, "ws")
+    test_parity.build(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp.name, "private")
+    os.makedirs(ws.private)
+    project = ws.project()
+    mirror.pull(ws, project)
+    os.makedirs(ws.pbz_dir, exist_ok=True)
+    if log_text is not None:
+        with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "w", encoding="utf-8") as f:
+            f.write(log_text)
+    return docs.collect(ws, project), tmp
+
+
+def _line(project, stamp, objects):
+    return json.dumps({"project": project, "stamp": stamp, "objects": objects}) + "\n"
+
+
 class DocsChangelogTests(unittest.TestCase):
     def test_valid_bad_valid_keeps_both_and_hides_the_bad_line(self):
-        tmp = tempfile.TemporaryDirectory()
+        log = (_line("Parity", "s1", ["measure [A]"])
+               + SECRET + " not-json\n"
+               + _line("Other", "other", ["measure [Z]"])
+               + _line("Parity", "s2", ["measure [B]"]))
+        doc, tmp = _collect(log)
         self.addCleanup(tmp.cleanup)
-        root = os.path.join(tmp.name, "ws")
-        test_parity.build(root)
-        ws = common.Workspace(root)
-        ws.private = os.path.join(tmp.name, "private")
-        os.makedirs(ws.private)
-        project = ws.project()
-        mirror.pull(ws, project)
-        os.makedirs(ws.pbz_dir, exist_ok=True)
-        with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "w", encoding="utf-8") as f:
-            f.write(json.dumps({"project": "Parity", "stamp": "s1", "objects": ["measure [A]"]}) + "\n")
-            f.write(SECRET + " not-json\n")
-            f.write(json.dumps({"project": "Other", "stamp": "other", "objects": ["measure [Z]"]}) + "\n")
-            f.write(json.dumps({"project": "Parity", "stamp": "s2", "objects": ["measure [B]"]}) + "\n")
-        doc = docs.collect(ws, project)
         self.assertEqual([row["stamp"] for row in doc["changelog"]], ["s1", "s2"])
         self.assertEqual(doc["changelog_status"], "INCOMPLETE")
         self.assertEqual(doc["changelog_skipped"], 1)
-        rendered = json.dumps(doc) + docs.render_md(doc) + docs.render_html(doc)
-        self.assertIn("s1", rendered)
-        self.assertIn("s2", rendered)
-        self.assertIn("INCOMPLETE", rendered)
-        self.assertNotIn(SECRET, rendered)
-        self.assertNotIn("not-json", rendered)
+        self.assertEqual(_render_problems(doc), [])
+
+    def test_a_renderer_dropping_the_changelog_is_detected(self):
+        # PKG-T1-12 (T54-4): doctor the Markdown render so it drops the kept
+        # stamps and the INCOMPLETE note; the suite's rendered-content check
+        # must catch the omission in that renderer itself.
+        log = (_line("Parity", "s1", ["measure [A]"])
+               + SECRET + " not-json\n"
+               + _line("Parity", "s2", ["measure [B]"]))
+        doc, tmp = _collect(log)
+        self.addCleanup(tmp.cleanup)
+        doctored = docs.render_md(doc)
+        for gone in ("s1", "s2", "INCOMPLETE"):
+            doctored = doctored.replace(gone, "")
+        self.assertNotEqual(_render_problems(doc, md=doctored), [],
+                            "a Markdown render without the changelog went undetected")
+
+    def test_changelog_input_states(self):
+        # PKG-T1-12 (T54-4): the documented _changelog input states, pinned.
+        valid = _line("Parity", "s1", ["measure [A]"])
+        cases = [
+            # (label, log text or None, kept stamps, status, skipped)
+            ("missing file", None, [], "COMPLETE", 0),
+            ("empty file", "", [], "COMPLETE", 0),
+            ("wholly invalid", "garbage\nmore garbage\n", [], "INCOMPLETE", 2),
+            ("non-object JSON lines", '["x"]\n"str"\n42\n', [], "INCOMPLETE", 3),
+            ("object without stamp", json.dumps({"project": "Parity", "objects": []}) + "\n",
+             [], "INCOMPLETE", 1),
+            ("object without objects", json.dumps({"project": "Parity", "stamp": "sx"}) + "\n",
+             [], "INCOMPLETE", 1),
+            ("objects not strings", _line("Parity", "sx", [1]), [], "INCOMPLETE", 1),
+            ("truncated final line", valid + '{"project": "Parity", "sta',
+             ["s1"], "INCOMPLETE", 1),
+            ("blank lines are ignored", "\n\n" + valid + "\n\n", ["s1"], "COMPLETE", 0),
+            ("several malformed lines count up", "bad\n" + valid + "bad\nbad\n",
+             ["s1"], "INCOMPLETE", 3),
+            ("all valid baseline", valid + _line("Parity", "s2", ["measure [B]"]),
+             ["s1", "s2"], "COMPLETE", 0),
+        ]
+        for label, log, stamps, status, skipped in cases:
+            with self.subTest(label=label):
+                doc, tmp = _collect(log)
+                self.addCleanup(tmp.cleanup)
+                self.assertEqual([row["stamp"] for row in doc["changelog"]], stamps)
+                self.assertEqual(doc["changelog_status"], status)
+                self.assertEqual(doc["changelog_skipped"], skipped)
+
+    def test_other_project_entries_stay_out_of_the_renders(self):
+        log = (_line("Parity", "s1", ["measure [A]"])
+               + _line("Other", "other", ["measure [Z]"]))
+        doc, tmp = _collect(log)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual([row["stamp"] for row in doc["changelog"]], ["s1"])
+        self.assertNotIn("measure [Z]", docs.render_md(doc))
+        self.assertNotIn("measure [Z]", docs.render_html(doc))
 
 
 if __name__ == "__main__":

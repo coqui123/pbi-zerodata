@@ -2378,6 +2378,10 @@ def main() -> int:
         sch = t.get("inputSchema", {})
         check(sch.get("type") == "object" and sch.get("additionalProperties") is False and "workspace" in sch.get("properties", {}),
               f"schema shape of {t['name']}")
+    for t in tools:
+        wdesc = t.get("inputSchema", {}).get("properties", {}).get("workspace", {}).get("description", "")
+        check("ignored" in wdesc.lower() and "server" in wdesc.lower(),
+              f"workspace argument of {t['name']} is disclosed as ignored in favour of the server workspace")
     req = {t["name"]: set(t["inputSchema"].get("required", [])) for t in tools}
     check(req.get("rename") == {"kind", "old", "new"} and req.get("move_measure") == {"name", "to"}
           and req.get("add_visual") == {"type", "page"}, f"required args: {req.get('rename')} {req.get('move_measure')}")
