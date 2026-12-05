@@ -2,8 +2,9 @@ using System.Text.Json.Nodes;
 using PbzEngine;
 
 // Synthetic boundary tests for DepsCollect.Collect, the production deps
-// enumeration seam. No Desktop and no model: synthetic raw-row iterators
-// only. Prints one PASS/FAIL line per case and exits nonzero on any failure.
+// enumeration seam, and for RiAgg, the referential-integrity accumulator
+// seam. No Desktop and no model: synthetic inputs only. Prints one PASS/FAIL
+// line per case and exits nonzero on any failure.
 
 int failures = 0;
 
@@ -133,6 +134,77 @@ var E = Row("Other", "Extra");
     var expectedUnknown = new[] { "MEASURE", "Sales", "?", "COLUMN", "Sales", "Amount" };
     var expectedBadType = new[] { "?", "Sales", "Total", "COLUMN", "Sales", "Amount" };
     Check("scrubbing", !truncated && EdgesEqual(edges, expectedUnknown, expectedBadType));
+}
+
+// 10. RI aggregation (RiAgg): a completed scan keeps the per-column
+// aggregates, summed over relationships that share a column.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", 3);
+    agg.Add(2, "A", 4);
+    agg.Add(3, "B", 0);
+    agg.Finish();
+    Check("ri-complete", agg.Complete && agg.Col.Count == 2 && agg.Col["A"] == 7 && agg.Col["B"] == 0
+        && agg.Rel.Count == 3 && agg.Rel[1] == 3 && agg.Rel[2] == 4 && agg.Rel[3] == 0);
+}
+
+// 11. Deadline exit: Break before Finish drops the column aggregates;
+// the relationship results survive.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", 3);
+    agg.Add(2, "B", 5);
+    agg.Break();
+    agg.Finish();
+    Check("ri-deadline-break", !agg.Complete && agg.Col.Count == 0
+        && agg.Rel.Count == 2 && agg.Rel[1] == 3 && agg.Rel[2] == 5);
+}
+
+// 12. Zero-allocation exit: the loop converges on the same Break call.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", 3);
+    agg.Break();
+    agg.Finish();
+    Check("ri-alloc-break", agg.Col.Count == 0 && agg.Rel.Count == 1 && agg.Rel[1] == 3);
+}
+
+// 13. Timeout exit: the failing column is removed by Error, and the partial
+// aggregates of the columns counted so far are dropped at Finish.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", 3);
+    agg.Add(2, "B", 5);
+    agg.Error("B");
+    agg.Break();
+    agg.Finish();
+    Check("ri-timeout-break", agg.Col.Count == 0
+        && agg.Rel.Count == 2 && agg.Rel[1] == 3 && agg.Rel[2] == 5);
+}
+
+// 14. A non-timeout error removes only its own column and suppresses its
+// rebuild; the scan continues and completes.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", 3);
+    agg.Error("A");
+    agg.Add(2, "A", 7);
+    agg.Add(3, "B", 2);
+    agg.Finish();
+    Check("ri-error-continues", agg.Complete && agg.Col.Count == 1 && agg.Col["B"] == 2
+        && agg.Rel.Count == 3 && agg.Rel[1] == 3 && agg.Rel[2] == 7 && agg.Rel[3] == 2);
+}
+
+// 15. Count fidelity: negative counts clamp to zero in both maps, and a
+// column aggregate saturates at long.MaxValue instead of overflowing.
+{
+    var agg = new RiAgg<string>();
+    agg.Add(1, "A", -4);
+    agg.Add(2, "B", long.MaxValue);
+    agg.Add(3, "B", 1);
+    agg.Finish();
+    Check("ri-count-fidelity", agg.Rel.Count == 3 && agg.Rel[1] == 0 && agg.Rel[2] == long.MaxValue
+        && agg.Rel[3] == 1 && agg.Col.Count == 2 && agg.Col["A"] == 0 && agg.Col["B"] == long.MaxValue);
 }
 
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");

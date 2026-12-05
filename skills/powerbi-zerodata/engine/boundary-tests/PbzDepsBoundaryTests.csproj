@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../DepsCollect.cs" Link="DepsCollect.cs" />
+    <Compile Include="../RiAgg.cs" Link="RiAgg.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="tmdl\**" />

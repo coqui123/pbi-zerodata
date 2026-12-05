@@ -428,12 +428,11 @@ public static class Memory
     /// </summary>
     static RiMaps RunIntegrity(Conn conn, Ctx ctx, Ids ids, Stopwatch clock, (double Predicates, double Integrity, double Total) caps)
     {
-        var maps = new RiMaps();
-        var skippedCols = new HashSet<ColumnMeta>();
+        var agg = new RiAgg<ColumnMeta>();
         double deadline = PhaseDeadline(clock.Elapsed.TotalSeconds, caps.Integrity, caps.Total);
         foreach (var rel in ids.Relationships.Values)
         {
-            if (clock.Elapsed.TotalSeconds >= deadline) break;
+            if (clock.Elapsed.TotalSeconds >= deadline) { agg.Break(); break; }
             if (!rel.Active || rel.Private || rel.From == null || rel.To == null) continue;
             if (!ids.Imported.Contains(rel.From.Table) || !ids.Imported.Contains(rel.To.Table)) continue;
             try
@@ -442,33 +441,27 @@ public static class Memory
                 string keyed = "NOT (" + rel.From.BlankPredicate + ")";
                 string q = "EVALUATE ROW(\"n\", COUNTROWS(FILTER(" + table + ", " + keyed + " && ISBLANK(RELATED(" + rel.To.Ref + ")))))";
                 int alloc = QueryTimeoutSeconds(deadline - clock.Elapsed.TotalSeconds, ctx.TimeoutSec);
-                if (alloc == 0) break;
+                if (alloc == 0) { agg.Break(); break; }
                 long n = ColumnStats.L(conn.Row1(q, alloc)[0]);
-                if (n < 0) n = 0;
-                maps.Rel[rel.Id] = n;
-                if (!skippedCols.Contains(rel.From))
-                    maps.Col[rel.From] = AddCap(maps.Col.GetValueOrDefault(rel.From), n);
+                agg.Add(rel.Id, rel.From, n);
             }
             catch (Exception ex)
             {
-                maps.Col.Remove(rel.From);
-                skippedCols.Add(rel.From);
+                agg.Error(rel.From);
                 ctx.LogText("memory ri omitted");
                 if (Errors.Classify(ex) == ErrorClass.TIMEOUT)
                 {
+                    agg.Break();
                     try { conn.Reset(); } catch { }
                     break;
                 }
             }
         }
+        agg.Finish();
+        var maps = new RiMaps();
+        foreach (var kv in agg.Rel) maps.Rel[kv.Key] = kv.Value;
+        foreach (var kv in agg.Col) maps.Col[kv.Key] = kv.Value;
         return maps;
-    }
-
-    static long AddCap(long a, long b)
-    {
-        if (b < 0) b = 0;
-        if (a > long.MaxValue - b) return long.MaxValue;
-        return a + b;
     }
 
     // ------------------------------------------------------------------ predicates
