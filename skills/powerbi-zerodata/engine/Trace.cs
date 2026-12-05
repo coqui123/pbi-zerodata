@@ -70,6 +70,7 @@ public sealed class EngineTrace : IDisposable
     EventInfo? _onEvent;
     Delegate? _handler;
     volatile bool _accept;
+    int _generation;
 
     public bool Started { get; private set; }
 
@@ -97,9 +98,12 @@ public sealed class EngineTrace : IDisposable
 
     public void Arm()
     {
-        _accept = false;
-        lock (_gate) _hits.Clear();
-        _accept = true;
+        lock (_gate)
+        {
+            _hits.Clear();
+            _generation++;
+            _accept = true;
+        }
     }
 
     /// <summary>
@@ -117,9 +121,10 @@ public sealed class EngineTrace : IDisposable
             Thread.Sleep(40);
         }
         if (waitMs > 0) Thread.Sleep(ready == null ? Math.Min(waitMs, 250) : 80);
-        _accept = false;
         lock (_gate)
         {
+            _accept = false;
+            _generation++;
             var copy = new List<Hit>(_hits.Count);
             foreach (var hit in _hits)
             {
@@ -136,7 +141,7 @@ public sealed class EngineTrace : IDisposable
 
     public void Dispose()
     {
-        _accept = false;
+        lock (_gate) _accept = false;
         var trace = _trace;
         _trace = null;
         if (trace == null) return;
@@ -250,16 +255,32 @@ public sealed class EngineTrace : IDisposable
 
     void Handle(object sender, AMO.TraceEventArgs args)
     {
-        if (!_accept || args == null) return;
+        int token = CaptureToken();
+        if (token < 0 || args == null) return;
         try
         {
             var hit = ReadHit(args);
             if (hit == null) return;
-            lock (_gate) _hits.Add(hit);
+            Admit(hit, token);
         }
         catch
         {
             // a bad event must not tear the trace down
+        }
+    }
+
+    int CaptureToken()
+    {
+        lock (_gate) return _accept ? _generation : -1;
+    }
+
+    bool Admit(Hit hit, int token)
+    {
+        lock (_gate)
+        {
+            if (!_accept || token != _generation) return false;
+            _hits.Add(hit);
+            return true;
         }
     }
 
