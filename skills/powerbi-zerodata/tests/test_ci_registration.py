@@ -3714,8 +3714,2040 @@ def _logical_lines(run):
     return lines
 
 
-_CONSTRUCT_OPENERS = ('if', 'for', 'while', 'until', 'case', '(')
-_CONSTRUCT_CLOSERS = ('fi', 'done', 'esac', ')')
+def _expansion_end(text, start):
+    index = start + 2
+    depth = 1
+    quote = None
+    ansi = False
+    while index < len(text) and depth:
+        char = text[index]
+        if quote is not None:
+            if (quote == '"' or ansi) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 2] == '{':
+                index = _expansion_end(text, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and _opener_advance(text, index):
+                index = _substitution_end(text, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(text):
+                    if text[index] == '\\':
+                        index += 2
+                        continue
+                    if text[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi \
+                        and text[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi = False
+            index += 1
+            continue
+        if char == '\\':
+            index += 2
+            continue
+        if char == '$' and text[index + 1:index + 2] == '{':
+            depth += 1
+            index += 2
+            continue
+        if char == '$' and _opener_advance(text, index):
+            if text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+            else:
+                index = _substitution_end(text, index)
+            continue
+        if char == '`':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                    continue
+                if text[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char in ('"', "'"):
+            quote = char
+            ansi = char == "'" and index > 0 \
+                and text[index - 1] == '$' \
+                and not _char_escaped(text, index - 1)
+        elif char == '}':
+            depth -= 1
+        index += 1
+    return index
+
+
+def _substitution_end(text, start):
+    index = start + _opener_advance(text, start)
+    if index == start:
+        index = start + 2
+    depth = 1
+    quote = None
+    ansi = False
+    case_stack = []
+    paren_cmd = []
+    paren_func = []
+    paren_subst = []
+    prev_word_cmd = False
+    func_pending = False
+    after_function = False
+    time_prefix = False
+    time_flag_used = False
+    time_dashdash = False
+    coproc_stage = 0
+    after_for = False
+    name_tail = False
+    word_end = -1
+    cmd = True
+    word_start = True
+    while index < len(text) and depth:
+        char = text[index]
+        if quote is not None:
+            word_start = False
+            if (quote == '"' or ansi) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 2] == '{':
+                index = _expansion_end(text, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and _opener_advance(text, index):
+                index = _substitution_end(text, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(text):
+                    if text[index] == '\\':
+                        index += 2
+                        continue
+                    if text[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi \
+                        and text[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi = False
+            index += 1
+            continue
+        if char in ' \t(':
+            name_tail = False
+        elif name_tail and char not in _NAME_DELIMITERS:
+            pass
+        elif prev_word_cmd and index == word_end \
+                and char not in _NAME_DELIMITERS:
+            name_tail = True
+        else:
+            prev_word_cmd = False
+            name_tail = False
+            prev_word_cmd = False
+        if char not in ' \t-' and not (char.isalnum()
+                                       or char == '_'):
+            time_prefix = False
+            coproc_stage = 0
+        if char not in ' \t' and not (char.isalnum()
+                                      or char == '_'):
+            after_function = False
+        if char != '-':
+            time_dashdash = False
+        if char not in ' \t\n(':
+            after_for = False
+        if char in ' \t':
+            word_start = True
+        if char == '#' and word_start:
+            newline = text.find('\n', index)
+            index = len(text) if newline < 0 else newline
+            continue
+        if char == '\\':
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            if text[index + 1:index + 2] != '\n':
+                cmd = False
+                func_pending = False
+                after_function = False
+                word_start = False
+            index += 2
+            continue
+        if char == '`':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                    continue
+                if text[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = False
+            func_pending = False
+            after_function = False
+            word_start = False
+            continue
+        if char == '$' and text[index + 1:index + 2] == '{':
+            index = _expansion_end(text, index)
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = False
+            func_pending = False
+            after_function = False
+            word_start = False
+            continue
+        if char == '$' and text[index + 1:index + 3] == '((' \
+                and _arithmetic_admit(text, index):
+            index = _arithmetic_end(text, index)[0]
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = False
+            func_pending = False
+            after_function = False
+            word_start = False
+            continue
+        if char == '$' and _opener_advance(text, index):
+            paren_cmd.append(False)
+            paren_func.append(False)
+            paren_subst.append(True)
+            depth += 1
+            index += _opener_advance(text, index)
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth - 1 == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = True
+            word_start = True
+            continue
+        if (cmd or func_pending) and char == '[' \
+                and text[index + 1:index + 2] == '[' \
+                and (index + 2 >= len(text)
+                     or text[index + 2] in ' \t\n') \
+                and not (case_stack
+                         and depth == case_stack[-1][3]
+                         and case_stack[-1][0]):
+            end = _conditional_end(text, index)
+            if end < 0:
+                end = len(text)
+            index = end
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = True
+            func_pending = False
+            word_start = False
+            continue
+        if (char.isalnum() or char == '_') and (
+                index == 0 or not (text[index - 1].isalnum()
+                                   or text[index - 1] == '_')):
+            end_word = index
+            while end_word < len(text) and (
+                    text[end_word].isalnum()
+                    or text[end_word] == '_'):
+                end_word += 1
+            was_cmd = cmd
+            pending_at_entry = func_pending
+            word = text[index:end_word]
+            bounded = end_word >= len(text) or text[end_word] in \
+                ' \t\n;&|()<>'
+            if name_tail:
+                index = end_word
+                continue
+            at_depth = bool(case_stack
+                            and depth == case_stack[-1][3])
+            in_pattern = at_depth and case_stack[-1][0]
+            hyphen_word = index > 0 and text[index - 1] == '-'
+            matched_in = False
+            closed_case = False
+            if (cmd or func_pending) and bounded and word == 'case' \
+                    and not in_pattern and not hyphen_word:
+                case_stack.append([False, 0, False, depth])
+                func_pending = False
+            elif at_depth and case_stack[-1][1] == 0 \
+                    and (end_word >= len(text)
+                         or text[end_word] in ' \t\n'):
+                case_stack[-1][1] = 1
+            elif at_depth and case_stack[-1][1] == 1 \
+                    and bounded and word == 'in' \
+                    and not hyphen_word \
+                    and (index == 0
+                         or text[index - 1] in ' \t\n'):
+                case_stack[-1][1] = 2
+                case_stack[-1][0] = True
+                matched_in = True
+            elif at_depth and case_stack[-1][1] == 2 \
+                    and cmd and bounded and word == 'esac' \
+                    and not hyphen_word:
+                case_stack.pop()
+                closed_case = True
+            at_depth = bool(case_stack
+                            and depth == case_stack[-1][3])
+            in_pattern = at_depth and case_stack[-1][0]
+            header_open = bool(at_depth and case_stack
+                               and case_stack[-1][1] in (0, 1))
+            if cmd and not hyphen_word and not in_pattern \
+                    and not (at_depth
+                             and case_stack[-1][1] in (0, 1)):
+                cmd = bounded and word in (
+                    'then', 'do', 'else', 'elif', 'if', 'while',
+                    'until', 'time', 'coproc', 'function')
+            else:
+                cmd = False
+            if bounded and word in ('fi', 'done') \
+                    and was_cmd and not in_pattern \
+                    and not (at_depth and case_stack
+                             and case_stack[-1][1] in (0, 1)):
+                cmd = True
+            if bounded and not hyphen_word \
+                    and pending_at_entry and word in (
+                        'if', 'while', 'until'):
+                cmd = True
+            if matched_in or closed_case:
+                cmd = True
+            flag_hyphen_ok = hyphen_word and (
+                index - 1 == 0 or text[index - 2] != '-')
+            flag_word = time_prefix and flag_hyphen_ok \
+                and word == 'p' and bounded \
+                and not time_flag_used
+            if flag_word:
+                cmd = True
+                time_flag_used = True
+            if bounded and word == 'time' and was_cmd \
+                    and not hyphen_word \
+                    and not in_pattern and not header_open:
+                time_prefix = True
+                time_flag_used = False
+            elif not flag_word:
+                time_prefix = False
+            if bounded and word == 'for' \
+                    and (was_cmd or func_pending) \
+                    and not hyphen_word \
+                    and not in_pattern and not header_open:
+                after_for = True
+            if bounded and word == 'coproc' and was_cmd \
+                    and not hyphen_word \
+                    and not in_pattern and not header_open:
+                coproc_stage = 1
+            elif coproc_stage == 1 and not (
+                    bounded and not hyphen_word and word in (
+                        'if', 'for', 'while', 'until',
+                        'select', 'case')):
+                coproc_stage = 2
+                cmd = True
+            elif coproc_stage:
+                coproc_stage = 0
+            just_set_pending = False
+            if after_function and not (
+                    bounded and not hyphen_word and word in (
+                        'if', 'for', 'while', 'until',
+                        'select', 'case')):
+                func_pending = True
+                just_set_pending = True
+            after_function = False
+            if bounded and word == 'function' and was_cmd \
+                    and not hyphen_word \
+                    and not in_pattern and not header_open:
+                after_function = True
+            if func_pending and not just_set_pending:
+                func_pending = False
+            prev_word_cmd = was_cmd
+            word_end = end_word
+            name_tail = False
+            word_start = False
+            index = end_word
+            continue
+        if char in ';&|\n':
+            func_pending = False
+            after_function = False
+            word_start = True
+            redir = (char == '&' and index > 0
+                     and text[index - 1] in '><'
+                     and not _char_escaped(text, index - 1)) \
+                or (char == '|' and index > 0
+                    and text[index - 1] == '>'
+                    and not _char_escaped(text, index - 1))
+            if redir:
+                cmd = False
+            else:
+                if char == ';' and case_stack \
+                        and depth == case_stack[-1][3] \
+                        and not case_stack[-1][0] and index > 0 \
+                        and text[index - 1] == ';':
+                    case_stack[-1][0] = True
+                if char == '&' and case_stack \
+                        and depth == case_stack[-1][3] \
+                        and not case_stack[-1][0] and index > 0 \
+                        and text[index - 1] == ';':
+                    case_stack[-1][0] = True
+                if char == '|' and case_stack \
+                        and depth == case_stack[-1][3] \
+                        and case_stack[-1][0]:
+                    cmd = False
+                elif not (char == '|' and case_stack
+                        and depth == case_stack[-1][3]
+                        and case_stack[-1][0]):
+                    cmd = True
+        elif char in ('"', "'"):
+            quote = char
+            ansi = char == "'" and index > 0 \
+                and text[index - 1] == '$' \
+                and not _char_escaped(text, index - 1)
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            cmd = False
+            func_pending = False
+            after_function = False
+            word_start = False
+        elif char == '(' and (cmd or func_pending or after_for) \
+                and _arithmetic_admit(text, index) \
+                and text[index + 1:index + 2] == '(' \
+                and not (case_stack
+                         and depth == case_stack[-1][3]
+                         and case_stack[-1][0]):
+            index = _arithmetic_end(text, index)[0]
+            func_pending = False
+            cmd = True
+            word_start = True
+            continue
+        elif char == '(':
+            word_start = True
+            if case_stack and depth == case_stack[-1][3] \
+                    and case_stack[-1][0] \
+                    and not _opener_marks_word(text, index):
+                case_stack[-1][2] = True
+                cmd = False
+            else:
+                paren_cmd.append(cmd)
+                paren_func.append(prev_word_cmd)
+                paren_subst.append(
+                    _opener_marks_word(text, index))
+                depth += 1
+                cmd = True
+        elif char == ')':
+            if case_stack and depth == case_stack[-1][3] \
+                    and case_stack[-1][0]:
+                case_stack[-1][0] = False
+                case_stack[-1][2] = False
+                after_function = False
+                cmd = True
+                word_start = True
+            else:
+                depth -= 1
+                cmd = paren_cmd.pop() if paren_cmd else False
+                func_pending = paren_func.pop() if paren_func else False
+                subst_close = paren_subst.pop() if paren_subst \
+                    else False
+                word_start = not subst_close
+                after_function = False
+        elif char not in ' \t\n':
+            if case_stack and case_stack[-1][1] == 0 \
+                    and depth == case_stack[-1][3]:
+                case_stack[-1][1] = 1
+            in_pat = bool(case_stack
+                          and depth == case_stack[-1][3]
+                          and case_stack[-1][0])
+            header_open = bool(case_stack
+                               and depth == case_stack[-1][3]
+                               and case_stack[-1][1] in (0, 1))
+            bounded_next = index + 1 >= len(text) or \
+                text[index + 1] in ' \t\n;&|()<>'
+            word_start = char in '<>'
+            if char == '-' and time_prefix and (
+                    index == 0 or text[index - 1] in ' \t;&|({'):
+                nxt = text[index + 1:index + 2]
+                nxt2 = text[index + 2:index + 3]
+                if nxt == '-' and (nxt2 == ''
+                                   or nxt2 in ' \t;&|()<>'):
+                    time_prefix = False
+                    time_dashdash = True
+                elif not (nxt == 'p' and not time_flag_used
+                          and (nxt2 == ''
+                               or nxt2 in ' \t;&|()<>')):
+                    cmd = False
+                    time_prefix = False
+            elif char == '-' and time_dashdash:
+                time_dashdash = False
+            elif char == '}' and cmd and bounded_next \
+                    and not in_pat:
+                pass
+            elif char == '{' and (cmd or func_pending) and bounded_next \
+                    and not in_pat and not header_open:
+                cmd = True
+                func_pending = False
+            elif not (char == '!' and cmd and not in_pat and (
+                    index + 1 >= len(text)
+                    or text[index + 1] in ' \t\n;&|()<>')):
+                cmd = False
+                if not name_tail:
+                    func_pending = False
+                after_function = False
+        index += 1
+    return index
+
+def _arithmetic_end(text, start, depth=2, resume=False):
+    if resume:
+        index = start
+    elif text[start] == '$':
+        index = start + 3
+    else:
+        index = start + 2
+    pass  # depth comes from the parameter
+    contiguous = False
+    quote = None
+    ansi = False
+    while index < len(text) and depth:
+        char = text[index]
+        if quote is not None:
+            if (quote == '"' or ansi) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 2] == '{':
+                index = _expansion_end(text, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and _opener_advance(text, index):
+                index = _substitution_end(text, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(text):
+                    if text[index] == '\\':
+                        index += 2
+                        continue
+                    if text[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi \
+                        and text[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi = False
+            index += 1
+            continue
+        if char == '\\':
+            index += 2
+            continue
+        if char == '`':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                    continue
+                if text[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == '$' and text[index + 1:index + 2] == '{':
+            index = _expansion_end(text, index)
+            continue
+        if char == '$' and text[index + 1:index + 3] == '((' \
+                and _arithmetic_admit(text, index):
+            index = _arithmetic_end(text, index)[0]
+            continue
+        if char == '$' and _opener_advance(text, index):
+            index = _substitution_end(text, index)
+            continue
+        if char in ('"', "'"):
+            quote = char
+            ansi = char == "'" and index > 0 \
+                and text[index - 1] == '$' \
+                and not _char_escaped(text, index - 1)
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            if depth == 2 and text[index + 1:index + 2] != ')':
+                return index, False, -1
+            if depth == 1:
+                contiguous = text[index - 1] == ')'
+            depth -= 1
+        index += 1
+    return index, contiguous, depth
+
+
+def _arithmetic_admit(text, start):
+    _end, contiguous, depth_left = _arithmetic_end(text, start)
+    return contiguous or depth_left > 0
+
+
+def _arithmetic_admit_span(text, start, spanning_ok):
+    _end, contiguous, depth_left = _arithmetic_end(text, start)
+    return contiguous or (spanning_ok and depth_left > 0)
+
+
+def _conditional_end(text, start, inside=False):
+    end = start if inside else start + 2
+    inner_quote = None
+    inner_ansi = False
+    word_start = True
+    operand = None
+    pending = None
+    word_begin = None
+    paren_depth = 0
+    group_depth = 0
+    while end < len(text):
+        inner = text[end]
+        if word_start and word_begin is None \
+                and inner not in ' \t\n|&;()<>' \
+                and inner != '#' \
+                and not (inner == '\\'
+                         and text[end + 1:end + 2] == '\n'):
+            word_begin = end
+            operand = pending
+            pending = None
+        if inner_quote is not None:
+            word_start = False
+            if (inner_quote == '"' or inner_ansi) \
+                    and inner == '\\':
+                end += 2
+                continue
+            if inner_quote == '"' and inner == '$' \
+                    and text[end + 1:end + 2] == '{':
+                end = _expansion_end(text, end)
+                continue
+            if inner_quote == '"' and inner == '$' \
+                    and text[end + 1:end + 3] == '((' \
+                    and _arithmetic_admit(text, end):
+                end = _arithmetic_end(text, end)[0]
+                continue
+            if inner_quote == '"' and inner == '$' \
+                    and _opener_advance(text, end):
+                end = _substitution_end(text, end)
+                continue
+            if inner_quote == '"' and inner == '`':
+                end += 1
+                while end < len(text):
+                    if text[end] == '\\':
+                        end += 2
+                        continue
+                    if text[end] == '`':
+                        end += 1
+                        break
+                    end += 1
+                continue
+            if inner == inner_quote:
+                inner_quote = None
+                inner_ansi = False
+            end += 1
+            continue
+        if inner == '\\':
+            if text[end + 1:end + 2] != '\n':
+                word_start = False
+            end += 2
+            continue
+        if inner == '#' and word_start:
+            newline = text.find('\n', end)
+            end = len(text) if newline < 0 else newline
+            continue
+        if inner == '$' and text[end + 1:end + 2] == '{':
+            end = _expansion_end(text, end)
+            word_start = False
+            continue
+        if inner == '$' and text[end + 1:end + 3] == '((' \
+                and _arithmetic_admit(text, end):
+            end = _arithmetic_end(text, end)[0]
+            word_start = False
+            continue
+        if inner == '$' and _opener_advance(text, end):
+            end = _substitution_end(text, end)
+            word_start = False
+            continue
+        if inner in '<>' and _opener_advance(text, end):
+            end = _substitution_end(text, end)
+            word_start = False
+            continue
+        if inner == '`':
+            end += 1
+            while end < len(text):
+                if text[end] == '\\':
+                    end += 2
+                    continue
+                if text[end] == '`':
+                    end += 1
+                    break
+                end += 1
+            word_start = False
+            continue
+        if inner in ('"', "'"):
+            inner_quote = inner
+            inner_ansi = inner == "'" and end > 0 \
+                and text[end - 1] == '$' \
+                and not _char_escaped(text, end - 1)
+            end += 1
+            continue
+        if inner == ']' and text[end + 1:end + 2] == ']' \
+                and (end == start or text[end - 1] in ' \t\n)') \
+                and (end + 2 >= len(text)
+                     or text[end + 2] in ' \t\n;&|)<>'):
+            return end + 2
+        if inner in ' \t\n':
+            if not word_start and word_begin is not None:
+                word = text[word_begin:end].replace(
+                    '\\\n', '')
+                if word == '=~':
+                    pending = 'regex'
+                elif word in ('==', '!=', '=') \
+                        or (len(word) > 1 and word[0] == '-'
+                            and word[1:].isalpha()):
+                    pending = 'word'
+                else:
+                    pending = None
+                word_begin = None
+            operand = None
+            paren_depth = 0
+            word_start = True
+        elif inner == ';':
+            operand = None
+            pending = None
+            word_start = True
+        elif inner == '(':
+            if operand:
+                paren_depth += 1
+            elif pending:
+                operand = pending
+                pending = None
+                word_begin = end
+                word_start = False
+                paren_depth = 1
+            else:
+                group_depth += 1
+        elif inner == ')':
+            if operand and paren_depth > 0:
+                paren_depth -= 1
+            elif group_depth > 0:
+                group_depth -= 1
+                operand = None
+                pending = None
+                word_start = True
+            elif operand:
+                pass
+            else:
+                pending = None
+                word_start = True
+        elif inner in '|&':
+            if inner == '|' and operand == 'regex':
+                pass
+            elif _prev_significant(text, end) >= 0 \
+                    and text[_prev_significant(
+                        text, end)] == inner \
+                    and not _char_escaped(
+                        text, _prev_significant(text, end)):
+                operand = None
+                pending = None
+                word_begin = None
+                word_start = True
+            elif operand:
+                pass
+            elif pending:
+                operand = pending
+                pending = None
+                word_begin = end
+                word_start = False
+        elif inner in '<>':
+            if operand or not word_start:
+                pass
+            else:
+                pending = 'word'
+                word_start = True
+        else:
+            word_start = False
+        end += 1
+    return -1
+
+
+def _list_backgrounded(text):
+    index = 0
+    quote = None
+    ansi_quote = False
+    depth = 0
+    case_depth = 0
+    case_balances = []
+    case_patterns = []
+    case_headers = []
+    construct_stack = []
+    paren_cmd_pos = []
+    paren_func = []
+    paren_subst = []
+    cmd_pos = True
+    prev_word_cmd = False
+    func_body_pending = False
+    after_function_kw = False
+    time_prefix = False
+    time_flag_used = False
+    time_dashdash = False
+    coproc_stage = 0
+    after_for = False
+    word_end = -1
+    name_tail = False
+    word_start = True
+    while index < len(text):
+        char = text[index]
+        if char not in ' \t{' and not (
+                char.isalnum() or char == '_') and not (
+                name_tail and char not in _NAME_DELIMITERS) \
+                and not (
+                prev_word_cmd and index == word_end
+                and char not in _NAME_DELIMITERS
+                and index == word_end) and not (
+                (char == '['
+                 and text[index + 1:index + 2] == '[')
+                or (char == '('
+                    and text[index + 1:index + 2] == '(')):
+            func_body_pending = False
+        if char not in ' \t' and not (char.isalnum()
+                                      or char == '_'):
+            after_function_kw = False
+        if char not in ' \t-' and not (char.isalnum()
+                                       or char == '_'):
+            time_prefix = False
+            coproc_stage = 0
+        if char not in ' \t\n(':
+            after_for = False
+        if char != '-':
+            time_dashdash = False
+        if char in ' \t(':
+            name_tail = False
+        elif name_tail and char not in _NAME_DELIMITERS:
+            pass
+        elif prev_word_cmd and index == word_end \
+                and char not in _NAME_DELIMITERS:
+            name_tail = True
+        else:
+            prev_word_cmd = False
+            name_tail = False
+        if quote is not None:
+            word_start = False
+            if (quote == '"' or ansi_quote) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 2] == '{':
+                index = _expansion_end(text, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and _opener_advance(text, index):
+                index = _substitution_end(text, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(text):
+                    if text[index] == '\\':
+                        index += 2
+                        continue
+                    if text[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi_quote \
+                        and text[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi_quote = False
+                if case_headers and case_headers[-1] is not None:
+                    case_headers[-1][0] = True
+            index += 1
+            continue
+        if char in ' \t':
+            word_start = True
+        if char == '#' and word_start:
+            newline = text.find('\n', index)
+            index = len(text) if newline < 0 else newline
+            continue
+        if char == '\\':
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            if text[index + 1:index + 2] != '\n':
+                cmd_pos = False
+                word_start = False
+            index += 2
+            continue
+        if char == '$' and text[index + 1:index + 2] == '{':
+            word_start = False
+            brace_depth = 1
+            index += 2
+            inner_quote = None
+            inner_ansi = False
+            while index < len(text) and brace_depth:
+                inner = text[index]
+                if inner_quote is not None:
+                    if (inner_quote == '"' or inner_ansi) \
+                            and inner == '\\':
+                        index += 2
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and text[index + 1:index + 2] == '{':
+                        index = _expansion_end(text, index)
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and text[index + 1:index + 3] == '((' \
+                            and _arithmetic_admit(text, index):
+                        index = _arithmetic_end(text, index)[0]
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and _opener_advance(text, index):
+                        index = _substitution_end(text, index)
+                        continue
+                    if inner_quote == '"' and inner == '`':
+                        index += 1
+                        while index < len(text):
+                            if text[index] == '\\':
+                                index += 2
+                                continue
+                            if text[index] == '`':
+                                index += 1
+                                break
+                            index += 1
+                        continue
+                    if inner == inner_quote:
+                        if inner_quote == "'" and not inner_ansi \
+                                and \
+                                text[index + 1:index + 2] == "'":
+                            index += 2
+                            continue
+                        inner_quote = None
+                        inner_ansi = False
+                    index += 1
+                    continue
+                if inner == '\\':
+                    index += 2
+                    continue
+                if inner == '$' and text[index + 1:index + 2] == '{':
+                    brace_depth += 1
+                    index += 2
+                    continue
+                if inner == '$' and _opener_advance(text, index):
+                    if text[index + 1:index + 3] == '((' \
+                            and _arithmetic_admit(text, index):
+                        index = _arithmetic_end(text, index)[0]
+                    else:
+                        index = _substitution_end(text, index)
+                    continue
+                if inner == '`':
+                    index += 1
+                    while index < len(text):
+                        if text[index] == '\\':
+                            index += 2
+                            continue
+                        if text[index] == '`':
+                            index += 1
+                            break
+                        index += 1
+                    continue
+                if inner in ('"', "'"):
+                    inner_quote = inner
+                    inner_ansi = inner == "'" and index > 0 \
+                        and text[index - 1] == '$' \
+                        and not _char_escaped(text, index - 1)
+                elif inner == '}':
+                    brace_depth -= 1
+                index += 1
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = False
+            continue
+        if char == '$' and text[index + 1:index + 2] == '[':
+            word_start = False
+            bracket_depth = 1
+            index += 2
+            inner_quote = None
+            while index < len(text) and bracket_depth:
+                inner = text[index]
+                if inner_quote is not None:
+                    if inner_quote == '"' and inner == '\\':
+                        index += 2
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and text[index + 1:index + 2] == '{':
+                        index = _expansion_end(text, index)
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and text[index + 1:index + 3] == '((' \
+                            and _arithmetic_admit(text, index):
+                        index = _arithmetic_end(text, index)[0]
+                        continue
+                    if inner_quote == '"' and inner == '$' \
+                            and _opener_advance(text, index):
+                        index = _substitution_end(text, index)
+                        continue
+                    if inner_quote == '"' and inner == '`':
+                        index += 1
+                        while index < len(text):
+                            if text[index] == '\\':
+                                index += 2
+                                continue
+                            if text[index] == '`':
+                                index += 1
+                                break
+                            index += 1
+                        continue
+                    if inner == inner_quote:
+                        if inner_quote == "'" and \
+                                text[index + 1:index + 2] == "'":
+                            index += 2
+                            continue
+                        inner_quote = None
+                    index += 1
+                    continue
+                if inner == '\\':
+                    index += 2
+                    continue
+                if inner == '[':
+                    bracket_depth += 1
+                elif inner == ']':
+                    bracket_depth -= 1
+                elif inner in ('"', "'"):
+                    inner_quote = inner
+                index += 1
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = False
+            continue
+        if char == '$' and text[index + 1:index + 3] == '((' \
+                and _arithmetic_admit(text, index):
+            word_start = False
+            index = _arithmetic_end(text, index)[0]
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = False
+            continue
+        if (cmd_pos or func_body_pending or after_for) \
+                and char == '(' \
+                and _arithmetic_admit(text, index) \
+                and text[index + 1:index + 2] == '(':
+            word_start = True
+            index = _arithmetic_end(text, index)[0]
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = True
+            func_body_pending = False
+            continue
+        if (cmd_pos or func_body_pending) and char == '[' \
+                and text[index + 1:index + 2] == '[' \
+                and (index + 2 >= len(text)
+                     or text[index + 2] in ' \t\n') \
+                and not (case_patterns and case_patterns[-1][0]
+                         and case_patterns[-1][4] == depth
+                         and (not case_headers
+                              or case_headers[-1] is None)):
+            word_start = False
+            end = _conditional_end(text, index)
+            if end < 0:
+                end = len(text)
+            index = end
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = True
+            func_body_pending = False
+            continue
+        if char == '`':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                    continue
+                if text[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            cmd_pos = False
+            word_start = False
+            continue
+        if (cmd_pos or (func_body_pending and not name_tail)
+                or (case_headers and case_headers[-1])) \
+                and (char.isalnum() or char == '_'):
+            word_cmd_pos = cmd_pos
+            word_after_function = after_function_kw
+            end = index
+            while end < len(text) and (text[end].isalnum()
+                                       or text[end] == '_'):
+                end += 1
+            word = text[index:end]
+            bounded = end >= len(text) or text[end] in ' \t\n;&|()<>'
+            hyphen_word = index > 0 and text[index - 1] == '-'
+            kw_bounded = bounded and not hyphen_word
+            hdr = case_headers[-1] if case_headers else None
+            if hdr is not None and depth == hdr[1]:
+                standalone = index == 0 \
+                    or text[index - 1] in ' \t\n'
+                if bounded and word == 'in' and standalone \
+                        and hdr[0]:
+                    if case_patterns:
+                        case_patterns[-1][3] = True
+                    case_headers[-1] = None
+                    cmd_pos = True
+                else:
+                    if end >= len(text) or text[end] in ' \t\n':
+                        hdr[0] = True
+                    cmd_pos = False
+                word_start = False
+                index = end
+                continue
+            if hdr is not None and not cmd_pos:
+                word_start = False
+                index = end
+                continue
+            pat = case_patterns[-1] if case_patterns \
+                and case_patterns[-1][4] == depth else None
+            popped = False
+            if pat is not None and pat[0]:
+                pat[3] = False
+                if kw_bounded and word == 'esac' and not pat[1]:
+                    case_depth = max(0, case_depth - 1)
+                    if case_balances:
+                        case_balances.pop()
+                    case_patterns.pop()
+                    if case_headers:
+                        case_headers.pop()
+                    popped = True
+                cmd_pos = popped
+            elif kw_bounded and word == 'case':
+                case_depth += 1
+                case_balances.append(0)
+                case_patterns.append(
+                    [True, False, False, False, depth])
+                case_headers.append([False, depth])
+            elif kw_bounded and word == 'esac' and (
+                    not case_patterns
+                    or case_patterns[-1][4] == depth):
+                case_depth = max(0, case_depth - 1)
+                if case_balances:
+                    case_balances.pop()
+                    popped = True
+                if case_patterns:
+                    case_patterns.pop()
+                if case_headers:
+                    case_headers.pop()
+            elif kw_bounded and word in ('if', 'for', 'while', 'until',
+                                      'select'):
+                construct_stack.append(word)
+            elif kw_bounded and word == 'fi':
+                if construct_stack and construct_stack[-1] == 'if':
+                    construct_stack.pop()
+                    popped = True
+            elif kw_bounded and word == 'done':
+                if construct_stack and construct_stack[-1] in (
+                        'for', 'while', 'until', 'select'):
+                    construct_stack.pop()
+                    popped = True
+            if pat is None or not pat[0]:
+                cmd_pos = popped or (kw_bounded and word in (
+                    'then', 'do', 'else', 'elif', 'if', 'while',
+                    'until', 'function', 'time', 'coproc'))
+                if bounded and word == 'for' \
+                        and (word_cmd_pos or func_body_pending) \
+                        and not hyphen_word \
+                        and not (pat is not None and pat[0]) \
+                        and not (case_headers
+                                 and case_headers[-1] is not None):
+                    after_for = True
+                if bounded and word == 'coproc' and word_cmd_pos \
+                        and not hyphen_word:
+                    coproc_stage = 1
+                elif coproc_stage == 1 and not (
+                        kw_bounded and word in (
+                            'if', 'for', 'while', 'until',
+                            'select', 'case')):
+                    coproc_stage = 2
+                    cmd_pos = True
+                elif coproc_stage:
+                    coproc_stage = 0
+                flag_hyphen_ok = hyphen_word and (
+                    index - 1 == 0 or text[index - 2] != '-')
+                flag_word = time_prefix and flag_hyphen_ok \
+                    and word == 'p' and bounded \
+                    and not time_flag_used
+                if flag_word:
+                    cmd_pos = True
+                    time_flag_used = True
+                if bounded and word == 'time' and word_cmd_pos \
+                        and not hyphen_word:
+                    time_prefix = True
+                    time_flag_used = False
+                elif not flag_word:
+                    time_prefix = False
+                if kw_bounded and word in (
+                        'if', 'for', 'while', 'until', 'select',
+                        'case'):
+                    func_body_pending = False
+                if not word_after_function and (
+                        hyphen_word or word not in (
+                            'if', 'for', 'while', 'until',
+                            'select', 'case')):
+                    func_body_pending = False
+                if word_after_function:
+                    func_body_pending = True
+                    after_function_kw = False
+                if kw_bounded and word == 'function' \
+                        and word_cmd_pos:
+                    after_function_kw = True
+                prev_word_cmd = word_cmd_pos
+                word_end = end
+                name_tail = False
+                word_start = False
+            index = end
+            continue
+        if char in ('"', "'"):
+            quote = char
+            ansi_quote = char == "'" and index > 0 \
+                and text[index - 1] == '$' \
+                and not _char_escaped(text, index - 1)
+            cmd_pos = False
+            word_start = False
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+            index += 1
+            continue
+        if char == '(':
+            word_start = True
+            if case_patterns and case_patterns[-1][0] \
+                    and case_patterns[-1][3] \
+                    and not case_patterns[-1][2] \
+                    and case_patterns[-1][4] == depth \
+                    and (not case_headers
+                         or case_headers[-1] is None) \
+                    and not _opener_marks_word(text, index):
+                case_patterns[-1][2] = True
+                case_patterns[-1][3] = False
+                cmd_pos = False
+                index += 1
+                continue
+            depth += 1
+            paren_cmd_pos.append(cmd_pos)
+            paren_func.append(prev_word_cmd)
+            paren_subst.append(
+                _opener_marks_word(text, index))
+            if case_balances:
+                case_balances[-1] += 1
+            cmd_pos = True
+            index += 1
+            continue
+        if char == ')':
+            if case_depth == 0:
+                depth = max(0, depth - 1)
+                cmd_pos = paren_cmd_pos.pop() \
+                    if paren_cmd_pos else False
+                func_body_pending = paren_func.pop() \
+                    if paren_func else False
+                subst_close = paren_subst.pop() if paren_subst \
+                    else False
+                word_start = not subst_close
+            elif case_balances and case_balances[-1] > 0:
+                case_balances[-1] -= 1
+                depth = max(0, depth - 1)
+                cmd_pos = paren_cmd_pos.pop() \
+                    if paren_cmd_pos else False
+                func_body_pending = paren_func.pop() \
+                    if paren_func else False
+                subst_close = paren_subst.pop() if paren_subst \
+                    else False
+                word_start = not subst_close
+            elif case_depth > 0:
+                word_start = True
+                cmd_pos = True
+                if case_patterns:
+                    case_patterns[-1][0] = False
+                    case_patterns[-1][1] = False
+                    case_patterns[-1][2] = False
+            else:
+                cmd_pos = False
+                word_start = False
+            index += 1
+            continue
+        if char == '{' and (cmd_pos or func_body_pending) and (
+                index + 1 >= len(text)
+                or text[index + 1] in ' \t\n;&|()<>') \
+                and not (case_patterns and case_patterns[-1][0]
+                         and case_patterns[-1][4] == depth
+                         and (not case_headers
+                              or case_headers[-1] is None)):
+            func_body_pending = False
+            brace_depth = 1
+            paren_depth = 0
+            scan_paren_cmd = []
+            scan_paren_func = []
+            scan_case_depth = 0
+            scan_case_balances = []
+            scan_case_patterns = []
+            scan_case_headers = []
+            scan = index + 1
+            scan_quote = None
+            scan_ansi_quote = False
+            scan_cmd_pos = True
+            scan_prev_word_cmd = False
+            scan_func_body_pending = False
+            scan_after_function_kw = False
+            scan_time_prefix = False
+            scan_time_flag_used = False
+            scan_time_dashdash = False
+            scan_coproc_stage = 0
+            scan_after_for = False
+            scan_word_end = -1
+            scan_name_tail = False
+            while scan < len(text) and brace_depth:
+                current = text[scan]
+                if current not in ' \t{' and not (
+                        current.isalnum()
+                        or current == '_') and not (
+                        scan_name_tail and (
+                            current not in _NAME_DELIMITERS)) \
+                        and not (
+                        scan_prev_word_cmd
+                        and scan == scan_word_end
+                        and current not in _NAME_DELIMITERS
+                        and scan == scan_word_end) and not (
+                        (current == '['
+                         and text[scan + 1:scan + 2] == '[')
+                        or (current == '('
+                            and text[scan + 1:scan + 2] == '(')):
+                    scan_func_body_pending = False
+                if current not in ' \t' and not (
+                        current.isalnum() or current == '_'):
+                    scan_after_function_kw = False
+                if current not in ' \t-' and not (
+                        current.isalnum() or current == '_'):
+                    scan_time_prefix = False
+                    scan_coproc_stage = 0
+                if current not in ' \t\n(':
+                    scan_after_for = False
+                if current != '-':
+                    scan_time_dashdash = False
+                if current in ' \t(':
+                    scan_name_tail = False
+                elif scan_name_tail and (
+                        current not in _NAME_DELIMITERS):
+                    pass
+                elif scan_prev_word_cmd \
+                        and scan == scan_word_end \
+                        and current not in _NAME_DELIMITERS:
+                    scan_name_tail = True
+                else:
+                    scan_prev_word_cmd = False
+                    scan_name_tail = False
+                if scan_quote is not None:
+                    if (scan_quote == '"' or scan_ansi_quote) \
+                            and current == '\\':
+                        scan += 2
+                        continue
+                    if scan_quote == '"' and current == '$' \
+                            and text[scan + 1:scan + 2] == '{':
+                        scan = _expansion_end(text, scan)
+                        continue
+                    if scan_quote == '"' and current == '$' \
+                            and text[scan + 1:scan + 3] == '((' \
+                            and _arithmetic_admit(text, scan):
+                        scan = _arithmetic_end(text, scan)[0]
+                        continue
+                    if scan_quote == '"' and current == '$' \
+                            and _opener_advance(text, scan):
+                        scan = _substitution_end(text, scan)
+                        continue
+                    if scan_quote == '"' and current == '`':
+                        scan += 1
+                        while scan < len(text):
+                            if text[scan] == '\\':
+                                scan += 2
+                                continue
+                            if text[scan] == '`':
+                                scan += 1
+                                break
+                            scan += 1
+                        continue
+                    if current == scan_quote:
+                        if scan_quote == "'" \
+                                and not scan_ansi_quote \
+                                and text[
+                                    scan + 1:scan + 2] == "'":
+                            scan += 2
+                            continue
+                        scan_quote = None
+                        scan_ansi_quote = False
+                        if scan_case_headers \
+                                and scan_case_headers[-1] is not None:
+                            scan_case_headers[-1][0] = True
+                    scan += 1
+                    continue
+                if current == '\\':
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                    scan += 2
+                    continue
+                if current == '$' and text[scan + 1:scan + 2] == '{':
+                    scan = _expansion_end(text, scan)
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                    continue
+                if current == '$' and text[scan + 1:scan + 2] == '[':
+                    bracket_depth = 1
+                    scan += 2
+                    inner_quote = None
+                    while scan < len(text) and bracket_depth:
+                        inner = text[scan]
+                        if inner_quote is not None:
+                            if inner_quote == '"' and inner == '\\':
+                                scan += 2
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and text[scan + 1:scan + 2] == '{':
+                                scan = _expansion_end(text, scan)
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and text[scan + 1:scan + 3] == '((' \
+                                    and _arithmetic_admit(text, scan):
+                                scan = _arithmetic_end(text, scan)[0]
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and _opener_advance(text, scan):
+                                scan = _substitution_end(text, scan)
+                                continue
+                            if inner_quote == '"' and inner == '`':
+                                scan += 1
+                                while scan < len(text):
+                                    if text[scan] == '\\':
+                                        scan += 2
+                                        continue
+                                    if text[scan] == '`':
+                                        scan += 1
+                                        break
+                                    scan += 1
+                                continue
+                            if inner == inner_quote:
+                                inner_quote = None
+                            scan += 1
+                            continue
+                        if inner == '\\':
+                            scan += 2
+                            continue
+                        if inner == '[':
+                            bracket_depth += 1
+                        elif inner == ']':
+                            bracket_depth -= 1
+                        elif inner in ('"', "'"):
+                            inner_quote = inner
+                        scan += 1
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                    continue
+                if current == '$' \
+                        and text[scan + 1:scan + 3] == '((' \
+                        and _arithmetic_admit(text, scan):
+                    scan = _arithmetic_end(text, scan)[0]
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                    continue
+                if (scan_cmd_pos or scan_func_body_pending \
+                        or scan_after_for) \
+                        and current == '(' \
+                        and _arithmetic_admit(text, scan) \
+                        and text[scan + 1:scan + 2] == '(':
+                    scan = _arithmetic_end(text, scan)[0]
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = True
+                    scan_func_body_pending = False
+                    continue
+                if (scan_cmd_pos or scan_func_body_pending) \
+                        and current == '[' \
+                        and text[scan + 1:scan + 2] == '[' \
+                        and (scan + 2 >= len(text)
+                             or text[scan + 2] in ' \t\n') \
+                        and not (scan_case_patterns
+                                 and scan_case_patterns[-1][0]
+                                 and scan_case_patterns[-1][4]
+                                 == paren_depth
+                                 and (not scan_case_headers
+                                      or scan_case_headers[-1]
+                                      is None)):
+                    end = _conditional_end(text, scan)
+                    if end < 0:
+                        end = len(text)
+                    scan = end
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = True
+                    scan_func_body_pending = False
+                    continue
+                if current == '`':
+                    scan += 1
+                    while scan < len(text):
+                        if text[scan] == '\\':
+                            scan += 2
+                            continue
+                        if text[scan] == '`':
+                            scan += 1
+                            break
+                        scan += 1
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                    continue
+                if (scan_cmd_pos or (scan_func_body_pending
+                                     and not scan_name_tail)
+                        or (scan_case_headers
+                            and scan_case_headers[-1])) \
+                        and (current.isalnum() or current == '_'):
+                    scan_word_cmd_pos = scan_cmd_pos
+                    scan_word_after_function = \
+                        scan_after_function_kw
+                    end = scan
+                    while end < len(text) and (
+                            text[end].isalnum() or text[end] == '_'):
+                        end += 1
+                    bounded = end >= len(text) or text[end] in \
+                        ' \t\n;&|()<>'
+                    scan_hyphen_word = scan > 0 \
+                        and text[scan - 1] == '-'
+                    scan_kw_bounded = bounded \
+                        and not scan_hyphen_word
+                    scan_hdr = scan_case_headers[-1] \
+                        if scan_case_headers else None
+                    if scan_hdr is not None \
+                            and paren_depth == scan_hdr[1]:
+                        standalone = scan == 0 \
+                            or text[scan - 1] in ' \t\n'
+                        if bounded and text[scan:end] == 'in' \
+                                and standalone and scan_hdr[0]:
+                            if scan_case_patterns:
+                                scan_case_patterns[-1][3] = True
+                            scan_case_headers[-1] = None
+                            scan_cmd_pos = True
+                        else:
+                            if end >= len(text) \
+                                    or text[end] in ' \t\n':
+                                scan_hdr[0] = True
+                            scan_cmd_pos = False
+                        scan = end
+                        continue
+                    if scan_hdr is not None and not scan_cmd_pos:
+                        scan = end
+                        continue
+                    scan_pat = scan_case_patterns[-1] \
+                        if scan_case_patterns \
+                        and scan_case_patterns[-1][4] == paren_depth \
+                        else None
+                    if scan_pat is not None and scan_pat[0]:
+                        scan_pat[3] = False
+                        if scan_kw_bounded \
+                                and text[scan:end] == 'esac' \
+                                and not scan_pat[1]:
+                            scan_case_depth = max(
+                                0, scan_case_depth - 1)
+                            if scan_case_balances:
+                                scan_case_balances.pop()
+                            scan_case_patterns.pop()
+                            if scan_case_headers:
+                                scan_case_headers.pop()
+                            scan_cmd_pos = bounded
+                        else:
+                            scan_cmd_pos = False
+                    else:
+                        if scan_kw_bounded \
+                                and text[scan:end] == 'case':
+                            scan_case_depth += 1
+                            scan_case_balances.append(0)
+                            scan_case_patterns.append(
+                                [True, False, False, False,
+                                 paren_depth])
+                            scan_case_headers.append(
+                                [False, paren_depth])
+                        elif scan_kw_bounded \
+                                and text[scan:end] == 'esac' \
+                                and (not scan_case_patterns
+                                     or scan_case_patterns[-1][4]
+                                     == paren_depth):
+                            scan_case_depth = max(
+                                0, scan_case_depth - 1)
+                            if scan_case_balances:
+                                scan_case_balances.pop()
+                            if scan_case_patterns:
+                                scan_case_patterns.pop()
+                            if scan_case_headers:
+                                scan_case_headers.pop()
+                        scan_cmd_pos = scan_kw_bounded \
+                            and text[scan:end] in (
+                            'then', 'do', 'else', 'elif', 'if',
+                            'while', 'until', 'fi', 'done', 'esac',
+                            'function', 'time', 'coproc')
+                        if bounded and text[scan:end] == 'for' \
+                                and (scan_word_cmd_pos \
+                                     or scan_func_body_pending) \
+                                and not scan_hyphen_word \
+                                and not (scan_pat is not None
+                                         and scan_pat[0]) \
+                                and not (scan_case_headers
+                                         and scan_case_headers[-1]
+                                         is not None):
+                            scan_after_for = True
+                        if bounded and text[scan:end] == 'coproc' \
+                                and scan_word_cmd_pos \
+                                and not scan_hyphen_word:
+                            scan_coproc_stage = 1
+                        elif scan_coproc_stage == 1 and not (
+                                scan_kw_bounded
+                                and text[scan:end] in (
+                                    'if', 'for', 'while', 'until',
+                                    'select', 'case')):
+                            scan_coproc_stage = 2
+                            scan_cmd_pos = True
+                        elif scan_coproc_stage:
+                            scan_coproc_stage = 0
+                        scan_flag_hyphen_ok = \
+                            scan_hyphen_word and (
+                                scan - 1 == 0
+                                or text[scan - 2] != '-')
+                        scan_flag_word = scan_time_prefix \
+                            and scan_flag_hyphen_ok \
+                            and text[scan:end] == 'p' and bounded \
+                            and not scan_time_flag_used
+                        if scan_flag_word:
+                            scan_cmd_pos = True
+                            scan_time_flag_used = True
+                        if bounded and text[scan:end] == 'time' \
+                                and scan_word_cmd_pos \
+                                and not scan_hyphen_word:
+                            scan_time_prefix = True
+                            scan_time_flag_used = False
+                        elif not scan_flag_word:
+                            scan_time_prefix = False
+                        if scan_kw_bounded \
+                                and text[scan:end] in (
+                                    'if', 'for', 'while', 'until',
+                                    'select', 'case'):
+                            scan_func_body_pending = False
+                        if not scan_word_after_function \
+                                and (scan_hyphen_word
+                                     or text[scan:end] not in (
+                                         'if', 'for', 'while',
+                                         'until', 'select',
+                                         'case')):
+                            scan_func_body_pending = False
+                        if scan_word_after_function:
+                            scan_func_body_pending = True
+                            scan_after_function_kw = False
+                        if scan_kw_bounded \
+                                and text[scan:end] == 'function' \
+                                and scan_word_cmd_pos:
+                            scan_after_function_kw = True
+                        scan_prev_word_cmd = scan_word_cmd_pos
+                        scan_word_end = end
+                        scan_name_tail = False
+                    scan = end
+                    continue
+                if current in ('"', "'"):
+                    scan_quote = current
+                    scan_ansi_quote = current == "'" and scan > 0 \
+                        and text[scan - 1] == '$' \
+                        and not _char_escaped(text, scan - 1)
+                    scan_cmd_pos = False
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                elif current == '(' and scan_case_patterns \
+                        and scan_case_patterns[-1][0] \
+                        and scan_case_patterns[-1][3] \
+                        and not scan_case_patterns[-1][2] \
+                        and scan_case_patterns[-1][4] == paren_depth \
+                        and (not scan_case_headers
+                             or scan_case_headers[-1] is None):
+                    scan_case_patterns[-1][2] = True
+                    scan_case_patterns[-1][3] = False
+                    scan_cmd_pos = False
+                elif current == '(':
+                    paren_depth += 1
+                    scan_paren_cmd.append(scan_cmd_pos)
+                    scan_paren_func.append(scan_prev_word_cmd)
+                    if scan_case_balances:
+                        scan_case_balances[-1] += 1
+                    scan_cmd_pos = True
+                elif current == ')':
+                    if scan_case_depth == 0:
+                        paren_depth = max(0, paren_depth - 1)
+                        scan_cmd_pos = scan_paren_cmd.pop() \
+                            if scan_paren_cmd else False
+                        scan_func_body_pending = \
+                            scan_paren_func.pop() \
+                            if scan_paren_func else False
+                    elif scan_case_balances \
+                            and scan_case_balances[-1] > 0:
+                        scan_case_balances[-1] -= 1
+                        paren_depth = max(0, paren_depth - 1)
+                        scan_cmd_pos = scan_paren_cmd.pop() \
+                            if scan_paren_cmd else False
+                        scan_func_body_pending = \
+                            scan_paren_func.pop() \
+                            if scan_paren_func else False
+                    elif scan_case_depth > 0:
+                        scan_cmd_pos = True
+                        if scan_case_patterns:
+                            scan_case_patterns[-1][0] = False
+                            scan_case_patterns[-1][1] = False
+                            scan_case_patterns[-1][2] = False
+                    else:
+                        scan_cmd_pos = False
+                elif current in ';&|' or current == '\n':
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0] \
+                            and scan_case_patterns[-1][4] \
+                            == paren_depth:
+                        if current == '|':
+                            scan_case_patterns[-1][1] = True
+                            scan_cmd_pos = False
+                        else:
+                            scan_cmd_pos = True
+                    else:
+                        if scan_case_patterns \
+                                and not scan_case_patterns[-1][0] \
+                                and scan_case_patterns[-1][4] \
+                                == paren_depth \
+                                and ((current == ';' and scan > 0
+                                      and text[scan - 1] == ';')
+                                     or (current == '&' and scan > 0
+                                         and text[scan - 1] == ';')):
+                            scan_case_patterns[-1][0] = True
+                            scan_case_patterns[-1][1] = False
+                            scan_case_patterns[-1][2] = False
+                            scan_case_patterns[-1][3] = True
+                        if current == '&' and scan > 0 \
+                                and text[scan - 1] in '><' \
+                                and not _char_escaped(
+                                    text, scan - 1):
+                            scan_cmd_pos = False
+                        elif current == '|' and scan > 0 \
+                                and text[scan - 1] == '>' \
+                                and not _char_escaped(
+                                    text, scan - 1):
+                            scan_cmd_pos = False
+                        else:
+                            scan_cmd_pos = True
+                elif paren_depth == 0 and current == '{' \
+                        and (scan_cmd_pos
+                             or scan_func_body_pending) and (
+                            scan + 1 >= len(text)
+                            or text[scan + 1] in ' \t\n;&|()<>') \
+                        and not (scan_case_patterns
+                                 and scan_case_patterns[-1][0]
+                                 and scan_case_patterns[-1][4] == paren_depth
+                                 and (not scan_case_headers
+                                      or scan_case_headers[-1] is None)):
+                    scan_func_body_pending = False
+                    brace_depth += 1
+                    scan_cmd_pos = True
+                elif paren_depth == 0 and current == '}' \
+                        and scan_cmd_pos and (
+                            scan + 1 >= len(text)
+                            or text[scan + 1] in ' \t\n;&|()<>') \
+                        and not (scan_case_patterns
+                                 and scan_case_patterns[-1][0]
+                                 and scan_case_patterns[-1][4] == paren_depth
+                                 and (not scan_case_headers
+                                      or scan_case_headers[-1] is None)):
+                    brace_depth -= 1
+                    scan_cmd_pos = True
+                elif current == '!':
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    if not (scan_cmd_pos and (
+                            scan + 1 >= len(text)
+                            or text[scan + 1] in ' \t\n;&|()<>')):
+                        scan_cmd_pos = False
+                elif current not in ' \t':
+                    if scan_case_headers \
+                            and scan_case_headers[-1] is not None:
+                        scan_case_headers[-1][0] = True
+                    if scan_case_patterns \
+                            and scan_case_patterns[-1][0]:
+                        scan_case_patterns[-1][3] = False
+                    if current == '-' and scan_time_prefix \
+                            and (scan == 0 or text[scan - 1]
+                                 in ' \t;&|({'):
+                        nxt = text[scan + 1:scan + 2]
+                        nxt2 = text[scan + 2:scan + 3]
+                        if nxt == '-' and (nxt2 == ''
+                                           or nxt2
+                                           in ' \t\n;&|()<>'):
+                            scan_time_prefix = False
+                            scan_time_dashdash = True
+                        elif not (nxt == 'p'
+                                  and not scan_time_flag_used
+                                  and (nxt2 == ''
+                                       or nxt2
+                                       in ' \t\n;&|()<>')):
+                            scan_cmd_pos = False
+                            scan_time_prefix = False
+                    elif current == '-' and scan_time_dashdash:
+                        scan_time_dashdash = False
+                    elif current != '-' or not scan_time_prefix:
+                        scan_cmd_pos = False
+                scan += 1
+            if not brace_depth:
+                construct_stack.append('{')
+                cmd_pos = True
+                word_start = True
+                index += 1
+                continue
+        if char == '}' and cmd_pos and construct_stack \
+                and construct_stack[-1] == '{' \
+                and (index + 1 >= len(text)
+                     or text[index + 1] in ' \t\n;&|()<>') \
+                and not (case_patterns and case_patterns[-1][0]
+                         and case_patterns[-1][4] == depth
+                         and (not case_headers
+                              or case_headers[-1] is None)):
+            construct_stack.pop()
+            cmd_pos = True
+            word_start = True
+            index += 1
+            continue
+        if char == ';' or char == '\n':
+            word_start = True
+            if depth == 0 and case_depth == 0 \
+                    and not construct_stack:
+                return False
+            if case_patterns and not case_patterns[-1][0] \
+                    and case_patterns[-1][4] == depth \
+                    and char == ';' and index > 0 \
+                    and text[index - 1] == ';':
+                case_patterns[-1][0] = True
+                case_patterns[-1][1] = False
+                case_patterns[-1][2] = False
+                case_patterns[-1][3] = True
+            cmd_pos = True
+            index += 1
+            continue
+        if char == '&':
+            word_start = True
+            if text[index + 1:index + 2] == '&':
+                cmd_pos = True
+                index += 2
+                continue
+            if index > 0 and text[index - 1] in ('>', '<', '|') \
+                    and not _char_escaped(text, index - 1):
+                index += 1
+                continue
+            if text[index + 1:index + 2] == '>':
+                cmd_pos = False
+                index += 2
+                continue
+            if depth == 0 and case_depth == 0 \
+                    and not construct_stack:
+                return True
+            if case_patterns and not case_patterns[-1][0] \
+                    and case_patterns[-1][4] == depth \
+                    and index > 0 and text[index - 1] == ';':
+                case_patterns[-1][0] = True
+                case_patterns[-1][1] = False
+                case_patterns[-1][2] = False
+                case_patterns[-1][3] = True
+            cmd_pos = True
+            index += 1
+            continue
+        if char not in ' \t':
+            if case_headers and case_headers[-1] is not None:
+                case_headers[-1][0] = True
+            if case_patterns and case_patterns[-1][0]:
+                case_patterns[-1][3] = False
+        if char == '|':
+            word_start = True
+            if case_patterns and case_patterns[-1][0] \
+                    and case_patterns[-1][4] == depth:
+                case_patterns[-1][1] = True
+                cmd_pos = False
+            elif index > 0 and text[index - 1] == '>' \
+                    and not _char_escaped(text, index - 1):
+                cmd_pos = False
+            else:
+                cmd_pos = True
+        elif char == '!':
+            word_start = False
+            if not (cmd_pos and (index + 1 >= len(text)
+                    or text[index + 1] in ' \t\n;&|()<>')):
+                cmd_pos = False
+        elif char not in ' \t':
+            word_start = char in '<>'
+            if char == '-' and time_prefix and (
+                    index == 0 or text[index - 1] in ' \t;&|({'):
+                nxt = text[index + 1:index + 2]
+                nxt2 = text[index + 2:index + 3]
+                if nxt == '-' and (nxt2 == ''
+                                   or nxt2 in ' \t\n;&|()<>'):
+                    time_prefix = False
+                    time_dashdash = True
+                elif not (nxt == 'p' and not time_flag_used
+                          and (nxt2 == ''
+                               or nxt2 in ' \t\n;&|()<>')):
+                    cmd_pos = False
+                    time_prefix = False
+            elif char == '-' and time_dashdash:
+                time_dashdash = False
+            elif char != '-' or not time_prefix:
+                cmd_pos = False
+        index += 1
+    return False
+
+
+def _char_escaped(text, index):
+    backslashes = 0
+    index -= 1
+    while index >= 0 and text[index] == '\\':
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
+def _prev_significant(text, index):
+    pos = index - 1
+    while pos >= 1 and text[pos] == '\n' \
+            and text[pos - 1] == '\\' \
+            and not _char_escaped(text, pos - 1):
+        pos -= 2
+    return pos
+
+
+def _opener_marks_word(text, index):
+    pos = index - 1
+    while pos >= 1 and text[pos] == '\n' \
+            and text[pos - 1] == '\\' \
+            and not _char_escaped(text, pos - 1):
+        pos -= 2
+    return pos >= 0 and text[pos] in '$<>' \
+        and not _char_escaped(text, pos)
+
+
+def _opener_advance(text, index):
+    pos = index + 1
+    while text[pos:pos + 2] == '\\\n':
+        pos += 2
+    if text[pos:pos + 1] == '(':
+        return pos + 1 - index
+    return 0
+
+
+def _has_single(text, char):
+    for index, current in enumerate(text):
+        if current != char:
+            continue
+        if index > 0 and text[index - 1] == char:
+            continue
+        if index + 1 < len(text) and text[index + 1] == char:
+            continue
+        return True
+    return False
+
+
+def _case_separator_transitions(case_patterns, separator, depth):
+    if not case_patterns or case_patterns[-1][4] != depth:
+        return
+    if case_patterns[-1][0]:
+        if _has_single(separator, '|'):
+            case_patterns[-1][1] = True
+    elif ';;' in separator or ';&' in separator:
+        case_patterns[-1][0] = True
+        case_patterns[-1][1] = False
+        case_patterns[-1][2] = False
+        case_patterns[-1][3] = True
+
+
+_CONSTRUCT_OPENERS = ('if', 'for', 'while', 'until', 'select', 'case')
+_NAME_DELIMITERS = ' \t\n;&|()<>{}\'"`$#='
+_CONSTRUCT_CLOSERS = ('fi', 'done', 'esac')
 
 
 def _segment_first_word(segment):
@@ -3723,28 +5755,1285 @@ def _segment_first_word(segment):
     return match.group(1) if match else ''
 
 
+def _segment_first_opener(words, index, strip_parens=False):
+    while index < len(words):
+        word = words[index]
+        while strip_parens and word.startswith('(') \
+                and len(word) > 1:
+            word = word[1:]
+        if word in ('then', 'do', 'else', 'elif'):
+            index += 1
+            continue
+        if word == '!':
+            index += 1
+            continue
+        if word == 'time':
+            index += 1
+            if index < len(words) and words[index] == '-p':
+                index += 1
+            if index < len(words) and words[index] == '--':
+                index += 1
+            continue
+        if word == 'coproc':
+            index += 1
+            if index < len(words) \
+                    and words[index] not in _CONSTRUCT_OPENERS:
+                index += 1
+            continue
+        if word == 'function':
+            index += 1
+            if index < len(words):
+                index += 1
+            if index < len(words) and words[index] == '()':
+                index += 1
+            continue
+        if word.endswith('()') and len(word) > 2 \
+                and not word.startswith('('):
+            index += 1
+            continue
+        if not word.startswith('(') \
+                and index + 1 < len(words) \
+                and words[index + 1] == '()':
+            index += 2
+            continue
+        break
+    if index < len(words) and word in _CONSTRUCT_OPENERS:
+        return word, index + 1
+    return None, index
+
+
+def _segment_opener(segment):
+    opener, _next = _segment_first_opener(segment.split(), 0)
+    return opener
+
+
+def _segment_openers(segment):
+    words = segment.split()
+    count = 0
+    index = 0
+    while index < len(words) and words[index] in _CONSTRUCT_CLOSERS:
+        index += 1
+    while True:
+        opener, index = _segment_first_opener(words, index)
+        if opener is None:
+            return count
+        count += 1
+        if opener not in ('if', 'while', 'until'):
+            return count
+
+
+def _segment_closers(segment):
+    count = 0
+    for word in segment.split():
+        if word in _CONSTRUCT_CLOSERS:
+            count += 1
+        else:
+            break
+    return count
+
+
+def _pattern_close_index(segment):
+    index = 0
+    depth = 0
+    quote = None
+    ansi = False
+    at_start = True
+    while index < len(segment):
+        char = segment[index]
+        if quote is not None:
+            if (quote == '"' or ansi) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and segment[index + 1:index + 2] == '{':
+                index = _expansion_end(segment, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and segment[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(segment, index):
+                index = _arithmetic_end(segment, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and segment[index + 1:index + 2] == '(':
+                index = _substitution_end(segment, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(segment):
+                    if segment[index] == '\\':
+                        index += 2
+                        continue
+                    if segment[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi \
+                        and segment[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi = False
+            index += 1
+            continue
+        if char == '\\':
+            index += 2
+            continue
+        if char == '`':
+            index += 1
+            while index < len(segment):
+                if segment[index] == '\\':
+                    index += 2
+                    continue
+                if segment[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == '$' and segment[index + 1:index + 2] == '{':
+            index = _expansion_end(segment, index)
+            continue
+        if char == '$' and segment[index + 1:index + 3] == '((' \
+                and _arithmetic_admit(segment, index):
+            index = _arithmetic_end(segment, index)[0]
+            continue
+        if char == '$' and segment[index + 1:index + 2] == '(':
+            index = _substitution_end(segment, index)
+            continue
+        if char not in ' \t':
+            if char == '(' and at_start and depth == 0:
+                at_start = False
+                index += 1
+                continue
+            at_start = False
+        if char in ('"', "'"):
+            quote = char
+            ansi = char == "'" and index > 0 \
+                and segment[index - 1] == '$' \
+                and not _char_escaped(segment, index - 1)
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            if depth > 0:
+                depth -= 1
+            else:
+                nxt = index + 1
+                while nxt < len(segment) and segment[nxt] in ' \t':
+                    nxt += 1
+                if nxt < len(segment) and segment[nxt] == '|':
+                    index = nxt + 1
+                    continue
+                return index
+        index += 1
+    return -1
+
+
+def _segment_openers_after_pattern(segment):
+    idx = _pattern_close_index(segment)
+    if idx < 0:
+        return 0
+    rest = segment[idx + 1:]
+    spans = []
+    probe = 0
+    while probe < len(rest):
+        if rest[probe:probe + 2] == '((' \
+                and _arithmetic_end(rest, probe)[1]:
+            aend = _arithmetic_end(rest, probe)[0]
+            spans.append((probe, aend))
+            probe = aend
+        else:
+            probe += 1
+    tokens = _segment_words(rest)
+    if spans:
+        tokens = [tok for tok in tokens
+                  if not any(s <= tok[1] < e for s, e in spans)]
+    texts = [word for word, _s, _e in tokens]
+    count = 0
+    index = 0
+    while index < len(texts) and texts[index] in _CONSTRUCT_CLOSERS:
+        index += 1
+    while True:
+        opener, index = _segment_first_opener(texts, index,
+                                              strip_parens=True)
+        if opener is None:
+            return count
+        count += 1
+        if opener not in ('if', 'while', 'until'):
+            return count
+
+
+def _segment_closers_after_pattern(segment):
+    idx = _pattern_close_index(segment)
+    if idx < 0:
+        return 0
+    matched, end = _body_esac_terminator(segment, idx + 1)
+    count = 1 if matched else 0
+    rest = segment[end:] if matched else segment[idx + 1:]
+    while True:
+        rest = rest.lstrip(' \t')
+        hit = False
+        for closer in _CONSTRUCT_CLOSERS:
+            if rest.startswith(closer) and (
+                    len(rest) == len(closer)
+                    or rest[len(closer)] in ' \t;&|()><'):
+                count += 1
+                rest = rest[len(closer):]
+                hit = True
+                break
+        if not hit:
+            return count
+
+
+def _scan_word(text, index):
+    start = index
+    quote = None
+    ansi = False
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            if (quote == '"' or ansi) and char == '\\':
+                index += 2
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 2] == '{':
+                index = _expansion_end(text, index)
+                continue
+            if quote == '"' and char == '$' \
+                    and text[index + 1:index + 3] == '((' \
+                    and _arithmetic_admit(text, index):
+                index = _arithmetic_end(text, index)[0]
+                continue
+            if quote == '"' and char == '$' \
+                    and _opener_advance(text, index):
+                index = _substitution_end(text, index)
+                continue
+            if quote == '"' and char == '`':
+                index += 1
+                while index < len(text):
+                    if text[index] == '\\':
+                        index += 2
+                        continue
+                    if text[index] == '`':
+                        index += 1
+                        break
+                    index += 1
+                continue
+            if char == quote:
+                if quote == "'" and not ansi \
+                        and text[index + 1:index + 2] == "'":
+                    index += 2
+                    continue
+                quote = None
+                ansi = False
+            index += 1
+            continue
+        if char == '\\':
+            index += 2
+            continue
+        if char == '`':
+            index += 1
+            while index < len(text):
+                if text[index] == '\\':
+                    index += 2
+                    continue
+                if text[index] == '`':
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == '$' and text[index + 1:index + 2] == '{':
+            index = _expansion_end(text, index)
+            continue
+        if char == '$' and text[index + 1:index + 3] == '((' \
+                and _arithmetic_admit(text, index):
+            index = _arithmetic_end(text, index)[0]
+            continue
+        if char == '$' and _opener_advance(text, index):
+            index = _substitution_end(text, index)
+            continue
+        if char in ('"', "'"):
+            quote = char
+            ansi = char == "'" and index > 0 \
+                and text[index - 1] == '$' \
+                and not _char_escaped(text, index - 1)
+            index += 1
+            continue
+        if char in ' \t;&|()<>':
+            break
+        index += 1
+    return text[start:index], index
+
+
+def _segment_words(text):
+    words = []
+    index = 0
+    while index < len(text):
+        if text[index] in ' \t':
+            index += 1
+            continue
+        word, end = _scan_word(text, index)
+        if end == index:
+            index += 1
+            continue
+        words.append((word, index, end))
+        index = end
+    return words
+
+
+def _body_esac_terminator(text, start):
+    pos = start
+    first = True
+    prev_closer = False
+    prev_word = ''
+    cond_open = False
+    cmd_pos = True
+    coproc_name = False
+    time_prefix = False
+    time_flag_used = False
+    function_name = False
+    while pos < len(text):
+        if text[pos] in ' \t':
+            pos += 1
+            continue
+        if text[pos] == '(' and text[pos + 1:pos + 2] == '(' \
+                and _arithmetic_admit(text, pos):
+            pos = _arithmetic_end(text, pos)[0]
+            prev_closer = True
+            prev_word = '))'
+            first = False
+            cmd_pos = True
+            continue
+        if text[pos] == ')':
+            prev_closer = True
+            prev_word = ')'
+            first = False
+            pos += 1
+            continue
+        word, end = _scan_word(text, pos)
+        if end == pos:
+            if text[pos] == '(':
+                cmd_pos = True
+                prev_word = '('
+            elif text[pos] in '<>':
+                cmd_pos = False
+            pos += 1
+            first = False
+            prev_closer = False
+            continue
+        was_cmd = cmd_pos
+        if word == 'esac' and (first or prev_closer) \
+                and not cond_open:
+            return True, end
+        if word == 'case' and was_cmd and (first or prev_closer
+                               or prev_word in ('then', 'do',
+                                                'else', 'elif',
+                                                'time', 'coproc',
+                                                '!', 'function',
+                                                '(', '{')):
+            closed, cend = _case_closed_from(text, pos)
+            if not closed:
+                return False, -1
+            pos = cend
+            prev_closer = True
+            prev_word = 'esac'
+            first = False
+            continue
+        if word == '{' and was_cmd:
+            cmd_pos = True
+            prev_word = '{'
+            first = False
+            pos = end
+            continue
+        if word == '[[' and was_cmd:
+            cend = _conditional_end(text, pos)
+            if cend < 0:
+                return False, -1
+            pos = cend
+            prev_closer = True
+            prev_word = ']]'
+            first = False
+            cmd_pos = True
+            continue
+        elif word == ']]' and cond_open:
+            cond_open = False
+            prev_closer = True
+        elif word in ('fi', 'done') and was_cmd:
+            prev_closer = True
+        else:
+            prev_closer = False
+        if time_prefix and word == '-p' \
+                and not time_flag_used:
+            time_flag_used = True
+            prev_word = 'time'
+            pos = end
+            continue
+        if time_prefix and word == '--':
+            time_prefix = False
+            prev_word = 'time'
+            pos = end
+            continue
+        if function_name:
+            function_name = False
+            prev_word = 'function'
+            pos = end
+            continue
+        name_consumed = False
+        if word == 'coproc' and was_cmd:
+            coproc_name = True
+        if coproc_name and word != 'coproc':
+            coproc_name = False
+            cmd_pos = True
+            name_consumed = True
+        else:
+            cmd_pos = prev_closer or (was_cmd and (
+                word in ('then', 'do', 'else', 'elif', 'if',
+                         'while', 'until', 'time', 'coproc',
+                         'function') or word == '!'))
+        if word == 'time' and was_cmd:
+            time_prefix = True
+            time_flag_used = False
+        elif not (time_prefix and word in ('-p', '--')):
+            time_prefix = False
+        if word == 'function' and was_cmd:
+            function_name = True
+        prev_word = 'coproc' if name_consumed else word
+        first = False
+        pos = end
+    return False, -1
+
+def _case_closed_from(text, start):
+    _word, index = _scan_word(text, start)
+    while index < len(text) and text[index] in ' \t':
+        index += 1
+    if index >= len(text):
+        return False, -1
+    _subject, index = _scan_word(text, index)
+    while index < len(text) and text[index] in ' \t':
+        index += 1
+    word, end = _scan_word(text, index)
+    if word != 'in':
+        return False, -1
+    index = end
+    probe = index
+    while probe < len(text) and text[probe] in ' \t':
+        probe += 1
+    eword, eend = _scan_word(text, probe)
+    if eword == 'esac' and (eend >= len(text)
+                            or text[eend] in ' \t;&|)><'):
+        return True, eend
+    close = _pattern_close_index(text[index:])
+    if close < 0:
+        rest = text[index:].lstrip(' \t')
+        if _scan_word(rest, 0)[0] == 'esac':
+            return True, index + (len(text[index:]) - len(rest)) \
+                + _scan_word(rest, 0)[1]
+        return False, -1
+    return _body_esac_terminator(text, index + close + 1)
+
+
+
+def _segment_case_self_closed(segment):
+    tokens = _segment_words(segment)
+    texts = [word for word, _s, _e in tokens]
+    index = 0
+    while index < len(texts) and texts[index] in _CONSTRUCT_CLOSERS:
+        index += 1
+    while True:
+        opener, index = _segment_first_opener(texts, index,
+                                              strip_parens=True)
+        if opener is None:
+            return False
+        if opener == 'case':
+            return _case_closed_from(segment, tokens[index - 1][1])[0]
+        if opener not in ('if', 'while', 'until'):
+            return False
+
+
+def _segment_closers_ctx(segment, pat_ctx, pat_alt):
+    words = segment.split()
+    count = 0
+    index = 0
+    if pat_ctx:
+        if words and words[0] == 'esac' and not pat_alt:
+            count = 1
+            index = 1
+        else:
+            return 0
+    while index < len(words):
+        word = words[index]
+        hit = None
+        for closer in _CONSTRUCT_CLOSERS:
+            if word == closer or (word.startswith(closer)
+                                  and len(word) > len(closer)
+                                  and word[len(closer)] in '><'):
+                hit = closer
+                break
+        if hit is None:
+            break
+        count += 1
+        index += 1
+    return count
+
+
 def _invocations(run, shell='', runner=''):
     found = []
     terminated = False
     depth = 0
-    for line in _logical_lines(run):
+    paren_depth = 0
+    case_depth = 0
+    case_balances = []
+    case_patterns = []
+    case_headers = []
+    paren_cmd_pos = []
+    paren_func = []
+    prev_word_cmd = False
+    name_tail = False
+    func_body_pending = False
+    after_function_kw = False
+    time_prefix = False
+    time_flag_used = False
+    time_dashdash = False
+    coproc_stage = 0
+    after_for = False
+    in_conditional = False
+    arith_carry = 0
+    arith_cmd = False
+    pending_terminated = False
+    pending_from = 0
+    pending_head = ''
+    found_mark = 0
+    run_lines = _logical_lines(run)
+    for line_index, line in enumerate(run_lines):
         if terminated:
             break
-        segments = _command_segments(_strip_run_comment(line))
+        stripped = _strip_run_comment(line)
+        segments = _command_segments(stripped)
+        cursor = 0
         for index, segment in enumerate(segments):
-            if terminated:
+            was_terminated = terminated
+            at = stripped.find(segment, cursor) if segment else cursor
+            if at < 0:
+                at = cursor
+            before = stripped[cursor:at]
+            end = at + len(segment)
+            following = stripped[end:]
+            for nxt_segment in segments[index + 1:]:
+                if not nxt_segment:
+                    continue
+                nxt = stripped.find(nxt_segment, end)
+                if nxt >= 0:
+                    following = stripped[end:nxt]
                 break
+            cursor = end
+            _case_separator_transitions(case_patterns, before, paren_depth)
             first = _segment_first_word(segment)
-            if first in _CONSTRUCT_CLOSERS:
-                depth = max(0, depth - 1)
+            opener = _segment_opener(segment)
+            pat_ctx = bool(case_patterns and case_patterns[-1][0]
+                           and case_patterns[-1][4] == paren_depth
+                           and (not case_headers
+                                or case_headers[-1] is None))
+            pat_alt = bool(case_patterns
+                           and case_patterns[-1][1])
+            if pat_ctx:
+                words = segment.split()
+                if words and words[0] == 'esac' and not pat_alt:
+                    openers = _segment_openers(segment)
+                else:
+                    openers = _segment_openers_after_pattern(
+                        segment)
+            else:
+                openers = _segment_openers(segment)
+            seg_carry = arith_carry > 0 or in_conditional
+            words = segment.split()
+            if pat_ctx and not (words and words[0] == 'esac'
+                                 and not pat_alt):
+                closers = _segment_closers_after_pattern(segment)
+            else:
+                closers = _segment_closers_ctx(
+                    segment, pat_ctx, pat_alt)
+            if not seg_carry:
+                depth = max(0, depth - closers)
+            opens = len(first) - len(first.lstrip('(')) if first else 0
+            seg_text = segment.strip()
+            running = paren_depth
+            walk_quote = None
+            walk_ansi_quote = False
+            walk_index = 0
+            cmd_pos = True
+            prev_word_cmd = False
+            name_tail = False
+            after_function_kw = False
+            func_body_pending = False
+            time_prefix = False
+            time_flag_used = False
+            time_dashdash = False
+            coproc_stage = 0
+            after_for = False
+            while walk_index < len(seg_text):
+                ch = seg_text[walk_index]
+                if ch not in ' \t-' and not (ch.isalnum()
+                                             or ch == '_'):
+                    time_prefix = False
+                    coproc_stage = 0
+                if ch != '-':
+                    time_dashdash = False
+                if ch not in ' \t\n(':
+                    after_for = False
+                if arith_carry and walk_index < len(seg_text):
+                    arith_result = _arithmetic_end(
+                        seg_text, walk_index, depth=arith_carry,
+                        resume=True)
+                    walk_index = arith_result[0]
+                    arith_carry = max(0, arith_result[2])
+                    if arith_carry > 0:
+                        walk_index = len(seg_text)
+                        continue
+                    cmd_pos = arith_cmd
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                if in_conditional and walk_index < len(seg_text):
+                    cond_end = _conditional_end(
+                        seg_text, walk_index, inside=True)
+                    if cond_end < 0:
+                        walk_index = len(seg_text)
+                        continue
+                    in_conditional = False
+                    walk_index = cond_end
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = True
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                if walk_quote is not None:
+                    if (walk_quote == '"' or walk_ansi_quote) \
+                            and ch == '\\':
+                        walk_index += 2
+                        continue
+                    if walk_quote == '"' and ch == '$' \
+                            and seg_text[walk_index + 1:walk_index + 2] == '{':
+                        walk_index = _expansion_end(seg_text, walk_index)
+                        continue
+                    if walk_quote == '"' and ch == '$' \
+                            and seg_text[walk_index + 1:walk_index + 3] == '((' \
+                            and _arithmetic_admit(seg_text, walk_index):
+                        walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                        continue
+                    if walk_quote == '"' and ch == '$' \
+                            and _opener_advance(seg_text, walk_index):
+                        walk_index = _substitution_end(seg_text, walk_index)
+                        continue
+                    if walk_quote == '"' and ch == '`':
+                        walk_index += 1
+                        while walk_index < len(seg_text):
+                            if seg_text[walk_index] == '\\':
+                                walk_index += 2
+                                continue
+                            if seg_text[walk_index] == '`':
+                                walk_index += 1
+                                break
+                            walk_index += 1
+                        continue
+                    if ch == walk_quote:
+                        if walk_quote == "'" \
+                                and not walk_ansi_quote \
+                                and seg_text[
+                                    walk_index + 1:
+                                    walk_index + 2] == "'":
+                            walk_index += 2
+                            continue
+                        walk_quote = None
+                        walk_ansi_quote = False
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                    walk_index += 1
+                    continue
+                if walk_quote is None and ch == '\\':
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    walk_index += 2
+                    continue
+                if ch == '$' and seg_text[
+                        walk_index + 1:walk_index + 2] == '{':
+                    brace_depth = 1
+                    walk_index += 2
+                    inner_quote = None
+                    inner_ansi = False
+                    while walk_index < len(seg_text) and brace_depth:
+                        inner = seg_text[walk_index]
+                        if inner_quote is not None:
+                            if (inner_quote == '"' or inner_ansi) \
+                                    and inner == '\\':
+                                walk_index += 2
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and seg_text[walk_index + 1:walk_index + 2] == '{':
+                                walk_index = _expansion_end(seg_text, walk_index)
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and seg_text[walk_index + 1:walk_index + 3] == '((' \
+                                    and _arithmetic_admit(seg_text, walk_index):
+                                walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                                continue
+                            if inner_quote == '"' and inner == '$' \
+                                    and _opener_advance(seg_text, walk_index):
+                                walk_index = _substitution_end(seg_text, walk_index)
+                                continue
+                            if inner_quote == '"' and inner == '`':
+                                walk_index += 1
+                                while walk_index < len(seg_text):
+                                    if seg_text[walk_index] == '\\':
+                                        walk_index += 2
+                                        continue
+                                    if seg_text[walk_index] == '`':
+                                        walk_index += 1
+                                        break
+                                    walk_index += 1
+                                continue
+                            if inner == inner_quote:
+                                if inner_quote == "'" \
+                                        and not inner_ansi \
+                                        and seg_text[
+                                            walk_index + 1:
+                                            walk_index + 2] == "'":
+                                    walk_index += 2
+                                    continue
+                                inner_quote = None
+                                inner_ansi = False
+                            walk_index += 1
+                            continue
+                        if inner == '\\':
+                            walk_index += 2
+                            continue
+                        if inner == '$' and seg_text[
+                                walk_index + 1:walk_index + 2] == '{':
+                            brace_depth += 1
+                            walk_index += 2
+                            continue
+                        if inner == '$' and seg_text[
+                                walk_index + 1:walk_index + 2] == '(':
+                            if seg_text[walk_index + 1:walk_index + 3] == '((' \
+                                    and _arithmetic_admit(seg_text, walk_index):
+                                walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                            else:
+                                walk_index = _substitution_end(seg_text, walk_index)
+                            continue
+                        if inner == '`':
+                            walk_index += 1
+                            while walk_index < len(seg_text):
+                                if seg_text[walk_index] == '\\':
+                                    walk_index += 2
+                                    continue
+                                if seg_text[walk_index] == '`':
+                                    walk_index += 1
+                                    break
+                                walk_index += 1
+                            continue
+                        if inner in ('"', "'"):
+                            inner_quote = inner
+                            inner_ansi = inner == "'" \
+                                and walk_index > 0 \
+                                and seg_text[walk_index - 1] == '$' \
+                                and not _char_escaped(
+                                    seg_text, walk_index - 1)
+                        elif inner == '}':
+                            brace_depth -= 1
+                        walk_index += 1
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                if ch == '$' and seg_text[
+                        walk_index + 1:walk_index + 3] == '((' \
+                        and _arithmetic_end(stripped, at + (len(segment) - len(segment.lstrip())) + walk_index)[1]:
+                    arith_result = _arithmetic_end(seg_text, walk_index)
+                    walk_index = arith_result[0]
+                    if arith_result[2] > 0:
+                        arith_carry = arith_result[2]
+                        arith_cmd = False
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                if ch in ('"', "'"):
+                    walk_quote = ch
+                    walk_ansi_quote = ch == "'" \
+                        and walk_index > 0 \
+                        and seg_text[walk_index - 1] == '$' \
+                        and not _char_escaped(
+                            seg_text, walk_index - 1)
+                    cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                elif ch == '(' and (cmd_pos or func_body_pending or after_for) \
+                        and _arithmetic_admit_span(stripped, at + (len(segment) - len(segment.lstrip())) + walk_index, after_for) \
+                        and seg_text[walk_index + 1:walk_index + 2] == '(' \
+                        and not (case_patterns
+                                 and case_patterns[-1][0]
+                                 and case_patterns[-1][4] == running
+                                 and (not case_headers
+                                      or case_headers[-1] is None)):
+                    arith_result = _arithmetic_end(seg_text, walk_index)
+                    walk_index = arith_result[0]
+                    if arith_result[2] > 0:
+                        arith_carry = arith_result[2]
+                        arith_cmd = True
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = True
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                elif ch == '(' and case_patterns \
+                        and case_patterns[-1][0] \
+                        and case_patterns[-1][3] \
+                        and not case_patterns[-1][2] \
+                        and case_patterns[-1][4] == running \
+                        and (not case_headers
+                             or case_headers[-1] is None):
+                    case_patterns[-1][2] = True
+                    case_patterns[-1][3] = False
+                    cmd_pos = False
+                elif ch == '(':
+                    running += 1
+                    paren_cmd_pos.append(cmd_pos)
+                    paren_func.append(prev_word_cmd)
+                    prev_word_cmd = False
+                    name_tail = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    if case_balances:
+                        case_balances[-1] += 1
+                    cmd_pos = True
+                elif ch == ')':
+                    if case_depth == 0:
+                        running = max(0, running - 1)
+                        cmd_pos = paren_cmd_pos.pop() \
+                            if paren_cmd_pos else False
+                        if paren_func and paren_func.pop():
+                            func_body_pending = True
+                    elif case_balances and case_balances[-1] > 0:
+                        case_balances[-1] -= 1
+                        running = max(0, running - 1)
+                        cmd_pos = paren_cmd_pos.pop() \
+                            if paren_cmd_pos else False
+                        if paren_func and paren_func.pop():
+                            func_body_pending = True
+                    elif case_depth > 0:
+                        cmd_pos = True
+                        if case_patterns:
+                            case_patterns[-1][0] = False
+                            case_patterns[-1][1] = False
+                            case_patterns[-1][2] = False
+                    else:
+                        cmd_pos = False
+                    prev_word_cmd = False
+                    after_function_kw = False
+                elif ch == '`':
+                    walk_index += 1
+                    while walk_index < len(seg_text):
+                        if seg_text[walk_index] == '\\':
+                            walk_index += 2
+                            continue
+                        if seg_text[walk_index] == '`':
+                            walk_index += 1
+                            break
+                        walk_index += 1
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    continue
+                elif ch == '[' and (cmd_pos or func_body_pending) \
+                        and seg_text[walk_index + 1:walk_index + 2] \
+                        == '[' \
+                        and (walk_index + 2 >= len(seg_text)
+                             or seg_text[walk_index + 2] in ' \t') \
+                        and not (case_patterns
+                                 and case_patterns[-1][0]
+                                 and case_patterns[-1][4] == running
+                                 and (not case_headers
+                                      or case_headers[-1]
+                                      is None)):
+                    cond_end = _conditional_end(seg_text, walk_index)
+                    if cond_end < 0:
+                        in_conditional = True
+                        walk_index = len(seg_text)
+                    else:
+                        walk_index = cond_end
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    cmd_pos = not in_conditional
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                    name_tail = False
+                    continue
+                elif ch in ';&|':
+                    if case_patterns and case_patterns[-1][0] \
+                            and case_patterns[-1][4] == running \
+                            and ch == '|':
+                        case_patterns[-1][1] = True
+                        cmd_pos = False
+                    else:
+                        if case_patterns \
+                                and not case_patterns[-1][0] \
+                                and case_patterns[-1][4] == running \
+                                and ((ch == ';' and walk_index > 0
+                                      and seg_text[walk_index - 1]
+                                      == ';')
+                                     or (ch == '&' and walk_index > 0
+                                         and seg_text[walk_index - 1]
+                                         == ';')):
+                            case_patterns[-1][0] = True
+                            case_patterns[-1][1] = False
+                            case_patterns[-1][2] = False
+                            case_patterns[-1][3] = True
+                        if (ch == '&' and walk_index > 0
+                                and seg_text[walk_index - 1]
+                                in '><'
+                                and not _char_escaped(
+                                    seg_text, walk_index - 1)) \
+                                or (ch == '|' and walk_index > 0
+                                    and seg_text[walk_index - 1]
+                                    == '>'
+                                    and not _char_escaped(
+                                        seg_text, walk_index - 1)):
+                            cmd_pos = False
+                        else:
+                            cmd_pos = True
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                elif ch.isalnum() or ch == '_':
+                    tok_end = walk_index
+                    while tok_end < len(seg_text) and (
+                            seg_text[tok_end].isalnum()
+                            or seg_text[tok_end] == '_'):
+                        tok_end += 1
+                    token = seg_text[walk_index:tok_end]
+                    bounded = tok_end >= len(seg_text) or seg_text[
+                        tok_end] in ' \t;&|()<>'
+                    word_cmd_pos = cmd_pos
+                    word_after_function = after_function_kw
+                    hdr = case_headers[-1] \
+                        if case_headers else None
+                    if hdr is not None and running == hdr[1]:
+                        standalone = walk_index == 0 or seg_text[
+                            walk_index - 1] in ' \t'
+                        if bounded and token == 'in' and standalone \
+                                and hdr[0]:
+                            if case_patterns:
+                                case_patterns[-1][3] = True
+                            case_headers[-1] = None
+                            cmd_pos = True
+                        else:
+                            if tok_end >= len(seg_text) \
+                                    or seg_text[tok_end] in ' \t':
+                                hdr[0] = True
+                            cmd_pos = False
+                        walk_index = tok_end
+                        continue
+                    if hdr is not None and not cmd_pos:
+                        walk_index = tok_end
+                        continue
+                    if name_tail:
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        walk_index = tok_end
+                        continue
+                    hyphen_word = walk_index > 0 \
+                        and seg_text[walk_index - 1] == '-'
+                    kw_bounded = bounded and not hyphen_word
+                    pat = case_patterns[-1] \
+                        if case_patterns \
+                        and case_patterns[-1][4] == running else None
+                    in_pat = pat is not None and pat[0]
+                    if in_pat:
+                        pat[3] = False
+                    esac_popped = False
+                    if kw_bounded and (cmd_pos
+                                       or func_body_pending) \
+                            and token == 'case' and not in_pat:
+                        case_depth += 1
+                        case_balances.append(0)
+                        case_patterns.append(
+                            [True, False, False, False, running])
+                        case_headers.append([False, running])
+                    elif kw_bounded and cmd_pos \
+                            and token == 'esac' \
+                            and not (in_pat and pat[1]) \
+                            and (not case_patterns
+                                 or case_patterns[-1][4] == running):
+                        case_depth = max(0, case_depth - 1)
+                        if case_balances:
+                            case_balances.pop()
+                            esac_popped = True
+                        if case_patterns:
+                            case_patterns.pop()
+                        if case_headers:
+                            case_headers.pop()
+                    if in_pat or not (kw_bounded and (cmd_pos
+                                      or func_body_pending)
+                                      and token in (
+                                          'then', 'do', 'else',
+                                          'elif', 'if', 'while',
+                                          'until', 'function',
+                                          'time', 'coproc')):
+                        cmd_pos = False
+                    if esac_popped:
+                        cmd_pos = True
+                    walk_flag_hyphen_ok = hyphen_word and (
+                        walk_index - 1 == 0
+                        or seg_text[walk_index - 2] != '-')
+                    if kw_bounded and word_cmd_pos \
+                            and token in ('fi', 'done') \
+                            and not in_pat:
+                        cmd_pos = True
+                    if kw_bounded and func_body_pending \
+                            and token in ('if', 'while', 'until'):
+                        cmd_pos = True
+                    walk_flag_word = time_prefix \
+                        and walk_flag_hyphen_ok \
+                        and token == 'p' and bounded \
+                        and not time_flag_used
+                    if walk_flag_word:
+                        cmd_pos = True
+                        time_flag_used = True
+                    if bounded and token == 'time' \
+                            and word_cmd_pos \
+                            and not hyphen_word:
+                        time_prefix = True
+                        time_flag_used = False
+                    elif not walk_flag_word:
+                        time_prefix = False
+                    if word_after_function:
+                        func_body_pending = True
+                        after_function_kw = False
+                    if bounded and token == 'for' \
+                            and (word_cmd_pos or func_body_pending) \
+                            and not hyphen_word \
+                            and not in_pat \
+                            and not (case_headers
+                                     and case_headers[-1] is not None):
+                        after_for = True
+                    if bounded and token == 'coproc' \
+                            and word_cmd_pos \
+                            and not hyphen_word:
+                        coproc_stage = 1
+                    elif coproc_stage == 1 and not (
+                            kw_bounded and token in (
+                                'if', 'for', 'while', 'until',
+                                'select', 'case')):
+                        coproc_stage = 2
+                        cmd_pos = True
+                    elif coproc_stage:
+                        coproc_stage = 0
+                    if kw_bounded and token == 'function' \
+                            and word_cmd_pos:
+                        after_function_kw = True
+                    if kw_bounded and token in (
+                            'if', 'for', 'while', 'until',
+                            'select', 'case'):
+                        func_body_pending = False
+                    if not word_after_function and (
+                            hyphen_word or token not in (
+                                'if', 'for', 'while', 'until',
+                                'select', 'case')):
+                        func_body_pending = False
+                    prev_word_cmd = word_cmd_pos
+                    name_tail = False
+                    walk_index = tok_end
+                    continue
+                elif ch == '!':
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    if not (cmd_pos and (
+                            walk_index + 1 >= len(seg_text)
+                            or seg_text[walk_index + 1] in
+                            ' \t;&|()<>')):
+                        cmd_pos = False
+                    prev_word_cmd = False
+                    func_body_pending = False
+                    after_function_kw = False
+                elif ch not in ' \t':
+                    if case_headers \
+                            and case_headers[-1] is not None:
+                        case_headers[-1][0] = True
+                    if case_patterns and case_patterns[-1][0]:
+                        case_patterns[-1][3] = False
+                    brace_handled = False
+                    if ch in '{}' and (
+                            walk_index + 1 >= len(seg_text)
+                            or seg_text[walk_index + 1]
+                            in ' \t;&|()<>') \
+                            and not (case_patterns
+                                     and case_patterns[-1][0]
+                                     and case_patterns[-1][4]
+                                     == running
+                                     and (not case_headers
+                                          or case_headers[-1]
+                                          is None)):
+                        if ch == '{' and (cmd_pos
+                                          or func_body_pending):
+                            cmd_pos = True
+                            func_body_pending = False
+                            brace_handled = True
+                        elif ch == '}' and cmd_pos:
+                            brace_handled = True
+                        if brace_handled:
+                            prev_word_cmd = False
+                            after_function_kw = False
+                            name_tail = False
+                    if brace_handled:
+                        pass
+                    elif ch not in _NAME_DELIMITERS and (
+                            name_tail or (prev_word_cmd
+                                and walk_index > 0
+                                and (seg_text[
+                                         walk_index - 1].isalnum()
+                                     or seg_text[
+                                         walk_index - 1]
+                                     == '_'))):
+                        name_tail = True
+                    else:
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                    if ch == '-' and time_prefix and (
+                            walk_index == 0
+                            or seg_text[walk_index - 1]
+                            in ' \t;&|({'):
+                        nxt = seg_text[
+                            walk_index + 1:walk_index + 2]
+                        nxt2 = seg_text[
+                            walk_index + 2:walk_index + 3]
+                        if nxt == '-' and (nxt2 == ''
+                                           or nxt2
+                                           in ' \t;&|()<>'):
+                            time_prefix = False
+                            time_dashdash = True
+                        elif not (nxt == 'p'
+                                  and not time_flag_used
+                                  and (nxt2 == ''
+                                       or nxt2
+                                       in ' \t;&|()<>')):
+                            cmd_pos = False
+                            time_prefix = False
+                    elif ch == '-' and time_dashdash:
+                        time_dashdash = False
+                    elif (ch != '-' or not time_prefix) \
+                            and not brace_handled:
+                        cmd_pos = False
+                if ch in ' \t':
+                    name_tail = False
+                walk_index += 1
             seg_found, seg_terminated = _segment_invocations(
                 segment, shell, runner)
-            found.extend(seg_found)
-            conditional = index > 0 and segments[index - 1] == ''
-            if seg_terminated and depth == 0 and not conditional:
+            if not was_terminated:
+                found.extend(seg_found)
+            conditional = _list_backgrounded(stripped[end:]) \
+                or (index > 0 and segments[index - 1] == '') \
+                or _has_single(before, '|') \
+                or _has_single(following, '|') \
+                or _has_single(following, '&')
+            if seg_terminated and not terminated \
+                    and not pending_terminated and depth == 0 \
+                    and paren_depth + opens == 0 and not conditional:
                 terminated = True
-            if first in _CONSTRUCT_OPENERS:
-                depth += 1
+                pending_head = stripped[at:]
+            paren_depth = running
+            _case_separator_transitions(case_patterns, following, paren_depth)
+            if not seg_carry:
+                sc_segment = segment
+                sc_check = not pat_ctx
+                if pat_ctx:
+                    if words and words[0] == 'esac' \
+                            and not pat_alt:
+                        sc_check = True
+                    elif _pattern_close_index(segment) >= 0:
+                        sc_segment = segment[
+                            _pattern_close_index(segment) + 1:]
+                        sc_check = True
+                if sc_check \
+                        and _segment_case_self_closed(sc_segment):
+                    openers -= 1
+                depth += openers
+            if pending_terminated and depth == 0 \
+                    and paren_depth == 0:
+                joined = pending_head + '\n' + '\n'.join(
+                    _strip_run_comment(line) for line in
+                    run_lines[pending_from + 1:line_index]) \
+                    + '\n' + stripped
+                if _list_backgrounded(joined):
+                    pending_terminated = False
+        if terminated and (depth > 0 or paren_depth > 0):
+            pending_terminated = True
+            pending_from = line_index
+            found_mark = len(found)
+            terminated = False
+        elif pending_terminated and depth == 0 \
+                and paren_depth == 0:
+            joined = pending_head + '\n' + '\n'.join(
+                _strip_run_comment(line) for line in
+                run_lines[pending_from + 1:line_index + 1])
+            if not _list_backgrounded(joined):
+                terminated = True
+                del found[found_mark:]
+            pending_terminated = False
     return found
 
 
@@ -3998,14 +7287,14 @@ def _segment_invocations(segment, shell='', runner=''):
                         if peek == '-':
                             nxt += 1
                             break
-                        if peek in ('-u', '--unset', '--chdir'):
+                        if peek in ('-u', '--unset', '--chdir', '-C'):
                             operand = _shell_unquote(words[nxt + 1]) \
                                 if nxt + 1 < len(words) else ''
-                            if peek != '--chdir' and (
+                            if peek not in ('--chdir', '-C') and (
                                     not operand or '=' in operand):
                                 rejected = True
                                 break
-                            if peek == '--chdir':
+                            if peek in ('--chdir', '-C'):
                                 if chdir_seen:
                                     rejected = True
                                     break
@@ -4015,7 +7304,8 @@ def _segment_invocations(segment, shell='', runner=''):
                             nxt += 2
                             continue
                         unset_eq = re.fullmatch(r'--unset=(.+)', peek)
-                        chdir_eq = re.fullmatch(r'--chdir=(.+)', peek)
+                        chdir_eq = re.fullmatch(r'--chdir=(.+)', peek) \
+                            or re.fullmatch(r'-C(.+)', peek)
                         u_attached = re.fullmatch(r'-u(.+)', peek)
                         if unset_eq is not None \
                                 or u_attached is not None:
@@ -4244,23 +7534,765 @@ def _executor_problems(text):
             executor_jobs.add(job)
         terminated = False
         depth = 0
-        for line in _logical_lines(run):
+        paren_depth = 0
+        case_depth = 0
+        case_balances = []
+        case_patterns = []
+        case_headers = []
+        paren_cmd_pos = []
+        paren_func = []
+        prev_word_cmd = False
+        name_tail = False
+        func_body_pending = False
+        after_function_kw = False
+        time_prefix = False
+        time_flag_used = False
+        time_dashdash = False
+        coproc_stage = 0
+        after_for = False
+        in_conditional = False
+        arith_carry = 0
+        arith_cmd = False
+        pending_terminated = False
+        pending_from = 0
+        pending_head = ''
+        pending_mark = 0
+        run_lines = _logical_lines(run)
+        for line_index, line in enumerate(run_lines):
             if terminated:
                 break
-            segments = _command_segments(_strip_run_comment(line))
+            stripped = _strip_run_comment(line)
+            segments = _command_segments(stripped)
+            cursor = 0
             for index, segment in enumerate(segments):
-                if terminated:
+                was_terminated = terminated
+                mute_mark = len(problems)
+                at = stripped.find(segment, cursor) if segment else cursor
+                if at < 0:
+                    at = cursor
+                before = stripped[cursor:at]
+                end = at + len(segment)
+                following = stripped[end:]
+                for nxt_segment in segments[index + 1:]:
+                    if not nxt_segment:
+                        continue
+                    nxt = stripped.find(nxt_segment, end)
+                    if nxt >= 0:
+                        following = stripped[end:nxt]
                     break
+                cursor = end
+                _case_separator_transitions(case_patterns, before, paren_depth)
                 first = _segment_first_word(segment)
-                if first in _CONSTRUCT_CLOSERS:
-                    depth = max(0, depth - 1)
+                opener = _segment_opener(segment)
+                pat_ctx = bool(case_patterns
+                               and case_patterns[-1][0]
+                               and case_patterns[-1][4]
+                               == paren_depth
+                               and (not case_headers
+                                    or case_headers[-1] is None))
+                pat_alt = bool(case_patterns
+                               and case_patterns[-1][1])
+                if pat_ctx:
+                    words = segment.split()
+                    if words and words[0] == 'esac' \
+                            and not pat_alt:
+                        openers = _segment_openers(segment)
+                    else:
+                        openers = \
+                            _segment_openers_after_pattern(
+                                segment)
+                else:
+                    openers = _segment_openers(segment)
+                seg_carry = arith_carry > 0 or in_conditional
+                words = segment.split()
+                if pat_ctx and not (words and words[0] == 'esac'
+                                     and not pat_alt):
+                    closers = _segment_closers_after_pattern(
+                        segment)
+                else:
+                    closers = _segment_closers_ctx(
+                        segment, pat_ctx, pat_alt)
+                if not seg_carry:
+                    depth = max(0, depth - closers)
+                opens = len(first) - len(first.lstrip('(')) \
+                    if first else 0
+                seg_text = segment.strip()
+                running = paren_depth
+                walk_quote = None
+                walk_ansi_quote = False
+                walk_index = 0
+                cmd_pos = True
+                prev_word_cmd = False
+                name_tail = False
+                after_function_kw = False
+                func_body_pending = False
+                time_prefix = False
+                time_flag_used = False
+                time_dashdash = False
+                coproc_stage = 0
+                after_for = False
+                while walk_index < len(seg_text):
+                    ch = seg_text[walk_index]
+                    if ch not in ' \t-' and not (ch.isalnum()
+                                                 or ch == '_'):
+                        time_prefix = False
+                        coproc_stage = 0
+                    if ch != '-':
+                        time_dashdash = False
+                    if ch not in ' \t\n(':
+                        after_for = False
+                    if arith_carry and walk_index < len(seg_text):
+                        arith_result = _arithmetic_end(
+                            seg_text, walk_index, depth=arith_carry,
+                            resume=True)
+                        walk_index = arith_result[0]
+                        arith_carry = max(0, arith_result[2])
+                        if arith_carry > 0:
+                            walk_index = len(seg_text)
+                            continue
+                        cmd_pos = arith_cmd
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    if in_conditional and walk_index < len(seg_text):
+                        cond_end = _conditional_end(
+                            seg_text, walk_index, inside=True)
+                        if cond_end < 0:
+                            walk_index = len(seg_text)
+                            continue
+                        in_conditional = False
+                        walk_index = cond_end
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = True
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    if walk_quote is not None:
+                        if (walk_quote == '"' or walk_ansi_quote) \
+                                and ch == '\\':
+                            walk_index += 2
+                            continue
+                        if walk_quote == '"' and ch == '$' \
+                                and seg_text[walk_index + 1:walk_index + 2] == '{':
+                            walk_index = _expansion_end(seg_text, walk_index)
+                            continue
+                        if walk_quote == '"' and ch == '$' \
+                                and seg_text[walk_index + 1:walk_index + 3] == '((' \
+                                and _arithmetic_admit(seg_text, walk_index):
+                            walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                            continue
+                        if walk_quote == '"' and ch == '$' \
+                                and _opener_advance(seg_text, walk_index):
+                            walk_index = _substitution_end(seg_text, walk_index)
+                            continue
+                        if walk_quote == '"' and ch == '`':
+                            walk_index += 1
+                            while walk_index < len(seg_text):
+                                if seg_text[walk_index] == '\\':
+                                    walk_index += 2
+                                    continue
+                                if seg_text[walk_index] == '`':
+                                    walk_index += 1
+                                    break
+                                walk_index += 1
+                            continue
+                        if ch == walk_quote:
+                            if walk_quote == "'" \
+                                    and not walk_ansi_quote \
+                                    and seg_text[
+                                        walk_index + 1:
+                                        walk_index + 2] == "'":
+                                walk_index += 2
+                                continue
+                            walk_quote = None
+                            walk_ansi_quote = False
+                            if case_headers \
+                                    and case_headers[-1] is not None:
+                                case_headers[-1][0] = True
+                        walk_index += 1
+                        continue
+                    if walk_quote is None and ch == '\\':
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        walk_index += 2
+                        continue
+                    if ch == '$' and seg_text[
+                            walk_index + 1:walk_index + 2] == '{':
+                        brace_depth = 1
+                        walk_index += 2
+                        inner_quote = None
+                        inner_ansi = False
+                        while walk_index < len(seg_text) and brace_depth:
+                            inner = seg_text[walk_index]
+                            if inner_quote is not None:
+                                if (inner_quote == '"' or inner_ansi) \
+                                        and inner == '\\':
+                                    walk_index += 2
+                                    continue
+                                if inner_quote == '"' and inner == '$' \
+                                        and seg_text[walk_index + 1:walk_index + 2] == '{':
+                                    walk_index = _expansion_end(seg_text, walk_index)
+                                    continue
+                                if inner_quote == '"' and inner == '$' \
+                                        and seg_text[walk_index + 1:walk_index + 3] == '((' \
+                                        and _arithmetic_admit(seg_text, walk_index):
+                                    walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                                    continue
+                                if inner_quote == '"' and inner == '$' \
+                                        and _opener_advance(seg_text, walk_index):
+                                    walk_index = _substitution_end(seg_text, walk_index)
+                                    continue
+                                if inner_quote == '"' and inner == '`':
+                                    walk_index += 1
+                                    while walk_index < len(seg_text):
+                                        if seg_text[walk_index] == '\\':
+                                            walk_index += 2
+                                            continue
+                                        if seg_text[walk_index] == '`':
+                                            walk_index += 1
+                                            break
+                                        walk_index += 1
+                                    continue
+                                if inner == inner_quote:
+                                    if inner_quote == "'" \
+                                            and not inner_ansi \
+                                            and seg_text[
+                                                walk_index + 1:
+                                                walk_index + 2] == "'":
+                                        walk_index += 2
+                                        continue
+                                    inner_quote = None
+                                    inner_ansi = False
+                                walk_index += 1
+                                continue
+                            if inner == '\\':
+                                walk_index += 2
+                                continue
+                            if inner == '$' and seg_text[
+                                    walk_index + 1:
+                                    walk_index + 2] == '{':
+                                brace_depth += 1
+                                walk_index += 2
+                                continue
+                            if inner == '$' and seg_text[
+                                    walk_index + 1:walk_index + 2] == '(':
+                                if seg_text[walk_index + 1:walk_index + 3] == '((' \
+                                        and _arithmetic_admit(seg_text, walk_index):
+                                    walk_index = _arithmetic_end(seg_text, walk_index)[0]
+                                else:
+                                    walk_index = _substitution_end(seg_text, walk_index)
+                                continue
+                            if inner == '`':
+                                walk_index += 1
+                                while walk_index < len(seg_text):
+                                    if seg_text[walk_index] == '\\':
+                                        walk_index += 2
+                                        continue
+                                    if seg_text[walk_index] == '`':
+                                        walk_index += 1
+                                        break
+                                    walk_index += 1
+                                continue
+                            if inner in ('"', "'"):
+                                inner_quote = inner
+                                inner_ansi = inner == "'" \
+                                    and walk_index > 0 \
+                                    and seg_text[walk_index - 1] == '$' \
+                                    and not _char_escaped(
+                                        seg_text, walk_index - 1)
+                            elif inner == '}':
+                                brace_depth -= 1
+                            walk_index += 1
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    if ch == '$' and seg_text[
+                            walk_index + 1:walk_index + 3] == '((' \
+                            and _arithmetic_end(stripped, at + (len(segment) - len(segment.lstrip())) + walk_index)[1]:
+                        arith_result = _arithmetic_end(seg_text, walk_index)
+                        walk_index = arith_result[0]
+                        if arith_result[2] > 0:
+                            arith_carry = arith_result[2]
+                            arith_cmd = False
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    if ch in ('"', "'"):
+                        walk_quote = ch
+                        walk_ansi_quote = ch == "'" \
+                            and walk_index > 0 \
+                            and seg_text[walk_index - 1] == '$' \
+                            and not _char_escaped(
+                                seg_text, walk_index - 1)
+                        cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                    elif ch == '(' and (cmd_pos or func_body_pending or after_for) \
+                            and _arithmetic_admit_span(stripped, at + (len(segment) - len(segment.lstrip())) + walk_index, after_for) \
+                            and seg_text[walk_index + 1:walk_index + 2] == '(' \
+                            and not (case_patterns
+                                     and case_patterns[-1][0]
+                                     and case_patterns[-1][4] == running
+                                     and (not case_headers
+                                          or case_headers[-1] is None)):
+                        arith_result = _arithmetic_end(seg_text, walk_index)
+                        walk_index = arith_result[0]
+                        if arith_result[2] > 0:
+                            arith_carry = arith_result[2]
+                            arith_cmd = True
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = True
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    elif ch == '(' and case_patterns \
+                            and case_patterns[-1][0] \
+                            and case_patterns[-1][3] \
+                            and not case_patterns[-1][2] \
+                            and case_patterns[-1][4] == running \
+                            and (not case_headers
+                                 or case_headers[-1] is None):
+                        case_patterns[-1][2] = True
+                        case_patterns[-1][3] = False
+                        cmd_pos = False
+                    elif ch == '(':
+                        running += 1
+                        paren_cmd_pos.append(cmd_pos)
+                        paren_func.append(prev_word_cmd)
+                        prev_word_cmd = False
+                        name_tail = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        if case_balances:
+                            case_balances[-1] += 1
+                        cmd_pos = True
+                    elif ch == ')':
+                        if case_depth == 0:
+                            running = max(0, running - 1)
+                            cmd_pos = paren_cmd_pos.pop() \
+                                if paren_cmd_pos else False
+                            if paren_func and paren_func.pop():
+                                func_body_pending = True
+                        elif case_balances and case_balances[-1] > 0:
+                            case_balances[-1] -= 1
+                            running = max(0, running - 1)
+                            cmd_pos = paren_cmd_pos.pop() \
+                                if paren_cmd_pos else False
+                            if paren_func and paren_func.pop():
+                                func_body_pending = True
+                        elif case_depth > 0:
+                            cmd_pos = True
+                            if case_patterns:
+                                case_patterns[-1][0] = False
+                                case_patterns[-1][1] = False
+                                case_patterns[-1][2] = False
+                        else:
+                            cmd_pos = False
+                        prev_word_cmd = False
+                        after_function_kw = False
+                    elif ch == '`':
+                        walk_index += 1
+                        while walk_index < len(seg_text):
+                            if seg_text[walk_index] == '\\':
+                                walk_index += 2
+                                continue
+                            if seg_text[walk_index] == '`':
+                                walk_index += 1
+                                break
+                            walk_index += 1
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        continue
+                    elif ch == '[' and (cmd_pos or func_body_pending) \
+                            and seg_text[walk_index + 1:walk_index + 2] \
+                            == '[' \
+                            and (walk_index + 2 >= len(seg_text)
+                                 or seg_text[walk_index + 2] in ' \t') \
+                            and not (case_patterns
+                                     and case_patterns[-1][0]
+                                     and case_patterns[-1][4] == running
+                                     and (not case_headers
+                                          or case_headers[-1]
+                                          is None)):
+                        cond_end = _conditional_end(seg_text, walk_index)
+                        if cond_end < 0:
+                            in_conditional = True
+                            walk_index = len(seg_text)
+                        else:
+                            walk_index = cond_end
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        cmd_pos = not in_conditional
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                        name_tail = False
+                        continue
+                    elif ch in ';&|':
+                        if case_patterns and case_patterns[-1][0] \
+                                and case_patterns[-1][4] == running \
+                                and ch == '|':
+                            case_patterns[-1][1] = True
+                            cmd_pos = False
+                        else:
+                            if case_patterns \
+                                    and not case_patterns[-1][0] \
+                                    and case_patterns[-1][4] \
+                                    == running \
+                                    and ((ch == ';' and walk_index > 0
+                                          and seg_text[walk_index - 1]
+                                          == ';')
+                                         or (ch == '&'
+                                             and walk_index > 0
+                                             and seg_text[
+                                                 walk_index - 1]
+                                             == ';')):
+                                case_patterns[-1][0] = True
+                                case_patterns[-1][1] = False
+                                case_patterns[-1][2] = False
+                                case_patterns[-1][3] = True
+                            if (ch == '&' and walk_index > 0
+                                    and seg_text[walk_index - 1]
+                                    in '><'
+                                    and not _char_escaped(
+                                        seg_text,
+                                        walk_index - 1)) \
+                                    or (ch == '|'
+                                        and walk_index > 0
+                                        and seg_text[
+                                            walk_index - 1]
+                                        == '>'
+                                        and not _char_escaped(
+                                            seg_text,
+                                            walk_index - 1)):
+                                cmd_pos = False
+                            else:
+                                cmd_pos = True
+                            prev_word_cmd = False
+                            func_body_pending = False
+                            after_function_kw = False
+                    elif ch.isalnum() or ch == '_':
+                        tok_end = walk_index
+                        while tok_end < len(seg_text) and (
+                                seg_text[tok_end].isalnum()
+                                or seg_text[tok_end] == '_'):
+                            tok_end += 1
+                        token = seg_text[walk_index:tok_end]
+                        bounded = tok_end >= len(seg_text) or \
+                            seg_text[tok_end] in ' \t;&|()<>'
+                        word_cmd_pos = cmd_pos
+                        word_after_function = after_function_kw
+                        hdr = case_headers[-1] \
+                            if case_headers else None
+                        if hdr is not None and running == hdr[1]:
+                            standalone = walk_index == 0 or seg_text[
+                                walk_index - 1] in ' \t'
+                            if bounded and token == 'in' \
+                                    and standalone and hdr[0]:
+                                if case_patterns:
+                                    case_patterns[-1][3] = True
+                                case_headers[-1] = None
+                                cmd_pos = True
+                            else:
+                                if tok_end >= len(seg_text) \
+                                        or seg_text[tok_end] in ' \t':
+                                    hdr[0] = True
+                                cmd_pos = False
+                            walk_index = tok_end
+                            continue
+                        if hdr is not None and not cmd_pos:
+                            walk_index = tok_end
+                            continue
+                        if name_tail:
+                            if case_patterns \
+                                    and case_patterns[-1][0]:
+                                case_patterns[-1][3] = False
+                            walk_index = tok_end
+                            continue
+                        hyphen_word = walk_index > 0 \
+                            and seg_text[walk_index - 1] == '-'
+                        kw_bounded = bounded and not hyphen_word
+                        pat = case_patterns[-1] \
+                            if case_patterns \
+                            and case_patterns[-1][4] == running \
+                            else None
+                        in_pat = pat is not None and pat[0]
+                        if in_pat:
+                            pat[3] = False
+                        esac_popped = False
+                        if kw_bounded and (cmd_pos
+                                           or func_body_pending) \
+                                and token == 'case' and not in_pat:
+                            case_depth += 1
+                            case_balances.append(0)
+                            case_patterns.append(
+                                [True, False, False, False, running])
+                            case_headers.append([False, running])
+                        elif kw_bounded and cmd_pos \
+                                and token == 'esac' \
+                                and not (in_pat and pat[1]) \
+                                and (not case_patterns
+                                     or case_patterns[-1][4]
+                                     == running):
+                            case_depth = max(0, case_depth - 1)
+                            if case_balances:
+                                case_balances.pop()
+                                esac_popped = True
+                            if case_patterns:
+                                case_patterns.pop()
+                            if case_headers:
+                                case_headers.pop()
+                        if in_pat or not (kw_bounded and (cmd_pos
+                                          or func_body_pending)
+                                          and token in (
+                                              'then', 'do', 'else',
+                                              'elif', 'if', 'while',
+                                              'until', 'function',
+                                              'time', 'coproc')):
+                            cmd_pos = False
+                        if esac_popped:
+                            cmd_pos = True
+                        walk_flag_hyphen_ok = hyphen_word and (
+                            walk_index - 1 == 0
+                            or seg_text[walk_index - 2] != '-')
+                        if kw_bounded and func_body_pending \
+                                and token in ('if', 'while', 'until'):
+                            cmd_pos = True
+                        if kw_bounded and word_cmd_pos \
+                                and token in ('fi', 'done') \
+                                and not in_pat:
+                            cmd_pos = True
+                        walk_flag_word = time_prefix \
+                            and walk_flag_hyphen_ok \
+                            and token == 'p' and bounded \
+                            and not time_flag_used
+                        if walk_flag_word:
+                            cmd_pos = True
+                            time_flag_used = True
+                        if bounded and token == 'time' \
+                                and word_cmd_pos \
+                                and not hyphen_word:
+                            time_prefix = True
+                            time_flag_used = False
+                        elif not walk_flag_word:
+                            time_prefix = False
+                        if word_after_function:
+                            func_body_pending = True
+                            after_function_kw = False
+                        if bounded and token == 'for' \
+                                and (word_cmd_pos or func_body_pending) \
+                                and not hyphen_word \
+                                and not in_pat \
+                                and not (case_headers
+                                         and case_headers[-1] is not None):
+                            after_for = True
+                        if bounded and token == 'coproc' \
+                                and word_cmd_pos \
+                                and not hyphen_word:
+                            coproc_stage = 1
+                        elif coproc_stage == 1 and not (
+                                kw_bounded and token in (
+                                    'if', 'for', 'while', 'until',
+                                    'select', 'case')):
+                            coproc_stage = 2
+                            cmd_pos = True
+                        elif coproc_stage:
+                            coproc_stage = 0
+                        if kw_bounded and token == 'function' \
+                                and word_cmd_pos:
+                            after_function_kw = True
+                        if kw_bounded and token in (
+                                'if', 'for', 'while', 'until',
+                                'select', 'case'):
+                            func_body_pending = False
+                        if not word_after_function and (
+                                hyphen_word or token not in (
+                                    'if', 'for', 'while', 'until',
+                                    'select', 'case')):
+                            func_body_pending = False
+                        prev_word_cmd = word_cmd_pos
+                        name_tail = False
+                        walk_index = tok_end
+                        continue
+                    elif ch == '!':
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        if not (cmd_pos and (
+                                walk_index + 1 >= len(seg_text)
+                                or seg_text[walk_index + 1] in
+                                ' \t;&|()<>')):
+                            cmd_pos = False
+                        prev_word_cmd = False
+                        func_body_pending = False
+                        after_function_kw = False
+                    elif ch not in ' \t':
+                        if case_headers \
+                                and case_headers[-1] is not None:
+                            case_headers[-1][0] = True
+                        if case_patterns and case_patterns[-1][0]:
+                            case_patterns[-1][3] = False
+                        brace_handled = False
+                        if ch in '{}' and (
+                                walk_index + 1 >= len(seg_text)
+                                or seg_text[walk_index + 1]
+                                in ' \t;&|()<>') \
+                                and not (case_patterns
+                                         and case_patterns[-1][0]
+                                         and case_patterns[-1][4]
+                                         == running
+                                         and (not case_headers
+                                              or case_headers[-1]
+                                              is None)):
+                            if ch == '{' and (cmd_pos
+                                              or func_body_pending):
+                                cmd_pos = True
+                                func_body_pending = False
+                                brace_handled = True
+                            elif ch == '}' and cmd_pos:
+                                brace_handled = True
+                            if brace_handled:
+                                prev_word_cmd = False
+                                after_function_kw = False
+                                name_tail = False
+                        if brace_handled:
+                            pass
+                        elif ch not in _NAME_DELIMITERS and (
+                                name_tail or (prev_word_cmd
+                                    and walk_index > 0
+                                    and (seg_text[
+                                             walk_index - 1].isalnum()
+                                         or seg_text[
+                                             walk_index - 1]
+                                         == '_'))):
+                            name_tail = True
+                        else:
+                            prev_word_cmd = False
+                            func_body_pending = False
+                            after_function_kw = False
+                            name_tail = False
+                        if ch == '-' and time_prefix and (
+                                walk_index == 0
+                                or seg_text[walk_index - 1]
+                                in ' \t;&|({'):
+                            nxt = seg_text[
+                                walk_index + 1:walk_index + 2]
+                            nxt2 = seg_text[
+                                walk_index + 2:walk_index + 3]
+                            if nxt == '-' and (nxt2 == ''
+                                               or nxt2
+                                               in ' \t;&|()<>'):
+                                time_prefix = False
+                                time_dashdash = True
+                            elif not (nxt == 'p'
+                                      and not time_flag_used
+                                      and (nxt2 == ''
+                                           or nxt2
+                                           in ' \t;&|()<>')):
+                                cmd_pos = False
+                                time_prefix = False
+                        elif ch == '-' and time_dashdash:
+                            time_dashdash = False
+                        elif (ch != '-' or not time_prefix) \
+                                and not brace_handled:
+                            cmd_pos = False
+                    if ch in ' \t':
+                        name_tail = False
+                    walk_index += 1
                 seg_invocations, seg_terminated = _segment_invocations(
                     segment, shell, runner)
-                conditional = index > 0 and segments[index - 1] == ''
-                if seg_terminated and depth == 0 and not conditional:
+                conditional = _list_backgrounded(stripped[end:]) \
+                    or (index > 0 and segments[index - 1] == '') \
+                    or _has_single(before, '|') \
+                    or _has_single(following, '|') \
+                    or _has_single(following, '&')
+                if seg_terminated and not terminated \
+                        and not pending_terminated \
+                        and depth == 0 \
+                        and paren_depth + opens == 0 \
+                        and not conditional:
                     terminated = True
-                if first in _CONSTRUCT_OPENERS:
-                    depth += 1
+                    pending_head = stripped[at:]
+                paren_depth = running
+                _case_separator_transitions(case_patterns, following, paren_depth)
+                if not seg_carry:
+                    sc_segment = segment
+                    sc_check = not pat_ctx
+                    if pat_ctx:
+                        if words and words[0] == 'esac' \
+                                and not pat_alt:
+                            sc_check = True
+                        elif _pattern_close_index(segment) >= 0:
+                            sc_segment = segment[
+                                _pattern_close_index(segment) + 1:]
+                            sc_check = True
+                    if sc_check \
+                            and _segment_case_self_closed(
+                                sc_segment):
+                        openers -= 1
+                    depth += openers
+                if pending_terminated and depth == 0 \
+                        and paren_depth == 0:
+                    joined = pending_head + '\n' + '\n'.join(
+                        _strip_run_comment(line) for line in
+                        run_lines[pending_from + 1:line_index]) \
+                        + '\n' + stripped
+                    if _list_backgrounded(joined):
+                        pending_terminated = False
                 seg_recognised = {script.rsplit('/', 1)[-1] for script, _ in seg_invocations
                                   if script in _RUNNER_SCRIPTS or script in _EQUIVALENCE_SCRIPTS}
                 seg_unrecognised = {name for name in ('run_offline.py', 'ci_equivalence.py')
@@ -4274,6 +8306,22 @@ def _executor_problems(text):
                     problem = f'{job}: unrecognised executor reference: {name}'
                     if problem not in problems:
                         problems.append(problem)
+                if was_terminated:
+                    del problems[mute_mark:]
+            if terminated and (depth > 0 or paren_depth > 0):
+                pending_terminated = True
+                pending_from = line_index
+                pending_mark = len(problems)
+                terminated = False
+            elif pending_terminated and depth == 0 \
+                    and paren_depth == 0:
+                joined = pending_head + '\n' + '\n'.join(
+                    _strip_run_comment(line) for line in
+                    run_lines[pending_from + 1:line_index + 1])
+                if not _list_backgrounded(joined):
+                    terminated = True
+                    del problems[pending_mark:]
+                pending_terminated = False
         # Vendor validator and opt-in Desktop jobs have separate live contracts.
         if job in ('vendor-validator', 'live-synth'):
             continue
@@ -8217,7 +12265,8 @@ def _command_lines(text, _carry=None):
                 in_ansi = i > 0 and raw[i - 1] == '$' and (i - 1 in live_dollars or (i - 1 not in literal_dollars and _ansi_dollar(raw, i, live_dollars, literal_dollars)))
             if ch == '{' and opener_rest is None and not (
                     (i >= 1 and raw[i - 1] == '$')
-                    or (i >= 2 and raw[i - 2:i] == '${')):
+                    or (i >= 2 and raw[i - 2:i] == '${')
+                    or (frames and frames[-1][0] == 'param')):
                 prefix = ''.join(out)
                 assign = re.search(r'(?<![=<>!])[+\-*/%]?=\s*$', prefix)
                 if prefix.strip() == '' or prefix.rstrip()[-1] in ';{}':
@@ -9653,6 +13702,2510 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertTrue(any(
             problem == 'serial: missing executor invocation'
             for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (: >|case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"$(echo \"a & b\")\"\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"${x:-\"a & b\"}\"\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"$(echo \"a; b\")\" &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"${x:-\"a; b\"}\" &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo \"$(echo \"(\")\")\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo \"${x:-\"(\"}\")\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"`echo \"a & b\"`\"\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && echo \"`echo \"a; b\"`\" &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo `case x in a) echo ok;; esac`\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          echo `case x in a) echo ok;; esac`\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          f() case x in a) :;; esac\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          function f case x in a) :;; esac\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in (
+                '(function f() case x in a) :;; esac; exec true)',
+                '(function f-g case x in a) :;; esac; exec true)',
+                '(f--g() case x in a) :;; esac; exec true)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (function-foo echo case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (foo; (echo hi); echo case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for body in ('(if (true); \\: case; then :; fi)',
+                     '(if (true); ${x:-:} case; then :; fi)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for timed, expected in (
+                ('exec true && time if true; then :; fi &', 1),
+                ('exec true && time if true; then :; fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + timed + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, timed)
+        for body in (
+                '(time case a in a) :; exec true;; esac)',
+                '(time -p case a in a) :; exec true;; esac)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        for body in ('(time -case)', '(time -foo case)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for body in ('(time - case)', '(time --p case)',
+                     '(time -p -p case)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for closer, expected in (('fi &', 1), ('fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && if true; then\n"
+                    "          :\n"
+                    "          " + closer + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, closer)
+            if expected:
+                self.assertEqual(_executor_problems(text), [], closer)
+            else:
+                problems = _executor_problems(text)
+                self.assertTrue(any(
+                    problem == 'serial: missing executor invocation'
+                    for problem in problems), (closer, problems))
+        for head, closer, expected in (
+                ('exec true', 'fi &', 1),
+                ('echo a; exec true', 'fi &', 1),
+                ('echo a & exec true', 'fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + head
+                    + " && if true; then\n"
+                    "          :\n"
+                    "          " + closer + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, (head, closer))
+        for opener, closer, expected in (
+                ('exec true && echo $(: # )', ': ) &', 1),
+                ('exec true && echo $(: # )', ': )', 0),
+                ('exec true && echo $(:', ': ) &', 1),
+                ('exec true && echo $(:', ': )', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener
+                    + "\n"
+                    "          " + closer + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, (opener, closer))
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 (opener, closer))
+            else:
+                problems = _executor_problems(text)
+                self.assertTrue(any(
+                    problem == 'serial: missing executor invocation'
+                    for problem in problems),
+                    (opener, closer, problems))
+        for opener_line, closer, expected in (
+                ('exec true && time if true; then', 'fi &', 1),
+                ('exec true && time if true; then', 'fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener_line
+                    + "\n"
+                    "          :\n"
+                    "          " + closer + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, (opener_line, closer))
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && if true; then\n"
+                "          :\n"
+                "          fi & python3 tests/run_offline.py;"
+                " exec true\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for closing, expected in (('fi && echo done &', 1),
+                                  ('fi && echo done', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && if true; then\n"
+                    "          echo hi\n"
+                    "          " + closing + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, closing)
+        for opener_line in (
+                'exec true && time ! if true; then',
+                'exec true && time -p ! if true; then'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener_line
+                    + "\n"
+                    "          echo hi\n"
+                    "          fi &\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [],
+                             opener_line)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                opener_line)
+        for body in ("(echo $'\\'a')", "(echo $'\\'')"):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+        for opener in ('time -p -p if true', 'time -- -p if true',
+                       'time -- -- if true'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                opener)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && if true; then\n"
+                "          echo hi\n"
+                "          fi && if true; then\n"
+                "          echo bye\n"
+                "          fi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo ${x:-$'\\'})'})\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in x) [[ a == a ]] esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for body in (
+                '([[ $(echo ]]) == x ]]; exec true)',
+                '(coproc case x in x) : ;; esac; exec true)',
+                '(coproc MYPROC case x in x) : ;; esac;'
+                ' exec true)',
+                '(f@x() case x in x) : ;; esac; exec true)',
+                '(function f@x case x in x) : ;; esac;'
+                ' exec true)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        for opener in ('exec true && time coproc if true',
+                       'exec true && time coproc MYPROC if true'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener
+                    + "; then\n"
+                    "          :\n"
+                    "          fi &\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], opener)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                opener)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          ( [[ $(case x in x) echo ]] ;; esac)"
+                " == a ]] ; exec true )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in [[ ) : ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          ([[ a == a && \"x\" == \"x\" ]])\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo $((case)) && exec true)\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in ('((echo a); exec true)',
+                     '((echo a)\n          exec true)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo $((echo a) | cat); exec true)\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in (
+                '(f() if case x in a) : ;; esac; then :; fi;'
+                ' exec true)',
+                '(function f if case x in a) : ;; esac;'
+                ' then :; fi; exec true)',
+                '(f() { case x in a) : ;; esac; };'
+                ' exec true)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        for body in (
+                '(case x in x) if true; then :; fi esac)',
+                '(case x in x) while false; do :; done esac)',
+                '(for ((case=0; case<1; case++)); do :;'
+                ' done)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for body in ('((echo a; echo b); exec true)',
+                     '((\n          echo a\n'
+                     '          ); exec true)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], body)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                body)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in x) if true; then :; fi"
+                " esac)\n"
+                "          exec true\n"
+                "          echo run_offline.py\n")
+        problems = _executor_problems(text)
+        self.assertFalse(any(
+            'unrecognised executor reference' in problem
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (f() for ((; case < 0; )); do :;"
+                " done)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (echo $((echo a; echo b) && echo c);"
+                " exec true)\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in ('(( 1 && case ))', '(( 1 && if ))',
+                     'echo $(( 1 && case ))',
+                     'echo $(( 1 && if ))'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for closer, expected in (('fi &', 1), ('fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && ! ! if true; then\n"
+                    "          :\n"
+                    "          " + closer + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, closer)
+        for opener_line, middle, expected in (
+                ('exec true && if true; then if true; then',
+                 'fi\n          fi &', 1),
+                ('exec true && if true; then if true; then',
+                 'fi\n          fi', 0),
+                ('exec true && f() if true; then', 'fi &', 1),
+                ('exec true && function f if true; then',
+                 'fi &', 1),
+                ('exec true && f() if true; then', 'fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + opener_line
+                    + "\n"
+                    "          :\n"
+                    "          " + middle + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, (opener_line, middle))
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 (opener_line, middle))
+        for middle, expected in (('fi; then\n          :\n'
+                                   '          fi &', 1),
+                                  ('fi; then\n          :\n'
+                                   '          fi', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && if if true; then\n"
+                    "          :\n"
+                    "          " + middle + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, middle)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && if true; then\n"
+                "          if true; then\n"
+                "          :\n"
+                "          fi fi\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && if true; then\n"
+                "          if true; then\n"
+                "          :\n"
+                "          fi else if true; then\n"
+                "          :\n"
+                "          fi\n"
+                "          fi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && case x in\n"
+                "          fi ) : ;;\n"
+                "          esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && case x in\n"
+                "          if ) : ;;\n"
+                "          esac\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && if true; then\n"
+                "          case x in\n"
+                "          a) : ;;\n"
+                "          esac else if true; then\n"
+                "          :\n"
+                "          fi\n"
+                "          fi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && case x in\n"
+                "          a) if true; then\n"
+                "          :\n"
+                "          fi ;;\n"
+                "          esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          exec true && case x in\n"
+                "          x)if true; then\n"
+                "          :\n"
+                "          fi\n"
+                "          ;;\n"
+                "          esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for arm in ('x) esac', 'x)esac'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          case x in\n"
+                    "          " + arm + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                arm)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (arm, problems))
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          case x in\n"
+                "          \"$(echo a) if true\" ) : ;;\n"
+                "          esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          case y in\n"
+                "          (x) if true; then\n"
+                "          :\n"
+                "          fi\n"
+                "          exec true\n"
+                "          ;;\n"
+                "          esac\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          case y in\n"
+                "          (x) esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          if true; then\n"
+                "          case y in\n"
+                "          x) esac else if false; then\n"
+                "          :\n"
+                "          fi\n"
+                "          exec true\n"
+                "          fi\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in ('case x in\n          fi ) esac',
+                     'case x in\n          done ) esac',
+                     'case x in\n          x | esac ) esac',
+                     'case x in esac',
+                     'case x in x) esac'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for body, expected in (
+                ('exec true && case esac in\n'
+                 '          a) : ;;\n'
+                 '          esac &', 1),
+                ('exec true && case x in a) echo esac\n'
+                 '          ;;\n'
+                 '          esac &', 1),
+                ('if case x in esac; then\n'
+                 '          :\n'
+                 '          fi\n'
+                 '          exec true', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, body)
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 body)
+        for body, expected in (
+                ('case x in\n          a) case y in esac ;;\n'
+                 '          esac\n          exec true', 0),
+                ('case x in b) echo $(echo hi) esac\n'
+                 '          exec true\n          esac', 1),
+                ('case x in b) echo foo\\) esac\n'
+                 '          exec true\n          esac', 1),
+                ('case "a b" in esac\n          exec true', 0),
+                ('case $(echo a b) in esac\n'
+                 '          exec true', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, body)
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 body)
+        for body in ('case x in esac>/dev/null',
+                     'case x in\n          a) [[ -n x ]] esac\n'
+                     '          exec true',
+                     'case x in\n'
+                     '          a) case y in esac esac\n'
+                     '          exec true'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            if not body.startswith('case x in\n'):
+                text = text.replace('python3 tests', 'exec true\n'
+                                      '          python3 tests')
+                # the esac>/dev/null form already ends the case;
+                # its exec line is the body line itself
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for body, expected in (
+                ('if true; then\n          case x in\n'
+                 '          a) esac fi\n          exec true', 0),
+                ('case x in\n          a) case y in\n'
+                 '          b) esac esac\n          exec true', 0),
+                ('case x in\n          a) echo fi esac\n'
+                 '          exec true\n          esac', 1),
+                ('case x in\n          a) echo done esac\n'
+                 '          exec true\n          esac', 1),
+                ('case x in\n          a) echo [[ ]] esac\n'
+                 '          exec true\n          esac', 1)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, body)
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 body)
+        for arm, expected in (
+                ('a) echo then fi esac', 1),
+                ('a) echo if [[ x ]] esac', 1),
+                ('a) >fi esac', 1),
+                ('a) time case y in esac esac', 0),
+                ('a) ! case y in esac esac', 0),
+                ('a) ! [[ x ]] esac', 0),
+                ('a) coproc MYPROC case y in esac esac', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && case x in\n"
+                    "          " + arm + "\n"
+                    "          ;;\n"
+                    "          esac &\n"
+                    "          python3 tests/run_offline.py\n")
+            if not expected:
+                text = text.replace(';;\n          esac &',
+                                      'exec true')
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, arm)
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 arm)
+        for arm, expected in (
+                ('a) echo then fi esac', 1),
+                ('a) echo if [[ x ]] esac', 1),
+                ('a) >fi esac', 1),
+                ('a) time case y in esac esac', 0),
+                ('a) ! case y in esac esac', 0),
+                ('a) ! [[ x ]] esac', 0),
+                ('a) coproc MYPROC case y in esac esac', 0),
+                ('x) time -p case y in y) esac', 1),
+                ('x) time -- case y in y) esac', 1),
+                ('x) function f case y in y) esac', 1),
+                ('x) (case y in y) esac)', 1),
+                ('x) { case y in y) esac; }', 1)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          exec true && case x in\n"
+                    "          " + arm + "\n"
+                    "          ;;\n"
+                    "          esac &\n"
+                    "          python3 tests/run_offline.py\n")
+            if not expected:
+                text = text.replace(';;\n          esac &',
+                                      'exec true')
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, arm)
+            if expected:
+                self.assertEqual(_executor_problems(text), [],
+                                 arm)
+        for arm, arm_esac in (
+                ('a) (( case )) esac', ''),
+                ('a) [[ (case == b) ]] esac', ''),
+                ('a) ((if + 1))', 'esac\n          '),
+                ('a) ((case + 1))', 'esac\n          ')):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          case x in\n"
+                    "          " + arm + "\n"
+                    "          " + arm_esac + "exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                arm)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (arm, problems))
+        for arm in ('x) ! ((if + 1)) ;;',
+                    'x) time ((if + 1)) ;;',
+                    'x) if ((if + 1)); then :; fi ;;',
+                    'x) if ((case + 1)); then :; fi ;;',
+                    'x) (case y in esac)'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          case x in\n"
+                    "          " + arm + "\n"
+                    "          esac\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                arm)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (arm, problems))
+        for arm in ('x) (case y in esac) esac',):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n"
+                    "          case x in\n"
+                    "          " + arm + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                arm)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (arm, problems))
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          case x in\n"
+                "          x) ((if true; then echo ok; fi); :) ;;\n"
+                "          y) exec true ;;\n"
+                "          esac\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for body in ('case a in\n'
+                     '          a) ( case x in esac) esac',
+                     'case a in\n'
+                     '          a) (! case x in esac) esac',
+                     'case a in\n'
+                     '          a) (time case x in esac) esac'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          exec true\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                body)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (body, problems))
+        for body, expected in (
+                ('if true; then\n          :\n'
+                 '          fi>/dev/null\n          exec true', 0),
+                ('if true; then\n          :\n'
+                 '          fi>/dev/null', 1)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + body + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, body)
+            if not expected:
+                problems = _executor_problems(text)
+                self.assertTrue(any(
+                    problem == 'serial: missing executor invocation'
+                    for problem in problems), (body, problems))
+        for subshell in ('echo hi | exec true', 'exec true | cat',
+                         'exec true &', '(echo hi\n'
+                         '          exec true\n'
+                         '          )'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + subshell + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], subshell)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                subshell)
+        for commented in ('exec true # a | b', 'exec true # a & b'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + commented + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                commented)
+            problems = _executor_problems(text)
+            self.assertTrue(any(
+                problem == 'serial: missing executor invocation'
+                for problem in problems), (commented, problems))
+        for chained, expected in (
+                ('exec true && echo hi', 0),
+                ('exec true || echo hi', 0),
+                ('echo hi & exec true', 0),
+                ('(echo hi)\n          exec true', 0)):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + chained + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'),
+                expected, chained)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          if true; then\n"
+                "          x=$(echo hi)\n"
+                "          exec true\n          fi\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (x=$(echo hi)\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          echo '('\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo ')'\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo hi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true; echo hi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo hi & "
+                "echo bye\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          echo \\(\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        for quoted_list in ("exec true && echo 'a&b'",
+                            'exec true && echo a\\&b',
+                            'exec true && cat <&0'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: |\n          " + quoted_list + "\n"
+                    "          python3 tests/run_offline.py\n")
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 0,
+                quoted_list)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo 'a;b' &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && (echo hi &)\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          case x in\n"
+                "            x) echo hi ;;\n"
+                "          esac\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo ${x:-)}\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo ${x:-'}'})\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          case x in x) ( case y in"
+                " y) echo hi ;; esac; exec true ) ;; esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo ${x:-&}\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo ${x:-;} &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo ${x:-(} &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo ${x:-{})\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo ${x:-${y}})\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo ${x:-{} &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo hi |& cat\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true |& cat\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          case x in\n"
+                "            x) case y in y) : ;; esac ;;\n"
+                "            *) : ;;\n"
+                "          esac\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x) : ;; esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x) : ;& esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x) : ;; esac\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && (case x in"
+                " x) : ;; esac &)\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && (case x in"
+                " x) echo hi ;; esac; echo bye) &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && (echo hi;"
+                " case x in x) : ;; esac) &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x) echo hi & esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x) : esac ;; esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && if true;"
+                " then :; fi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && if true;"
+                " then :; fi\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && while false;"
+                " do :; done &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && for i in"
+                " a b; do :; done &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        self.assertTrue(
+            _list_backgrounded(' && { echo hi; } &'))
+        self.assertFalse(
+            _list_backgrounded(' && { echo hi & }'))
+        self.assertTrue(
+            _list_backgrounded(' && if"a;b" && echo hi &'))
+        self.assertTrue(
+            _list_backgrounded(' && if"a b" && echo hi &'))
+        self.assertTrue(
+            _list_backgrounded(' && { echo hi; }>/dev/null &'))
+        self.assertTrue(
+            _list_backgrounded(' && { echo } ; } &'))
+        self.assertTrue(
+            _list_backgrounded(' && { echo {; } &'))
+        self.assertTrue(
+            _list_backgrounded(' && { { :; } } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && (if case x in x) true ;; esac; then :; fi &)'))
+        self.assertTrue(
+            _list_backgrounded(' && ! { true; } &'))
+        self.assertTrue(
+            _list_backgrounded(' && ! if true; then :; fi &'))
+        self.assertTrue(
+            _list_backgrounded(' && { then} &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { if true; then :; fi } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { while false; do :; done } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in x) : ;; esac } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case ! in x) : ;; esac } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case ! in x) : ;; esac &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi & case ! in x) : ;; esac }'))
+        self.assertTrue(_list_backgrounded(
+            ' && &>case echo hi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && &>if echo hi &'))
+        self.assertFalse(_list_backgrounded(
+            ' && &>case echo hi'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi >&{; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi <&{; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi >&case x in; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi >&{; }'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo \\|&'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo \\|'))
+        self.assertTrue(_list_backgrounded(
+            ' && : >|case &'))
+        self.assertFalse(_list_backgrounded(
+            ' && : >|case'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo `:; :` &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo `: &`'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo `&`'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo `:` &'))
+        self.assertTrue(_list_backgrounded(
+            ' && select x in y; do :; done &'))
+        self.assertFalse(_list_backgrounded(
+            ' && select x in y; do :; done'))
+        self.assertTrue(_list_backgrounded(
+            ' && f() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f () { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f() { :; }; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f() { :; }'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo \\>& }'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo \\<& }'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo \\>& } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { : `echo \\\\"`; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { : `echo \\\\(`; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { : `echo \\\\"`; }'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { function f { :; }; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && my-func() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { my-func() { :; }; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-func { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { function my-func { :; }; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && function my-func { :; }'))
+        self.assertTrue(_list_backgrounded(
+            ' && f() if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f() case x in a) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f() case x in a) : ;; {) : ;; esac; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f() if true; then :; fi'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-func() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-func () { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-func() if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-func-2 { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function my-if { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { function my-func() { :; }; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { function my-func () { :; }; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f:g() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f.g() { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f:g { :; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f:g() { :; }; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f:g() { :; }'))
+        self.assertTrue(_list_backgrounded(
+            ' && for ((i=0; i<1; i++)) do echo if; done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && for ((i=0; i<1; i++)) do echo case; done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { for ((i=0; i<1; i++)) do echo case; done; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { for ((i=0; i<1; i++)) do echo {; done; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && for ((i=0; i<1; i++)) do echo case; done'))
+        self.assertTrue(_list_backgrounded(
+            ' && time if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && time -p if true; then :; fi &'))
+        self.assertFalse(_list_backgrounded(
+            ' && time if true; then :; fi'))
+        self.assertTrue(_list_backgrounded(
+            ' && f+g() { :; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f+g() { :; }'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $[1 & 1]'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $[1 & 1] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo $[1 & 1]; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { :; time -p (echo hi) } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { :; (time -p case x in a) :;; esac) } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { :; time -p (echo hi) }'))
+        self.assertTrue(_list_backgrounded(
+            ' && time -if &'))
+        self.assertTrue(_list_backgrounded(
+            ' && time -case &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time -if; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && time -foo if &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time; -case; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time - if; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time - case; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time --p if; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { time -p -p if; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && coproc X if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && coproc if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && coproc X { :; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && coproc X if true; then :; fi'))
+        self.assertTrue(_list_backgrounded(
+            ' && f@x() if true; then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && if true\nthen\n  if true; then :\n  fi\nfi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in\na) : ;;\nesac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && {\n  :\n} &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in\na) echo hi;\n'
+            '   if true; then :; fi ;;\nesac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ x == x && if == if ]] &'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ x == x && if == if ]]'))
+        self.assertFalse(_list_backgrounded(
+            " && printf %s $'a\\'&b'"))
+        self.assertTrue(_list_backgrounded(
+            " && printf %s $'a\\'&b' &"))
+        self.assertTrue(_list_backgrounded(
+            " && echo \\$'a\\' &"))
+        self.assertTrue(_list_backgrounded(
+            " && { echo \\$'a\\' ; } &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $'\\' ]]' == x ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && echo ${x:-$'\\'}&'}"))
+        self.assertTrue(_list_backgrounded(
+            " && echo ${x:-$'\\'}'} &"))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: # )\n: ) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: # )\n: )'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(echo x # )\n) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(echo a#b) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(echo $#) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(echo \\#) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: # )'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(\\\n# )\n: ) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(\\\n# )\n: )'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: $(# )\n: ) ) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: $(# )\n: ) )'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(:; (:)# )\n: ) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(:; (:)# )\n: )'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(case x in a) # )\n ;; esac) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(case x in a) # )\n ;; esac)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: <(:)#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: <(:)#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: >(:)#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: >(:)#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: <\\\n(:)#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: <\\\n(:)#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: $\\\n(:)#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: $\\\n(:)#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(case a in <(:)#x) :;; esac) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(case a in <(:)#x) :;; esac)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(case a#b in *) :;; esac) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(case a#b in *) :;; esac)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $( ((1))# )\n:) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $( ((1))# )\n:)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: "$\\\n(: "x # )" )"#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: "$\\\n(: "x # )" )"#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(: "$\\\n\\\n(: "x # )" )"#x) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(: "$\\\n\\\n(: "x # )" )"#x)'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $([[ "$\\\n\\\n(: "x # ]] )" )"'
+            ' == x ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $([[ "$\\\n\\\n(: "x # ]] )" )"'
+            ' == x ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $([[ x == x # ]] )\n ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $([[ x == x # ]] )\n ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $([[ -e <(: ]] ) ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $([[ -e <(: ]] ) ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $([[ -e <\\\n(: ]] ) ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $([[ -e <\\\n(: ]] ) ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $(\\\ncase x in x) :;; esac)#x &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $(\\\ncase x in x) :;; esac)#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x == !# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x == !# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x == a!# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x == a!# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ a|# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ a|# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ a(#) ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ a(#) ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ (#) ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ (#) ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ |# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ |# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ (a)# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ (a)# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x == +(b)# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x == +(b)# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ a||# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ a||# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'exec true $([[ x =~ a\\||# ]])#x &'))
+        self.assertFalse(_list_backgrounded(
+            'exec true $([[ x =~ a\\||# ]])#x'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ ! (x)# ]] )\n ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ ! (x)# ]] )\n ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ ! (# ]] )\n x ) ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ ! (# ]] )\n x ) ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ a =~ b&&# ]] )\n c ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ a =~ b&&# ]] )\n c ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ (a == b)# ]] )\n ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ (a == b)# ]] )\n ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ (a =~ b)# ]] )\n ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ (a =~ b)# ]] )\n ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ (-n a)# ]] )\n ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ (-n a)# ]] )\n ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ (a == +(b))# ]] )\n ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ (a == +(b))# ]] )\n ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ a =~ \\\n(#) ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ a =~ \\\n(#) ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ a =~ \\\n|# ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ a =~ \\\n|# ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ a =\\\n~ (#) ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ a =\\\n~ (#) ]])'))
+        self.assertTrue(_list_backgrounded(
+            'echo $([[ a =~ b&\\\n&# ]] )\n c ]]) &'))
+        self.assertFalse(_list_backgrounded(
+            'echo $([[ a =~ b&\\\n&# ]] )\n c ]])'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ (a == b)]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f() [[ a == b && if == if ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f [[ a == b && if == if ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f() [[ a == b && if == if ]]; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f() [[ a == b && if == if ]]'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ ${x:- ]] & } == a ]]'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ ${x:- ]] } == a && if == if ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { :; [[ a == a ]] } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && if true; then [[ a == a ]] fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x) [[ a == a ]] esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && if [[ a == a ]] then :; fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(echo ]]) == x && if == if ]] &'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ $(echo ]] &) == x ]]'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case x in x) echo ]] ;; esac) == a ]] &'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ $(case x in x) echo ]] & ;; esac) == a ]]'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in [[ ) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in [[ ) : ;; esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in (x) echo x ;; esac) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in a) : ;& b) echo ]] ;; esac)"
+            " == ']]' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in a|esac) echo ]] ;; esac)"
+            " == ']]' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in esac) == '' ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $(case x in a) case y in b) echo ]] &"
+            " ;; esac ;; esac) == '' ]]"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in a) :;; esac;"
+            " case $(echo hi) in a) echo ']]' ;; esac)"
+            " == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in case) echo ]] ;; esac)"
+            " == '' ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $(case x in case) echo ]] & ;; esac)"
+            " == '' ]]"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case $(case y in b) echo x ;; esac)"
+            " in x) echo ]] ;; esac) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case in in esac) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case $(echo in) in esac) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case x in $(echo a) | case) echo ]]'
+            ' ;; esac) == "]]" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case x in $( (echo a) )) echo ]]'
+            ' ;; esac) == "]]" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case \\x in a) echo ]] ;; esac)'
+            ' == "]]" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case - in a) echo ]] ;; esac)'
+            ' == "]]" ]] &'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ $(case \\x in a) echo ]] & ;; esac)'
+            ' == "]]" ]]'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(case x-in in esac) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( : case x in ) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( \\: case x in ) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( -case x in ) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( case x in (esac) echo ]] ;; esac )"
+            " == '' ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $( case x in (esac) echo ]] & ;; esac )"
+            " == '' ]]"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( echo hi >&case x in ) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( echo hi >|case x in ) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(echo if case x in) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(echo -if case x in) == x ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $(case x in a|if|esac) echo ]] &"
+            " ;; esac) == x ]]"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $(case x in !|esac) echo ]] &"
+            " ;; esac) == x ]]"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case $(if true; then case x in x)"
+            " : ; esac; fi) in *) echo ]] ;; esac)"
+            " == a ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case y in y) (case x in x) (echo a)"
+            " esac) ;; z) echo ]] ;; esac) == a ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case y in y) (case x in x)"
+            " if true; then :; fi esac) ;; z) echo ]]"
+            " ;; esac) == a ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case y in y) (case x in x)"
+            " while false; do :; done esac) ;; z) echo ]]"
+            " ;; esac) == a ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case y in y) (case x in x) { :; }"
+            " esac) ;; z) echo ]] ;; esac) == a ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in }esac) echo ]] ;; esac)"
+            " == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $((if)) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $((case)) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && ((case)) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $((if))'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(echo $((case + in))) == 0 ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(time -p case x in x) echo ]] ;; esac)"
+            " == ']]' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(coproc MYPROC case x in x) echo ]]"
+            " ;; esac) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(f() case x in x) echo ]] ;; esac;"
+            " f) == ']]' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(function f case x in x) echo ]]"
+            " ;; esac; f) == ']]' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $( ((1))) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(time -- case x in x) echo ]]'
+            ' ;; esac) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(time -p -- case x in x) echo ]]'
+            ' ;; esac) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(time - -p case x in) == "" ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(( case + in )) == 0 ]] &'))
+        self.assertFalse(_list_backgrounded(
+            ' && : ${x:-$(printf x})&}'))
+        self.assertTrue(_list_backgrounded(
+            ' && : ${x:-$(printf x})&} &'))
+        self.assertTrue(_list_backgrounded(
+            ' && echo $((echo a); (echo b)) &'))
+        self.assertFalse(_list_backgrounded(
+            ' && echo $((echo a) &)'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $((echo a); echo ]]) == x ]] &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $(echo $((echo a); (echo b))) ]] &'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(f() if ! case x in a) echo ]]"
+            " ;; esac; then :; fi) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(f() if time case x in a) echo ]]"
+            " ;; esac; then :; fi) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(f() for case in x in; do echo hi;"
+            " done) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in a) :; esac) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in a) ( : ) esac) == x ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(function f-g case x in a) echo ]]"
+            " ;; esac) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(function f-g { case x in a) echo ]]"
+            " ;; esac; }) == '' ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(case x in function) echo case;;"
+            " esac) == case ]] &"))
+        self.assertFalse(_list_backgrounded(
+            " && [[ $(case x in function) echo case;;"
+            " esac) == case ]]"))
+        self.assertFalse(_list_backgrounded(
+            'exec true && (((case x in a) :;; esac);'
+            ' (echo hi)) && echo bye &)'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(time (true) > case > x > in)"
+            " == y ]] &"))
+        self.assertTrue(_list_backgrounded(
+            ' && f() (( case )) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && function f (( case )) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f() (( case )); } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { function f (( case )); } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && for ((if=0; if<1; if++)); do :; done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && for ((case=0; case<1; case++)); do :;'
+            ' done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && f() for ((; if < 0; )); do :; done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { f() for ((; case < 0; )); do :;'
+            ' done; } &'))
+        self.assertTrue(_list_backgrounded(
+            " && echo $(f() for ((; case < 0; ));"
+            " do :; done) &"))
+        self.assertTrue(_list_backgrounded(
+            ' && ((case x in a) echo hi;; esac); echo b) &'))
+        self.assertTrue(_list_backgrounded(
+            ' && [[ $([[ a == a || case == in ]]) ]] &'))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $(f-g() case x in a) echo ]] ;; esac)"
+            " ]] &"))
+        self.assertTrue(_list_backgrounded(
+            " && [[ $( { case y in b) echo ]] ;; esac;"
+            " } ) == x ]] &"))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ `echo ]] &` == x ]]'))
+        self.assertFalse(_list_backgrounded(
+            ' && [[ (a == b)]]'))
+        self.assertTrue(_list_backgrounded(
+            ' && f@x() { :; } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && f@x() if true; then :; fi'))
+        self.assertFalse(_list_backgrounded(
+            ' && function f { :; }'))
+        self.assertFalse(_list_backgrounded(
+            ' && my-func() { :; }'))
+        self.assertTrue(
+            _list_backgrounded(' && !if && echo hi &'))
+        self.assertTrue(
+            _list_backgrounded(' && !case && echo hi &'))
+        self.assertTrue(
+            _list_backgrounded(' && { !}; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi; (true) } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi & (true) }'))
+        self.assertTrue(_list_backgrounded(
+            ' && if true; then (true) fi &'))
+        self.assertTrue(_list_backgrounded(
+            ' && while false; do (true) done &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x) (true) esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi; (case x in x) : ;; esac) } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi & (case x in x) : ;; esac) }'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo hi; case x in x) esac } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi & case x in x) esac }'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x|case) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x|if) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x|while) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in x|esac) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case in in esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x-in in esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case $in in esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in (a) echo hi | cat ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in {) : ;; esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in x) : ;; {) : ;; esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case x in }) : ;; esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { echo $(case x in }) echo a;; esac); } &'))
+        self.assertFalse(_list_backgrounded(
+            ' && { case x in {) : ;; esac; }'))
+        self.assertFalse(_list_backgrounded(
+            ' && { case x in }) : ;; esac; }'))
+        self.assertFalse(_list_backgrounded(
+            ' && { echo hi & case x in {) : ;; esac; }'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in (a) case y in b) : ;;'
+            ' esac ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case "$x" in a) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case ${x} in a) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && { case "x" in a) : ;; esac; } &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case \\x in a) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case - in a) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case $(echo x) in a|if) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case x in $(echo a)|if) : ;; esac &'))
+        self.assertTrue(_list_backgrounded(
+            ' && case $(case x in x) echo x ;; esac)'
+            ' in x) : ;; esac &'))
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && { echo hi; }"
+                " &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && echo \\|&\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && : >|case &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && { echo hi &"
+                " }\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && if-foo &&"
+                " echo hi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          case-foo\n"
+                "          )\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && if\"a;b\""
+                " && echo hi &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case\"a;b\")\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\\: case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          if case x in\n"
+                "            x) true ;;\n"
+                "          esac; then :; fi\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case x in"
+                " x|case) : ;; esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          case x in x|case) : ;;"
+                " esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          case x in\n"
+                "            x|esac) : ;;\n"
+                "          esac\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          case x in\n"
+                "            x) : ;;\n"
+                "            y|case) : ;;\n"
+                "          esac\n"
+                "          )\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case in in esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case $in in esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in (a) echo hi | cat ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in a) case y in b) : ;;"
+                " esac esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case \"$x\" in a) : ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case $(echo x) in a|case) : ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in $(echo a)|case) : ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          exec true && case"
+                " $(case x in x) echo x ;; esac) in x) : ;;"
+                " esac &\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          case $(case x in x)"
+                " echo x ;; esac) in x) : ;; esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case x in esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case ! in x) : ;; esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (case ! in esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo hi >&case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (echo hi <&case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (!case)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                "          (case x in x) (true) esac)\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          echo hello world & "
+                "exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          case x in\n"
+                "            x) y=$(echo hi) ;;\n"
+                "          esac\n"
+                "          exec true\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 0)
+        problems = _executor_problems(text)
+        self.assertTrue(any(
+            problem == 'serial: missing executor invocation'
+            for problem in problems), problems)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n          (\n"
+                "          if true; then case x in\n"
+                "            x) : ;;\n"
+                "          esac\n"
+                "          fi\n"
+                "          exec true\n"
+                "          )\n"
+                "          python3 tests/run_offline.py\n")
+        self.assertEqual(_executor_problems(text), [])
+        self.assertEqual(
+            _runner_count(_workflow_steps(text), 'serial'), 1)
+        for chdir_form in ('-C .', '-C.'):
+            text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: env " + chdir_form
+                    + " python3 tests/run_offline.py\n")
+            self.assertEqual(_executor_problems(text), [], chdir_form)
+            self.assertEqual(
+                _runner_count(_workflow_steps(text), 'serial'), 1,
+                chdir_form)
+        text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: python tests/run_offline.py\n"
+                "      - run: env -C . python3 "
+                "tests/'test_props'.py\n")
+        self.assertEqual(
+            _executor_problems(text),
+            ['serial: direct suite invocation: tests/test_props.py'])
         text = ("jobs:\n  serial:\n    runs-on: ubuntu-latest\n"
                 "    steps:\n"
                 "      - run: |\n          false && exec true\n"
