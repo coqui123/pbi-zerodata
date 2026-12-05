@@ -6,17 +6,20 @@ Run: python tests/test_props.py
 """
 from __future__ import annotations
 
+import io
+import json
 import os
 import shutil
 import sys
 import tempfile
+from contextlib import redirect_stdout
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import common, mirror, props, tmdl, validate  # noqa: E402
+from pbz import cli, common, mirror, props, tmdl, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
@@ -102,13 +105,71 @@ def _block_and_cap_body(check, tmp) -> None:
           f"more={sales.get('more')!r}")
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
+def _final_push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs and not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", []))):
+        problems.append(f"push (TOM validates the TMDL): {res.get('result')} {errs}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push (TOM validates the TMDL): no TOM_PASSED evidence")
+    return problems
+
+
 def main() -> int:
+    original_cli_main = cli.main
+    verb_counts: dict[str, int] = {}
+
+    def counting_cli_main(argv=None, *, parser_only=False):
+        args = list(sys.argv[1:] if argv is None else argv)
+        i = 0
+        while i < len(args) and args[i].partition("=")[0] in ("--workspace", "--project"):
+            i += 1 if "=" in args[i] else 2
+        if i < len(args) and args[i] in ("set", "get"):
+            verb_counts[args[i]] = verb_counts.get(args[i], 0) + 1
+        return original_cli_main(args, parser_only=parser_only)
+
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
+    check(_final_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _final_push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
+
+    cli.main = counting_cli_main
+    try:
+        _run_checks(check)
+    finally:
+        cli.main = original_cli_main
+
+    check(verb_counts.get("set", 0) >= 1 and verb_counts.get("get", 0) >= 1,
+          f"CLI census: expected at least one set and get, got {verb_counts}")
+
+    if fails:
+        print("\n".join("FAIL " + f for f in fails))
+        return 1
+    print("ok")
+    return 0
+
+
+def _run_checks(check) -> None:
     def refused(fn, *args, code, **kw):
         try:
             fn(*args, **kw)
@@ -164,18 +225,40 @@ def main() -> int:
     check(r["result"] == "NOTHING_TO_CHANGE", f"idempotent: {r}")
     props.run(ws, project, "'Date'", ["dataCategory=Time"])
     check(props.get(ws, project, "'Date'")["objects"][0].get("dataCategory") == "Time", "mark date table category")
-    res = mirror.push(ws, project)
-    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-    check(res["result"] == "PUSHED" and not errs and not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])),
-          f"push (TOM validates the TMDL): {res.get('result')} {errs}")
+    def _integration_checks(check):
+        try:
+            res = mirror.push(ws, project)
+        except PbzError as e:
+            if e.code != "ENGINE_UNAVAILABLE":
+                raise
+            print("SKIP props integration: engine unavailable")
+            return
+        problems = _final_push_problems(res)
+        for problem in problems:
+            check(False, problem)
+        if not problems:
+            print("INTEGRATION props push TOM_PASSED ok")
+
+    cli_args = ["--workspace", root, "--project", project.name]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main([*cli_args, "set", "[Total Sales]", "description=CLI set"])
+    result = json.loads(buf.getvalue())
+    check(rc == 0 and result.get("result") == "CHANGED", f"CLI set: {rc} {result}")
+    g = props.get(ws, project, "[Total Sales]")["objects"][0]
+    check(g.get("description") == "CLI set", f"CLI set description: {g}")
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli.main([*cli_args, "get", "[Total Sales]"])
+    result = json.loads(buf.getvalue())
+    check(rc == 0 and any(obj.get("description") == "CLI set" for obj in result.get("objects", [])),
+          f"CLI get: {rc} {result}")
+
+    _integration_checks(check)
 
     block_and_cap_checks(check)
 
-    if fails:
-        print("\n".join("FAIL " + f for f in fails))
-        return 1
-    print("ok")
-    return 0
 
 
 if __name__ == "__main__":

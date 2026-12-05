@@ -8,8 +8,10 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,10 +49,70 @@ class CapabilitiesTests(unittest.TestCase):
     def test_report_validator_matches_validate_detection(self):
         present = "available" if os.path.exists(validate.REPORT_AUTHOR) else "unavailable"
         self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], present)
-        with patch("pbz.capabilities.os.path.exists", return_value=False):
-            self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "unavailable")
-        with patch("pbz.capabilities.os.path.exists", return_value=True):
-            self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "available")
+        for validator_exists, expected in ((True, "available"), (False, "unavailable")):
+            queried = []
+
+            def fake_exists(path):
+                queried.append(path)
+                return validator_exists and path == capabilities.REPORT_AUTHOR
+
+            with patch("pbz.capabilities.os.path.exists", side_effect=fake_exists):
+                out = capabilities.matrix()
+            status = out["features"]["report_validator"]["status"]
+            self.assertEqual(status, expected)
+            if validator_exists:
+                self.assertEqual(set(queried), {capabilities.REPORT_AUTHOR})
+            for bucket in ("available", "unavailable"):
+                self.assertEqual("report_validator" in out["buckets"].get(bucket, []), status == bucket)
+
+    def test_report_validator_relocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            validator = Path(tmp) / "validator"
+            validator.touch()
+            with patch("pbz.capabilities.REPORT_AUTHOR", str(validator)):
+                self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "available")
+            with patch("pbz.capabilities.REPORT_AUTHOR", str(validator.with_name("missing"))):
+                self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], "unavailable")
+
+    def test_validator_wrong_path_is_detectable(self):
+        real_matrix = capabilities.matrix
+
+        def wrong_path_matrix():
+            out = real_matrix()
+            out["features"]["report_validator"]["status"] = (
+                "available" if capabilities.os.path.exists("/nonexistent/unrelated-validator-path") else "unavailable"
+            )
+            return out
+
+        self._assert_validator_test_detects(wrong_path_matrix)
+
+    def test_validator_stale_bucket_is_detectable(self):
+        real_matrix = capabilities.matrix
+
+        def stale_bucket_matrix():
+            out = real_matrix()
+            buckets = out["buckets"]
+            name = "report_validator"
+            for source, target in (("available", "unavailable"), ("unavailable", "available")):
+                if name in buckets.get(source, []):
+                    buckets[source].remove(name)
+                    buckets.setdefault(target, []).append(name)
+                    break
+            else:
+                buckets.setdefault("unavailable", []).append(name)
+            return out
+
+        self._assert_validator_test_detects(stale_bucket_matrix)
+
+    def _assert_validator_test_detects(self, matrix):
+        case = CapabilitiesTests("test_report_validator_matches_validate_detection")
+        with patch("pbz.capabilities.matrix", side_effect=matrix):
+            case.setUp()
+            try:
+                with self.assertRaises(AssertionError):
+                    case.test_report_validator_matches_validate_detection()
+            finally:
+                case.tearDown()
 
     def test_cli_envelope_without_workspace(self):
         with patch("pbz.cli.find_workspace", side_effect=AssertionError("workspace discovery should not run")):

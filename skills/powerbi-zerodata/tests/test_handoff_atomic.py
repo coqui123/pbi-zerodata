@@ -34,6 +34,14 @@ def _files(root: str) -> dict[str, bytes]:
     return out
 
 
+def handoff_problems(root):
+    paths = list(Path(root).rglob("HANDOFF.md"))
+    if not paths:
+        return ["no HANDOFF.md found"]
+    return [path for path in paths
+            if "OUTSIDE" in path.read_text(encoding="utf-8")]
+
+
 class HandoffAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,8 +143,8 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertIn("checklist", out)
         self.assertNotIn("OUTSIDE", out["checklist"])
         self.assertNotIn("OUTSIDE", json.dumps(out))
+        self.assertFalse(handoff_problems(self.tmp.name))
         for path in Path(self.tmp.name).rglob("HANDOFF.md"):
-            self.assertNotIn("OUTSIDE", path.read_text(encoding="utf-8"))
             path.unlink()
         self.assertEqual(Path(outside_page).read_bytes(), payload)
 
@@ -158,6 +166,11 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(list(Path(self.tmp.name).rglob("HANDOFF.md")), [])
         self.assertEqual(Path(outside_page).read_bytes(), payload)
+
+
+    def test_handoff_problems_flags_missing_handoff(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(handoff_problems(root))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,39 @@ from pbz import cli, common, memscrub, policy  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
+def isolation_problems(out):
+    if not out["isolation"]:
+        return ["no isolation entries"]
+    if all(item["status"] == "unverified" for item in out["isolation"]):
+        return []
+    return ["isolation status is not unverified"]
+
+
+class _EnumerationWatch:
+    def __init__(self, target):
+        self.target = target
+        self.count = 0
+        self._listdir = os.listdir
+        self._scandir = os.scandir
+        self._walk = os.walk
+
+    def _record(self, path):
+        if os.path.abspath(str(path)) == os.path.abspath(self.target):
+            self.count += 1
+
+    def listdir(self, path="."):
+        self._record(path)
+        return self._listdir(path)
+
+    def scandir(self, path="."):
+        self._record(path)
+        return self._scandir(path)
+
+    def walk(self, top, *args, **kwargs):
+        self._record(top)
+        yield from self._walk(top, *args, **kwargs)
+
+
 class MemscrubAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -82,7 +115,7 @@ class MemscrubAtomicTests(unittest.TestCase):
     def test_username_alone_does_not_configure_isolation(self):
         with patch.dict(os.environ, {"USERNAME": "WDAGUtilityAccount"}):
             out = cli.cmd_doctor()
-        self.assertTrue(all(item["status"] == "unverified" for item in out["isolation"]))
+        self.assertFalse(isolation_problems(out))
         flags = {spec[0] for spec in __import__("pbz.mcp", fromlist=["mcp"]).BY_NAME["memscrub"].opts.values()}
         self.assertNotIn("--apply", flags)
 
@@ -210,19 +243,12 @@ class MemscrubAtomicTests(unittest.TestCase):
         if made.returncode != 0:
             self.skipTest("creating a junction is unavailable")
         memory = os.path.join(link, "inner")
-        listed = {"n": 0}
-        real_list = os.listdir
-
-        def watch(path):
-            if os.path.abspath(str(path)) == os.path.abspath(memory):
-                listed["n"] += 1
-            return real_list(path)
-
-        with patch("os.listdir", watch):
+        watch = _EnumerationWatch(memory)
+        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, memory, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(listed["n"], 0)
+        self.assertEqual(watch.count, 0)
         self.assertEqual(open(secret, "rb").read(), b"CANARY-JUNCTION")
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
         other = os.path.join(self.ws.private, "early.md")
@@ -233,6 +259,24 @@ class MemscrubAtomicTests(unittest.TestCase):
             memscrub.run(self.ws, None, self.notes, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertNotIn("CANARY-EARLY", str(caught.exception))
+
+    def test_isolation_problems_flags_empty_isolation(self):
+        self.assertTrue(isolation_problems({"isolation": []}))
+
+    def test_enumeration_watch_records_os_walk(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "child"))
+            watch = _EnumerationWatch(root)
+            with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
+                list(os.walk(root))
+            self.assertGreater(watch.count, 0)
+
+    def test_enumeration_watch_records_listdir(self):
+        with tempfile.TemporaryDirectory() as target:
+            watch = _EnumerationWatch(target)
+            with patch("os.listdir", watch.listdir):
+                os.listdir(target)
+            self.assertEqual(watch.count, 1)
 
     def test_mcp_memscrub_counts_only_no_note_text(self):
         import json

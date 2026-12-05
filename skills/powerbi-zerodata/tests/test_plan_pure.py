@@ -46,6 +46,16 @@ def _assert_same_bytes(case: unittest.TestCase, before: dict[str, bytes], after:
         case.assertTrue(after[rel] == data, rel)
 
 
+def kpi_problems(block, expected_target, segment):
+    if block is None or block.kind != "kpi":
+        return ["expected a KPI block"]
+    match = re.search(r"^\s*targetExpression\s*=\s*(.+)$", segment, re.MULTILINE)
+    target = match.group(1).strip() if match else None
+    if target != expected_target:
+        return [f"expected KPI target {expected_target!r}, got {target!r}"]
+    return []
+
+
 class PlanPureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzplan-")
@@ -209,10 +219,19 @@ class PlanPureTests(unittest.TestCase):
         group = next(node for node in calendar.children if node.kind == "calendarColumnGroup")
         self.assertEqual(group.props.get("unit", "").strip(), "Day")
         self.assertEqual(group.props.get("column", "").strip(), "Date")
-        sales_nodes = model.docs["tables/Sales.tmdl"].nodes
+        doc = model.docs["tables/Sales.tmdl"]
+        sales_nodes = doc.nodes
         block = next(node for node in sales_nodes
                      if node.kind == "kpi" and node.parent is not None and node.parent.name == "Total Sales")
-        self.assertEqual(block.kind, "kpi")
+        self.assertFalse(kpi_problems(block, "[Base Unused]", doc.text[block.block_start:block.block_end]))
+
+    def test_kpi_problems_detects_wrong_target(self):
+        calendars.set_kpi(self.ws, self.project, "[Base Unused]", "[Total Sales]", None, None)
+        doc = self._model().docs["tables/Sales.tmdl"]
+        sales_nodes = doc.nodes
+        block2 = next(node for node in sales_nodes
+                      if node.kind == "kpi" and node.parent is not None and node.parent.name == "Base Unused")
+        self.assertTrue(kpi_problems(block2, "[Base Unused]", doc.text[block2.block_start:block2.block_end]))
 
     # ---------------------------------------------------------- PKG-T1-02: calendars verified-state gating (A-calendars-2)
     def _file_bytes(self, rel: str) -> bytes:

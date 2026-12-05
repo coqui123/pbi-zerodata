@@ -55,6 +55,23 @@ def setup(prefix: str):
     return tmp, ws, project
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
+def _push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    tom = [f["code"] for f in res.get("findings", []) if f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED"]
+    if "TOM_ENGINE_UNAVAILABLE" in tom:
+        problems.append("push after {label}: ENGINE_UNAVAILABLE (the engine may be rebuilding): rerun the test")
+    if not (res["result"] == "PUSHED" and not errs and not tom):
+        problems.append(f"push after {{label}}: {res.get('result')} {errs} {tom}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push after {label}: no TOM_PASSED evidence")
+    return problems
+
+
 def main() -> int:
     fails: list[str] = []
     outputs: list = []
@@ -62,6 +79,21 @@ def main() -> int:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -73,11 +105,8 @@ def main() -> int:
     def pushed(ws, project, label):
         res = mirror.push(ws, project)
         outputs.append(res)
-        errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-        tom = [f["code"] for f in res.get("findings", []) if f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED"]
-        if "TOM_ENGINE_UNAVAILABLE" in tom:
-            fails.append(f"push after {label}: ENGINE_UNAVAILABLE (the engine may be rebuilding): rerun the test")
-        check(res["result"] == "PUSHED" and not errs and not tom, f"push after {label}: {res.get('result')} {errs} {tom}")
+        for problem in _push_problems(res):
+            fails.append(problem.replace("{label}", label, 1))
 
     def clean_mirror(ws, project, label):
         errs = [f for f in validate.run_mirror(ws, project) if f["severity"] == "error"]

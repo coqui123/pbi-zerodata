@@ -1,5 +1,7 @@
 """Authoring verbs on the synthetic parity project: `new` scaffolds, `relationship`, `add page|visual`
-and `repair`. Every result is pushed through the full staged validation (TOM, PBIR integrity, fields).
+and `repair`. Every result is pushed through staged validation (TOM, PBIR integrity, fields);
+report schema validation is bypassed (validate.report_author is stubbed) while staged TOM
+validation runs, and the stub is restored on success and on exceptions.
 
 Run: python tests/test_authoring.py
 """
@@ -10,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -20,12 +23,43 @@ from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaff
 from pbz.common import PbzError  # noqa: E402
 
 
-def main() -> int:
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
+def _push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push after {{label}}: {res.get('result')} {errs}")
+    if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
+        problems.append("TOM did not run after {label}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push after {label}: no TOM_PASSED evidence")
+    return problems
+
+
+def _main_body() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -36,9 +70,8 @@ def main() -> int:
 
     def pushed(label):
         res = mirror.push(ws, project)
-        errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-        check(res["result"] == "PUSHED" and not errs, f"push after {label}: {res.get('result')} {errs}")
-        check(not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])), f"TOM did not run after {label}")
+        for problem in _push_problems(res):
+            fails.append(problem.replace("{label}", label, 1))
 
     tmp = tempfile.mkdtemp(prefix="pbzauthor-")
     root = os.path.join(tmp, "ws")
@@ -160,8 +193,42 @@ def main() -> int:
     check(not [f for f in validate.run_mirror(ws, project) if f["code"] == "DUPLICATE_LINEAGE_TAG"], "lineage still duplicated")
     check("10000000-0000-0000-0000-000000000002" in open(sp, encoding="utf-8").read(), "the first object lost its tag")
     pushed("repair")
-
     shutil.rmtree(tmp, ignore_errors=True)
+    return fails
+
+
+def _run_body(body):
+    orig = validate.report_author
+    try:
+        return body()
+    finally:
+        validate.report_author = orig
+
+
+def _restoration_control() -> bool:
+    orig = validate.report_author
+
+    def boom():
+        validate.report_author = lambda *a, **k: []
+        raise RuntimeError("restoration control")
+
+    try:
+        _run_body(boom)
+    except RuntimeError:
+        pass
+    else:
+        return False
+    return validate.report_author is orig
+
+
+def main() -> int:
+    if not _restoration_control():
+        print("FAIL restoration control: report_author not restored after an exception")
+        return 1
+    orig = validate.report_author
+    fails = _run_body(_main_body)
+    if validate.report_author is not orig:
+        fails.append("restoration witness: validate.report_author was not restored")
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")

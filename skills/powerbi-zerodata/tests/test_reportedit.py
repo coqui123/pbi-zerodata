@@ -1,6 +1,8 @@
 """Report authoring beyond visuals on the synthetic parity project: filters (basic, not-in, advanced
 with AND, Top N, measure filters, empty), interactions, tooltip and drillthrough pages, button
 actions and report-page tooltips, the link checks in validate, and a push of the result.
+Report schema validation is bypassed (validate.report_author is stubbed) while staged TOM
+validation runs, and the stub is restored on success and on exceptions.
 
 Run: python tests/test_reportedit.py
 """
@@ -10,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -20,12 +23,41 @@ from pbz import author, common, filters, mirror, pbircheck, usage, validate  # n
 from pbz.common import PbzError  # noqa: E402
 
 
-def main() -> int:
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
+def _final_push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push: {res.get('result')} {errs}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push: no TOM_PASSED evidence")
+    return problems
+
+
+def _main_body() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_final_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _final_push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -160,9 +192,42 @@ def main() -> int:
     check("PBIR_LINK_TARGET_MISSING" in {f["code"] for f in pbircheck.run(project.mirror_report)}, "dangling link not flagged")
     open(bp, "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
-    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-    check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
+    fails.extend(_final_push_problems(res))
+    return fails
 
+
+def _run_body(body):
+    orig = validate.report_author
+    try:
+        return body()
+    finally:
+        validate.report_author = orig
+
+
+def _restoration_control() -> bool:
+    orig = validate.report_author
+
+    def boom():
+        validate.report_author = lambda *a, **k: []
+        raise RuntimeError("restoration control")
+
+    try:
+        _run_body(boom)
+    except RuntimeError:
+        pass
+    else:
+        return False
+    return validate.report_author is orig
+
+
+def main() -> int:
+    if not _restoration_control():
+        print("FAIL restoration control: report_author not restored after an exception")
+        return 1
+    orig = validate.report_author
+    fails = _run_body(_main_body)
+    if validate.report_author is not orig:
+        fails.append("restoration witness: validate.report_author was not restored")
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1
