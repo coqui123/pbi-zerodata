@@ -1951,7 +1951,7 @@ def _live_acceptance(text: str, expected_sha: str | None) -> str:
     grouped: dict[str, set[str]] = {}
     for line in text.splitlines():
         try:
-            doc = json.loads(line)
+            doc = json.loads(line, object_pairs_hook=_json_object)
         except (ValueError, TypeError):
             continue
         if not isinstance(doc, dict):

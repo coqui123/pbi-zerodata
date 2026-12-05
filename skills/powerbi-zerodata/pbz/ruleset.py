@@ -223,7 +223,10 @@ def _cmp(op, left, right) -> bool:
 def _regex(text, pattern: str) -> bool:
     if not isinstance(pattern, str) or len(pattern) > 80 or _HEAVY.search(pattern):
         raise Refused("REGEX")
-    return re.search(pattern, "" if text is None else str(text)) is not None
+    try:
+        return re.search(pattern, "" if text is None else str(text)) is not None
+    except re.error:
+        raise Refused("REGEX") from None
 
 
 def _call(receiver, name: str, args, item):

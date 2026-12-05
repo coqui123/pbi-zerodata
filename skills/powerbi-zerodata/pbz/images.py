@@ -321,6 +321,8 @@ def scan(report_dir: str) -> list[dict]:
     for pid in sorted(list_names(pdir)) if os.path.isdir(pdir) else []:
         pj = os.path.join(pdir, pid, "page.json")
         page = _load(pj)
+        if not isinstance(page, dict):
+            page = None
         seen_files.add(os.path.normcase(pj))
         pname = (page or {}).get("displayName") or pid
         for obj, prop, path, rpi in _in_objects((page or {}).get("objects")):
@@ -331,6 +333,8 @@ def scan(report_dir: str) -> list[dict]:
         for vid in sorted(list_names(vdir)) if os.path.isdir(vdir) else []:
             vj = os.path.join(vdir, vid, "visual.json")
             doc = _load(vj)
+            if not isinstance(doc, dict):
+                doc = None
             seen_files.add(os.path.normcase(vj))
             body = (doc or {}).get("visual") if isinstance((doc or {}).get("visual"), dict) else {}
             vt = body.get("visualType", "?")

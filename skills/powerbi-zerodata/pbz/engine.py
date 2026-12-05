@@ -41,20 +41,31 @@ def _closed(value, schema, defs):
     if "$ref" in schema:
         return _closed(value, defs[schema["$ref"].rsplit("/", 1)[-1]], defs)
     if "anyOf" in schema or "oneOf" in schema:
-        for option in schema.get("anyOf", schema.get("oneOf", [])):
+        key = "anyOf" if "anyOf" in schema else "oneOf"
+        rest = {k: v for k, v in schema.items() if k != key}
+        matched = []
+        for option in schema.get(key, []):
             if not isinstance(option, dict):
                 continue
-            if "anyOf" not in schema and isinstance(value, dict):
+            if key == "oneOf" and isinstance(value, dict):
                 if (option.get("additionalProperties") is False and "properties" in option
                         and any(k not in option["properties"] for k in value)):
                     continue
                 if any(k not in value for k in option.get("required", [])):
                     continue
             try:
-                return _closed(value, option, defs)
+                matched.append(_closed(value, option, defs))
             except ValueError:
                 pass
-        raise ValueError("union")
+            if key == "anyOf" and matched:
+                break  # anyOf keeps first-success evaluation, as before
+        if key == "oneOf" and len(matched) != 1:
+            raise ValueError("union")
+        if not matched:
+            raise ValueError("union")
+        if rest:
+            _closed(value, rest, defs)
+        return matched[0]
     if "not" in schema and _matches(value, schema["not"], defs):
         raise ValueError("not")
     if "if" in schema:
