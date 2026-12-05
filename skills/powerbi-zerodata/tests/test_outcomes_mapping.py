@@ -115,6 +115,21 @@ def _mcp(cmd):
     return fake_bounded
 
 
+def recover_problems(out, env, rc):
+    problems = []
+    if out["result"] != "NOT_FOUND":
+        problems.append(f"recover result: {out['result']}")
+    if rc != 0:
+        problems.append(f"recover exit code: {rc}")
+    if env["outcome"]["status"] != "SUCCEEDED":
+        problems.append(f"recover outcome status: {env['outcome']['status']}")
+    if env["outcome"]["code"] != "NOT_FOUND":
+        problems.append(f"recover outcome code: {env['outcome']['code']}")
+    if env["outcome"].get("exit_code") != 0:
+        problems.append(f"recover outcome exit_code: {env['outcome'].get('exit_code')}")
+    return problems
+
+
 class OutcomeMappingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -210,10 +225,25 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_recover_unknown_id_is_not_found(self):
         out = mirror.recover(self.ws, self.project, "does-not-exist")
-        self.assertEqual(out["result"], "NOT_FOUND")
-        self.assertNotEqual(out["result"], "NOTHING_TO_RECOVER")
         env, rc = outcomes.envelope(out)
-        self.assertEqual(rc, 0)
+        self.assertFalse(recover_problems(out, env, rc))
+
+    def test_recover_problems_detects_failed_outcome(self):
+        out = {"verb": "recover", "result": "NOT_FOUND"}
+        valid = {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 0}
+        bad_status = {"outcome": dict(valid, status="FAILED")}
+        self.assertTrue(any("outcome status:" in p
+                            for p in recover_problems(out, bad_status, 0)))
+        bad_code = {"outcome": dict(valid, code="NOTHING_TO_RECOVER")}
+        self.assertTrue(any("outcome code:" in p
+                            for p in recover_problems(out, bad_code, 0)))
+
+    def test_recover_problems_pins_envelope_exit_code(self):
+        out = {"verb": "recover", "result": "NOT_FOUND"}
+        good = {"outcome": {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 0}}
+        self.assertFalse(recover_problems(out, good, 0))
+        bad = {"outcome": {"status": "SUCCEEDED", "code": "NOT_FOUND", "exit_code": 1}}
+        self.assertTrue(recover_problems(out, bad, 0))
 
     def test_validate_only_appends_no_evidence(self):
         self._cli(["check", "--validate-only", "{}"])

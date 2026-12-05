@@ -178,6 +178,20 @@ def probes_used(ws: Workspace) -> int:
 
 
 def test_offline(tmp: Path) -> None:
+    expect("detectors: bad_bands flags FAKE", bad_bands(FAKE))
+    expect("detectors: numbers flags FAKE", numbers(FAKE))
+    expect("detectors: name_sorted flags unsorted input",
+           not name_sorted([{"name": "Zeta"}, {"name": "Alpha"}]))
+    expect("detectors: name_sorted accepts sorted input",
+           name_sorted([{"name": "Alpha"}, {"name": "Zeta"}]))
+    expect("detectors: all_sorted flags unsorted input",
+           not all_sorted({"tables": [{"name": "Zeta", "columns": [], "hierarchies": []},
+                                      {"name": "Alpha", "columns": [], "hierarchies": []}],
+                           "relationships": []}))
+    expect("detectors: all_sorted accepts sorted input",
+           all_sorted({"tables": [{"name": "Alpha", "columns": [], "hierarchies": []},
+                                  {"name": "Zeta", "columns": [], "hierarchies": []}],
+                       "relationships": []}))
     defs = SCHEMA["$defs"]
     expect("bands: wrapper, contract schema and the fixed policy lists agree",
            memory.SIZE_BANDS == SIZE == tuple(defs["sizeBand"]["enum"])
@@ -210,6 +224,9 @@ def test_offline(tmp: Path) -> None:
     # wrapper: a fixture copy that no Desktop holds -> ENGINE_UNAVAILABLE, nothing saved, nothing charged
     ws = fixture_copy(tmp, "ws")
     project = ws.project()
+    _model, live_allowed = model_names(ws, project)
+    live_allowed |= set(SIZE) | set(SHARE) | ENUMS
+    expect("detectors: stray_strings flags FAKE", stray_strings(FAKE, live_allowed))
     try:
         memory.run(ws, project)
         expect("wrapper: Desktop not open -> PbzError ENGINE_UNAVAILABLE", False, {"raised": None})
@@ -291,6 +308,50 @@ def test_offline(tmp: Path) -> None:
                {"second": second, "calls": len(calls) - n})
     finally:
         desktop.require_port, memory.engine_call, engine_mod.ENGINE_EXE = real_port, real_call, real_exe
+
+
+def test_detector_census(tmp: Path) -> None:
+    node_detectors = ("numbers", "bad_bands", "stray_strings")
+    sorting_detectors = ("name_sorted", "all_sorted")
+    namespace = globals()
+    originals = {name: namespace[name] for name in (*node_detectors, *sorting_detectors)}
+    calls = []
+
+    dirty_inputs = {
+        "name_sorted": [{"name": "Zeta"}, {"name": "Alpha"}],
+        "all_sorted": {"tables": [{"name": "Zeta", "columns": [], "hierarchies": []},
+                                  {"name": "Alpha", "columns": [], "hierarchies": []}],
+                       "relationships": []},
+    }
+
+    def record(name, detector):
+        def delegate(node, *args, **kwargs):
+            outcome = detector(node, *args, **kwargs)
+            if name in node_detectors:
+                marker = node is FAKE
+            else:
+                marker = node == dirty_inputs[name]
+            calls.append((name, marker, outcome))
+            return outcome
+
+        return delegate
+
+    try:
+        for name, detector in originals.items():
+            namespace[name] = record(name, detector)
+        test_offline(tmp / "detector-census")
+    finally:
+        namespace.update(originals)
+
+    expect("detector census: TE.FILE_PATTERNS is non-empty", TE.FILE_PATTERNS)
+    expect("detector census: TE.OUT_PATTERNS is non-empty", TE.OUT_PATTERNS)
+    for name in node_detectors:
+        expect(f"detector census: {name} flags FAKE",
+               any(called == name and input_is_fake and outcome for called, input_is_fake, outcome in calls))
+    for name in sorting_detectors:
+        expect(f"detector census: {name} flags the designated unsorted input",
+               any(called == name and marker and outcome is False
+                   for called, marker, outcome in calls))
 
 
 # --------------------------------------------------------------------------- live
@@ -429,6 +490,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="pbz-memory-test-"))
     try:
         test_offline(tmp)
+        test_detector_census(tmp)
         if args.live:
             if not args.ws or not (Path(args.ws) / "Canary.pbip").is_file():
                 expect("live: --ws points at a folder holding Canary.pbip", False, {"ws": args.ws})

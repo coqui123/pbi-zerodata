@@ -24,12 +24,43 @@ from pbz.common import PbzError  # noqa: E402
 SECRET_LING = "Zelda Quartermain"
 
 
+def tom_evidence_ok(findings) -> bool:
+    return any(f.get("code") == "TOM_PASSED" for f in findings)
+
+
+def _push_problems(res) -> list[str]:
+    problems: list[str] = []
+    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
+    if not (res["result"] == "PUSHED" and not errs):
+        problems.append(f"push after {{label}}: {res.get('result')} {errs}")
+    if any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])):
+        problems.append("TOM did not run after {label}")
+    if not tom_evidence_ok(res.get("findings", [])):
+        problems.append("push after {label}: no TOM_PASSED evidence")
+    return problems
+
+
 def main() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check(_push_problems({"result": "PUSHED", "findings": []}),
+          "TOM witness: push accepted without TOM evidence")
+    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                              {"code": "UNRELATED", "severity": "error"}]}
+    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+    check(not tom_evidence_ok([]),
+          "TOM predicate row (a): empty findings must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
 
     def refused(fn, *args, code, **kw):
         try:
@@ -40,9 +71,8 @@ def main() -> int:
 
     def pushed(label, **kw):
         res = mirror.push(ws, project, **kw)
-        errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-        check(res["result"] == "PUSHED" and not errs, f"push after {label}: {res.get('result')} {errs}")
-        check(not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])), f"TOM did not run after {label}")
+        for problem in _push_problems(res):
+            fails.append(problem.replace("{label}", label, 1))
         return res
 
     tmp = tempfile.mkdtemp(prefix="pbzgov-")

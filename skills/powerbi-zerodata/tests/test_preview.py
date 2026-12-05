@@ -20,6 +20,16 @@ from pbz import consent  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
+def _svg_privacy_problems(svg, metadata, result):
+    texts = [svg]
+    if metadata is not None:
+        texts.append(metadata)
+    if result is not None:
+        texts.append(json.dumps(result, ensure_ascii=False))
+    return [mark for mark in ('CANARY PRIVATE BUSINESS TITLE', '987654', 'CANARYPAYLOAD', 'data:image')
+            if any(mark in text for text in texts)]
+
+
 def literal(value):
     return {'expr': {'Literal': {'Value': value}}}
 
@@ -66,16 +76,19 @@ class PreviewTests(unittest.TestCase):
             result = preview.run(self.ws, self.project)
         record = result['pages'][0]
         svg = Path(record['svg']).read_text(encoding='utf-8')
+        metadata = Path(record['metadata']).read_text(encoding='utf-8')
         self.assertIn('SYNTHETIC PREVIEW', svg)
         self.assertIn('123', svg)
-        self.assertNotIn(secret, svg)
-        self.assertNotIn('987654', svg)
-        self.assertNotIn('CANARYPAYLOAD', svg)
-        self.assertNotIn('data:image', svg)
+        self.assertFalse(_svg_privacy_problems(svg, metadata, result))
         ET.fromstring(svg)
         self.assertIn('ASSET_PREVIEW_UNSUPPORTED', self.codes(result))
         self.assertEqual(record['native_visual_acceptance'], 'NOT_RUN')
         self.assertEqual(record['images'], 'WITHHELD')
+
+    def test_svg_privacy_flags_metadata_canary(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        self.assertTrue(_svg_privacy_problems(svg, '{"title": "CANARY PRIVATE BUSINESS TITLE"}', ''),
+                        'T51-4 witness: metadata canary went undetected')
 
     def test_sidebar_containment_checks_buttons_and_slicers(self):
         self.visual('button', 'actionButton', [4,10,115,30])
@@ -145,6 +158,25 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(PbzError) as raised:
             preview.run(self.ws,self.project)
         self.assertNotIn('CANARY',str(raised.exception))
+        self.assertNotIn('{CANARY SECRET}', str(raised.exception))
+        self.assertNotIn('{CANARY SECRET}', raised.exception.detail)
+
+    def test_malformed_json_detail_leak_fails_privacy_check(self):
+        error = PbzError('BAD_JSON')
+        error.detail = '{CANARY SECRET}'
+        read = preview._read
+
+        def read_with_leak(path, mirror):
+            if path.parent.name == 'broken' and path.name == 'visual.json':
+                raise error
+            return read(path, mirror)
+
+        witness = PreviewTests('test_malformed_json_never_echoes_content')
+        self.addCleanup(witness.doCleanups)
+        witness.setUp()
+        with patch.object(preview, '_read', side_effect=read_with_leak):
+            with self.assertRaises(AssertionError):
+                witness.test_malformed_json_never_echoes_content()
 
     def test_output_symlinks_are_rejected(self):
         self.visual('card','card',[100,20,200,100])

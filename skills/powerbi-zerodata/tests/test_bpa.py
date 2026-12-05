@@ -424,6 +424,17 @@ def main() -> int:
     def hits(out, rule):
         return [f for f in out["findings"] if f["rule"] == rule]
 
+    def _overlay_problems(base, ov):
+        problems = []
+        overlay_hits = hits(ov, "HIDE_FOREIGN_KEYS")
+        if not all(f["severity"] == 3 for f in overlay_hits):
+            problems.append("overlay severity")
+        overlay_ids = sorted((f["object"], f.get("id")) for f in overlay_hits)
+        base_ids = sorted((f["object"], f.get("id")) for f in hits(base, "HIDE_FOREIGN_KEYS"))
+        if overlay_ids != base_ids:
+            problems.append("overlay HIDE_FOREIGN_KEYS identities")
+        return problems
+
     def has(out, rule, obj=None, id=None):
         return any((obj is None or f["object"] == obj) and (id is None or f.get("id") == id) for f in hits(out, rule))
 
@@ -620,9 +631,19 @@ def main() -> int:
     check(not hits(ov, "AVOID_PIE_CHARTS") and "AVOID_PIE_CHARTS" in ov["coverage"]["disabled"], "overlay disable")
     check(has(ov, "ENSURE_ALTTEXT", id="v_pie") and not has(ov, "ENSURE_ALTTEXT", id="v_card")
           and not has(ov, "ENSURE_ALTTEXT", id="t_p1"), "overlay enable (alt text)")
-    check(all(f["severity"] == 3 for f in hits(ov, "HIDE_FOREIGN_KEYS")), "overlay severity")
+    check(not _overlay_problems(out, ov), "overlay severity")
     check(any(f.get("excess") == 2 for f in hits(ov, "REDUCE_PAGES")), "overlay threshold (7 pages, limit 5)")
     check(ov["ruleset"] != out["ruleset"], "ruleset hash ignores the overlay")
+
+    ov2 = dict(ov, findings=[f for f in ov["findings"] if f["rule"] != "HIDE_FOREIGN_KEYS"])
+    check(_overlay_problems(out, ov2), "T16-2 witness: overlay drops HIDE_FOREIGN_KEYS findings")
+    baseline_object = hits(out, "HIDE_FOREIGN_KEYS")[0]["object"]
+    ov3 = dict(ov, findings=[
+        dict(f, object="Sales[ReplacementKey]", severity=3)
+        if f["rule"] == "HIDE_FOREIGN_KEYS" and f["object"] == baseline_object else f
+        for f in ov["findings"]
+    ])
+    check(_overlay_problems(out, ov3), "T16-2 witness: overlay replaces HIDE_FOREIGN_KEYS finding")
 
     # --- scores: formula and cutoffs
     for o, label in ((out, "default"), (ov, "overlay")):
