@@ -385,6 +385,8 @@ class _StateLock:
 
 def spend(ws, kind: str, n: int = 1) -> bool:
     """Charge n units of a daily disclosure budget (checks, probes, snapshot_queries, smoke). False when spent."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise PbzError("BAD_REQUEST", "n must be a non-negative integer")
     from . import policy as policy_mod
     budgets = policy_mod.load(ws).get("budgets", {})
     with _StateLock(ws):

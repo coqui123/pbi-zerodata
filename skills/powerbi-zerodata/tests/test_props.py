@@ -105,6 +105,326 @@ def _block_and_cap_body(check, tmp) -> None:
           f"more={sales.get('more')!r}")
 
 
+def _tree_bytes(root: str) -> dict[str, bytes]:
+    out = {}
+    for cur, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(cur, name)
+            with open(path, "rb") as handle:
+                out[os.path.relpath(path, root).replace("\\", "/")] = handle.read()
+    return out
+
+
+def props_contract_checks(check) -> None:
+    """T53-5: refusals do not mutate, read-backs are exact, bulk selections are exact, sort loops of
+    any length are refused, sortByColumn unsets, and one request is all-or-nothing.
+
+    Uses its own workspace so the main flow (and its TOM push) is untouched."""
+    tmp = tempfile.mkdtemp(prefix="pbzprops-contract-")
+    try:
+        _props_contract_body(check, tmp)
+    except Exception as e:  # noqa: BLE001 - one arm's crash must not mask the suite's other checks
+        check(False, f"T53-5 contract checks raised {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _props_contract_body(check, tmp) -> None:
+    import re
+    root = os.path.join(tmp, "ws")
+    test_parity.build(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "private")
+    project = ws.project()
+    mirror.pull(ws, project)
+    mdef = os.path.join(project.mirror_model, "definition")
+    model = lambda: tmdl.load_model(mdef)  # noqa: E731
+    one = lambda target: props.get(ws, project, target)["objects"][0]  # noqa: E731
+
+    def refused_unchanged(fn, *args, code, **kw):
+        before = _tree_bytes(mdef)
+        try:
+            fn(*args, **kw)
+            check(False, f"{fn.__name__} {args[2:]} {kw} should fail with {code}")
+        except PbzError as e:
+            check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+        check(_tree_bytes(mdef) == before, f"refusal {args[2:]} {kw} changed model files")
+
+    # every refusal of the main flow leaves the model files byte-identical
+    refused_unchanged(props.run, ws, project, "'Date'[MonthNo]", ["sortByColumn=Month"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Month"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Nope"], code="NOT_FOUND")
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["summarizeBy=sum"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "'Sales'[Amount]", ["summarizeBy=median"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "'Sales'[Amount]", ["dataType=string"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["description=has «lit#1» token"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "'Sales'", ["dataCategory=City"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, None, ["isHidden=true"], code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "[Nope]", ["isHidden=true"], code="NOT_FOUND")
+
+    # one request with a valid and an invalid assignment is all-or-nothing
+    refused_unchanged(props.run, ws, project, "'Sales'[Amount]", ["displayFolder=Mixed", "summarizeBy=median"],
+                      code="BAD_REQUEST")
+    check("displayFolder" not in one("'Sales'[Amount]"), "a refused request wrote its valid assignment")
+
+    # exact read-back of every exercised property
+    r = props.run(ws, project, "[Total Sales]", ["description=Read back", "formatString=0.0", "displayFolder=KPIs"])
+    check(r["result"] == "CHANGED", f"set: {r}")
+    g = one("[Total Sales]")
+    check(g.get("description") == "Read back" and g.get("formatString") == "0.0" and g.get("displayFolder") == "KPIs",
+          f"read-back of description/formatString/displayFolder: {g}")
+    check(model().measure("Total Sales").format_string == "0.0", "formatString not parsed back")
+    props.run(ws, project, "'Sales'[Amount]", ["summarizeBy=count", "dataCategory=Uncategorized"])
+    g = one("'Sales'[Amount]")
+    check(g.get("summarizeBy") == "count", f"combined set summarizeBy read-back: {g}")
+    check(g.get("dataCategory") == "Uncategorized", f"combined set dataCategory read-back: {g}")
+    props.run(ws, project, "'Sales'[Region]", ["isHidden=true"])
+    check(one("'Sales'[Region]").get("isHidden") is True and model().column("Sales", "Region").hidden,
+          "isHidden read-back")
+
+    # bulk selections are exactly the fixture objects the filters select, and parse back
+    sales = model().table("Sales")
+    want = {f"[{m.name}]" for m in sales.measures.values() if re.search("Unused", m.name, re.I)}
+    check(want == {"[Base Unused]", "[Top Unused]"}, f"fixture: Unused measures {want}")
+    r = props.run(ws, project, None, ["displayFolder=Base"], kind="measure", table="Sales", match="Unused")
+    check({c["object"] for c in r["changed"]} == want and len(r["changed"]) == len(want), f"bulk by match: {r}")
+    for label in sorted(want):
+        check(one(label).get("displayFolder") == "Base", f"bulk displayFolder read-back {label}")
+        check(model().measure(label[1:-1]).folder == "Base", f"bulk displayFolder parse-back {label}")
+    keys = {f"'Sales'[{c.name}]" for c in sales.columns.values() if re.search("Key$", c.name, re.I)}
+    check(keys == {"'Sales'[CustomerKey]", "'Sales'[DateKey]", "'Sales'[ShipDateKey]", "'Sales'[DueDateKey]"},
+          f"fixture: Sales key columns {keys}")
+    r = props.run(ws, project, None, ["isHidden=true"], kind="column", table="Sales", match="Key$")
+    check({c["object"] for c in r["changed"]} == keys and len(r["changed"]) == len(keys)
+          and all(c["changes"] == ["isHidden"] for c in r["changed"]), f"bulk hide keys: {r}")
+    after = model()
+    for label in sorted(keys):
+        check(after.column("Sales", label.split("[", 1)[1][:-1]).hidden, f"bulk isHidden parse-back {label}")
+        check(one(label).get("isHidden") is True, f"bulk isHidden read-back {label}")
+
+    # a three-column sort loop is refused like a two-column one, without writing
+    r = props.run(ws, project, "'Date'[MonthNo]", ["sortByColumn=Year"])
+    check(r["result"] == "CHANGED" and model().column("Date", "MonthNo").sort_by == "Year", f"MonthNo by Year: {r}")
+    check(model().column("Date", "Month").sort_by == "MonthNo", "fixture: Month sorts by MonthNo")
+    refused_unchanged(props.run, ws, project, "'Date'[Year]", ["sortByColumn=Month"], code="BAD_REQUEST")
+    check(not model().column("Date", "Year").sort_by, "a three-column sort loop was written")
+
+    # sortByColumn unset
+    check(one("'Date'[Month]").get("sortByColumn") == "MonthNo", "sortByColumn read-back")
+    r = props.run(ws, project, "'Date'[Month]", [], unsets=["sortByColumn"])
+    check(r["result"] == "CHANGED" and r["changed"][0]["changes"] == ["-sortByColumn"], f"sortByColumn unset: {r}")
+    check("sortByColumn" not in one("'Date'[Month]") and not model().column("Date", "Month").sort_by,
+          "sortByColumn still present after unset")
+
+
+def consent_list_persistence_checks(check) -> None:
+    """A-consent-2: listing status persists an invalidated receipt exactly like a single status call,
+    and a receipt whose save fails is omitted from the listing."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pbz import consent
+    tmp = tempfile.mkdtemp(prefix="pbzprops-consent-")
+    patches = [patch("pbz.consent.dpapi.load_key", return_value=b"synthetic-key" * 3),
+               patch("pbz.consent.dpapi.protect", side_effect=lambda b: b),
+               patch("pbz.consent.dpapi.unprotect", side_effect=lambda b: b)]
+    for p in patches:
+        p.start()
+    try:
+        root = os.path.join(tmp, "workspace")
+        os.makedirs(root)
+        ws = SimpleNamespace(root=root, private=os.path.join(tmp, "private"))
+        src = os.path.join(root, "requirements.txt")
+        with open(src, "wb") as handle:
+            handle.write(b"Synthetic requirements only")
+        req = consent.request(ws, src, "requirements")
+        record = os.path.join(ws.private, "source-consents", req["id"] + ".bin")
+        with open(record, "rb") as handle:
+            pending = handle.read()
+        check(json.loads(pending)["status"] == "PENDING", "consent fixture: receipt is PENDING")
+        with open(src, "wb") as handle:
+            handle.write(b"Synthetic requirements, changed")
+
+        listed = consent.status(ws, None)
+        rows = listed["requests"]
+        check(len(rows) == 1 and rows[0]["status"] == "CHANGED" and rows[0]["attested_no_sensitive_data"] is False,
+              f"consent list status: {rows}")
+        with open(record, "rb") as handle:
+            list_bytes = handle.read()
+        stored = json.loads(list_bytes)
+        check(stored["status"] == "CHANGED" and stored["attested_no_sensitive_data"] is False,
+              f"consent list path did not persist the CHANGED receipt: {stored.get('status')}")
+
+        with open(record, "wb") as handle:
+            handle.write(pending)
+        single = consent.status(ws, req["id"])
+        check(single["status"] == "CHANGED" and single["attested_no_sensitive_data"] is False,
+              f"consent single status: {single}")
+        with open(record, "rb") as handle:
+            single_bytes = handle.read()
+        check(list_bytes == single_bytes, "consent list path and single path persist different receipts")
+
+        with open(record, "wb") as handle:
+            handle.write(pending)
+        with patch("pbz.consent._save", side_effect=PbzError("CONSENT_UNAVAILABLE", "private consent storage is unavailable")):
+            failed = consent.status(ws, None)
+        check(failed["requests"] == [] and failed["total"] == 1,
+              f"consent list path reported a receipt whose save failed: {failed}")
+        with open(record, "rb") as handle:
+            check(handle.read() == pending, "a failed consent save changed the stored receipt")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"A-consent-2 checks raised {type(e).__name__}: {e}")
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def layout_num_checks(check) -> None:
+    """A-layout-2, dispositioned by amendment 2: the scan observed that _num returns infinity for an
+    overflow literal and the value chokes the later int() conversion. That fail-loud behavior is the
+    verified twin contract (tests/test_disclosure_gate.py pins OverflowError at every version), so
+    this witness pins it: finite literals read exactly, overflow literals read as infinity, and the
+    int() conversion of the infinite coordinate raises OverflowError."""
+    from pbz import layout, pbir
+    try:
+        for literal, want in (("1e999", float("inf")), ("-1e999", float("-inf"))):
+            node = pbir.parse_json('{"width": %s}' % literal)
+            got = layout._num(node, "width", 7.0)
+            check(got == want, f"layout._num({literal}) = {got!r}, want {want!r} (the pinned flow)")
+            try:
+                int(got)
+                check(False, f"layout conversion of {literal} did not raise OverflowError")
+            except OverflowError:
+                pass
+        node = pbir.parse_json('{"width": 12.5, "height": -3}')
+        check(layout._num(node, "width", 7.0) == 12.5 and layout._num(node, "height", 7.0) == -3.0,
+              "layout._num finite literals changed")
+        check(layout._num(node, "missing", 7.0) == 7.0, "layout._num missing key changed")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"A-layout-2 checks raised {type(e).__name__}: {e}")
+
+
+_CLASS_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+
+
+def _class_write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _class_tree(report_dir: str, *, page1_array: bool, valid: bool) -> None:
+    """Two pages. Page 2's visual carries the defects unless `valid`: a tooltip at a missing page, a
+    string entry in the same visualTooltip list, and a width literal of 1e999."""
+    d = os.path.join(report_dir, "definition")
+    _class_write(os.path.join(report_dir, "definition.pbir"),
+                 json.dumps({"version": "4.0", "datasetReference": {"byPath": {"path": "../Stub.SemanticModel"}}}))
+    _class_write(os.path.join(d, "version.json"),
+                 json.dumps({"$schema": f"{_CLASS_SCHEMA}/versionMetadata/1.0.0/schema.json", "version": "2.0.0"}))
+    _class_write(os.path.join(d, "report.json"),
+                 json.dumps({"$schema": f"{_CLASS_SCHEMA}/report/3.3.0/schema.json", "settings": {}}))
+    _class_write(os.path.join(d, "pages", "pages.json"),
+                 json.dumps({"$schema": f"{_CLASS_SCHEMA}/pagesMetadata/1.1.0/schema.json",
+                             "pageOrder": ["p1", "p2"], "activePageName": "p1"}))
+    page = lambda pid, name: json.dumps({"$schema": f"{_CLASS_SCHEMA}/page/2.1.0/schema.json", "name": pid,  # noqa: E731
+                                         "displayName": name, "displayOption": "FitToPage",
+                                         "height": 720, "width": 1280})
+    # An empty array as page 1's root: falsy, so images.scan's `(page or {})` reads already treat
+    # it as absent; the defect under test is pbircheck's own page handling and continuation.
+    _class_write(os.path.join(d, "pages", "p1", "page.json"), "[]" if page1_array else page("p1", "Page One"))
+    _class_write(os.path.join(d, "pages", "p2", "page.json"), page("p2", "Page Two"))
+
+    def visual(vid, tooltips, width):
+        doc = {"$schema": f"{_CLASS_SCHEMA}/visualContainer/2.4.0/schema.json", "name": vid,
+               "position": {"x": 10, "y": 10, "z": 0, "height": 100, "width": "__WIDTH__"},
+               "visual": {"visualType": "card", "visualContainerObjects": {"visualTooltip": tooltips}}}
+        return json.dumps(doc).replace('"__WIDTH__"', width)
+
+    tip = lambda name: {"properties": {"section": {"expr": {"Literal": {"Value": f"'{name}'"}}}}}  # noqa: E731
+    _class_write(os.path.join(d, "pages", "p1", "visuals", "a1", "visual.json"), visual("a1", [], "200"))
+    if valid:
+        b1 = visual("b1", [tip("Page One")], "300")
+    else:
+        b1 = visual("b1", [tip("Nowhere Page"), "junk"], "1e999")
+    _class_write(os.path.join(d, "pages", "p2", "visuals", "b1", "visual.json"), b1)
+
+
+def class_level_fail_closed(check) -> None:
+    """Class-level assertion (PKG-T1-16): two whole-report consumers over variants of one shared
+    two-page tree shape. Page 2 is identical in both defective variants (a tooltip at a missing
+    page, a string entry in the same visualTooltip list, a width literal of 1e999); page 1 is a
+    JSON array in the pbircheck arm and well-formed in the layout arm (layout's page-root handling
+    is outside this package's scope). pbircheck refuses the malformed page and still diagnoses
+    page 2; layout fails loud with OverflowError on the infinite width (the verified twin
+    contract, amendment 2). A valid control distinguishes the defects; nothing is mutated."""
+    from types import SimpleNamespace
+    from pbz import layout, pbircheck
+    failures: list[str] = []
+    tmp = tempfile.mkdtemp(prefix="pbzprops-class-")
+    page1 = "definition/pages/p1"
+    tooltip_at = "definition/pages/p2/visuals/b1/visual.json"
+
+    def has(findings, code, where):
+        return any(f.get("code") == code and f.get("where") == where and f.get("severity") == "error"
+                   for f in findings)
+
+    try:
+        # pbircheck arm: page 1's page.json is a JSON array
+        rd = os.path.join(tmp, "array", "Stub.Report")
+        _class_tree(rd, page1_array=True, valid=False)
+        before = _tree_bytes(rd)
+        try:
+            found = pbircheck.run(rd)
+            if not has(found, "PAGE_JSON_MISSING", page1):
+                failures.append(f"pbircheck arm: no PAGE_JSON_MISSING error at {page1}")
+            if not has(found, "TOOLTIP_PAGE_MISSING", tooltip_at):
+                failures.append(f"pbircheck arm: no TOOLTIP_PAGE_MISSING error at {tooltip_at} (did not continue)")
+        except Exception as e:  # noqa: BLE001
+            failures.append(f"pbircheck arm raised {type(e).__name__}")
+        if _tree_bytes(rd) != before:
+            failures.append("pbircheck arm mutated the report tree")
+
+        # layout arm: page 1 well-formed, page 2's visual width is 1e999. Per the verified twin
+        # contract (amendment 2), layout fails loud with OverflowError on the infinite coordinate
+        # and mutates nothing; the arm pins that behavior.
+        rd = os.path.join(tmp, "layout", "Stub.Report")
+        _class_tree(rd, page1_array=False, valid=False)
+        before = _tree_bytes(rd)
+        try:
+            layout.run(None, SimpleNamespace(mirror_report=rd, name="Stub"), page="p2", show_map=True)
+            failures.append("layout arm: the overflow visual did not raise OverflowError")
+        except OverflowError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            failures.append(f"layout arm raised {type(e).__name__}, want OverflowError")
+        if _tree_bytes(rd) != before:
+            failures.append("layout arm mutated the report tree")
+
+        # valid control arm: both consumers see a well-formed report
+        rd = os.path.join(tmp, "valid", "Stub.Report")
+        _class_tree(rd, page1_array=False, valid=True)
+        before = _tree_bytes(rd)
+        try:
+            found = pbircheck.run(rd)
+            if any(f.get("code") in ("PAGE_JSON_MISSING", "TOOLTIP_PAGE_MISSING") for f in found):
+                failures.append(f"valid arm: unexpected findings {[f['code'] for f in found]}")
+            out = layout.run(None, SimpleNamespace(mirror_report=rd, name="Stub"), page="p2", show_map=True)
+            recs = [p for p in out["pages"] if p["id"] == "p2"]
+            if len(recs) != 1:
+                failures.append(f"valid arm: page p2 records {len(recs)}")
+            else:
+                boxes = {v["id"]: v["box"] for v in recs[0]["visuals"]}
+                if boxes.get("b1") != [10, 10, 300, 100] or "map" not in recs[0]:
+                    failures.append(f"valid arm: layout box {boxes.get('b1')}")
+        except Exception as e:  # noqa: BLE001
+            failures.append(f"valid arm raised {type(e).__name__}")
+        if _tree_bytes(rd) != before:
+            failures.append("valid arm mutated the report tree")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    check(not failures, "class-level fail-closed: " + "; ".join(failures))
+
+
 def tom_evidence_ok(findings) -> bool:
     return any(f.get("code") == "TOM_PASSED" for f in findings)
 
@@ -152,6 +472,11 @@ def main() -> int:
           "TOM predicate row (c): a lone TOM error must not be TOM evidence")
     check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
           "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
+
+    props_contract_checks(check)
+    consent_list_persistence_checks(check)
+    layout_num_checks(check)
+    class_level_fail_closed(check)
 
     cli.main = counting_cli_main
     try:

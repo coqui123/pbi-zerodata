@@ -285,25 +285,69 @@ class SkipCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'guard: unexpected error'):
             compare(reference, shards, expected_failures={'guard': (7, 'planted guard marker')})
 
+    def test_compare_rejects_error_on_expected_failure_one_side_only(self):
+        # The expected guard failure is set up identically on both sides; only
+        # the error field is planted, on the side under test. If compare ignored
+        # that side's error, the two reports would compare equal and pass.
+        for side in ('reference', 'shard'):
+            with self.subTest(side=side):
+                reference, shards = _reports({})
+                guard_shard = next(s for s in shards
+                                   if any(row['id'] == 'guard' for row in s['executed']))
+                for report in [reference, *shards]:
+                    for row in report['executed']:
+                        if row['id'] == 'guard':
+                            row['exit_code'] = 7
+                            row['failure_reason'] = 'planted guard marker'
+                            report['ok'] = False
+                target = reference if side == 'reference' else guard_shard
+                row = next(row for row in target['executed'] if row['id'] == 'guard')
+                row['error'] = 'skip sidecar missing'
+                if side == 'reference':
+                    reason = 'guard: unexpected error'
+                else:
+                    reason = (r'guard: different error \(reference None, shard '
+                              + str(shards.index(guard_shard)) + r" 'skip sidecar missing'\)")
+                with self.assertRaisesRegex(ValueError, reason):
+                    compare(reference, shards, expected_failures={'guard': (7, 'planted guard marker')})
+
     def test_missing_or_malformed_skip_reasons_fail_closed(self):
         for variant, value in [('missing', None), ('null', None), ('string', ''),
                                ('mapping', {}), ('non_string_entry', [None])]:
-            for gate in ('compare', 'serial_inventory'):
-                with self.subTest(variant=variant, gate=gate):
+            for side in ('reference', 'shard', 'both'):
+                with self.subTest(variant=variant, side=side):
                     reference, shards = _reports(APPROVED_WINDOWS)
-                    for report in [reference, *shards]:
-                        row = next((row for row in report['executed'] if row['id'] == 'guard'), None)
-                        if row is not None:
-                            if variant == 'missing':
-                                del row['skip_reasons']
-                            else:
-                                row['skip_reasons'] = value
-                    message = 'missing' if variant == 'missing' else 'invalid'
-                    with self.assertRaisesRegex(ValueError, 'guard: ' + message + ' skip_reasons'):
-                        if gate == 'compare':
-                            compare(reference, shards)
+                    guard_shard = next(s for s in shards
+                                       if any(row['id'] == 'guard' for row in s['executed']))
+                    targets = {'reference': [reference], 'shard': [guard_shard],
+                               'both': [reference, guard_shard]}[side]
+                    for report in targets:
+                        row = next(row for row in report['executed'] if row['id'] == 'guard')
+                        if variant == 'missing':
+                            del row['skip_reasons']
                         else:
-                            serial_inventory(reference)
+                            row['skip_reasons'] = value
+                    message = 'missing' if variant == 'missing' else 'invalid'
+                    shard_label = 'shard ' + str(shards.index(guard_shard))
+                    with self.assertRaises(ValueError) as caught:
+                        compare(reference, shards)
+                    if side in ('reference', 'both'):
+                        self.assertRegex(str(caught.exception),
+                                         'guard: ' + message + r' skip_reasons \(reference\)')
+                    if side in ('shard', 'both'):
+                        self.assertRegex(str(caught.exception),
+                                         'guard: ' + message + r' skip_reasons \(' + shard_label + r'\)')
+            with self.subTest(variant=variant, gate='serial_inventory'):
+                reference, _shards = _reports(APPROVED_WINDOWS)
+                row = next(row for row in reference['executed'] if row['id'] == 'guard')
+                if variant == 'missing':
+                    del row['skip_reasons']
+                else:
+                    row['skip_reasons'] = value
+                message = 'missing' if variant == 'missing' else 'invalid'
+                with self.assertRaisesRegex(ValueError,
+                                             'guard: ' + message + r' skip_reasons \(serial report\)'):
+                    serial_inventory(reference)
 
     def test_compare_ignores_skip_order(self):
         ref_skips = {'mcp': APPROVED_WINDOWS['mcp']}

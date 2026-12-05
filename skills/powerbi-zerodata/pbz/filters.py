@@ -416,7 +416,8 @@ def _page_dir_id(value) -> str:
 def interaction_show(ws, project, page: str, source: str | None = None) -> dict:
     """Stored cross-filter modes. A missing entry is Desktop's default. Ids only.
 
-    Page and visual ids must match the show pattern. A malformed page is UNUSABLE.
+    The page id must match the page pattern (the same rule the edit path uses); visual ids
+    must match the show pattern. A malformed page is UNUSABLE.
     """
     from .style import targets
     try:
@@ -434,7 +435,7 @@ def interaction_show(ws, project, page: str, source: str | None = None) -> dict:
     else:
         sources = visuals
     _path, page_id, _bom, doc = _load_page(ws, visuals[0]["path"])
-    page_id = _show_id(page_id)
+    page_id = _page_dir_id(page_id)
     stored = _stored_modes(doc)
     pairs = []
     for src in sources:

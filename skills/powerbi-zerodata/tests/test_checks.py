@@ -1,6 +1,9 @@
 """Probe mirror allowlist regressions: python tests/test_checks.py."""
+import datetime as dt
+import json
 import os
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -65,6 +68,86 @@ class AdapterVerdictTests(unittest.TestCase):
             out = checks.refresh(ws, project, ["Sales"])
         self.assertEqual(out["status"], "UNSUPPORTED")
         self.assertEqual(out["verb"], "refresh")
+
+
+class SpendValidationTests(unittest.TestCase):
+    """A-checks-4: spend() charges only a non-negative integer; both zero branches keep their behavior."""
+
+    BUDGET = 3
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = SimpleNamespace(private=os.path.join(self.tmp.name, "private"), root=self.tmp.name)
+        self.state = os.path.join(self.ws.private, "state.json")
+        p = patch.object(checks.policy_mod, "load", return_value={"budgets": {"probes_per_day": self.BUDGET}})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _seed(self, probes: int) -> bytes:
+        os.makedirs(self.ws.private, exist_ok=True)
+        data = json.dumps({"day": dt.date.today().isoformat(), "checks": 0, "probes": probes,
+                           "snapshot_queries": 0, "smoke": 0,
+                           "ledger": {"constants": {}, "authored": []}}).encode("utf-8")
+        with open(self.state, "wb") as handle:
+            handle.write(data)
+        return data
+
+    def _bytes(self) -> bytes:
+        with open(self.state, "rb") as handle:
+            return handle.read()
+
+    def _spend(self, n):
+        real = checks._save_state
+        saves = []
+
+        def spy(ws, st):
+            saves.append(dict(st))
+            return real(ws, st)
+
+        with patch.object(checks, "_save_state", side_effect=spy):
+            result = checks.spend(self.ws, "probes", n)
+        return result, saves
+
+    def test_invalid_increments_are_refused_without_writing(self):
+        for n in (-1, True, 1.5, "1"):
+            before = self._seed(1)
+            with patch.object(checks, "_save_state", wraps=checks._save_state) as saved:
+                with self.assertRaises(PbzError) as caught:
+                    checks.spend(self.ws, "probes", n)
+            self.assertEqual(caught.exception.code, "BAD_REQUEST", repr(n))
+            self.assertEqual(caught.exception.detail, "n must be a non-negative integer", repr(n))
+            self.assertEqual(saved.call_count, 0, repr(n))
+            self.assertEqual(self._bytes(), before, repr(n))
+
+    def test_zero_within_budget_returns_true_and_saves(self):
+        for probes in (2, self.BUDGET):
+            self._seed(probes)
+            result, saves = self._spend(0)
+            self.assertIs(result, True)
+            self.assertEqual(len(saves), 1)
+            self.assertEqual(saves[0]["probes"], probes)
+            self.assertEqual(json.loads(self._bytes())["probes"], probes)
+
+    def test_zero_over_budget_returns_false_before_saving(self):
+        before = self._seed(self.BUDGET + 2)
+        result, saves = self._spend(0)
+        self.assertIs(result, False)
+        self.assertEqual(saves, [])
+        self.assertEqual(self._bytes(), before)
+
+    def test_positive_charges_at_and_above_the_limit(self):
+        self._seed(self.BUDGET - 1)
+        result, saves = self._spend(1)
+        self.assertIs(result, True)
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(json.loads(self._bytes())["probes"], self.BUDGET)
+        for probes in (self.BUDGET, self.BUDGET + 2):
+            before = self._seed(probes)
+            result, saves = self._spend(1)
+            self.assertIs(result, False)
+            self.assertEqual(saves, [])
+            self.assertEqual(self._bytes(), before)
 
 
 class ExactInt64EqualTests(unittest.TestCase):

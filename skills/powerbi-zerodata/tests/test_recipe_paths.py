@@ -130,6 +130,48 @@ class RecipePathTests(unittest.TestCase):
         self.assertEqual(hits, [])
         self.assertEqual(open(self.canary, "rb").read(), CANARY)
 
+    # ---------------------------------------------------------------- T53-3: preflight precedes staging
+
+    def _preflight_refused(self, steps, detail, params=None):
+        """A step refused by preflight: no step call, no snapshot read under the planted junction."""
+        os.makedirs(self.pages, exist_ok=True)
+        link = os.path.join(self.pages, "p1")
+        make_junction(self, link, self.outside)
+        hits, spy = self._reads(link)
+        calls = []
+        spec = json.dumps({"recipe": "t", "version": 1, "steps": steps, **({"params": params} if params else {})})
+        with patch("pbz.recipes._call", side_effect=lambda *args: calls.append(args)), \
+                patch("pbz.recipes._snapshot", side_effect=AssertionError("snapshot before preflight")) as snap:
+            with patch("builtins.open", spy):
+                with self.assertRaises(PbzError) as caught:
+                    recipes.run(self.ws, self.project, spec, params)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertEqual(caught.exception.detail, detail)
+        self.assertNotIn("CANARY", str(caught.exception))
+        self.assertEqual(calls, [])
+        self.assertEqual(snap.call_count, 0)
+        self.assertEqual(hits, [])
+        self.assertEqual(open(self.canary, "rb").read(), CANARY)
+
+    def test_forbidden_second_step_refused_before_snapshot(self):
+        valid = {"verb": "validate", "args": []}
+        self._preflight_refused([valid, {"verb": "image", "args": ["list"]}],
+                                "step 2: that action is not allowed in a recipe")
+
+    def test_substituted_forbidden_flag_refused_before_snapshot(self):
+        valid = {"verb": "validate", "args": []}
+        self._preflight_refused([valid, {"verb": "unused", "args": ["{flag}"]}],
+                                "step 2: that action is not allowed in a recipe", {"flag": "--verify-engine"})
+
+    def test_malformed_second_step_refused_before_snapshot(self):
+        valid = {"verb": "validate", "args": []}
+        self._preflight_refused([valid, {"verb": "validate", "args": ["--not-a-flag"]}],
+                                "step 2: arguments are not valid")
+
+    def test_missing_parameter_refused_before_snapshot(self):
+        valid = {"verb": "validate", "args": []}
+        self._preflight_refused([valid, {"verb": "get", "args": ["{missing}"]}], "step 2")
+
 
 if __name__ == "__main__":
     unittest.main()
