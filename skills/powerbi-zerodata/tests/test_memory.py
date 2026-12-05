@@ -177,14 +177,23 @@ def probes_used(ws: Workspace) -> int:
         return 0
 
 
-def _saved_doc_problems(doc) -> list:
+def _saved_doc_problems(doc, project_name=None) -> list:
     """Problems with a saved memory document under the suite's saved-file check.
 
-    Current form (PKG-T1-12): the closed body is compared on the FAKE_CLOSED
-    subset only, so a document carrying additional keys passes unnoticed. The
-    honesty cases in test_offline exercise this check directly.
+    The saved document's key set is exact: the closed body plus the five
+    metadata keys pbz/memory.py writes (verb, project, saved_at, mirror_rev,
+    disclosure). An additional or missing key is a problem, as are a wrong
+    verb or, when the caller supplies it, a wrong project name; the value
+    comparisons below are the suite's long-standing ones.
     """
     problems = []
+    want_keys = set(FAKE_CLOSED) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"}
+    if set(doc) != want_keys:
+        problems.append("saved document keys are not the exact saved set")
+    if doc.get("verb") != "memory":
+        problems.append("verb is not memory")
+    if project_name is not None and doc.get("project") != project_name:
+        problems.append("project is not the fixture project")
     if {k: doc[k] for k in FAKE_CLOSED if k in doc} != FAKE_CLOSED:
         problems.append("closed body differs on the compared subset")
     if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", doc.get("saved_at", "")):
@@ -372,6 +381,7 @@ def test_offline(tmp: Path) -> None:
 
         memory.engine_call = fake_call
         out = memory.run(ws, project)
+        OUTPUTS.append(("wrapper", json.dumps(out, ensure_ascii=False)))
         expect("wrapper run: verb, project, closed body, saved path",
                out == {"verb": "memory", "project": project.name, **FAKE_CLOSED, "saved": ".pbz/memory.json"}, out)
         req = calls[-1][1]
@@ -379,9 +389,10 @@ def test_offline(tmp: Path) -> None:
                calls[-1][0] == "memory" and req.get("private_dir") == ws.private and req.get("port") == 1
                and req.get("disclosure") == "shape" and req.get("predicates") is True, req)
         saved_text = saved_path.read_text("utf-8")
+        OUTPUTS.append(("saved", saved_text))
         doc = json.loads(saved_text)
         expect("saved file: closed body plus saved_at, mirror_rev and disclosure; no numbers",
-               not _saved_doc_problems(doc), _saved_doc_problems(doc) or doc)
+               not _saved_doc_problems(doc, project.name), _saved_doc_problems(doc, project.name) or doc)
         # PKG-T1-12 (T45-2): the offline wrapper result and the raw saved-file
         # text belong in the canary scan set, with their actual payloads, like
         # the live path registers them.

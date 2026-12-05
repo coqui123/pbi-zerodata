@@ -21,20 +21,23 @@ SECRET = "SECRET_CHANGELOG_LINE_9f3a"
 def _render_problems(doc, md=None, html=None):
     """Problems with the rendered changelog content, or [] when it is honest.
 
-    Current form (PKG-T1-12): the document dump and the two renders are
-    concatenated and checked as one string, so one representation can mask
-    another's omission. The honesty cases below exercise this check directly.
+    Each representation is checked on its own (the document dump, the
+    Markdown render, the HTML render): every kept stamp, and the INCOMPLETE
+    status when present, must appear in each one, and the skipped line's
+    content must appear in none of them.
     """
     if md is None:
         md = docs.render_md(doc)
     if html is None:
         html = docs.render_html(doc)
-    rendered = json.dumps(doc) + md + html
     wants = [row["stamp"] for row in doc["changelog"]]
     if doc.get("changelog_status") == "INCOMPLETE":
         wants.append("INCOMPLETE")
-    problems = [f"{want!r} missing from the rendered output" for want in wants if want not in rendered]
-    problems += [f"{bad!r} leaked into the rendered output" for bad in (SECRET, "not-json") if bad in rendered]
+    problems = []
+    for label, rendered in (("document dump", json.dumps(doc)),
+                            ("Markdown render", md), ("HTML render", html)):
+        problems += [f"{want!r} missing from the {label}" for want in wants if want not in rendered]
+        problems += [f"{bad!r} leaked into the {label}" for bad in (SECRET, "not-json") if bad in rendered]
     return problems
 
 
