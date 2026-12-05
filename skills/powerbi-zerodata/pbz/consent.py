@@ -267,7 +267,7 @@ def status(ws, consent_id: str | None = None, offset: int = 0) -> dict:
         receipts = []
         for file in files[offset:offset + 100]:
             try:
-                receipts.append(_public(_check(ws, _load(ws, file.stem))[0]))
+                receipts.append(_public(_validate(ws, _load(ws, file.stem))[0]))
             except PbzError:
                 continue
         return {"verb": "consent", "action": "status", "requests": receipts,

@@ -454,6 +454,8 @@ def _plan_registration_text(text, bom, reg, guid, kind, resource_file) -> tuple[
     if vtype in reg:
         if reg[vtype]["kind"] != kind:
             raise PbzError("CONFLICT", f"{vtype} is already registered as {reg[vtype]['kind']}")
+        if reg[vtype].get("conflict"):
+            raise PbzError("CONFLICT", f"{vtype} is registered twice with different kinds: fix report.json first")
         return vtype, "present", None
     if kind == "public":
         if guid in reg:

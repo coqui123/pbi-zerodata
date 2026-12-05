@@ -254,7 +254,7 @@ def _fn_text(name: str, params: str, body: str, eol: str, tag: str) -> str:
     if not (params.startswith("(") and params.endswith(")")):
         params = f"({params})"
     for p in [x.strip() for x in params[1:-1].split(",") if x.strip()]:
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z]+)(?:\s+([A-Za-z]+))?)?$", p)
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z][A-Za-z0-9]*)(?:\s+([A-Za-z][A-Za-z0-9]*))?)?$", p)
         if not m or (m.group(2) and m.group(2).lower() not in PARAM_TYPES) or (m.group(3) and m.group(3).lower() not in PARAM_TYPES):
             raise PbzError("BAD_REQUEST", f"parameter `{p}`: name [: TYPE [SUBTYPE]] (types like NUMERIC, STRING, TABLE, ANYREF)")
     body = body.strip()
