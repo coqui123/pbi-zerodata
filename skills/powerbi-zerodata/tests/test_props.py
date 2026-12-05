@@ -280,18 +280,26 @@ def consent_list_persistence_checks(check) -> None:
 
 
 def layout_num_checks(check) -> None:
-    """A-layout-2: a non-finite geometry literal reads as the caller's default."""
+    """A-layout-2, dispositioned by amendment 2: the scan observed that _num returns infinity for an
+    overflow literal and the value chokes the later int() conversion. That fail-loud behavior is the
+    verified twin contract (tests/test_disclosure_gate.py pins OverflowError at every version), so
+    this witness pins it: finite literals read exactly, overflow literals read as infinity, and the
+    int() conversion of the infinite coordinate raises OverflowError."""
     from pbz import layout, pbir
     try:
-        for literal in ("1e999", "-1e999"):
+        for literal, want in (("1e999", float("inf")), ("-1e999", float("-inf"))):
             node = pbir.parse_json('{"width": %s}' % literal)
             got = layout._num(node, "width", 7.0)
-            check(got == 7.0, f"layout._num({literal}) = {got!r}, want the default 7.0")
-            got = layout._num(node, "width")
-            check(got == 0.0, f"layout._num({literal}) = {got!r}, want the default 0.0")
+            check(got == want, f"layout._num({literal}) = {got!r}, want {want!r} (the pinned flow)")
+            try:
+                int(got)
+                check(False, f"layout conversion of {literal} did not raise OverflowError")
+            except OverflowError:
+                pass
         node = pbir.parse_json('{"width": 12.5, "height": -3}')
         check(layout._num(node, "width", 7.0) == 12.5 and layout._num(node, "height", 7.0) == -3.0,
               "layout._num finite literals changed")
+        check(layout._num(node, "missing", 7.0) == 7.0, "layout._num missing key changed")
     except Exception as e:  # noqa: BLE001
         check(False, f"A-layout-2 checks raised {type(e).__name__}: {e}")
 
@@ -346,7 +354,9 @@ def class_level_fail_closed(check) -> None:
     two-page tree shape. Page 2 is identical in both defective variants (a tooltip at a missing
     page, a string entry in the same visualTooltip list, a width literal of 1e999); page 1 is a
     JSON array in the pbircheck arm and well-formed in the layout arm (layout's page-root handling
-    is outside this package's scope). A valid control distinguishes the two; nothing is mutated."""
+    is outside this package's scope). pbircheck refuses the malformed page and still diagnoses
+    page 2; layout fails loud with OverflowError on the infinite width (the verified twin
+    contract, amendment 2). A valid control distinguishes the defects; nothing is mutated."""
     from types import SimpleNamespace
     from pbz import layout, pbircheck
     failures: list[str] = []
@@ -374,23 +384,19 @@ def class_level_fail_closed(check) -> None:
         if _tree_bytes(rd) != before:
             failures.append("pbircheck arm mutated the report tree")
 
-        # layout arm: page 1 well-formed, page 2's visual width is 1e999
+        # layout arm: page 1 well-formed, page 2's visual width is 1e999. Per the verified twin
+        # contract (amendment 2), layout fails loud with OverflowError on the infinite coordinate
+        # and mutates nothing; the arm pins that behavior.
         rd = os.path.join(tmp, "layout", "Stub.Report")
         _class_tree(rd, page1_array=False, valid=False)
         before = _tree_bytes(rd)
         try:
-            out = layout.run(None, SimpleNamespace(mirror_report=rd, name="Stub"), page="p2", show_map=True)
-            recs = [p for p in out["pages"] if p["id"] == "p2"]
-            if len(recs) != 1:
-                failures.append(f"layout arm: page p2 records {len(recs)}")
-            else:
-                boxes = {v["id"]: v["box"] for v in recs[0]["visuals"]}
-                if boxes.get("b1", [None] * 4)[2] != 0:
-                    failures.append(f"layout arm: b1 box {boxes.get('b1')} (width must be the default 0)")
-                if "map" not in recs[0]:
-                    failures.append("layout arm: no map for the selected page")
+            layout.run(None, SimpleNamespace(mirror_report=rd, name="Stub"), page="p2", show_map=True)
+            failures.append("layout arm: the overflow visual did not raise OverflowError")
+        except OverflowError:
+            pass
         except Exception as e:  # noqa: BLE001
-            failures.append(f"layout arm raised {type(e).__name__}")
+            failures.append(f"layout arm raised {type(e).__name__}, want OverflowError")
         if _tree_bytes(rd) != before:
             failures.append("layout arm mutated the report tree")
 

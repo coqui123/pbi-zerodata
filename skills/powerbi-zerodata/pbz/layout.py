@@ -3,7 +3,6 @@ lint (overlaps, off-canvas, tiny or zero-size visuals, duplicate z / tab order).
 only: positions, types, field names. No values, no rendering."""
 from __future__ import annotations
 
-import math
 import os
 
 from . import pbir, tokens
@@ -25,13 +24,10 @@ def _load(path):
 
 def _num(node, key, default=0.0):
     v = node.get(key) if isinstance(node, pbir.JObj) else None
-    if not isinstance(v, pbir.JLit):
-        return default
     try:
-        value = float(v.raw)
+        return float(v.raw) if isinstance(v, pbir.JLit) else default
     except ValueError:
         return default
-    return value if math.isfinite(value) else default
 
 
 def _s(node) -> str:
