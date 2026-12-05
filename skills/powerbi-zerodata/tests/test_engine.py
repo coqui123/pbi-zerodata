@@ -3763,6 +3763,100 @@ class CanaryScanTests(unittest.TestCase):
                 ci_equivalence.main()
 
 
+class EngineTransportTests(unittest.TestCase):
+    """T04-3: engine() transport failures are recorded, structured failures.
+
+    The transport is stubbed, so these cases need neither the engine binary
+    nor Desktop. Each case restores RESULTS and OUTPUTS to their incoming
+    lengths so the script phases sharing this process keep their own summary.
+    """
+
+    def setUp(self):
+        self._results_len = len(RESULTS)
+        self._outputs_len = len(OUTPUTS)
+
+    def tearDown(self):
+        del RESULTS[self._results_len:]
+        del OUTPUTS[self._outputs_len:]
+
+    def _stub_run(self, run):
+        import types
+        stub = types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired,
+                                     CompletedProcess=subprocess.CompletedProcess)
+        return patch.object(sys.modules[__name__], "subprocess", stub)
+
+    def test_engine_timeout_records_partial_output(self):
+        def run(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"),
+                                            output=b"partial-out", stderr=b"partial-err")
+        with self._stub_run(run):
+            resp = engine("ping", None, "fake-timeout", raw=b"", timeout=7)
+        self.assertIsNone(resp)
+        self.assertEqual(OUTPUTS[self._outputs_len:],
+                         [("fake-timeout", b"partial-out", b"partial-err")])
+        new_results = RESULTS[self._results_len:]
+        self.assertEqual(len(new_results), 1)
+        self.assertEqual(new_results[0][0], "[fake-timeout] envelope: exit 0, no stderr, schema-valid")
+        self.assertFalse(new_results[0][1])
+
+    def test_engine_launch_failure_records_structured_failure(self):
+        def run(argv, **kwargs):
+            raise FileNotFoundError("no such executable")
+        with self._stub_run(run):
+            resp = engine("ping", None, "fake-launch", raw=b"", timeout=7)
+        self.assertIsNone(resp)
+        self.assertEqual(OUTPUTS[self._outputs_len:], [("fake-launch", b"", b"")])
+        new_results = RESULTS[self._results_len:]
+        self.assertEqual(len(new_results), 1)
+        self.assertEqual(new_results[0][0], "[fake-launch] envelope: exit 0, no stderr, schema-valid")
+        self.assertFalse(new_results[0][1])
+
+    def test_ensure_desktop_bounds_connect_attempt_by_remaining_budget(self):
+        import types
+        clock = {"t": 1000.0}
+        grants = []
+
+        def fake_now():
+            return clock["t"]
+
+        def fake_sleep(seconds):
+            clock["t"] += seconds
+
+        stub_time = types.SimpleNamespace(time=fake_now, monotonic=fake_now, sleep=fake_sleep)
+
+        def fake_engine(verb, req, label, raw=None, timeout=300):
+            grants.append((timeout, clock["t"]))
+            clock["t"] += 200
+            return None
+
+        env = Env()
+        env.pd = Path(tempfile.mkdtemp())
+        module = sys.modules[__name__]
+        with patch.object(module, "time", stub_time), \
+                patch.object(module, "engine", fake_engine), \
+                patch.object(module, "find_fixture_instance", return_value=(4242, 9999)):
+            ok = ensure_desktop(env)
+        self.assertFalse(ok)
+        self.assertEqual([grant for grant, _at in grants], [300, 97])
+        for grant, at in grants:
+            self.assertLessEqual(grant, 1300.0 - at)
+
+    def test_publish_index_stops_without_response(self):
+        sys.path.insert(0, str(S))
+        from pbz import checks, index_store
+        published = []
+        env = Env()
+        env.pd = Path(tempfile.mkdtemp())
+        with patch.object(checks, "harden_index", lambda *a, **k: None), \
+                patch.object(checks, "_rebuild_summary", lambda *a, **k: []), \
+                patch.object(index_store, "publish", lambda *a, **k: published.append((a, k))):
+            publish_index(env, None, "Canary")
+        new_results = RESULTS[self._results_len:]
+        self.assertEqual(len(new_results), 1)
+        self.assertFalse(new_results[0][1])
+        self.assertEqual(published, [])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline", action="store_true", help="skip verbs that need Power BI Desktop")
@@ -3770,7 +3864,7 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep the temporary private_dir")
     args = ap.parse_args()
 
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests"], module=sys.modules[__name__]))
     if not scanner_tests.wasSuccessful():
         return 1
     if not EXE.is_file():
