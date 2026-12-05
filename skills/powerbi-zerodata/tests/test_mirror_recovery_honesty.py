@@ -322,6 +322,35 @@ class RecoveryHonestyTests(unittest.TestCase):
             self.assertEqual(json.load(handle)["state"], "ROLLED_BACK")
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
 
+    def test_recover_rolls_back_added_target(self):
+        _rel, target, directory, _journal = self._push_journal(None)
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project, "between-passes")
+        self.assertEqual(out, {"verb": "recover", "result": "RECOVERED",
+                               "transactions": [{"id": "between-passes", "result": "ROLLED_BACK"}]})
+        self.assertFalse(os.path.exists(target))
+        with open(os.path.join(directory, "journal.json")) as handle:
+            self.assertEqual(json.load(handle)["state"], "ROLLED_BACK")
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+
+    def test_recover_rolls_back_deleted_target(self):
+        before = b"before bytes"
+        rel = self.project.name + ".Report/definition/restore.json"
+        target = mirror._real_path(self.ws, rel)
+        common.replace_bytes(target, before, root=self.ws.root)
+        directory, _journal = mirror._begin_transaction(
+            self.ws, self.project, "between-passes", [("workspace", rel, None)])
+        os.remove(target)
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project, "between-passes")
+        self.assertEqual(out, {"verb": "recover", "result": "RECOVERED",
+                               "transactions": [{"id": "between-passes", "result": "ROLLED_BACK"}]})
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        with open(os.path.join(directory, "journal.json")) as handle:
+            self.assertEqual(json.load(handle)["state"], "ROLLED_BACK")
+        self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+
     def test_recover_preserves_save_present_before_first_pass(self):
         rel, target, directory, _journal = self._push_journal(b"before bytes")
         editor = b"editor bytes"
@@ -650,6 +679,9 @@ class RecoveryHonestyTests(unittest.TestCase):
             os.rmdir(link)
 
 
+_CRASH_CHILD_TIMEOUT = 30
+
+
 class MirrorEditJournalTests(unittest.TestCase):
     def setUp(self):
         from test_mirror_writers_root import _tiny
@@ -785,8 +817,7 @@ transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private, self.path], env=env,
-                               capture_output=True, text=True)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private, self.path], env)
         self.assertEqual(child.returncode, 17, child.stderr)
         self.assertNotEqual(common.read_checked(self.path, root=self.ws.mirror), self.before)
         pending = mirror.pending_recovery(self.ws, self.project)
@@ -909,6 +940,16 @@ transaction(ws.mirror, edit, ws=ws, project=project)
     def test_column_rename_write_set_is_inside_project(self):
         self._assert_rename_write_set("column", "C")
 
+    def _run_crash_child(self, argv, env, timeout=_CRASH_CHILD_TIMEOUT):
+        import subprocess
+        try:
+            return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            self.fail(f"crash child did not exit within {timeout} seconds; "
+                      f"stdout tail: {out[-500:]!r}; stderr tail: {err[-500:]!r}")
+
     def _killed_child(self, *, write, before_mark=False):
         import subprocess
         code = """
@@ -931,9 +972,8 @@ mirror_txn.transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private,
-                                self.path, "before_mark" if before_mark else "write" if write else "enlist"], env=env,
-                               capture_output=True, text=True, timeout=30)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private,
+                                       self.path, "before_mark" if before_mark else "write" if write else "enlist"], env)
         self.assertEqual(child.returncode, 23 if before_mark else 17, child.stderr)
 
     def test_kill_between_journal_and_write(self):
@@ -1069,8 +1109,8 @@ transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private,
-                                self.path, str(interrupted)], env=env, capture_output=True, text=True)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private,
+                                       self.path, str(interrupted)], env)
         self.assertEqual(child.returncode, 94 if interrupted else 95, child.stderr)
         self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), b"B")
         self.assertEqual(len(mirror.pending_recovery(self.ws, self.project)), 1)
@@ -1087,6 +1127,43 @@ transaction(ws.mirror, edit, ws=ws, project=project)
         self.assertEqual(mirror.recover(self.ws, self.project)["result"], "RECOVERY_REQUIRED")
         self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), b"C")
         self.assertTrue(mirror.pending_recovery(self.ws, self.project))
+
+    def test_crash_child_invocations_are_bounded(self):
+        import subprocess
+        calls = []
+        real_run = subprocess.run
+
+        def recording_run(argv, *args, **kwargs):
+            calls.append((argv, kwargs))
+            return real_run(argv, *args, **kwargs)
+
+        with patch.object(mirror.desktop, "find_instance", return_value=None), \
+                patch.object(subprocess, "run", recording_run):
+            self._killed_child(write=True)
+            self.assertEqual(mirror.recover(self.ws, self.project)["result"], "RECOVERED")
+            self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+            self._killed_local_undo(True)
+            self.assertEqual(mirror.recover(self.ws, self.project)["result"], "RECOVERED")
+            self.assertFalse(mirror.pending_recovery(self.ws, self.project))
+            self.test_kill_mid_operation_recovers_durable_before_image()
+        children = [(argv, kwargs) for argv, kwargs in calls
+                    if isinstance(argv, list) and len(argv) > 1
+                    and argv[0] == sys.executable and argv[1] == "-c"]
+        self.assertEqual(len(children), 3)
+        for argv, kwargs in children:
+            self.assertIn("timeout", kwargs, "crash child invocation without a timeout bound")
+            self.assertGreater(kwargs["timeout"], 0)
+
+    def test_crash_child_that_never_exits_fails_bounded_with_its_output(self):
+        import time
+        code = "import time; print('crash-child-marker', flush=True); time.sleep(600)"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
+        start = time.monotonic()
+        with self.assertRaises(AssertionError) as caught:
+            self._run_crash_child([sys.executable, "-c", code], env, timeout=2)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertIn("crash-child-marker", str(caught.exception))
 
     def _terminal_save_interrupt(self, persisted):
         from pbz import mirror_txn
