@@ -122,6 +122,26 @@ class DocsChangelogTests(unittest.TestCase):
                 self.assertEqual(doc["changelog_status"], status)
                 self.assertEqual(doc["changelog_skipped"], skipped)
 
+    def test_undecodable_log_file_counts_one_skip(self):
+        # PKG-T1-12 (T54-4): a push-log that is not valid UTF-8 hits
+        # _changelog's decode guard: no kept entries, one skipped input.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = os.path.join(tmp.name, "ws")
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp.name, "private")
+        os.makedirs(ws.private)
+        project = ws.project()
+        mirror.pull(ws, project)
+        os.makedirs(ws.pbz_dir, exist_ok=True)
+        with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "wb") as f:
+            f.write(b"\xff\xfe not utf-8\n")
+        doc = docs.collect(ws, project)
+        self.assertEqual(doc["changelog"], [])
+        self.assertEqual(doc["changelog_status"], "INCOMPLETE")
+        self.assertEqual(doc["changelog_skipped"], 1)
+
     def test_other_project_entries_stay_out_of_the_renders(self):
         log = (_line("Parity", "s1", ["measure [A]"])
                + _line("Other", "other", ["measure [Z]"]))
