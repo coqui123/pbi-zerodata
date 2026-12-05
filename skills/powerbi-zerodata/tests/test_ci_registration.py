@@ -25912,11 +25912,18 @@ class EquivalenceTests(unittest.TestCase):
                 evidence['cancelled_attempts'] = [evidence['injected_failure']['run_id']]
             elif variant == 'control-reused':
                 evidence['injected_failure']['run_id'] = evidence['historical_failure']['run_id']
+                for shard in evidence['injected_failure']['shards']:
+                    shard['run'] = {'id': evidence['historical_failure']['run_id'], 'attempt': '1'}
             elif variant == 'control-attempt':
                 evidence['injected_failure']['shards'][0]['run']['attempt'] = '2'
             else:
                 evidence['canary_without_engine']['run_id'] = 'wrong'
-            reason = 'hosted runs reused across pairs' if variant.endswith('duplicate') else 'run binding|runs reused|metric identity'
+            if variant == 'control-reused':
+                reason = 'control hosted run reused'
+            elif variant.endswith('duplicate'):
+                reason = 'hosted runs reused across pairs'
+            else:
+                reason = 'run binding|runs reused|metric identity'
             with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, reason):
                 rollout(evidence)
 
