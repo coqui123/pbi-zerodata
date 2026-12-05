@@ -657,6 +657,113 @@ class RecoveryHonestyTests(unittest.TestCase):
         self.assertNotIn("note", blob)
         self.assertEqual(file_map(self.ws.root), before)
 
+    def _assert_journal_refused(self, state):
+        # One isolated journal fault, written for tx1 by the caller. The pending
+        # classification is pinned per fault, neither the sentinel nor any entry
+        # key is echoed, recover refuses, and both the workspace and the journal
+        # file itself (the recovery evidence) are byte-identical afterwards.
+        journal_path = os.path.join(
+            mirror._transaction_dir(self.ws, self.project), "tx1", "journal.json")
+        with open(journal_path, "rb") as handle:
+            journal_bytes = handle.read()
+        before = file_map(self.ws.root)
+        pending = mirror.pending_recovery(self.ws, self.project)
+        self.assertEqual(pending, [{"id": "tx1", "state": state}])
+        self.assertNotIn(SECRET, json.dumps(pending))
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project, "tx1")
+        blob = json.dumps(out)
+        self.assertEqual(out, {"verb": "recover", "result": "RECOVERY_REQUIRED",
+                               "transactions": [{"id": "tx1", "result": "RECOVERY_REQUIRED"}]})
+        self.assertNotIn(SECRET, blob)
+        self.assertNotIn("note", blob)
+        self.assertEqual(file_map(self.ws.root), before)
+        with open(journal_path, "rb") as handle:
+            self.assertEqual(handle.read(), journal_bytes)
+
+    def test_malformed_journal_invalid_state_alone(self):
+        self._journal({"version": 1, "state": SECRET, "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_malformed_entry_alone(self):
+        self._journal({"version": 1, "state": "APPLYING", "entries": [{"note": SECRET}]})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_truncated_json(self):
+        self._journal_raw(b'{"version": 1, "state": "APPLYING", "entries": '
+                          b'[{"scope": "workspace", "path": "' + SECRET.encode()
+                          + b'", "before": null')
+        self._assert_journal_refused("UNREADABLE")
+
+    def test_malformed_journal_invalid_utf8(self):
+        self._journal_raw(b'\xff\xfe{"version": 1, "state": "' + SECRET.encode() + b'"}')
+        self._assert_journal_refused("UNREADABLE")
+
+    def test_malformed_journal_list_root(self):
+        self._journal([1, 2, 3])
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_scalar_root(self):
+        self._journal(42)
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_empty_object(self):
+        self._journal({})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_missing_entries(self):
+        self._journal({"version": 1, "state": "APPLYING"})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_wrong_version(self):
+        self._journal({"version": 2, "state": "APPLYING", "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_journal_entry_path_is_not_echoed(self):
+        self._journal({"version": 1, "state": "APPLYING", "entries": [
+            {"scope": "workspace", "path": SECRET, "before": None, "after": None}]})
+        journal_path = os.path.join(
+            mirror._transaction_dir(self.ws, self.project), "tx1", "journal.json")
+        with open(journal_path, "rb") as handle:
+            journal_bytes = handle.read()
+        before = file_map(self.ws.root)
+        pending = mirror.pending_recovery(self.ws, self.project)
+        self.assertEqual(pending, [{"id": "tx1", "state": "APPLYING"}])
+        self.assertNotIn(SECRET, json.dumps(pending))
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project, "tx1")
+        self.assertEqual(out, {"verb": "recover", "result": "RECOVERY_REQUIRED",
+                               "transactions": [{"id": "tx1", "result": "RECOVERY_REQUIRED"}]})
+        self.assertNotIn(SECRET, json.dumps(out))
+        self.assertEqual(file_map(self.ws.root), before)
+        with open(journal_path, "rb") as handle:
+            self.assertEqual(handle.read(), journal_bytes)
+
+    def test_broken_neighbor_does_not_contaminate_valid_transaction(self):
+        # Class-level (PKG-T1-28): a syntactically broken journal and a valid
+        # in-flight push journal share one transaction directory. Each must be
+        # classified and handled on its own terms.
+        self._journal_raw(b'{"version": 1, "state": "APP')
+        before = b"before bytes"
+        _rel, target, _directory, _journal = self._push_journal(before)
+        journal_path = os.path.join(
+            mirror._transaction_dir(self.ws, self.project), "tx1", "journal.json")
+        with open(journal_path, "rb") as handle:
+            journal_bytes = handle.read()
+        self.assertEqual(mirror.pending_recovery(self.ws, self.project),
+                         [{"id": "between-passes", "state": "PREPARED"},
+                          {"id": "tx1", "state": "UNREADABLE"}])
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project)
+        self.assertEqual(out, {"verb": "recover", "result": "RECOVERY_REQUIRED",
+                               "transactions": [
+                                   {"id": "between-passes", "result": "ROLLED_BACK"},
+                                   {"id": "tx1", "result": "RECOVERY_REQUIRED"}]})
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        with open(journal_path, "rb") as handle:
+            self.assertEqual(handle.read(), journal_bytes)
+
     def test_pending_recovery_refuses_transaction_junction(self):
         outside = os.path.join(self.tmp.name, "outside-journal")
         os.makedirs(outside)
