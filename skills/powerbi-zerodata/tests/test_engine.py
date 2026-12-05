@@ -110,7 +110,20 @@ OUTPUTS: list[tuple[str, bytes, bytes]] = []
 
 def engine(verb: str, req: dict | None, label: str, raw: bytes | None = None, timeout: int = 300) -> dict | None:
     payload = raw if raw is not None else json.dumps(req, ensure_ascii=False).encode("utf-8")
-    p = subprocess.run([str(EXE), verb], input=payload, capture_output=True, timeout=timeout)
+    try:
+        p = subprocess.run([str(EXE), verb], input=payload, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out, err = exc.stdout or b"", exc.stderr or b""
+        OUTPUTS.append((label, out, err))
+        expect(f"[{label}] envelope: exit 0, no stderr, schema-valid", False,
+               {"transport": "timeout", "timeout_s": timeout,
+                "stdout_bytes": len(out), "stderr_bytes": len(err)})
+        return None
+    except OSError as exc:
+        OUTPUTS.append((label, b"", b""))
+        expect(f"[{label}] envelope: exit 0, no stderr, schema-valid", False,
+               {"transport": "launch", "error": type(exc).__name__})
+        return None
     OUTPUTS.append((label, p.stdout, p.stderr))
     resp = None
     try:
@@ -2818,18 +2831,21 @@ def ensure_desktop(env: Env) -> bool:
         print("INFO fixture not open in Desktop: opening it", flush=True)
         os.startfile(str(PBIP))  # noqa: S606 (file association -> Power BI Desktop)
         env.opened_here = True
-        deadline = time.time() + 300
-        while time.time() < deadline and inst is None:
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline and inst is None:
             time.sleep(3)
             inst = find_fixture_instance()
     if inst is None:
         expect("fixture Desktop instance found", False, {"reason": "no PBIDesktop with the fixture open"})
         return False
     env.pid, env.port = inst
-    deadline = time.time() + 300
+    deadline = time.monotonic() + 300
     r = None
-    while time.time() < deadline:
-        r = engine("connect", env.req(), "connect-wait")
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            break
+        r = engine("connect", env.req(), "connect-wait", timeout=int(remaining))
         if r and r.get("ok") and set(r.get("tables", [])) == FIXTURE_TABLES:
             break
         time.sleep(3)
@@ -2840,6 +2856,9 @@ def ensure_desktop(env: Env) -> bool:
 
 def publish_index(env: Env, summary: dict, project: str) -> None:
     """Use the production hardener and publisher for live reader tests."""
+    if summary is None:
+        expect(f"publish_index {project}: no usable engine response; publication stopped", False)
+        return
     sys.path.insert(0, str(S))
     from types import SimpleNamespace
     from pbz import checks, index_store
@@ -2874,17 +2893,27 @@ def test_live_index_binding(env: Env, tmp: Path) -> None:
             return
         engine("refresh", b.req(), "binding-b-refresh")
         rb = engine("index", b.req(), "binding-index-b")
+        if rb is None:
+            expect("binding-index-b: no usable engine response; dependent assertions stopped", False)
+            return
         publish_index(b, rb, "B")
         expect("binding B: Status exceeds category_max", any(
             t["table"] == "Project" and any(c["column"] == "Status" and c.get("class") == "high"
                                              for c in t["columns"]) for t in rb["tables"]), rb)
         ra = engine("index", env.req(), "binding-index-a-LAST")
+        if ra is None:
+            expect("binding-index-a-LAST: no usable engine response; dependent assertions stopped", False)
+            return
         publish_index(env, ra, "A")
 
         def grouped(target, label, where=None):
-            return engine("check", target.req(reveal=["Project[Status]"], checks=[{
+            r = engine("check", target.req(reveal=["Project[Status]"], checks=[{
                 "id": "binding", "kind": "equal", "left": "1", "right": "0",
                 "by": ["Project[Status]"], "where": where or ["NOT ISBLANK(Project[Status])"]}]), label)
+            if r is None:
+                expect(f"{label}: no usable engine response; dependent assertions stopped", False)
+                return {"checks": [{"groups": []}], "results": [{"groups": []}]}
+            return r
 
         shared = ['Project[Status] = "Closed"']
         raw_b = grouped(b, "binding-check-b-shared", shared)
@@ -2958,6 +2987,9 @@ table.RequestRefresh(RefreshType.Full);
 database.Model.SaveChanges();
 """, "utf-8")
         connection = engine("connect", b.req(), "row-add-identity")
+        if connection is None:
+            expect("row-add-identity: no usable engine response; dependent assertions stopped", False)
+            return
         database_id = connection["database_id"]
 
         def change_rows(statuses):
@@ -2967,15 +2999,28 @@ database.Model.SaveChanges();
                     for i, status in enumerate(statuses)) + '})')
             expression_file = helper / "partition.dax"
             expression_file.write_text(expression, "utf-8")
-            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Mutation.csproj"),
-                                   "--", str(b.port), database_id, str(expression_file)],
-                                  capture_output=True, timeout=300)
+            try:
+                proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Mutation.csproj"),
+                                       "--", str(b.port), database_id, str(expression_file)],
+                                      capture_output=True, timeout=300)
+            except subprocess.TimeoutExpired as exc:
+                out, err = exc.stdout or b"", exc.stderr or b""
+                OUTPUTS.append(("row-mutation", out, err))
+                return expect("disposable B row mutation succeeds", False,
+                              {"transport": "timeout", "stderr_bytes": len(err)})
+            except OSError:
+                OUTPUTS.append(("row-mutation", b"", b""))
+                return expect("disposable B row mutation succeeds", False,
+                              {"transport": "launch", "stderr_bytes": 0})
             return expect("disposable B row mutation succeeds", proc.returncode == 0,
                           {"exit": proc.returncode, "stderr_bytes": len(proc.stderr)})
 
         if not change_rows(["Closed", "Active"]):
             return
         rb = engine("index", b.req(), "index-before-row-add")
+        if rb is None:
+            expect("index-before-row-add: no usable engine response; dependent assertions stopped", False)
+            return
         publish_index(b, rb, "B")
         control = grouped(b, "binding-b-before-row-add", shared)
         groups = control.get("checks", control.get("results", []))[0].get("groups", [])
@@ -3170,6 +3215,9 @@ def test_live(env: Env, key_holder: dict) -> None:
            cats.get("Project[Status]") == ["Active", "Closed", "On Hold"] and len(cats.get("ExceptionType[Code]", [])) == 3
            and all(k not in cats for k in high_cols))
     r = engine("index", env.req(category_max=3, disclosure="strict"), "index-strict")
+    if r is None:
+        expect("index-strict: no usable engine response; dependent assertions stopped", False)
+        return
     flat = [c for t in (r or {}).get("tables", []) for c in t["columns"]]
     expect("index strict: no buckets or years", r and r.get("ok") and all(not ({"card_bucket", "blank_bucket", "year_min", "year_max"} & set(c)) for c in flat)
            and all("rows_bucket" not in t for t in r["tables"]), r)
@@ -3177,7 +3225,11 @@ def test_live(env: Env, key_holder: dict) -> None:
     partial = engine("check", env.req(reveal=["Person[Name]"], checks=[{
         "id": "partial", "kind": "equal", "left": "1", "right": "0", "by": ["Person[Name]"],
         "where": ["NOT ISBLANK(Person[Name])"]}]), "index-unpublished-personal")
-    groups = partial.get("checks", partial.get("results", []))[0].get("groups", [])
+    if partial is None:
+        expect("index-unpublished-personal: no usable engine response; dependent assertions stopped", False)
+        groups = []
+    else:
+        groups = partial.get("checks", partial.get("results", []))[0].get("groups", [])
     expect("unpublished low-cardinality personal index is never accepted", groups and all(
         "hmac" in g["Person[Name]"] for g in groups), partial)
     publish_index(env, r, "Canary")

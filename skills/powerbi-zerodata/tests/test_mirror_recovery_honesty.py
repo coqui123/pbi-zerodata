@@ -679,6 +679,9 @@ class RecoveryHonestyTests(unittest.TestCase):
             os.rmdir(link)
 
 
+_CRASH_CHILD_TIMEOUT = 30
+
+
 class MirrorEditJournalTests(unittest.TestCase):
     def setUp(self):
         from test_mirror_writers_root import _tiny
@@ -814,8 +817,7 @@ transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private, self.path], env=env,
-                               capture_output=True, text=True)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private, self.path], env)
         self.assertEqual(child.returncode, 17, child.stderr)
         self.assertNotEqual(common.read_checked(self.path, root=self.ws.mirror), self.before)
         pending = mirror.pending_recovery(self.ws, self.project)
@@ -938,6 +940,16 @@ transaction(ws.mirror, edit, ws=ws, project=project)
     def test_column_rename_write_set_is_inside_project(self):
         self._assert_rename_write_set("column", "C")
 
+    def _run_crash_child(self, argv, env, timeout=_CRASH_CHILD_TIMEOUT):
+        import subprocess
+        try:
+            return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            self.fail(f"crash child did not exit within {timeout} seconds; "
+                      f"stdout tail: {out[-500:]!r}; stderr tail: {err[-500:]!r}")
+
     def _killed_child(self, *, write, before_mark=False):
         import subprocess
         code = """
@@ -960,9 +972,8 @@ mirror_txn.transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private,
-                                self.path, "before_mark" if before_mark else "write" if write else "enlist"], env=env,
-                               capture_output=True, text=True, timeout=30)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private,
+                                       self.path, "before_mark" if before_mark else "write" if write else "enlist"], env)
         self.assertEqual(child.returncode, 23 if before_mark else 17, child.stderr)
 
     def test_kill_between_journal_and_write(self):
@@ -1098,8 +1109,8 @@ transaction(ws.mirror, edit, ws=ws, project=project)
 """
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
-        child = subprocess.run([sys.executable, "-c", code, self.ws.root, self.ws.private,
-                                self.path, str(interrupted)], env=env, capture_output=True, text=True)
+        child = self._run_crash_child([sys.executable, "-c", code, self.ws.root, self.ws.private,
+                                       self.path, str(interrupted)], env)
         self.assertEqual(child.returncode, 94 if interrupted else 95, child.stderr)
         self.assertEqual(common.read_checked(self.path, root=self.ws.mirror), b"B")
         self.assertEqual(len(mirror.pending_recovery(self.ws, self.project)), 1)
