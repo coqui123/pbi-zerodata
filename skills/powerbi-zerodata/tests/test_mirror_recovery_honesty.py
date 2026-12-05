@@ -51,6 +51,12 @@ class RecoveryHonestyTests(unittest.TestCase):
         with open(os.path.join(directory, "journal.json"), "w", encoding="utf-8") as f:
             json.dump(body, f)
 
+    def _journal_raw(self, data):
+        directory = os.path.join(mirror._transaction_dir(self.ws, self.project), "tx1")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "journal.json"), "wb") as f:
+            f.write(data)
+
     def _push_journal(self, before):
         rel = self.project.name + ".Report/definition/restore.json"
         target = mirror._real_path(self.ws, rel)
