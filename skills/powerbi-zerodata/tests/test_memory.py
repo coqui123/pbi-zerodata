@@ -288,6 +288,17 @@ def test_offline(tmp: Path) -> None:
            ri_body.count(".Break()") >= 3, ri_body.count(".Break()"))
     expect("engine (E03-1): RunIntegrity routes relationship errors through Error()",
            ri_body.count(".Error(") >= 1, ri_body.count(".Error("))
+    # The deadline exit is the one exit that cannot call Break() at its own
+    # site (the pinned loop-head statement form); completion is therefore
+    # decided by the visited count, so a scan that visited every relationship
+    # is complete even when it finishes at or past the deadline.
+    expect("engine (E03-1): incompleteness is decided by the visited count, not the clock",
+           "int visited = 0;" in ri_body
+           and "if (clock.Elapsed.TotalSeconds >= deadline) break;\n            visited++;" in ri_body
+           and ri_body.index("visited++;") < ri_body.index("continue")
+           and "if (visited < ids.Relationships.Count) agg.Break();\n        agg.Finish();" in ri_body
+           and "if (clock.Elapsed.TotalSeconds >= deadline) agg.Break();" not in ri_body,
+           ri_body.count("visited"))
 
     # PKG-T1-12 (E07-1): both scrub passages must state the per-token rule.
     # Meaning-based markers, checked per passage so one correct passage cannot

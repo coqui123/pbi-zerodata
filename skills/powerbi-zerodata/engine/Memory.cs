@@ -431,9 +431,11 @@ public static class Memory
     {
         var agg = new RiAgg<ColumnMeta>();
         double deadline = PhaseDeadline(clock.Elapsed.TotalSeconds, caps.Integrity, caps.Total);
+        int visited = 0;
         foreach (var rel in ids.Relationships.Values)
         {
             if (clock.Elapsed.TotalSeconds >= deadline) break;
+            visited++;
             if (!rel.Active || rel.Private || rel.From == null || rel.To == null) continue;
             if (!ids.Imported.Contains(rel.From.Table) || !ids.Imported.Contains(rel.To.Table)) continue;
             try
@@ -459,7 +461,7 @@ public static class Memory
                 }
             }
         }
-        if (clock.Elapsed.TotalSeconds >= deadline) agg.Break();
+        if (visited < ids.Relationships.Count) agg.Break();
         agg.Finish();
         var maps = new RiMaps();
         foreach (var kv in agg.Rel) maps.Rel[kv.Key] = kv.Value;
