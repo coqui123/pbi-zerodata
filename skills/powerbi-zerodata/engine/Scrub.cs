@@ -10,7 +10,7 @@ namespace PbzEngine;
 /// Contract rules (CONTRACT.md "message fields"):
 ///  1. text inside '...' or [...] is kept only when it equals a known model object name, else «q»;
 ///  2. text inside "..." is always «q»;
-///  3. remaining digit runs become «n»;
+///  3. remaining tokens are classified one token at a time: a token that is only digits becomes «n»; a token kept by the allowlist or known-name rule is kept whole, including any digit runs inside it; any other token becomes «w»;
 ///  4. truncate to 300 characters.
 /// Stricter additions (documented in README): echoed query text is removed first, and every remaining
 /// unquoted word must be on a fixed allowlist (engine prose, DAX/TMDL keywords, known object names),
