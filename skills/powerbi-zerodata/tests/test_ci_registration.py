@@ -27284,6 +27284,462 @@ class PosixSkipOwnershipTests(unittest.TestCase):
         self.assertIn('exception also in the POSIX inventory: test_suite_a.SomeTests.test_one', problems)
 
 
+HEALTHY_FIXTURE = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_pass(self):
+        print("FIXTURE_PASS_MARKER")
+
+    def test_skip(self):
+        self.skipTest("fixture reason")
+
+
+unittest.main()
+'''
+
+ZERO_SKIP_FIXTURE = '''
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_pass(self):
+        print("FIXTURE_PASS_MARKER")
+
+
+unittest.main()
+'''
+
+PRINT_SABOTAGE_FIXTURE = '''
+import sys
+import unittest
+
+
+class BadOut:
+    def write(self, text):
+        raise OSError("stdout broken")
+
+    def writelines(self, lines):
+        raise OSError("stdout broken")
+
+    def flush(self):
+        pass
+
+
+class T(unittest.TestCase):
+    def test_1_skip(self):
+        sys.stdout = BadOut()
+        self.skipTest("fixture reason")
+
+    def test_2_restore(self):
+        sys.stdout = sys.__stdout__
+
+
+unittest.main()
+'''
+
+PRINT_SABOTAGE_FAILING_FIXTURE = '''
+import sys
+import unittest
+
+
+class BadOut:
+    def write(self, text):
+        raise OSError("stdout broken")
+
+    def writelines(self, lines):
+        raise OSError("stdout broken")
+
+    def flush(self):
+        pass
+
+
+class T(unittest.TestCase):
+    def test_1_skip(self):
+        sys.stdout = BadOut()
+        self.skipTest("fixture reason")
+
+    def test_2_restore(self):
+        sys.stdout = sys.__stdout__
+
+    def test_3_fail(self):
+        self.assertEqual(1, 2)
+
+
+unittest.main()
+'''
+
+RECOVERY_FIXTURE = '''
+import os
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_1_mkdir(self):
+        os.makedirs(os.path.dirname(os.environ["PBZ_SKIP_SIDECAR"]), exist_ok=True)
+
+    def test_2_skip(self):
+        self.skipTest("fixture reason")
+
+
+unittest.main()
+'''
+
+DIRECTORY_FIXTURE = '''
+import os
+import unittest
+
+
+class T(unittest.TestCase):
+    def test_1_replace(self):
+        path = os.environ["PBZ_SKIP_SIDECAR"]
+        os.unlink(path)
+        os.mkdir(path)
+
+    def test_2_skip(self):
+        self.skipTest("fixture reason")
+
+    def test_3_pass(self):
+        print("AFTER_SKIP_RAN")
+
+
+unittest.main()
+'''
+
+FLAKY_APPEND_FIXTURE = '''
+import builtins
+import os
+import unittest
+
+real_open = builtins.open
+state = {"failed": False}
+
+
+def flaky(file, *args, **kwargs):
+    mode = args[0] if args else kwargs.get("mode", "")
+    try:
+        same = os.fspath(file) == os.environ["PBZ_SKIP_SIDECAR"]
+    except (TypeError, ValueError):
+        same = False
+    if same and "a" in mode and not state["failed"]:
+        state["failed"] = True
+        raise PermissionError("sabotaged append")
+    return real_open(file, *args, **kwargs)
+
+
+builtins.open = flaky
+
+
+class T(unittest.TestCase):
+    def test_1_skip(self):
+        self.skipTest("lost reason")
+
+    def test_2_skip(self):
+        self.skipTest("kept reason")
+
+
+unittest.main()
+'''
+
+FLAKY_APPEND_FAILING_FIXTURE = '''
+import builtins
+import os
+import unittest
+
+real_open = builtins.open
+state = {"failed": False}
+
+
+def flaky(file, *args, **kwargs):
+    mode = args[0] if args else kwargs.get("mode", "")
+    try:
+        same = os.fspath(file) == os.environ["PBZ_SKIP_SIDECAR"]
+    except (TypeError, ValueError):
+        same = False
+    if same and "a" in mode and not state["failed"]:
+        state["failed"] = True
+        raise PermissionError("sabotaged append")
+    return real_open(file, *args, **kwargs)
+
+
+builtins.open = flaky
+
+
+class T(unittest.TestCase):
+    def test_1_skip(self):
+        self.skipTest("lost reason")
+
+    def test_2_fail(self):
+        self.assertEqual(1, 2)
+
+    def test_3_skip(self):
+        self.skipTest("kept reason")
+
+
+unittest.main()
+'''
+
+BOOM_FIXTURE = '''
+import sys
+import unittest
+
+
+class BadOut:
+    def write(self, text):
+        raise OSError("stdout broken")
+
+    def writelines(self, lines):
+        raise OSError("stdout broken")
+
+    def flush(self):
+        pass
+
+
+class T(unittest.TestCase):
+    def test_1_skip(self):
+        sys.stdout = BadOut()
+        self.skipTest("fixture reason")
+
+
+unittest.main(exit=False)
+sys.stdout = sys.__stdout__
+raise SystemExit("boom")
+'''
+
+
+class SkipTelemetryTests(unittest.TestCase):
+    """R03-3: ci_suite.py skip telemetry must never replace the skip outcome,
+    and incomplete telemetry must be identified (marker, trailer, exit 70)
+    instead of being silently treated as complete."""
+
+    TESTS_DIR = Path(__file__).resolve().parent
+
+    def _fixture(self, tmp, source):
+        path = Path(tmp, "fixture_suite.py")
+        path.write_text(dedent(source), encoding="utf-8")
+        return path
+
+    def _run_bootstrap(self, fixture, sidecar):
+        env = {k: v for k, v in os.environ.items()
+               if k in ("PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP")}
+        if sidecar is not None:
+            env["PBZ_SKIP_SIDECAR"] = str(sidecar)
+        env["PBZ_SKIP_SUITE"] = "fixture"
+        return subprocess.run(
+            [sys.executable, str(self.TESTS_DIR / "ci_suite.py"), str(fixture)],
+            capture_output=True, text=True, env=env, cwd=str(self.TESTS_DIR.parent))
+
+    @staticmethod
+    def _record(test, reason, suite=None):
+        if suite is None:
+            return "PBZ_SKIP " + json.dumps({"test": test, "reason": reason})
+        return json.dumps({"suite": suite, "test": test, "reason": reason})
+
+    def test_healthy_path_is_byte_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, HEALTHY_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("FIXTURE_PASS_MARKER", proc.stdout)
+            self.assertIn(self._record("__main__.T.test_skip", "fixture reason"),
+                          proc.stdout.splitlines())
+            self.assertEqual(
+                sidecar.read_text(encoding="utf-8"),
+                self._record("__main__.T.test_skip", "fixture reason", "fixture") + "\n")
+            self.assertNotIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+
+    def test_healthy_exit_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, "skips.jsonl")
+            for source, expected in (("raise SystemExit(None)\n", 0),
+                                     ("raise SystemExit(2)\n", 2)):
+                fixture = self._fixture(tmp, source)
+                proc = self._run_bootstrap(fixture, sidecar)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertNotIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            failing = self._fixture(tmp, FLAKY_APPEND_FAILING_FIXTURE.replace(
+                'state = {"failed": False}', 'state = {"failed": True}'))
+            proc = self._run_bootstrap(failing, sidecar)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("FAILED", proc.stderr)
+            self.assertNotIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+
+    def test_unset_sidecar_healthy_print(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, HEALTHY_FIXTURE)
+            proc = self._run_bootstrap(fixture, None)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(self._record("__main__.T.test_skip", "fixture reason"),
+                          proc.stdout.splitlines())
+            self.assertNotIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+
+    def test_unset_sidecar_print_failure_marks_and_exits_70(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, PRINT_SABOTAGE_FIXTURE)
+            proc = self._run_bootstrap(fixture, None)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("OK (skipped=1)", proc.stderr)
+
+    def test_startup_failure_runs_suite_and_exits_70(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, HEALTHY_FIXTURE)
+            sidecar = Path(tmp, "missing", "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("FIXTURE_PASS_MARKER", proc.stdout)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("OK (skipped=1)", proc.stderr)
+
+    def test_startup_failure_zero_skip_exits_70(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, ZERO_SKIP_FIXTURE)
+            sidecar = Path(tmp, "missing", "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("FIXTURE_PASS_MARKER", proc.stdout)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+
+    def test_startup_failure_with_recovery_exits_0_without_trailer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, RECOVERY_FIXTURE)
+            sidecar = Path(tmp, "late", "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertEqual(
+                sidecar.read_text(encoding="utf-8"),
+                self._record("__main__.T.test_2_skip", "fixture reason", "fixture") + "\n")
+
+    def test_directory_sidecar_mid_run_still_completes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, DIRECTORY_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("AFTER_SKIP_RAN", proc.stdout)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("OK (skipped=1)", proc.stderr)
+
+    def test_append_failure_loses_one_record_and_writes_trailer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, FLAKY_APPEND_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("OK (skipped=2)", proc.stderr)
+            lines = sidecar.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0], self._record(
+                "__main__.T.test_2_skip", "kept reason", "fixture"))
+            self.assertTrue(lines[1].startswith("PBZ_TELEMETRY_ERROR"), lines[1])
+
+    def test_print_failure_keeps_sidecar_record_without_trailer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, PRINT_SABOTAGE_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("OK (skipped=1)", proc.stderr)
+            self.assertEqual(
+                sidecar.read_text(encoding="utf-8"),
+                self._record("__main__.T.test_1_skip", "fixture reason", "fixture") + "\n")
+
+    def test_append_failure_with_failing_suite_preserves_exit_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, FLAKY_APPEND_FAILING_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("FAILED", proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            lines = sidecar.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(lines[-1].startswith("PBZ_TELEMETRY_ERROR"), lines)
+
+    def test_print_failure_with_failing_suite_preserves_exit_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, PRINT_SABOTAGE_FAILING_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("FAILED", proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertEqual(
+                sidecar.read_text(encoding="utf-8"),
+                self._record("__main__.T.test_1_skip", "fixture reason", "fixture") + "\n")
+
+    def test_import_error_propagates_after_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, 'raise RuntimeError("fixture boom")\n')
+            sidecar = Path(tmp, "missing", "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("RuntimeError: fixture boom", proc.stderr)
+
+    def test_non_integer_system_exit_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, BOOM_FIXTURE)
+            sidecar = Path(tmp, "skips.jsonl")
+            proc = self._run_bootstrap(fixture, sidecar)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("PBZ_TELEMETRY_ERROR", proc.stderr)
+            self.assertIn("boom", proc.stderr.splitlines())
+
+    def test_execute_row_for_startup_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, HEALTHY_FIXTURE)
+            real_run = subprocess.run
+            rewrites = []
+
+            def wrapper(argv, **kwargs):
+                env = kwargs.get("env")
+                if env and "PBZ_SKIP_SIDECAR" in env:
+                    env = dict(env)
+                    env["PBZ_SKIP_SIDECAR"] = str(Path(tmp, "missing", "x.skips.jsonl"))
+                    kwargs["env"] = env
+                    rewrites.append(argv)
+                return real_run(argv, **kwargs)
+
+            allowed_env = {k: v for k, v in os.environ.items()
+                           if k in ("PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP")}
+            with patch.dict(os.environ, allowed_env, clear=True), \
+                    patch.object(run_offline, "identity", return_value={}), \
+                    patch.object(run_offline.subprocess, "check_output", return_value="fixture"), \
+                    patch.object(subprocess, "run", wrapper), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                report = run_offline.execute(
+                    [{"id": "fixture", "argv": [str(fixture)]}], output=Path(tmp),
+                    scanner=lambda roots: {"completed": True, "ok": True})
+            self.assertEqual(len(rewrites), 1)
+            row = report["executed"][0]
+            self.assertEqual(row["exit_code"], 70)
+            self.assertEqual(row["error"], "skip sidecar missing")
+            self.assertFalse(report["ok"])
+
+    def test_execute_row_for_append_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self._fixture(tmp, FLAKY_APPEND_FIXTURE)
+            allowed_env = {k: v for k, v in os.environ.items()
+                           if k in ("PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP")}
+            with patch.dict(os.environ, allowed_env, clear=True), \
+                    patch.object(run_offline, "identity", return_value={}), \
+                    patch.object(run_offline.subprocess, "check_output", return_value="fixture"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                report = run_offline.execute(
+                    [{"id": "fixture", "argv": [str(fixture)]}], output=Path(tmp),
+                    scanner=lambda roots: {"completed": True, "ok": True})
+            row = report["executed"][0]
+            self.assertEqual(row["exit_code"], 70)
+            self.assertEqual(row["error"], "invalid skip sidecar record")
+            skips = [s for s in row["skip_reasons"] if s.startswith("PBZ_SKIP")]
+            self.assertEqual(len(skips), 1)
+            self.assertIn("kept reason", skips[0])
+            self.assertFalse(report["ok"])
 class OfflineShadowStepStructureTests(unittest.TestCase):
     """W02-2: prerequisite failures in offline-shadow.yml are not masked by the executor."""
 
