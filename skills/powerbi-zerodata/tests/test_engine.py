@@ -894,6 +894,7 @@ Row("trueish is not a literal", "MISS", "matchFound: trueish");
 Row("bare word in prose", "MISS", "the matchFound token appeared in this event");
 Row("empty text", "MISS", "");
 Row("unterminated quote swallows the rest", "MISS", "{\"note\":\"matchFound: true");
+Row("escaped tab is not true", "MISS", "{\"matchFound\":\"\\true\"}");
 Row("one event false then true", "MISS", "matchFound: false matchFound: true");
 Row("one event true then false", "MISS", "matchFound: true matchFound: false");
 Row("two events false then true", "HIT", "matchFound: false", "matchFound: true");
