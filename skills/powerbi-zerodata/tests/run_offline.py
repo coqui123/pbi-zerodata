@@ -43,6 +43,11 @@ def identity():
             'payload': digest((SKILL / 'engine/bin').rglob('*')) if (SKILL / 'engine/bin/pbz-engine.exe').is_file() else None}
 
 
+def _detail(exc):
+    """Redacted, head-bounded 'TypeName: message' for an exception."""
+    return redact(f'{type(exc).__name__}: {exc}')[:600]
+
+
 def execute(entries, *, shard='serial', output=None, roots=None, run=None, scanner=scan, expected_failures=None):
     output = Path(output or SKILL / 'ci-results')
     report = {'schema': 1, 'shard': str(shard), 'executed': [],
@@ -64,7 +69,7 @@ def execute(entries, *, shard='serial', output=None, roots=None, run=None, scann
             log = output / (entry['id'] + '.log')
             sidecar = (output / (entry['id'] + '.skips.jsonl')).resolve()
             logs.append(log)
-            code, skips, error, reason, launched = -1, [], None, None, False
+            code, skips, error, reason, launched, detail = -1, [], None, None, False, None
             try:
                 sidecar.unlink(missing_ok=True)
                 env = {**os.environ, 'PBZ_SKIP_SIDECAR': str(sidecar), 'PBZ_SKIP_SUITE': entry['id']}
@@ -98,16 +103,20 @@ def execute(entries, *, shard='serial', output=None, roots=None, run=None, scann
                 print(redact(text), end='', flush=True)
             except Exception as exc:
                 error = type(exc).__name__
+                detail = _detail(exc)
             row = {'id': entry['id'], 'argv': entry['argv'], 'exit_code': code,
                    'windows': entry.get('windows', False), 'engine': entry.get('engine', False),
                    'launched': launched, 'skip_reasons': skips, 'error': error, 'failure_reason': reason, 'seconds': time.monotonic() - started}
             if 'source' in entry:
                 row['source'] = entry['source']
+            if detail is not None:
+                row['error_detail'] = detail
             report['executed'].append(row)
             # Case counts deliberately excluded: standalone scripts have incompatible counters.
             print('PBZ_SUITE ' + redact(json.dumps(row)), flush=True)
     except Exception as exc:
         report['error'] = type(exc).__name__
+        report['error_detail'] = _detail(exc)
     finally:
         try:
             try:
@@ -115,7 +124,9 @@ def execute(entries, *, shard='serial', output=None, roots=None, run=None, scann
             except Exception as exc:
                 report['scan'] = {'ok': False, 'completed': False,
                                    'error': type(exc).__name__}
-                report.setdefault('error', type(exc).__name__)
+                if 'error' not in report:
+                    report['error'] = type(exc).__name__
+                    report['error_detail'] = _detail(exc)
             report['finished'] = time.time()
             report['ok'] = (len(report['executed']) == len(entries) and
                             not report.get('error') and

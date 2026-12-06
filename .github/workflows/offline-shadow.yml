@@ -60,8 +60,7 @@ jobs:
           dotnet nuget locals all --clear
       - run: python -m pip install --disable-pip-version-check jsonschema
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-      - if: always()
-        env:
+      - env:
           PBZ_CI_CONTROLS: ${{ inputs.controls }}
         run: python tests/run_offline.py --report ci-results/serial.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
@@ -99,8 +98,7 @@ jobs:
           dotnet nuget locals all --clear
       - run: python -m pip install --disable-pip-version-check jsonschema
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-      - if: always()
-        env:
+      - env:
           PBZ_CI_CONTROLS: ${{ inputs.controls }}
         run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards 2 --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
@@ -124,6 +122,12 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: evidence
+      - name: Report upstream job results
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "reference job result: ${{ needs.reference.result }}"
+          Write-Host "shard job result: ${{ needs.shard.result }}"
       - if: inputs.mode == 'serial'
         env:
           PBZ_CI_CONTROLS: ${{ inputs.controls }}
@@ -133,8 +137,9 @@ jobs:
           PBZ_CI_CONTROLS: ${{ inputs.controls }}
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only evidence
       - name: Reject unsuccessful or cancelled jobs
+        if: always()
         shell: pwsh
         run: |
           if ('${{ inputs.mode }}' -eq 'serial') {
-            if ('${{ needs.reference.result }}' -ne 'success') { throw 'reference failed or cancelled' }
-          } elseif ('${{ needs.shard.result }}' -ne 'success') { throw 'shards failed or cancelled' }
+            if ('${{ needs.reference.result }}' -ne 'success') { throw 'reference job result: ${{ needs.reference.result }}' }
+          } elseif ('${{ needs.shard.result }}' -ne 'success') { throw 'shard job result: ${{ needs.shard.result }}' }

@@ -198,7 +198,8 @@ Both responses echo `project_id` and carry `"snapshot_layout": "project-v1"`.
   store `refreshed`: max `RefreshedTime` over TMSCHEMA_PARTITIONS (stored only, never printed).
 - Compare: rerun, read from `private_dir\snapshots\projects\<project_id>\results\<name>.json`, respond per query `{"id": "q1", "result": "SAME"}` or
   `{"id": "q1", "result": "DIFF", "columns": ["m"], "mismatch": "ONE"}`; `NEW` (no saved query),
-  `MISSING` (saved query not in request), `STALE_DATA` (model refreshed since save).
+  `MISSING` (saved query not in request), `STALE_DATA` (model refreshed since save); compare items carry
+  `class` and `log_id` only on `ERROR`, and `columns`/`mismatch` only on `DIFF`.
 
 ### `smoke`
 Request `{"private_dir", "port", "visuals": [{"id": "page/visual", "dax": "EVALUATE TOPN(1, ...)"}]}`
