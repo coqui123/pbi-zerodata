@@ -926,6 +926,135 @@ Console.WriteLine("agg recognition acceptance passed");
                not source_changes, {"paths": source_changes})
 
 
+def test_word_index_flags(tmp: Path) -> None:
+    """Offline .NET acceptance: word-index completeness flags are accurate (E08-3).
+
+    The word cap must trip only when a genuinely new word is refused, never
+    on a duplicate, and a value list truncated upstream at the value cap
+    must mark the entry word_capped even when the visited words fit. When
+    the CollectWords seam exists, the harness runs the seam cases against
+    it; on the base it instead extracts the literal base word loop from
+    engine/ValueIndex.cs and runs the two defect inputs against that text,
+    so the red failure is the base production logic's own output. Requires
+    the Windows .NET SDK; no Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    valueindex_cs = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
+    expect("E08-3 pin: Run passes the high-class truncation expression at the CollectWords call site",
+           re.search(r"CollectWords\(\s*values,\s*valueCap,\s*vault\.Hmac,\s*"
+                     r"cls == \"high\" && s\.Distinct > valueCap\s*\)",
+                     valueindex_cs) is not None, {})
+    expect("E08-3 pin: word_capped is set only when the result is capped",
+           'if (wordCapped) entry["word_capped"] = true;' in valueindex_cs, {})
+    expect("E08-3 control pin: the value-cap entry flag is unchanged",
+           'if (s.Distinct > valueCap) entry["capped"] = true;' in valueindex_cs, {})
+    helper = tmp / "word-index-flags"
+    helper.mkdir()
+    artifacts = tmp / "word-index-flags-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Words.csproj", encoding="unicode")
+    if "CollectWords" in valueindex_cs:
+        program = r'''
+using System.Text.Json.Nodes;
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+var seam = typeof(ValueIndex).GetMethod("CollectWords", BindingFlags.NonPublic | BindingFlags.Static);
+Check(seam != null, "seam: CollectWords exists");
+(List<string> Hmacs, bool Capped) Collect(List<string> values, int cap, bool truncated)
+{
+    var result = seam!.Invoke(null, new object[] { values, cap, (Func<string, string>)(w => w.Substring(0, 1)), truncated })!;
+    var t = result.GetType();
+    return ((List<string>)t.GetField("Item1")!.GetValue(result)!, (bool)t.GetField("Item2")!.GetValue(result)!);
+}
+void Case(string label, List<string> values, int cap, bool truncated, string[] hmacs, bool capped)
+{
+    var r = Collect(values, cap, truncated);
+    Check(r.Hmacs.SequenceEqual(hmacs) && r.Capped == capped,
+        $"{label}: got [{string.Join(",", r.Hmacs)}] capped={r.Capped}");
+}
+Case("duplicates at cap", new() { "alpha bravo", "alpha bravo" }, 2, false, new[] { "a", "b" }, false);
+Case("new word at cap", new() { "alpha bravo charlie" }, 2, false, new[] { "a", "b" }, true);
+Case("mixed duplicate then new", new() { "alpha bravo", "alpha charlie" }, 2, false, new[] { "a", "b" }, true);
+Case("source truncated under cap", new() { "alpha" }, 2, true, new[] { "a" }, true);
+Case("under cap", new() { "alpha" }, 2, false, new[] { "a" }, false);
+Case("exactly at cap", new() { "alpha bravo" }, 2, false, new[] { "a", "b" }, false);
+Case("empty", new(), 2, false, Array.Empty<string>(), false);
+Case("category list longer than cap is not truncation", new() { "alpha", "bravo", "alpha" }, 2, false, new[] { "a", "b" }, false);
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("word index flags acceptance passed");
+'''
+    else:
+        lines = valueindex_cs.splitlines()
+        start = next(i for i, l in enumerate(lines) if "var words = new HashSet" in l)
+        end = next(i for i, l in enumerate(lines) if 'entry["word_capped"] = true;' in l)
+        block = lines[start:end + 1]
+        indent = min(len(l) - len(l.lstrip()) for l in block if l.strip())
+        loop_text = "\n".join(l[indent:] for l in block)
+        program = r'''
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+static JsonArray ToArr(IEnumerable<string> xs) { var a = new JsonArray(); foreach (var x in xs) a.Add(x); return a; }
+static IEnumerable<string> Words(string v) => ValueIndex.Words(v);
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+(List<string> Hmacs, bool WordCapped) BaseLoop(List<string> values, int valueCap)
+{
+    var entry = new JsonObject();
+    var vault = new StubVault();
+''' + loop_text + r'''
+    return (entry["word_hmacs"]!.AsArray().Select(n => (string)n!).ToList(), entry.ContainsKey("word_capped"));
+}
+
+// Defect (i): duplicates at cap set the base flag although nothing was dropped.
+var dup = BaseLoop(new() { "alpha bravo", "alpha bravo" }, 2);
+Check(!dup.WordCapped, "witness (i): duplicates at cap must not set word_capped");
+Check(dup.Hmacs.SequenceEqual(new[] { "a", "b" }), "witness (i): the collected set is unchanged");
+// Defect (ii): a truncated value list whose visited words fit leaves the base
+// flag unset although words from unvisited values are missing.
+var trunc = BaseLoop(new() { "alpha bravo" }, 2);
+Check(trunc.WordCapped, "witness (ii): a truncated source must set word_capped");
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("word index flags acceptance passed");
+
+sealed class StubVault
+{
+    public string Hmac(string w) => w.Substring(0, 1);
+}
+'''
+    (helper / "Program.cs").write_text(program, "utf-8")
+    label = "offline word index flags: cap trips only on a genuinely new word; truncation is flagged"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Words.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"word index flags acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"word index flags build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_tuple_hmac_spec() -> None:
     """E18-4: the contract defines a v2 tuple encoding exactly (framing, tags,
     guarantee scope, printed vectors); v1 remains the encoding of record."""
@@ -2946,6 +3075,7 @@ def test_ci_controls() -> None:
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_perf_agg_recognition(tmp)
+    test_word_index_flags(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
