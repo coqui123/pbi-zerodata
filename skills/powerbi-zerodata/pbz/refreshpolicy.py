@@ -16,6 +16,60 @@ UNITS = ("day", "month", "quarter", "year")
 FILTER_STEP = "pbz Incremental Filter"
 
 
+def _outer_in(toks) -> int:
+    """Index of the outer `in` token: the same let/in pairing walk split_steps
+    performs (bracket depth plus nested-let depth), so an `in` that shares a line
+    with a step or with the result is found structurally, never by line position."""
+    depth, i = 0, 1
+    while i < len(toks):
+        t = toks[i]
+        if depth == 0 and t.kind == "ident" and t.text == "in":
+            return i
+        if t.kind == "op" and t.text in "([{":
+            depth += 1
+        elif t.kind == "op" and t.text in ")]}":
+            depth -= 1
+        elif t.kind == "ident" and t.text == "let":
+            depth += 1
+        elif t.kind == "ident" and t.text == "in" and depth > 0:
+            depth -= 1
+        i += 1
+    return -1
+
+
+def _line_indent(src: str, pos: int) -> str:
+    start = src.rfind("\n", 0, pos) + 1
+    return re.match(r"[ \t]*", src[start:]).group(0).strip("\t")
+
+
+def _polling_lines(new_src: str, dcol) -> list[str]:
+    """The polling expression built from the parsed let/in structure only: the
+    source head through the last step token, a comma, the original trivia (so a
+    trailing comment can never swallow the comma), the change-detection step,
+    and the outer `in` with the change-detection result. Layout-independent:
+    one-line and shared-line queries build the same shape as the standard
+    multi-line layout, whose emitted bytes are unchanged."""
+    steps, result = mlineage.split_steps(new_src)
+    if steps is None or result is None:
+        raise PbzError("UNSUPPORTED", "the query is not a simple `let ... in <step>`")
+    toks = lexers.significant(lexers.lex_m(new_src))
+    at = _outer_in(toks)
+    if at < 0 or at + 1 >= len(toks):
+        raise PbzError("UNSUPPORTED", "the query is not a simple `let ... in <step>`")
+    last_tok, in_tok = toks[at - 1], toks[at]
+    result_ref = toks[at + 1].text
+    step_indent = _line_indent(new_src, toks[1].start)
+    if new_src.rfind("\n", 0, toks[1].start) == new_src.rfind("\n", 0, toks[0].start) or not step_indent:
+        step_indent = "    "
+    in_indent = _line_indent(new_src, toks[0].start)
+    trivia = new_src[last_tok.end:in_tok.start]
+    text = (new_src[:last_tok.end] + "," + trivia + ("" if trivia.endswith("\n") else "\n")
+            + step_indent + f'#"pbz Change Detection" = List.Max({result_ref}{_field(dcol.source_column)})'
+            + "\n" + in_indent + "in"
+            + "\n" + step_indent + '#"pbz Change Detection"')
+    return [ln.strip("\t") for ln in text.splitlines() if ln.strip()]
+
+
 def _model(project):
     mdef = os.path.join(project.mirror_model, "definition")
     if not os.path.isdir(mdef):
@@ -121,13 +175,7 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
     lines += [base + ln for ln in expr_lines]
     if dcol is not None:
         lines.append("\t\tpollingExpression =")
-        lines += [base + ln for ln in (expr_lines[:-2] if expr_lines[-2].strip() == "in" else expr_lines)]
-        poll_last = expr_lines[-1].strip()
-        if lines[-1].strip().endswith(("in",)):
-            lines.pop()
-        lines[-1] = lines[-1].rstrip(",") + ","
-        lines += [base + f'    #"pbz Change Detection" = List.Max({poll_last}{_field(dcol.source_column)})', base + "in",
-                  base + '    #"pbz Change Detection"']
+        lines += [base + ln for ln in _polling_lines(new_src, dcol)]
     block = eol.join(lines) + eol + eol
     kids = [ch for ch in t.node.children if ch.kind not in ("annotation", "changedProperty")]
     at = tmdl.block_span(doc, kids[0])[0] if kids else tmdl.block_span(doc, t.node)[1]

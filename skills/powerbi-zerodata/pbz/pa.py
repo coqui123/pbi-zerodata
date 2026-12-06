@@ -80,12 +80,21 @@ def _events(doc):
     return []
 
 
+_UNREAD = object()
+
+
 def load(ws, project, path: str, replay: bool = False, human: bool = False) -> dict:
+    # The parse failure is raised outside the handler on purpose: a JSONDecodeError
+    # carries the source document (and any query text in it) in its `doc` attribute,
+    # so the sanitized error must not chain it as cause or context (A-pa-2).
+    doc = _UNREAD
     try:
         raw = open(path, encoding="utf-8").read()
         doc = json.loads(raw)
-    except (OSError, UnicodeError, ValueError) as err:
-        raise PbzError("BAD_REQUEST", "performance analyzer file could not be read") from err
+    except (OSError, UnicodeError, ValueError):
+        doc = _UNREAD
+    if doc is _UNREAD:
+        raise PbzError("BAD_REQUEST", "performance analyzer file could not be read") from None
     known = _visuals(project)
     visuals = []
     queries = []
