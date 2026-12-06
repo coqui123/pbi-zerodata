@@ -3150,6 +3150,79 @@ def test_offline(env: Env, tmp: Path) -> None:
     r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(tmp / "nope")}, "tmdl-no-folder")
     expect("tmdl missing folder -> BAD_REQUEST", r and r["class"] == "BAD_REQUEST", r)
 
+    # tmdl-validate: indented reference lines (E05-3, redesign revision 2). Each
+    # variant makes the indented line the target's only reference and preserves
+    # the rest. The inventory is asserted on its own expect; where the hosted
+    # logs witness the serializer's SYNTAX error for model.tmdl on both the base
+    # and the fixed tree, a separate companion expect pins that error surface
+    # (class SYNTAX, file model.tmdl; the message and line are not matched).
+    # The serializer rejects an indented ref line itself, so no case here
+    # asserts valid is True for an indented-ref file.
+    def e053_syntax(r):
+        return any(e.get("class") == "SYNTAX" and e.get("file") == "model.tmdl"
+                   for e in ((r or {}).get("errors") or []))
+
+    d = variant("e053sp", "model.tmdl", "ref table Notes", "  ref table Notes")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-spaces")
+    expect("tmdl indented ref (spaces) inventory: existing target is neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented ref (spaces) serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053tab", "model.tmdl", "ref table Notes", "\tref table Notes")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-tab")
+    expect("tmdl indented ref (tab) inventory: existing target is neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented ref (tab) serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053miss", "model.tmdl", "ref table Notes", "ref table Notes\n  ref table Ghost")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-missing")
+    expect("tmdl indented ref to a missing target inventory: missing_refs = tables/Ghost.tmdl, invalid",
+           r and r["valid"] is False and r["missing_refs"] == ["tables/Ghost.tmdl"] and r["orphan_files"] == [], r)
+    d = tmp / "e053quoted"
+    shutil.copytree(MODEL_DEF, d)
+    (d / "tables" / "Notes.tmdl").rename(d / "tables" / "Quoted Name.tmdl")
+    qf = d / "tables" / "Quoted Name.tmdl"
+    qtext = qf.read_text("utf-8")
+    qf.write_text(qtext.replace("table Notes", "table 'Quoted Name'").replace(
+        "partition Notes = m", "partition 'Quoted Name' = m"), "utf-8")
+    mf = d / "model.tmdl"
+    mtext = mf.read_text("utf-8")
+    mf.write_text(mtext.replace('annotation PBI_QueryOrder = ["Notes"]',
+                                'annotation PBI_QueryOrder = ["Quoted Name"]').replace(
+        "ref table Notes", "  ref table 'Quoted Name'"), "utf-8")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-quoted")
+    expect("tmdl indented quoted ref inventory: neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented quoted ref serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053resume", "model.tmdl", "ref table Notes",
+                "ref table Notes\nannotation PBI_E053Context = \"\"\"\n\tref table Ghost\n\"\"\"\n  ref table Specter")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-resumes")
+    expect("tmdl recognition resumes after a multiline string inventory: missing_refs = tables/Specter.tmdl",
+           r and r["valid"] is False and r["missing_refs"] == ["tables/Specter.tmdl"] and r["orphan_files"] == [], r)
+    d = variant("e053comment", "model.tmdl", "ref table Notes", "ref table Notes\n// \"\"\"\n  ref table Specter")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-comment")
+    expect("tmdl comment delimiter text does not suppress a genuine ref inventory: missing_refs = tables/Specter.tmdl",
+           r and r["missing_refs"] == ["tables/Specter.tmdl"] and r["orphan_files"] == [], r)
+    # E05-3 controls: pass before and after. The multiline control's fixture
+    # shape is itself rejected by the serializer, so it asserts the inventory
+    # outcome (the string content is not a directive) plus the SYNTAX companion.
+    d = variant("e053ctx", "model.tmdl", "ref table Notes",
+                "ref table Notes\nannotation PBI_E053Context = \"\"\"\n\tref table Ghost\n\"\"\"")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-context")
+    expect("tmdl multiline string content is not a directive inventory: no missing or orphans from the content",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl multiline string content serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053qdelim", "model.tmdl", "ref table Person", "ref table 'A\"\"\"B'\nref table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-quoted-delim")
+    expect("tmdl quoted name containing a delimiter sequence: Person stays referenced, exact missing entry",
+           r and r["orphan_files"] == [] and r["missing_refs"] == ["tables/A%22%22%22B.tmdl"], r)
+    d = variant("e053norm", "model.tmdl", "ref table Person", "annotation PBI_E053Normal = \"a\"\"\"\nref table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-normal-string")
+    expect("tmdl normal string containing a delimiter sequence: Person stays referenced",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    d = variant("e053prose", "model.tmdl", "ref table Person", " reference table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-prose")
+    expect("tmdl prose line is not a directive: orphan_files = tables/Person.tmdl",
+           r and r["orphan_files"] == ["tables/Person.tmdl"] and r["missing_refs"] == [], r)
+
     # tmdl-validate: inventory parity cases (P2 commit 1)
     from _junction import make_junction
 
