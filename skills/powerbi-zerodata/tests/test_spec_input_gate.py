@@ -23,6 +23,125 @@ from pbz import cli, control, recipes, requirements, synthtest  # noqa: E402
 from pbz.common import PbzError, Workspace  # noqa: E402
 
 CANARY = b"CANARY-SPEC-SECRET"
+
+
+class _HandleTracker:
+    """Counts reads of one candidate file through every Python read route.
+
+    Keyed on the requested path at open time, never on the returned handle, so a
+    descriptor substituted for the candidate (an os.open swap) is still tracked:
+    os.open calls for the candidate record the returned descriptor, os.read calls
+    on a recorded descriptor count, and handles returned by builtins.open or
+    io.open for the candidate (or for a recorded descriptor) come back wrapped in
+    a counting proxy. Opens of any other path pass through unwrapped.
+    """
+
+    def __init__(self, candidate, base_watch=None):
+        self.candidate = os.path.abspath(candidate)
+        self.base_watch = base_watch
+        self.count = 0
+        self.fds = set()
+        self._patches = []
+
+    def __enter__(self):
+        self._os_open = os.open
+        self._os_read = os.read
+        self._open = open
+        self._io_open = io.open
+        self._patches = [
+            patch("os.open", self._track_os_open),
+            patch("os.read", self._track_os_read),
+            patch("builtins.open", self._track_open),
+            patch("io.open", self._track_io_open),
+        ]
+        for entry in self._patches:
+            entry.start()
+        return self
+
+    def __exit__(self, *exc):
+        for entry in reversed(self._patches):
+            entry.stop()
+        return False
+
+    def _key(self, target):
+        if isinstance(target, (str, bytes, os.PathLike)):
+            return os.path.abspath(os.fspath(target))
+        return None
+
+    def _track_os_open(self, target, flags, mode=0o777, **kwargs):
+        fd = self._os_open(target, flags, mode, **kwargs)
+        if self._key(target) == self.candidate:
+            self.fds.add(fd)
+        return fd
+
+    def _track_os_read(self, fd, n):
+        if fd in self.fds:
+            self.count += 1
+        if self.base_watch is not None:
+            return self.base_watch(fd, n)
+        return self._os_read(fd, n)
+
+    def _wrap(self, raw):
+        tracker = self
+
+        class Proxy:
+            def __init__(self, raw):
+                self._raw = raw
+                self._it = None
+
+            def read(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.read(*args, **kwargs)
+
+            def readline(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.readline(*args, **kwargs)
+
+            def readlines(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.readlines(*args, **kwargs)
+
+            def read1(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.read1(*args, **kwargs)
+
+            def readinto(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.readinto(*args, **kwargs)
+
+            def readinto1(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.readinto1(*args, **kwargs)
+
+            def __iter__(self):
+                self._it = iter(self._raw)
+                return self
+
+            def __next__(self):
+                tracker.count += 1
+                return next(self._it)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._raw.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._raw, name)
+
+        return Proxy(raw)
+
+    def _tracked(self, target):
+        return self._key(target) == self.candidate or (isinstance(target, int) and target in self.fds)
+
+    def _track_open(self, target, *args, **kwargs):
+        raw = self._open(target, *args, **kwargs)
+        return self._wrap(raw) if self._tracked(target) else raw
+
+    def _track_io_open(self, target, *args, **kwargs):
+        raw = self._io_open(target, *args, **kwargs)
+        return self._wrap(raw) if self._tracked(target) else raw
 SPEC = {"checks": [{"id": "c1", "kind": "compiles", "expr": "1"}]}
 TASK = {"tasks": [{"id": "R1", "source": {"file": "Tasks.xlsx", "sheet": "Tasks", "cells": ["A1"]}}]}
 
@@ -54,13 +173,14 @@ class SpecInputGateTests(unittest.TestCase):
 
     def _refused(self, path):
         self.reads.clear()
-        with patch("os.read", self.watch):
+        with _HandleTracker(path, self.watch) as tracker:
             with self.assertRaises(PbzError) as caught:
                 control.load_spec(path, root=self.ws.root)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, "refusing to read a protected specification")
         self.assertNotIn("CANARY", str(caught.exception))
         self.assertEqual(self.reads, [])
+        self.assertEqual(tracker.count, 0)
 
     def _import_refused(self, path):
         called = []
@@ -69,13 +189,14 @@ class SpecInputGateTests(unittest.TestCase):
             called.append(dest)
 
         self.reads.clear()
-        with patch("os.read", self.watch), patch("pbz.dpapi.write_protected", protect):
+        with _HandleTracker(path, self.watch) as tracker, patch("pbz.dpapi.write_protected", protect):
             with self.assertRaises(PbzError) as caught:
                 requirements.import_spec(self.ws, self.project, path)
         self.assertIn(caught.exception.code, ("REFUSED", "BAD_REQUEST"))
         self.assertNotIn(b"CANARY", str(caught.exception).encode())
         self.assertEqual(called, [])
         self.assertEqual(self.reads, [])
+        self.assertEqual(tracker.count, 0)
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "requirements")))
 
     def test_malformed_json_is_invalid_not_local_state(self):
@@ -181,13 +302,14 @@ class SpecInputGateTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(path))
         before = open(secret, "rb").read()
         self.reads.clear()
-        with patch("os.read", self.watch):
+        with _HandleTracker(path, self.watch) as tracker:
             with self.assertRaises(PbzError) as caught:
                 control.load_spec(path, root=self.ws.root)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, "refusing to read a protected specification")
         self.assertNotIn("CANARY", str(caught.exception))
         self.assertEqual(self.reads, [])
+        self.assertEqual(tracker.count, 0)
         self._import_refused(path)
         self.assertEqual(open(secret, "rb").read(), before)
         self.assertEqual(list(Path(self.tmp.name).rglob("*.pbz-tmp")), [])
@@ -311,11 +433,55 @@ class SpecInputGateTests(unittest.TestCase):
             return real_read(fd, n)
 
         with patch("os.open", swap), patch("os.read", watch):
-            with self.assertRaises(PbzError) as caught:
-                control.load_spec(path, root=self.ws.root)
+            with _HandleTracker(path) as tracker:
+                with self.assertRaises(PbzError) as caught:
+                    control.load_spec(path, root=self.ws.root)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(reads, [])
+        self.assertEqual(tracker.count, 0)
         self.assertEqual(open(secret, "rb").read(), CANARY)
+
+
+    def test_handle_tracker_observes_each_route(self):
+        path = os.path.join(self.tmp.name, "ok.json")
+        self._file(path, json.dumps(SPEC).encode())
+        with _HandleTracker(path, self.watch) as tracker:
+            loaded = control.load_spec(path, root=self.ws.root)
+        self.assertEqual(loaded["checks"][0]["id"], "c1")
+        self.assertGreaterEqual(tracker.count, 1)
+
+        secret = os.path.join(self.tmp.name, "secret.json")
+        self._file(secret, CANARY)
+        real_open = os.open
+
+        def swap(target, flags, mode=0o777):
+            if os.path.abspath(target) == os.path.abspath(path):
+                return real_open(secret, flags)
+            return real_open(target, flags, mode)
+
+        with patch("os.open", swap):
+            with _HandleTracker(path) as tracker:
+                fd = os.open(path, os.O_RDONLY)
+                with io.open(fd, "rb") as handle:
+                    data = handle.read()
+        self.assertEqual(data, CANARY)
+        self.assertGreaterEqual(tracker.count, 1)
+
+        other = os.path.join(self.tmp.name, "other.json")
+        self._file(other, b"{}")
+        with _HandleTracker(path) as tracker:
+            with open(other, "rb") as handle:
+                handle.read()
+        self.assertEqual(tracker.count, 0)
+
+        with _HandleTracker(path) as tracker:
+            with open(path, "rb") as handle:
+                buf = bytearray(8)
+                n = handle.readinto(buf)
+                chunk = handle.read1()
+        self.assertGreater(n, 0)
+        self.assertGreater(len(chunk), 0)
+        self.assertGreaterEqual(tracker.count, 2)
 
 
 if __name__ == "__main__":
