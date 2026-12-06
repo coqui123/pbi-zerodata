@@ -4,6 +4,7 @@ Run: python tests/test_memscrub_atomic.py
 """
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -16,6 +17,24 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, memscrub, policy  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+
+_HARDLINK_CAPABILITY_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, errno.EOPNOTSUPP}
+
+
+def _hardlink(tc, src, dst):
+    """Create a hardlink, skipping only when the filesystem cannot hardlink at all.
+
+    A missing source or an occupied destination is a fixture failure and
+    propagates; only capability errors (or no os.link at all) skip.
+    """
+    try:
+        os.link(src, dst)
+    except NotImplementedError:
+        tc.skipTest("hardlinks unavailable")
+    except OSError as exc:
+        if exc.errno in _HARDLINK_CAPABILITY_ERRNOS:
+            tc.skipTest("hardlinks unavailable")
+        raise
 
 
 def isolation_problems(out):
@@ -94,6 +113,8 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertEqual({p: open(p, "rb").read() for p in before}, before)
 
     def test_short_temp_path_is_inside_approved_roots(self):
+        if os.name != "nt":
+            self.skipTest("8.3 short names are a Windows facility")
         import ctypes
         parent = tempfile.mkdtemp(prefix="longname_memory_")
         self.addCleanup(lambda: __import__("shutil").rmtree(parent, ignore_errors=True))
@@ -231,17 +252,17 @@ class MemscrubAtomicTests(unittest.TestCase):
         run_kind("hardlink")
         run_kind("symlink")
 
-    def test_intermediate_junction_and_human_gate_order(self):
+    def test_intermediate_junction_refuses_before_enumeration(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from _junction import make_junction
         outside = os.path.join(self.tmp.name, "outside")
         inner = os.path.join(outside, "inner")
         os.makedirs(inner)
-        secret = os.path.join(inner, "note.md")
+        secret = os.path.join(inner, "secret.md")
         with open(secret, "wb") as f:
             f.write(b"CANARY-JUNCTION")
         link = os.path.join(self.notes, "link")
-        made = subprocess.run(["cmd", "/c", "mklink", "/J", link, outside], capture_output=True)
-        if made.returncode != 0:
-            self.skipTest("creating a junction is unavailable")
+        make_junction(self, link, outside)
         memory = os.path.join(link, "inner")
         watch = _EnumerationWatch(memory)
         with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
@@ -251,10 +272,12 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertEqual(watch.count, 0)
         self.assertEqual(open(secret, "rb").read(), b"CANARY-JUNCTION")
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
+
+    def test_human_gate_refuses_hardlinked_note(self):
         other = os.path.join(self.ws.private, "early.md")
         with open(other, "wb") as f:
             f.write(b"CANARY-EARLY")
-        os.link(other, os.path.join(self.notes, "early.md"))
+        _hardlink(self, other, os.path.join(self.notes, "early.md"))
         with self.assertRaises(PbzError) as caught:
             memscrub.run(self.ws, None, self.notes, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
