@@ -27284,6 +27284,513 @@ class PosixSkipOwnershipTests(unittest.TestCase):
         self.assertIn('exception also in the POSIX inventory: test_suite_a.SomeTests.test_one', problems)
 
 
+class OfflineShadowStepStructureTests(unittest.TestCase):
+    """W02-2: prerequisite failures in offline-shadow.yml are not masked by the executor."""
+
+    @staticmethod
+    def _shadow_steps(text):
+        # Purpose-built for offline-shadow.yml's regular layout: jobs at indent 2,
+        # job properties at 4, steps start with "- " at 6, step properties at 8,
+        # nested values (run blocks, with: maps) deeper. A step's first property
+        # sits on its "- " line (e.g. "- if: always()" or "- env:").
+        jobs = {}
+        job = None
+        in_jobs = in_steps = False
+        step = key = None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(' '))
+            if indent == 0:
+                in_jobs = line.rstrip() == 'jobs:'
+                job = None
+                continue
+            if not in_jobs:
+                continue
+            if indent == 2:
+                job = line.strip().rstrip(':')
+                jobs[job] = []
+                in_steps = False
+                continue
+            if indent == 4:
+                in_steps = line.strip() == 'steps:'
+                continue
+            if not in_steps:
+                continue
+            if indent == 6:
+                if not line.startswith('      - '):
+                    raise AssertionError(f'unexpected line at step indentation: {line!r}')
+                step = {}
+                jobs[job].append(step)
+                prop = line[8:]
+            elif indent == 8:
+                prop = line[8:]
+            elif indent > 8 and key is not None:
+                step[key] += '\n' + line.strip()
+                continue
+            else:
+                raise AssertionError(f'unexpected step line: {line!r}')
+            key, sep, value = prop.partition(':')
+            key = key.strip()
+            if not sep or not key or key in step:
+                raise AssertionError(f'unexpected step property: {line!r}')
+            step[key] = value.strip()
+        return jobs
+
+    @classmethod
+    def _shadow_jobs(cls):
+        path = Path(__file__).resolve().parents[3] / '.github/workflows/offline-shadow.yml'
+        return cls._shadow_steps(path.read_text(encoding='utf-8'))
+
+    def _one(self, steps, predicate, what):
+        found = [step for step in steps if predicate(step)]
+        self.assertEqual(len(found), 1, f'{what}: {steps!r}')
+        return found[0]
+
+    def _executor(self, steps):
+        return self._one(steps, lambda s: 'run_offline.py' in s.get('run', ''), 'run_offline.py step')
+
+    def test_shadow_step_parser_reads_both_executor_forms(self):
+        text = dedent('''\
+            jobs:
+              reference:
+                runs-on: windows-latest
+                steps:
+                  - run: python -m pip install jsonschema
+                  - if: always()
+                    env:
+                      PBZ_CI_CONTROLS: x
+                    run: python tests/run_offline.py --report a.json
+                  - env:
+                      PBZ_CI_CONTROLS: x
+                    run: python tests/run_offline.py --report b.json
+                  - uses: actions/upload-artifact@v4
+                    if: always()
+                    with:
+                      if-no-files-found: error
+            ''')
+        steps = self._shadow_steps(text)['reference']
+        self.assertEqual(len(steps), 4)
+        self.assertEqual(steps[1]['if'], 'always()')
+        self.assertIn('run_offline.py --report a.json', steps[1]['run'])
+        self.assertNotIn('if', steps[2])
+        self.assertIn('run_offline.py --report b.json', steps[2]['run'])
+        self.assertIn('if-no-files-found: error', steps[3]['with'].splitlines())
+
+    def test_shadow_executor_steps_have_no_condition(self):
+        jobs = self._shadow_jobs()
+        for job in ('reference', 'shard'):
+            step = self._executor(jobs[job])
+            self.assertNotIn('if', step, f'{job}: executor step must use default success() gating')
+
+    def test_shadow_aggregate_reports_job_results_before_equivalence(self):
+        steps = self._shadow_jobs()['aggregate']
+        equivalence = [i for i, s in enumerate(steps) if 'ci_equivalence.py' in s.get('run', '')]
+        self.assertEqual(len(equivalence), 2, steps)
+        expressions = ('${{ needs.reference.result }}', '${{ needs.shard.result }}')
+
+        def prints_both(step):
+            lines = step.get('run', '').splitlines()
+            return all(any(e in line and 'Write-Host' in line for line in lines) for e in expressions)
+
+        reporters = [s for s in steps[:min(equivalence)]
+                     if s.get('if') == 'always()' and prints_both(s)]
+        self.assertEqual(len(reporters), 1, steps)
+
+    def test_shadow_reject_step_names_the_active_job_result(self):
+        steps = self._shadow_jobs()['aggregate']
+        step = self._one(steps, lambda s: s.get('name') == 'Reject unsuccessful or cancelled jobs',
+                         'reject step')
+        self.assertEqual(step.get('if'), 'always()')
+        run = step.get('run', '')
+        mode = re.search(r"'\$\{\{ inputs\.mode \}\}' -eq '(serial|sharded)'", run)
+        self.assertIsNotNone(mode, run)
+        split = run.find('} else', mode.end())
+        self.assertGreater(split, mode.end(), run)
+        jobs = {'serial': 'reference', 'sharded': 'shard'}
+        first = mode.group(1)
+        second = 'sharded' if first == 'serial' else 'serial'
+        for branch_mode, branch in ((first, run[mode.end():split]), (second, run[split:])):
+            job = jobs[branch_mode]
+            other = jobs[second if branch_mode == first else first]
+            expression = '${{ needs.%s.result }}' % job
+            self.assertIn(f"'{expression}' -ne 'success'", branch, run)
+            messages = [m.group(2) for m in re.finditer(r"""throw\s+(['"])([^\n]*?)\1""", branch)]
+            self.assertTrue(any(expression in message for message in messages), messages)
+            self.assertNotIn(f'needs.{other}.result', branch, run)
+
+    def test_shadow_prerequisites_do_not_continue_on_error(self):
+        jobs = self._shadow_jobs()
+        for job in ('reference', 'shard'):
+            for marker in ('pip install', 'dotnet publish'):
+                step = self._one(jobs[job], lambda s: marker in s.get('run', ''), f'{job} {marker}')
+                self.assertNotIn('continue-on-error', step)
+
+    def test_shadow_uploads_stay_unconditional_and_strict(self):
+        jobs = self._shadow_jobs()
+        for job in ('reference', 'shard'):
+            step = self._one(jobs[job], lambda s: s.get('uses', '').startswith('actions/upload-artifact'),
+                             f'{job} upload')
+            self.assertEqual(step.get('if'), 'always()')
+            self.assertIn('if-no-files-found: error', step.get('with', '').splitlines())
+
+
+_POSIX_WITNESS_DRIVER = r'''
+import json
+import os
+import shutil
+import sys
+import unittest
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    config = json.load(handle)
+skill = config["skill"]
+sys.path.insert(0, skill)
+sys.path.insert(0, os.path.join(skill, "tests"))
+import canary_scan
+import run_posix
+
+CANARY = canary_scan.CAN["canary-strings"][0]
+with open(os.path.join(skill, "tests", "posix_tests.json"), encoding="utf-8") as handle:
+    declared = json.load(handle)["tests"]
+behaviors = {declared[int(index)]: kind for index, kind in config["behaviors"].items()}
+
+
+def _passes(self):
+    pass
+
+
+def _fails(message):
+    def body(self):
+        self.fail(message)
+    return body
+
+
+def _raises(message):
+    def body(self):
+        raise RuntimeError(message)
+    return body
+
+
+def _canary_error(self):
+    raise RuntimeError("boom " + CANARY + " boom")
+
+
+def _subtest_failure(self):
+    with self.subTest(case=1):
+        self.fail("subtest failure message")
+
+
+def _skip(self):
+    self.skipTest("known skip reason")
+
+
+def _cleanup_skip(self):
+    self.addCleanup(self.skipTest, "cleanup skipped")
+    self.fail("primary assertion")
+
+
+def _skipped_subtests(self):
+    with self.subTest(case="A"):
+        self.skipTest("reason A")
+    with self.subTest(case="B"):
+        self.skipTest("reason B")
+
+
+def _mixed_subtests(self):
+    with self.subTest(case="A"):
+        raise RuntimeError("subtest A")
+    with self.subTest(case="B"):
+        self.fail("assertion B")
+
+
+def _class_raise(factory):
+    def hook(cls):
+        raise factory()
+    return classmethod(hook)
+
+
+KINDS = {
+    "pass": (_passes, None, None),
+    "failure": (_fails("known failure message"), None, None),
+    "canary_error": (_canary_error, None, None),
+    "long_error": (_raises("x" * 3000), None, None),
+    "subtest_failure": (_subtest_failure, None, None),
+    "skip": (_skip, None, None),
+    "fixture": (_passes, lambda: RuntimeError("class fixture exploded"), None),
+    "fixture_skip": (_passes, lambda: unittest.SkipTest("fixture skip reason"), None),
+    "cleanup_skip": (_cleanup_skip, None, None),
+    "skipped_subtests": (_skipped_subtests, None, None),
+    "teardown_after_pass": (_passes, None, lambda: RuntimeError("teardown blew up")),
+    "failure_teardown": (_fails("primary assertion"), None, lambda: RuntimeError("teardown blew up")),
+    "error_teardown": (_raises("method exploded"), None, lambda: RuntimeError("teardown blew up")),
+    "mixed_subtests": (_mixed_subtests, None, lambda: RuntimeError("teardown B")),
+    "first": (_fails("first"), None, None),
+    "second": (_raises("second"), None, None),
+}
+
+
+def build(test_id, kind):
+    module, class_name, method_name = test_id.split(".")
+    body, setup, teardown = KINDS[kind]
+    namespace = {"__module__": module, method_name: body}
+    if setup is not None:
+        namespace["setUpClass"] = _class_raise(setup)
+    if teardown is not None:
+        namespace["tearDownClass"] = _class_raise(teardown)
+    return type(class_name, (unittest.TestCase,), namespace)(method_name)
+
+
+def load(self, name, module=None):
+    kind = behaviors.get(name, "pass")
+    if kind == "loader_error":
+        self.errors.append("synthetic loader failure for " + name)
+        return unittest.TestSuite()
+    if kind == "load_raise":
+        raise RuntimeError("load blew up")
+    if kind == "duplicate":
+        return unittest.TestSuite([build(name, "first"), build(name, "second")])
+    return unittest.TestSuite([build(name, kind)])
+
+
+unittest.TestLoader.loadTestsFromName = load
+stuck = []
+real_rmtree = shutil.rmtree
+if config["rmtree_fails"]:
+    def failing_rmtree(path, *args, **kwargs):
+        stuck.append(path)
+        raise OSError("stuck shim")
+    shutil.rmtree = failing_rmtree
+argv = ["--report", config["report"]]
+if config.get("tests"):
+    argv += ["--tests", config["tests"]]
+try:
+    code = run_posix.main(argv)
+finally:
+    for path in stuck:
+        real_rmtree(path, ignore_errors=True)
+sys.exit(code)
+'''
+
+
+class RunPosixDiagnosticWitnessTests(unittest.TestCase):
+    """R01-3: run_posix.main() failure diagnostics, witnessed in a child process."""
+
+    SKIPPED = 'test or fixture skipped'
+    FIXTURE = 'test fixture error'
+
+    @classmethod
+    def setUpClass(cls):
+        tests_dir = Path(__file__).resolve().parent
+        cls.skill = tests_dir.parent
+        cls.declared = json.loads((tests_dir / 'posix_tests.json').read_text(encoding='utf-8'))['tests']
+
+    def _witness(self, behaviors, rmtree_fails=False, tests=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            driver = tmp / 'posix_witness_driver.py'
+            driver.write_text(_POSIX_WITNESS_DRIVER, encoding='utf-8')
+            report_path = tmp / 'out' / 'posix.json'
+            config = {'skill': str(self.skill), 'report': str(report_path),
+                      'behaviors': {str(i): kind for i, kind in behaviors.items()},
+                      'rmtree_fails': rmtree_fails}
+            if tests is not None:
+                tests_path = tmp / 'declared.json'
+                tests_path.write_text(json.dumps({'tests': tests}), encoding='utf-8')
+                config['tests'] = str(tests_path)
+            config_path = tmp / 'config.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            env = {k: v for k, v in os.environ.items() if k not in ('PBZ_SKIP_SIDECAR', 'PBZ_SKIP_SUITE')}
+            proc = subprocess.run([sys.executable, str(driver), str(config_path)], cwd=str(tmp), env=env,
+                                  capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                  timeout=600)
+            self.assertTrue(report_path.exists(), proc.stdout + proc.stderr)
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+        return proc.returncode, report
+
+    def _row(self, report, index):
+        self.assertEqual(len(report['tests']), len(self.declared))
+        row = report['tests'][index]
+        self.assertEqual(row['id'], self.declared[index])
+        return row
+
+    def _detail(self, row):
+        self.assertIn('detail', row, row)
+        return row['detail']
+
+    def _error_detail(self, report):
+        self.assertIn('error_detail', report, report.get('error'))
+        return report['error_detail']
+
+    def _assert_ends(self, text, suffix):
+        self.assertIsInstance(text, str)
+        self.assertTrue(text.rstrip('\n').endswith(suffix), text)
+
+    def _assert_others_passed(self, report, designated=()):
+        self.assertEqual(len(report['tests']), len(self.declared))
+        for index, row in enumerate(report['tests']):
+            if index not in designated:
+                self.assertEqual(row, {'id': self.declared[index], 'outcome': 'passed'})
+
+    def _assert_failed(self, code, report):
+        self.assertEqual(code, 1)
+        self.assertIs(report['passed'], False)
+
+    def test_witness_01_mixed_run(self):
+        import canary_scan
+        canary = canary_scan.CAN['canary-strings'][0]
+        code, report = self._witness({0: 'failure', 1: 'canary_error', 2: 'long_error',
+                                      3: 'subtest_failure', 4: 'skip', 5: 'loader_error'})
+        self._assert_failed(code, report)
+        outcomes = ['failure', 'error', 'error', 'failure', 'skipped', 'error']
+        for index, outcome in enumerate(outcomes):
+            self.assertEqual(self._row(report, index)['outcome'], outcome, index)
+        self._assert_ends(self._detail(self._row(report, 0)), 'AssertionError: known failure message')
+        canary_detail = self._detail(self._row(report, 1))
+        self.assertIn('<<REDACTED>>', canary_detail)
+        self.assertNotIn(canary, canary_detail)
+        long_detail = self._detail(self._row(report, 2))
+        self.assertEqual(len(long_detail), 2000)
+        self.assertEqual(set(long_detail.rstrip('\n')), {'x'})
+        self._assert_ends(self._detail(self._row(report, 3)), 'AssertionError: subtest failure message')
+        self.assertEqual(self._detail(self._row(report, 4)), 'known skip reason')
+        self.assertIn('synthetic loader failure', self._detail(self._row(report, 5)))
+        self._assert_others_passed(report, range(6))
+        self.assertEqual(report.get('error'), self.SKIPPED)
+        self.assertEqual(self._error_detail(report), 'known skip reason')
+
+    def test_witness_02_skip_overwritten_by_fixture(self):
+        code, report = self._witness({0: 'skip', 1: 'fixture'})
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), self.FIXTURE)
+        self._assert_ends(self._error_detail(report), 'RuntimeError: class fixture exploded')
+        self.assertEqual(self._row(report, 1), {'id': self.declared[1], 'outcome': 'error'})
+
+    def test_witness_03_fixture_overwritten_by_skip(self):
+        code, report = self._witness({0: 'fixture', 1: 'skip'})
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), self.SKIPPED)
+        self.assertEqual(self._error_detail(report), 'known skip reason')
+
+    def test_witness_04_all_passing_control(self):
+        code, report = self._witness({})
+        self.assertEqual(code, 0)
+        self.assertIs(report['passed'], True)
+        self.assertNotIn('error', report)
+        self.assertNotIn('error_detail', report)
+        self._assert_others_passed(report)
+
+    def test_witness_05_loader_only(self):
+        code, report = self._witness({0: 'loader_error'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'error')
+        self.assertIn('synthetic loader failure', self._detail(row))
+        self.assertNotIn('error', report)
+        self.assertNotIn('error_detail', report)
+        self._assert_others_passed(report, {0})
+
+    def test_witness_06_fixture_level_skip(self):
+        code, report = self._witness({0: 'fixture_skip'})
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), self.SKIPPED)
+        self.assertEqual(self._error_detail(report), 'fixture skip reason')
+        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'error'})
+
+    def test_witness_07_outer_except(self):
+        message = 'tests must be a nonempty list of importable test IDs'
+        code, report = self._witness({}, tests=[])
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), message)
+        self._assert_ends(self._error_detail(report), message)
+        self.assertEqual(report['tests'], [])
+
+    def test_witness_08_execution_except(self):
+        code, report = self._witness({0: 'load_raise'})
+        self._assert_failed(code, report)
+        self.assertEqual(self._row(report, 0)['outcome'], 'error')
+        self.assertEqual(report.get('error'), 'test execution failed: load blew up')
+        self._assert_ends(self._error_detail(report), 'RuntimeError: load blew up')
+
+    def test_witness_09_cleanup_only(self):
+        code, report = self._witness({}, rmtree_fails=True)
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), 'shim cleanup failed: stuck shim')
+        self._assert_ends(self._error_detail(report), 'OSError: stuck shim')
+        self._assert_others_passed(report)
+
+    def test_witness_10_cleanup_after_fixture(self):
+        code, report = self._witness({0: 'fixture'}, rmtree_fails=True)
+        self._assert_failed(code, report)
+        self.assertEqual(report.get('error'), 'test fixture error; shim cleanup failed: stuck shim')
+        self._assert_ends(self._error_detail(report), 'RuntimeError: class fixture exploded')
+
+    def test_witness_11_failure_then_cleanup_skip(self):
+        code, report = self._witness({0: 'cleanup_skip'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'failure')
+        self._assert_ends(self._detail(row), 'AssertionError: primary assertion')
+        self.assertEqual(report.get('error'), self.SKIPPED)
+        self.assertEqual(self._error_detail(report), 'cleanup skipped')
+
+    def test_witness_12_skipped_subtests(self):
+        code, report = self._witness({0: 'skipped_subtests'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'skipped')
+        self.assertEqual(self._detail(row), 'reason A')
+        self.assertEqual(report.get('error'), self.SKIPPED)
+        self.assertEqual(self._error_detail(report), 'reason A')
+
+    def test_witness_13_teardown_after_pass(self):
+        code, report = self._witness({0: 'teardown_after_pass'})
+        self._assert_failed(code, report)
+        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'passed'})
+        self.assertEqual(report.get('error'), self.FIXTURE)
+        self._assert_ends(self._error_detail(report), 'RuntimeError: teardown blew up')
+
+    def test_witness_14_failure_then_teardown(self):
+        code, report = self._witness({0: 'failure_teardown'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'failure')
+        self._assert_ends(self._detail(row), 'AssertionError: primary assertion')
+        self.assertEqual(report.get('error'), self.FIXTURE)
+        self._assert_ends(self._error_detail(report), 'RuntimeError: teardown blew up')
+
+    def test_witness_15_method_error_plus_teardown(self):
+        code, report = self._witness({0: 'error_teardown'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'error')
+        self._assert_ends(self._detail(row), 'RuntimeError: method exploded')
+        self.assertNotIn('error', report)
+        self.assertNotIn('error_detail', report)
+
+    def test_witness_16_mixed_subtests_with_teardown(self):
+        code, report = self._witness({0: 'mixed_subtests'})
+        self._assert_failed(code, report)
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'failure')
+        self._assert_ends(self._detail(row), 'AssertionError: assertion B')
+        self.assertEqual(report.get('error'), self.FIXTURE)
+        self._assert_ends(self._error_detail(report), 'RuntimeError: subtest A')
+
+    def test_witness_17_duplicate_invocation(self):
+        code, report = self._witness({0: 'duplicate'})
+        self._assert_failed(code, report)
+        test_id = self.declared[0]
+        row = self._row(report, 0)
+        self.assertEqual(row['outcome'], 'failure')
+        self._assert_ends(self._detail(row), 'AssertionError: first')
+        self.assertIn('recorded', report)
+        self.assertEqual([r for r in report['recorded'] if r['id'] == test_id],
+                         [{'id': test_id, 'outcome': 'failure'}, {'id': test_id, 'outcome': 'error'}])
+        for entry in report['recorded']:
+            self.assertEqual(set(entry), {'id', 'outcome'})
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')

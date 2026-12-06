@@ -942,5 +942,242 @@ class ContractVerbTests(unittest.TestCase):
         self.assertLessEqual({"a", "b"}, set(dispatch_verbs(program)))
 
 
+import jsonschema  # noqa: E402  (module level: a missing jsonschema errors the suite, it never skips)
+from pbz import outcomes  # noqa: E402
+
+_LOG = "e-20260101-0001"
+_HMAC = "0123456789abcdef" * 4
+_GROUPS = [{"DimDate[Year]": {"hmac": _HMAC}}]
+_OBJECTS = [{"name": "Sales", "duration_band": "LT_100MS"}]
+_A, _R = True, False
+
+# E18-2 table, Expected outputs. Each row: (verb, item, accepted, control).
+# For refresh the "item" is the root response minus ok/verb.
+_SCHEMA_ROWS = [
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "log_id": _LOG}, _A, False),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "log_id": _LOG, "zz_unknown": 1}, _R, True),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX"}, _A, False),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "sign": "POS"}, _R, False),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "mismatch": "FEW"}, _R, False),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "groups": _GROUPS}, _R, False),
+    ("check", {"id": "c1", "status": "ERROR", "class": "SYNTAX", "offenders_bucket": "1-9"}, _R, False),
+    ("check", {"id": "c1", "status": "ERROR"}, _R, True),
+    ("check", {"id": "c1", "status": "FAIL", "mismatch": "FEW", "groups": _GROUPS, "offenders_bucket": "1-9"}, _A, False),
+    ("check", {"id": "c1", "status": "PASS", "sign": "POS"}, _A, False),
+    ("smoke", {"id": "v1", "status": "OK"}, _A, False),
+    ("smoke", {"id": "v1", "status": "OK", "class": "SYNTAX"}, _R, False),
+    ("smoke", {"id": "v1", "status": "EMPTY"}, _A, False),
+    ("smoke", {"id": "v1", "status": "EMPTY", "log_id": _LOG}, _R, False),
+    ("smoke", {"id": "v1", "status": "UNSUPPORTED"}, _A, False),
+    ("smoke", {"id": "v1", "status": "ERROR", "class": "SYNTAX", "log_id": _LOG}, _A, False),
+    ("smoke", {"id": "v1", "status": "ERROR", "class": "SYNTAX"}, _A, False),
+    ("smoke", {"id": "v1", "status": "ERROR"}, _R, False),
+    ("refresh", {"status": "PASS", "objects": _OBJECTS}, _A, False),
+    ("refresh", {"status": "PASS"}, _A, False),
+    ("refresh", {"status": "UNSUPPORTED"}, _A, False),
+    ("refresh", {"status": "UNSUPPORTED", "objects": _OBJECTS}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "DIFF", "columns": ["m"], "mismatch": "ONE"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "DIFF"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "DIFF", "class": "SYNTAX"}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "SAME"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "SAME", "columns": ["m"]}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "SAME", "log_id": _LOG}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "NEW"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "MISSING"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "STALE_DATA"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "MISSING", "mismatch": "ONE"}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "ERROR", "class": "SYNTAX", "log_id": _LOG}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "ERROR", "class": "SYNTAX"}, _A, False),
+    ("snapshot-compare", {"id": "q1", "result": "ERROR"}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "ERROR", "class": "SYNTAX", "columns": ["m"]}, _R, False),
+    ("snapshot-compare", {"id": "q1", "result": "ERROR", "class": "SYNTAX", "mismatch": "ONE"}, _R, False),
+]
+
+
+def _schema_wrap(verb, item):
+    if verb == "check":
+        return {"ok": True, "verb": "check", "checks": [item]}
+    if verb == "smoke":
+        return {"ok": True, "verb": "smoke", "visuals": [item]}
+    if verb == "refresh":
+        return {"ok": True, "verb": "refresh", **item}
+    return {"ok": True, "verb": "snapshot-compare", "name": "s1",
+            "project_id": "00000000-0000-0000-0000-000000000000",
+            "snapshot_layout": "project-v1", "queries": [item]}
+
+
+def _one_property_apart(a, b):
+    keys = set(a) ^ set(b)
+    return len(keys) == 1 and all(a[k] == b[k] for k in set(a) & set(b))
+
+
+class StatusDependentShapeTests(unittest.TestCase):
+    """E18-2: every table row through jsonschema AND pbz.engine._contract_project."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as fh:
+            schema = json.load(fh)
+        cls.validator = jsonschema.Draft202012Validator(schema)
+
+    def test_table_shape(self):
+        self.assertEqual(len(_SCHEMA_ROWS), 37)
+        self.assertEqual(sum(1 for row in _SCHEMA_ROWS if row[3]), 2)
+        for i, (verb, item, accepted, _control) in enumerate(_SCHEMA_ROWS):
+            if accepted:
+                continue
+            with self.subTest(row=i, verb=verb, item=item):
+                key = "result" if verb == "snapshot-compare" else "status"
+                twins = [other for v, other, ok, _ in _SCHEMA_ROWS[:i]
+                         if ok and v == verb and other.get(key) == item.get(key)
+                         and _one_property_apart(item, other)]
+                self.assertTrue(twins, "reject row has no accepted one-property twin above it")
+
+    def test_jsonschema_validator(self):
+        for i, (verb, item, accepted, control) in enumerate(_SCHEMA_ROWS):
+            with self.subTest(row=i, verb=verb, item=item, control=control):
+                self.assertIs(self.validator.is_valid(_schema_wrap(verb, item)), accepted)
+
+    def test_runtime_validator(self):
+        for i, (verb, item, accepted, control) in enumerate(_SCHEMA_ROWS):
+            with self.subTest(row=i, verb=verb, item=item, control=control):
+                try:
+                    engine._contract_project(verb, _schema_wrap(verb, item))
+                    got = True
+                except ValueError:
+                    got = False
+                self.assertIs(got, accepted)
+
+
+_ASSERTION = ("FAILED", "ASSERTION_FAILED", 1)
+_TIMEOUT4 = ("UNAVAILABLE", "TIMEOUT", 4)
+_P1 = ("FAILED", "INTERNAL_ERROR", 1)
+
+# A-outcomes-2 CHANGED rows: (payload, expected head triple, modes). Red on base.
+_CHANGED = [
+    ({"result": "PARTIAL", "error": "INTERNAL_ERROR"}, _P1, (False, True)),
+    ({"result": "PARTIAL", "status": "INTERNAL_ERROR"}, _P1, (False, True)),
+    ({"result": "PARTIAL", "action": "INTERNAL_ERROR"}, _P1, (False, True)),
+    ({"result": "PROTOCOL_ERROR"}, _ASSERTION, (False, True)),
+    ({"result": "PROTOCOL_ERROR", "verb": "health", "errors": [{"class": "SYNTAX"}]}, _ASSERTION, (False, True)),
+    ({"result": "PROTOCOL_ERROR", "findings": None}, _ASSERTION, (False, True)),
+    ({"result": "PROTOCOL_ERROR", "status": "FAIL"}, _ASSERTION, (True,)),
+    ({"result": "PROTOCOL_ERROR", "gate": "FAIL"}, _ASSERTION, (False, True)),
+    ({"result": "PROTOCOL_ERROR", "findings": [{"severity": "error"}]}, _ASSERTION, (False, True)),
+    ({"result": "PROTOCOL_ERROR", "status": "FAIL", "action": "TIMEOUT", "gate": "FAIL"}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": None}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": True}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": [None]}, _ASSERTION, (False,)),
+    ({"result": [], "status": "FAIL", "action": "TIMEOUT"}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT"}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "error": "TIMEOUT"}, ("FAILED", "TIMEOUT", 2), (False,)),
+    ({"result": "FAIL", "error": "CLI_UNAVAILABLE"}, ("FAILED", "CLI_UNAVAILABLE", 2), (False,)),
+    ({"result": "DIFF", "action": "TIMEOUT"}, _ASSERTION, (False,)),
+    ({"status": "FAIL", "action": "ENGINE_UNAVAILABLE"}, _ASSERTION, (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "spec_valid": False}, ("INVALID", "SPEC_INVALID", 2), (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "gate": "FAIL"}, ("FAILED", "GATE_FAILED", 1), (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": [{"severity": "error"}]},
+     ("INVALID", "VALIDATION_FAILED", 2), (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "ok": False}, ("FAILED", "TIMEOUT", 2), (False,)),
+]
+
+# A-outcomes-2 CONTROL rows (base == head): (payload, expected triple, modes).
+_CONTROL = [
+    # P2* non-diagnostic half and the P3* rows' diagnostic halves.
+    ({"result": "PROTOCOL_ERROR", "status": "FAIL"}, _ASSERTION, (False,)),
+    ({"result": "PROTOCOL_ERROR", "status": "FAIL", "action": "TIMEOUT", "gate": "FAIL"}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": None}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": True}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": [None]}, _TIMEOUT4, (True,)),
+    ({"result": [], "status": "FAIL", "action": "TIMEOUT"}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT"}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "error": "TIMEOUT"}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "error": "CLI_UNAVAILABLE"}, ("UNAVAILABLE", "CLI_UNAVAILABLE", 4), (True,)),
+    ({"result": "DIFF", "action": "TIMEOUT"}, _TIMEOUT4, (True,)),
+    ({"status": "FAIL", "action": "ENGINE_UNAVAILABLE"}, ("UNAVAILABLE", "ENGINE_UNAVAILABLE", 4), (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "spec_valid": False}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "gate": "FAIL"}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "findings": [{"severity": "error"}]}, _TIMEOUT4, (True,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "ok": False}, _TIMEOUT4, (True,)),
+    # Listed control rows.
+    ({"result": "PROTOCOL_ERROR", "verb": "health", "errors": 1}, _ASSERTION, (False, True)),
+    ({"results": [{"status": "FAIL"}]}, _ASSERTION, (False,)),
+    ({"results": [{"status": "FAIL"}]}, ("FINDINGS", "DIAGNOSTIC_FINDINGS", 0), (True,)),
+    ({"result": [], "action": "TIMEOUT"}, _TIMEOUT4, (False, True)),
+    ({"result": "FAIL", "ok": False}, ("FAILED", "FAIL", 2), (False, True)),
+    ({"status": "FAIL", "gate": "FAIL"}, ("FAILED", "GATE_FAILED", 1), (False,)),
+    ({"status": "FAIL", "spec_valid": False}, ("INVALID", "SPEC_INVALID", 2), (False,)),
+    ({"status": "FAIL", "findings": [{"severity": "error"}]}, ("INVALID", "VALIDATION_FAILED", 2), (False,)),
+    ({"result": "FAIL", "status": "ERROR"}, ("FAILED", "ERROR", 1), (False,)),
+    ({"status": "PROTOCOL_ERROR", "ok": False}, ("FAILED", "PROTOCOL_ERROR", 2), (False,)),
+    ({"status": "PROTOCOL_ERROR"}, _ASSERTION, (False,)),
+    ({"result": "PARTIAL", "status": "FAIL"}, ("PARTIAL", "PARTIAL", 5), (False,)),
+    ({"result": "PARTIAL"}, ("PARTIAL", "PARTIAL", 5), (False,)),
+    ({"action": "TIMEOUT"}, _TIMEOUT4, (False, True)),
+    ({"result": "FAIL"}, _ASSERTION, (False,)),
+    ({"result": "FAIL"}, ("FINDINGS", "DIAGNOSTIC_FINDINGS", 0), (True,)),
+    ({"result": "PUSHED", "reload": "FAILED"}, ("PARTIAL", "APPLIED_RELOAD_FAILED", 5), (False,)),
+    ({"spec_valid": False}, ("INVALID", "SPEC_INVALID", 2), (False,)),
+    ({"result": "ERROR:SYNTAX"}, ("FAILED", "ERROR:SYNTAX", 1), (False,)),
+    ({"result": "OK"}, ("SUCCEEDED", "OK", 0), (False,)),
+    ({"status": "PASS"}, ("SUCCEEDED", "PASS", 0), (False,)),
+    ({"result": "FAIL", "action": "TIMEOUT", "error": "INTERNAL_ERROR"}, _P1, (False, True)),
+    ({"result": "PARTIAL", "status": "FAIL", "action": "TIMEOUT"}, ("PARTIAL", "PARTIAL", 5), (False, True)),
+    ({"result": "PROTOCOL_ERROR", "status": "PROTOCOL_ERROR"}, _ASSERTION, (False, True)),
+]
+
+# CONTROL rows that raise TypeError on base and head alike, both modes.
+_CONTROL_RAISES = [
+    {"result": "FAIL", "findings": None},
+    {"result": "PARTIAL", "error": "INTERNAL_ERROR", "results": None},
+    {"result": "PROTOCOL_ERROR", "results": None},
+]
+
+
+class OutcomePrecedenceTests(unittest.TestCase):
+    """A-outcomes-2: exact (status, code, exit_code) per Expected outputs row."""
+
+    def _assert_triple(self, payload, expected, diagnostic):
+        try:
+            out, rc = outcomes.envelope(payload, diagnostic=diagnostic)
+        except Exception as exc:  # a raise is an outcome; report it as a mismatch, not an error
+            self.fail(f"envelope raised {type(exc).__name__}, expected {expected}")
+        o = out["outcome"]
+        self.assertEqual((o["status"], o["code"], o["exit_code"]), expected)
+        self.assertEqual(rc, expected[2])
+
+    def _run(self, rows):
+        for payload, expected, modes in rows:
+            for diagnostic in modes:
+                with self.subTest(payload=payload, diagnostic=diagnostic):
+                    self._assert_triple(payload, expected, diagnostic)
+
+    def test_changed_rows(self):
+        self._run(_CHANGED)
+
+    def test_control_rows(self):
+        self._run(_CONTROL)
+
+    def test_control_rows_raise_type_error(self):
+        for payload in _CONTROL_RAISES:
+            for diagnostic in (False, True):
+                with self.subTest(payload=payload, diagnostic=diagnostic):
+                    with self.assertRaises(TypeError):
+                        outcomes.envelope(payload, diagnostic=diagnostic)
+
+
+class FailureVocabularySweepTests(unittest.TestCase):
+    """Class-level Part 2: every failure token is non-zero in result and in status."""
+
+    def test_failure_tokens_never_exit_zero(self):
+        tokens = sorted(outcomes.BLOCKED | outcomes.UNAVAILABLE | outcomes.INVALID | {
+            "FAILED", "INTERNAL_ERROR", "PROTOCOL_ERROR", "FAIL", "ROLLED_BACK", "OTHER", "ERROR:SYNTAX"})
+        pairs = [(t, f) for t in tokens for f in ("result", "status")] + [("DIFF", "result")]
+        for token, field in pairs:
+            with self.subTest(token=token, field=field):
+                _out, rc = outcomes.envelope({field: token}, diagnostic=False)
+                self.assertNotEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
