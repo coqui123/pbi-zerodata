@@ -250,6 +250,12 @@ public static class Perf
         // Parses a quoted span starting at i (text[i] == '"'). On success returns
         // the content and the index just past the closing quote; an unterminated
         // span consumes the rest of the text and reports no content.
+        static int HexVal(char c) => c switch
+        {
+            >= '0' and <= '9' => c - '0',
+            >= 'a' and <= 'f' => c - 'a' + 10,
+            _ => c - 'A' + 10,
+        };
         (string? Content, int Next) Span(int i)
         {
             var sb = new System.Text.StringBuilder();
@@ -257,7 +263,35 @@ public static class Perf
             while (j < text.Length)
             {
                 char c = text[j];
-                if (c == '\\' && j + 1 < text.Length) { sb.Append(text[j + 1]); j += 2; continue; }
+                if (c == '\\' && j + 1 < text.Length)
+                {
+                    // JSON escape semantics: the decoded character is appended, so
+                    // "\true" decodes to a tab plus "rue" and never equals "true".
+                    // A \u escape decodes only when all four following characters
+                    // are ASCII hex digits (checked directly, never via a numeric
+                    // parser, whose whitespace and NUL tolerances would admit
+                    // malformed escapes). Any other escape keeps its backslash,
+                    // which no field name or literal can contain, so it never matches.
+                    char e = text[j + 1];
+                    switch (e)
+                    {
+                        case '"': sb.Append('"'); j += 2; continue;
+                        case '\\': sb.Append('\\'); j += 2; continue;
+                        case '/': sb.Append('/'); j += 2; continue;
+                        case 'b': sb.Append('\b'); j += 2; continue;
+                        case 'f': sb.Append('\f'); j += 2; continue;
+                        case 'n': sb.Append('\n'); j += 2; continue;
+                        case 'r': sb.Append('\r'); j += 2; continue;
+                        case 't': sb.Append('\t'); j += 2; continue;
+                        case 'u' when j + 5 < text.Length
+                                && char.IsAsciiHexDigit(text[j + 2]) && char.IsAsciiHexDigit(text[j + 3])
+                                && char.IsAsciiHexDigit(text[j + 4]) && char.IsAsciiHexDigit(text[j + 5]):
+                            sb.Append((char)((HexVal(text[j + 2]) << 12) | (HexVal(text[j + 3]) << 8)
+                                | (HexVal(text[j + 4]) << 4) | HexVal(text[j + 5])));
+                            j += 6; continue;
+                        default: sb.Append('\\'); sb.Append(e); j += 2; continue;
+                    }
+                }
                 if (c == '"') return (sb.ToString(), j + 1);
                 sb.Append(c);
                 j++;
