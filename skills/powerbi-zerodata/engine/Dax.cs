@@ -97,6 +97,37 @@ public static class Dax
         }
     }
 
+    /// <summary>Bracketed identifiers of a DAX text, unescaped (same lexing walk as
+    /// BareWords: skips "strings", 'names' and comments, so bracket-shaped text inside
+    /// them is never read as a reference).</summary>
+    public static IEnumerable<string> BracketedNames(string s)
+    {
+        int i = 0;
+        while (i < s.Length)
+        {
+            char c = s[i];
+            if (c == '"') { i = EndOrClose(SkipDelimited(s, i, '"', '"'), s.Length); continue; }
+            if (c == '\'') { i = EndOrClose(SkipDelimited(s, i, '\'', '\''), s.Length); continue; }
+            if (c == '[')
+            {
+                int end = SkipDelimited(s, i, '[', ']');
+                if (end < 0) yield break;
+                yield return s.Substring(i + 1, end - i - 2).Replace("]]", "]");
+                i = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < s.Length && s[i + 1] == '/') { i = SkipLine(s, i); continue; }
+            if (c == '-' && i + 1 < s.Length && s[i + 1] == '-') { i = SkipLine(s, i); continue; }
+            if (c == '/' && i + 1 < s.Length && s[i + 1] == '*')
+            {
+                int end = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = end < 0 ? s.Length : end + 2;
+                continue;
+            }
+            i++;
+        }
+    }
+
     static int SkipDelimited(string s, int start, char open, char close)
     {
         int j = start + 1;
