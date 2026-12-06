@@ -31,21 +31,34 @@ FIXTURE = os.path.join(SKILL, "tests", "fixture")
 
 
 class Stub:
-    """Fake synth-query: the most specific matching substring answers; errors raise like synth.query."""
+    """Fake synth-query: the most specific matching substring answers; errors raise like synth.query.
+
+    An unmatched query, or two matching rules of the same longest length, raises AssertionError with the
+    query text. Every call's (ws, project, max_rows) is recorded in `bound`."""
 
     def __init__(self, rules: list):
         self.rules = rules          # [(substring, rows | PbzError code)]
         self.calls: list[str] = []
+        self.bound: list[tuple] = []
 
     def __call__(self, ws, project, dax, max_rows):
         self.calls.append(dax)
+        self.bound.append((ws, project, max_rows))
         hits = [(s, r) for s, r in self.rules if s in dax]
         if not hits:
-            return {"columns": ["v"], "rows": [[1]], "truncated": False}
-        _s, r = max(hits, key=lambda h: len(h[0]))
+            raise AssertionError(f"unmatched stub query: {dax!r}")
+        longest = max(len(s) for s, _r in hits)
+        best = [h for h in hits if len(h[0]) == longest]
+        if len(best) > 1:
+            raise AssertionError(f"ambiguous stub rules {[s for s, _r in best]!r} for query: {dax!r}")
+        _s, r = best[0]
         if isinstance(r, str):
             raise PbzError(r, "stub")
         return {"columns": [f"c{i}" for i in range(len(r[0]) if r else 1)], "rows": [list(x) for x in r], "truncated": False}
+
+    def bound_to(self, ws, project, max_rows) -> bool:
+        """True when at least one call ran and every call got exactly this workspace, project and row cap."""
+        return bool(self.bound) and all(w is ws and p is project and m == max_rows for w, p, m in self.bound)
 
 
 def _col(gen, table, column):
@@ -93,6 +106,7 @@ def offline(fails: list) -> None:
     check(None in fk, "no blank foreign key")
     check(not set(keys[-2:]) & set(fk), "the last customer keys still have sales")
     check(len(set(keys)) == len(keys) and None not in keys, "one-side keys were touched")
+    check(keys == _col(frozen, "Customer", "CustomerKey"), "a one-side key column was touched")
     names = _col(edge, "Customer", "Name")
     check(names[1] == names[0] and names[2] is None, f"duplicate and blank label: {names[:3]}")
     check(_col(edge, "Customer", "Segment") == _col(frozen, "Customer", "Segment")
@@ -135,6 +149,7 @@ def offline(fails: list) -> None:
         json.dump(sj, f)
     r = synthtest.run(ws, project, "p")
     check(r["result"] == "NOT_COMPARABLE" and "profile" in r.get("drift", {}), f"profile drift: {r}")
+    check(stub.bound_to(ws, project, synthtest.MAX_ROWS), f"profile drift stub arguments: {stub.bound}")
 
     # ---------------------------------------------------------------- synth check
     tok = "«Sales[Amount]#7»"
@@ -207,10 +222,13 @@ def offline(fails: list) -> None:
     check(by_id["bt"]["status"] == "UNSUPPORTED" and by_id["xx"]["status"] == "ERROR"
           and by_id["nc"]["status"] == "ERROR" and by_id["nc"]["class"] == "BAD_REQUEST", "refusals inside a spec")
     check(res["data"] == "synthetic" and res["profile"] == "edge" and res["summary"].get("FAIL", 0) >= 8, f"summary: {res['summary']}")
+    check(stub.bound_to(ws, project, synthtest.MAX_ROWS), "a check query got another workspace, project or row cap")
     refused(synthtest.check, ws, project, '{"checks": []}', code="BAD_REQUEST")
-    synthtest.QUERY = Stub([("ROW(\"v\", [Ship Sales])", "ENGINE_UNAVAILABLE")])
+    stub = Stub([("ROW(\"v\", [Ship Sales])", "ENGINE_UNAVAILABLE")])
+    synthtest.QUERY = stub
     refused(synthtest.check, ws, project, {"checks": [{"id": "e", "kind": "executes", "expr": "[Ship Sales]"}]},
             code="ENGINE_UNAVAILABLE")
+    check(stub.bound_to(ws, project, synthtest.MAX_ROWS), "the aborting query got another workspace, project or row cap")
     synthtest.QUERY = synth.query
     shutil.rmtree(tmp, ignore_errors=True)
 

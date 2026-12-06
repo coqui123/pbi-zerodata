@@ -103,27 +103,71 @@ def controls(entries, path=None, check_scripts=True):
     records = path if isinstance(path, list) else json.loads(control_path(path).read_text(encoding='utf-8'))
     result = {e['id']: dict(e) for e in entries}
     expected = {}
+
+    def fail(index, record, detail):
+        rid = record.get('id') if isinstance(record, dict) else None
+        label = f'invalid failure control record {index}'
+        if isinstance(rid, str) and rid:
+            label += f' (id {rid!r})'
+        raise ValueError(f'{label}: {detail}')
+
+    # Pass 1 (R03-2): validate every record completely before anything runs a subprocess or
+    # touches the filesystem, so a malformed later record cannot leave an earlier valid
+    # record's git command or control directory half-applied. Every failure names the record.
+    if not isinstance(records, list):
+        raise ValueError('failure controls must be a list of records')
+    seen = set()
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            fail(index, record, 'record is not an object')
+        name = record.get('id')
+        if not isinstance(name, str) or not name:
+            fail(index, record, 'id must be a non-empty string')
+        if name in seen:
+            fail(index, record, 'duplicate control id')
+        seen.add(name)
+        if record.get('purpose') not in ('historical', 'injected'):
+            fail(index, record, 'purpose must be historical or injected')
+        if not isinstance(record.get('reason'), str) or not record['reason']:
+            fail(index, record, 'reason must be a non-empty string')
+        exit_code = record.get('exit_code')
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code <= 0:
+            fail(index, record, 'exit_code must be a positive int')
+        if record['purpose'] == 'historical' and name not in result:
+            fail(index, record, 'historical control must replace a known suite')
+        if record['purpose'] == 'injected' and name in result:
+            fail(index, record, 'injected control must have a separate suite ID')
+        if 'argv' not in record and 'script' not in record:
+            fail(index, record, 'control needs an argv or a script')
+        if 'argv' in record:
+            argv = record['argv']
+            if (not isinstance(argv, list) or not argv
+                    or any(not isinstance(a, str) or not a for a in argv)):
+                fail(index, record, 'argv must be a non-empty list of non-empty strings')
+        if 'script' in record and (not isinstance(record['script'], str) or not record['script']):
+            fail(index, record, 'script must be a non-empty string')
+        if 'revision' in record or 'script' in record:
+            revision = record.get('revision')
+            if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', revision):
+                fail(index, record, 'revision must be a 40-hex string')
+            script = Path(record.get('script', ''))
+            if script.is_absolute() or '..' in script.parts or not script.parts:
+                fail(index, record, 'script must be a relative path inside the tree')
+        if 'sha256' in record:
+            sha = record['sha256']
+            if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+                fail(index, record, 'sha256 must be a lowercase 64-hex string')
+
+    # Pass 2: the original processing, unchanged and in the original order.
     for record in records:
         name = record['id']
-        if name in expected or record['purpose'] not in ('historical', 'injected'):
-            raise ValueError('invalid/duplicate failure control')
-        if not record['reason'] or not isinstance(record['exit_code'], int) or record['exit_code'] <= 0:
-            raise ValueError('failure control needs a nonzero exit and specific reason')
-        if record['purpose'] == 'historical' and name not in result:
-            raise ValueError('historical control must replace a known suite')
-        if record['purpose'] == 'injected' and name in result:
-            raise ValueError('injected control must have a separate suite ID')
         argv = list(record.get('argv', [record.get('script', '')]))
         source, execution_argv = None, list(argv)
         if 'revision' in record or 'script' in record:
             revision, script = record.get('revision', ''), Path(record.get('script', ''))
-            if (not re.fullmatch(r'[0-9a-fA-F]{40}', revision) or script.is_absolute()
-                    or '..' in script.parts or not script.parts):
-                raise ValueError('invalid historical revision/script')
             data = subprocess.check_output(['git', 'show', f'{revision}:{script.as_posix()}'], cwd=ROOT)
             digest = hashlib.sha256(data).hexdigest()
-            if (not re.fullmatch(r'[0-9a-f]{64}', digest) or
-                    record.get('sha256', digest) != digest):
+            if record.get('sha256', digest) != digest:
                 raise ValueError('historical content identity mismatch')
             source = dict(revision=revision, path=script.as_posix(), sha256=digest)
             if check_scripts:

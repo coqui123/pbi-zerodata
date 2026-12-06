@@ -2552,6 +2552,227 @@ return 0;
     expect("S9: fallback TIMEOUT branch resets then breaks",
            re.search(timeout_rx % "break", fallback_body) is not None, {"body_found": bool(fallback_body)})
 
+    # T115-E04: Reopen binds the catalog only under the bounded guard, publishes the identity to Meta
+    # only after that, and clears _c on failure; Reset refuses a reopened catalog with another name.
+    reopen_body = _cs_body(connect_src, "void Reopen(")
+    reset_body = _cs_body(connect_src, "public void Reset(")
+    _change_at = [m.start() for m in re.finditer(r"ChangeDatabase\(", reopen_body)]
+    _guard_spans = []
+    for _cd in _change_at:
+        _g = reopen_body.rfind("_ctx.Guard(", 0, _cd)
+        _args = _cs_signature(reopen_body[_g:], "_ctx.Guard") if _g >= 0 else ""
+        _end = _g + reopen_body[_g:].index("(") + len(_args) if _args else -1
+        _guard_spans.append((_g, _end, reopen_body[_g:_end] if _args else ""))
+    _guarded = bool(_change_at) and all(0 <= g < cd < end and "Math.Min(_ctx.TimeoutSec, 60)" in span
+                                        for cd, (g, end, span) in zip(_change_at, _guard_spans))
+    expect("T115-E04: every Reopen ChangeDatabase is inside a _ctx.Guard bounded by Math.Min(_ctx.TimeoutSec, 60)",
+           _guarded,
+           {"body_found": bool(reopen_body), "change_at": _change_at, "guards": [(g, end) for g, end, _ in _guard_spans]})
+    _catch_blocks = [_cs_body(reopen_body[m.start():], "catch") for m in re.finditer(r"\bcatch\b", reopen_body)]
+    expect("T115-E04: a Reopen catch block clears _c",
+           any(re.search(r"\b_c = null;", blk) for blk in _catch_blocks),
+           {"body_found": bool(reopen_body), "catch_blocks": len(_catch_blocks)})
+    _publish_at = reopen_body.find("Meta.DatabaseName =")
+    # Only a guard span that actually contains ChangeDatabase counts, so the Open guard cannot satisfy it.
+    _guard_end = max((end for _, end, _ in _guard_spans), default=-1) if _guarded else -1
+    expect("T115-E04: Reopen publishes Meta.DatabaseName only after the guarded ChangeDatabase",
+           0 <= _guard_end <= _publish_at, {"guarded": _guarded, "guard_end": _guard_end, "publish_at": _publish_at})
+    _reopen_sig = _cs_signature(connect_src, "void Reopen")
+    expect("T115-E04: Reopen takes an expected-identity parameter",
+           _reopen_sig not in ("", "()"), {"signature": _reopen_sig})
+    expect("T115-E04: Reset passes its retained identity to Reopen",
+           re.search(r"Reopen\(keep\b", reset_body) is not None,
+           {"body_found": bool(reset_body)})
+    _sig_inner = _reopen_sig.strip().strip("()").split("=")[0].strip()
+    _first_param = _sig_inner.split(",")[0].strip() if _sig_inner else ""
+    _param = _first_param.split()[-1] if _first_param else ""
+    _dmv_at = reopen_body.find("DBSCHEMA_CATALOGS")
+    _window = reopen_body[_dmv_at:_publish_at] if 0 <= _dmv_at < _publish_at else ""
+    _cmp = re.search(rf"\b{re.escape(_param)}\b[^;]*?(!=|Equals\()", _window) if _param else None
+    _cmp_at = _cmp.start() if _cmp else -1
+    _throw_w = _window.find("throw new EngineException", _cmp_at) if _cmp else -1
+    _dispose_w = _window.find("Dispose", _cmp_at) if _cmp else -1
+    expect("T115-E04: Reopen compares the expected identity and disposes and throws before publishing",
+           _cmp is not None and _throw_w > _cmp_at and _dispose_w > _cmp_at,
+           {"dmv_at": _dmv_at, "publish_at": _publish_at, "param": _param,
+            "cmp_at": _cmp_at, "throw_at": _throw_w, "dispose_at": _dispose_w})
+
+    # T115-E08: ColumnStats.Compute checks every emitted alias for presence and type before it
+    # converts, and normalizes conversion overflow; PolicyFile fails closed on an invalid snapshot.
+    valueindex_src = (S / "engine" / "ValueIndex.cs").read_text("utf-8")
+    compute_body = _cs_body(valueindex_src,
+                            "public static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(")
+    _convert = re.search(r"GetValueOrDefault|\bL\(", compute_body)
+    _convert_at = _convert.start() if _convert else len(compute_body)
+    _presence = re.search(r"\bContainsKey\(|\bTryGetValue\(", compute_body)
+    _presence_at = _presence.start() if _presence else -1
+    _throw_at = compute_body.find("throw new EngineException", _presence_at) if _presence else -1
+    _loop_spans = []
+    for _lm in re.finditer(r"\bforeach\s*\(|\bfor\s*\(", compute_body):
+        try:
+            _j = compute_body.index("{", _lm.start())
+        except ValueError:
+            continue
+        _depth = 0
+        for _k in range(_j, len(compute_body)):
+            if compute_body[_k] == "{":
+                _depth += 1
+            elif compute_body[_k] == "}":
+                _depth -= 1
+                if _depth == 0:
+                    _loop_spans.append((_lm.start(), _k))
+                    break
+    _in_loop = any(lo < _presence_at and _throw_at < hi for lo, hi in _loop_spans)
+    expect("T115-E08: Compute validates every alias in a loop and throws EngineException before converting",
+           _in_loop and 0 <= _presence_at < _throw_at < _convert_at,
+           {"body_found": bool(compute_body), "loop_spans": _loop_spans, "presence_at": _presence_at,
+            "throw_at": _throw_at, "convert_at": _convert_at})
+    expect("T115-E08: Compute normalizes OverflowException in a catch",
+           re.search(r"catch\s*\(\s*OverflowException", compute_body) is not None,
+           {"body_found": bool(compute_body)})
+    policy_body = _cs_body(valueindex_src, "public static class PolicyFile")
+    expect("T115-E08: PolicyFile raises EngineException", "EngineException" in policy_body,
+           {"body_found": bool(policy_body)})
+    for _name, _sig in (("CategoryMax", "public static int CategoryMax("),
+                        ("RevealColumns", "public static HashSet<string> RevealColumns(")):
+        _body = _cs_body(policy_body, _sig)
+        expect(f"T115-E08: PolicyFile.{_name} throws EngineException and has no BadRequestException fallback",
+               "throw new EngineException" in _body
+               and re.search(r"catch\s*\(\s*BadRequestException", _body) is None,
+               {"body_found": bool(_body)})
+
+    # T115-E13: Refresh.Run decides the targets on the execution session before any trace or execute.
+    refresh_body = _cs_body((S / "engine" / "Refresh.cs").read_text("utf-8"),
+                            "public static JsonObject Run(Req req, Ctx ctx)")
+    _decide_match = re.search(r"RefreshTargets\.Decide\(names\b", refresh_body)
+    _decide_at = _decide_match.start() if _decide_match else -1
+    expect("T115-E13: Refresh.Run calls RefreshTargets.Decide with the canonical names first",
+           _decide_at >= 0, {"body_found": bool(refresh_body)})
+    _connect_at = refresh_body.find("server.Connect(")
+    _execute_at = refresh_body.find("server.Execute")
+    _trace_at = refresh_body.find("EngineTrace.TryStart")
+    expect("T115-E13: Decide follows server.Connect and precedes EngineTrace.TryStart and server.Execute",
+           0 <= _connect_at < _decide_at and _decide_at < _execute_at and _decide_at < _trace_at,
+           {"connect_at": _connect_at, "decide_at": _decide_at, "trace_at": _trace_at, "execute_at": _execute_at})
+
+    # T115-E15: LinkGuard refuses a link anywhere on the path, and the vault refuses before it touches a file.
+    linkguard_src = (S / "engine" / "LinkGuard.cs").read_text("utf-8")
+    expect("T115-E15: LinkGuard has the ancestor-aware IsLinkDeep and RefuseDeep",
+           all(tok in linkguard_src for tok in ("IsLinkDeep", "RefuseDeep", "GetFullPath")),
+           {tok: tok in linkguard_src for tok in ("IsLinkDeep", "RefuseDeep", "GetFullPath")})
+    vault_src = (S / "engine" / "Vault.cs").read_text("utf-8")
+    for _name, _sig, _effects in (("Open", "public static Vault Open(", ("File.ReadAllBytes", "File.WriteAllBytes")),
+                                  ("WriteProtected", "public static void WriteProtected(", ("File.WriteAllBytes",)),
+                                  ("WriteAtomic", "public static void WriteAtomic(", ("File.WriteAllText",))):
+        _body = _cs_body(vault_src, _sig)
+        _deep = _body.find("RefuseDeep")
+        _at = {eff: _body.find(eff) for eff in _effects}
+        expect(f"T115-E15: Vault.{_name} calls RefuseDeep before its first file side effect",
+               _deep >= 0 and all(_deep < at for at in _at.values()),
+               {"body_found": bool(_body), "refuse_deep_at": _deep, "effects_at": _at})
+
+
+def test_ci_controls() -> None:
+    # T115-R03: controls() validates every record before it runs any git command or creates any
+    # temporary directory, and names the offending record in a ValueError.
+    import ci_manifest
+    from unittest import mock
+
+    def attempt(records, entries=(), check_scripts=False):
+        try:
+            ci_manifest.controls(list(entries), records, check_scripts=check_scripts)
+        except Exception as ex:  # noqa: BLE001 - the raised type is the observation
+            return type(ex).__name__, str(ex)
+        return None, ""
+
+    def names_record(msg: str, rid, index: int) -> bool:
+        return (bool(rid) and rid in msg) or re.search(
+            rf"(?:record|control|index|entry)\s*(?:#|\[)?{index}\b", msg, re.I) is not None
+
+    base = {"id": "x1", "purpose": "injected", "reason": "r", "exit_code": 3, "argv": ["tests/test_engine.py"]}
+    raised, msg = attempt([dict(base)])
+    expect("T115-R03 control: the base injected record is accepted", raised is None, {"raised": raised, "msg": msg})
+
+    def drop(key):
+        rec = dict(base)
+        del rec[key]
+        return rec
+
+    # (label, record, control?) where control means the base already raises ValueError for it.
+    cases = [
+        ("a missing purpose", drop("purpose"), False),
+        ("b exit_code True", dict(base, exit_code=True), False),
+        ("c exit_code 0", dict(base, exit_code=0), True),
+        ("c exit_code -3", dict(base, exit_code=-3), True),
+        ("d argv string", dict(base, argv="tests/test_engine.py"), False),
+        ("e argv empty", dict(base, argv=[]), False),
+        ("f id missing", drop("id"), False),
+        ("f id empty", dict(base, id=""), False),
+        ("f reason empty", dict(base, reason=""), True),
+        ("g purpose bogus", dict(base, purpose="bogus"), True),
+        ("h revision not 40-hex", dict(base, revision="abc", script="tests/test_engine.py"), True),
+        ("h sha256 malformed", dict(base, revision="0" * 40, script="tests/test_engine.py", sha256="XYZ"), False),
+    ]
+    for label, rec, control in cases:
+        raised, msg = attempt([rec])
+        prefix = "T115-R03 control" if control else "T115-R03"
+        expect(f"{prefix}: {label} raises ValueError", raised == "ValueError", {"raised": raised, "msg": msg})
+        expect(f"T115-R03: {label} ValueError names the record",
+               raised == "ValueError" and names_record(msg, rec.get("id"), 0), {"raised": raised, "msg": msg})
+
+    # Batch: a malformed later record is refused before the earlier valid historical record runs git
+    # or allocates a control directory.
+    blob = b"print('historical control')\n"
+    sha = hashlib.sha256(blob).hexdigest()
+    calls = []
+
+    def stub(*args, **kwargs):
+        calls.append(args)
+        return blob
+
+    entries = [{"id": "engine", "argv": ["tests/test_engine.py"], "windows": True, "engine": True}]
+    rec1 = {"id": "engine", "purpose": "historical", "reason": "known failure", "exit_code": 3,
+            "revision": "a" * 40, "script": "tests/test_engine.py", "sha256": sha, "argv": ["tests/test_engine.py"]}
+    rec2 = {"id": "bad2", "purpose": "injected", "reason": "x", "exit_code": True, "argv": ["tests/test_engine.py"]}
+    allocs = []
+    real_td = ci_manifest.tempfile.TemporaryDirectory
+
+    def td_spy(*args, **kwargs):
+        allocs.append(args)
+        return real_td(*args, **kwargs)
+
+    dirs_before = len(ci_manifest._CONTROL_DIRS)
+    with mock.patch.object(ci_manifest.subprocess, "check_output", stub), \
+            mock.patch.object(ci_manifest.tempfile, "TemporaryDirectory", td_spy):
+        raised, msg = attempt([rec1, rec2], entries, check_scripts=True)
+    expect("T115-R03: batch with a malformed second record raises ValueError", raised == "ValueError",
+           {"raised": raised, "msg": msg})
+    expect("T115-R03: batch ValueError names the second record",
+           raised == "ValueError" and names_record(msg, "bad2", 1), {"msg": msg})
+    expect("T115-R03: batch runs no git show before refusing", not calls, {"calls": len(calls)})
+    expect("T115-R03: batch calls the control-directory allocator zero times before refusing",
+           not allocs, {"allocs": len(allocs)})
+    expect("T115-R03: batch allocates no control directory before refusing",
+           len(ci_manifest._CONTROL_DIRS) == dirs_before,
+           {"before": dirs_before, "after": len(ci_manifest._CONTROL_DIRS)})
+
+    calls.clear()
+    allocs.clear()
+    dirs_mid = len(ci_manifest._CONTROL_DIRS)
+    outcome = None
+    with mock.patch.object(ci_manifest.subprocess, "check_output", stub), \
+            mock.patch.object(ci_manifest.tempfile, "TemporaryDirectory", td_spy):
+        try:
+            outcome = ci_manifest.controls(entries, [dict(rec1)], check_scripts=True)
+        except Exception as ex:  # noqa: BLE001 - the raised type is the observation
+            outcome = ex
+    expect("T115-R03 control: a valid historical batch runs git show once and maps the expected failure",
+           isinstance(outcome, tuple) and len(calls) == 1 and "engine" in outcome[1],
+           {"outcome": repr(outcome)[:200], "calls": len(calls)})
+    expect("T115-R03 control: the allocator spy observes the valid batch's control directory",
+           len(allocs) == 1 and len(ci_manifest._CONTROL_DIRS) == dirs_mid + 1,
+           {"allocs": len(allocs), "dirs": len(ci_manifest._CONTROL_DIRS) - dirs_mid})
+
 
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
@@ -2560,6 +2781,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
+    test_ci_controls()
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")

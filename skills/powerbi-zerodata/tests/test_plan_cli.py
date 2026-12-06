@@ -325,14 +325,17 @@ class PlanCliWireTests(unittest.TestCase):
             }]}, handle)
         rc, body, _err = self._cli(["translate", "--import", "bad-translations.json"])
         self.assertEqual(body["error"], "BAD_REQUEST")
+        self.assertNotEqual(rc, 0, body)
         self.assertNotIn("«lit#1»", _dumps(body))
 
     def test_function_import_stays_inside_the_workspace(self):
         rc, body, _err = self._cli(["function", "import", "https://example.invalid/fn.json"])
         self.assertEqual(body["error"], "REFUSED")
+        self.assertNotEqual(rc, 0, body)
         outside = os.path.join(self.tmp.name, "outside.dax")
         rc, body, _err = self._cli(["function", "import", outside])
         self.assertEqual(body["error"], "UNSAFE_PATH")
+        self.assertNotEqual(rc, 0, body)
 
     def test_lineage_source_impact_and_local_output(self):
         rc, body, _err = self._cli(["lineage", "--from-source", "Sales", "Amount"])
@@ -355,8 +358,10 @@ class PlanCliWireTests(unittest.TestCase):
         self.assertEqual(body["to"], "Amt")
         rc, body, _err = self._cli(["lineage", "--format", "openlineage", "--out", "https://example.invalid/x.json"])
         self.assertEqual(body["error"], "REFUSED")
+        self.assertNotEqual(rc, 0, body)
         rc, body, _err = self._cli(["lineage", "[Total Sales]", "--format", "json", "--out", "https://example.invalid/x.json"])
         self.assertEqual(body["error"], "REFUSED")
+        self.assertNotEqual(rc, 0, body)
         rc, body, _err = self._cli(["lineage", "[Total Sales]", "--format", "json", "--out", "lineage.json"])
         self.assertEqual(rc, 0, body)
         self.assertEqual(body["format"], "json")

@@ -28,7 +28,12 @@ FIXTURE = os.path.join(SKILL, "tests", "fixture")
 
 
 class Stub:
-    """Fake synth-query: answers by query shape; `grouped` / `single` / `fail` change between steps."""
+    """Fake synth-query: answers by query shape; `grouped` / `single` / `fail` change between steps.
+
+    Only the grouped measure query and the known single-row spec queries are answered; any other query
+    raises AssertionError with its text. Every call's (ws, project, max_rows) is recorded in `bound`."""
+
+    SINGLE = ('EVALUATE ROW("t", [Total Sales])', 'EVALUATE ROW("a", 1)')
 
     def __init__(self):
         self.grouped = [["Corporate", 10.0], ["Retail", 20.0]]
@@ -36,16 +41,24 @@ class Stub:
         self.fail: dict[str, str] = {}
         self.truncated = False
         self.calls: list[str] = []
+        self.bound: list[tuple] = []
 
     def __call__(self, ws, project, dax, max_rows):
         self.calls.append(dax)
+        self.bound.append((ws, project, max_rows))
         for needle, code in self.fail.items():
             if needle in dax:
                 raise PbzError(code, "stub")
-        if "SUMMARIZECOLUMNS" in dax:
+        if dax.startswith("EVALUATE\nSUMMARIZECOLUMNS("):
             return {"columns": ["Customer[Segment]", "[Total Sales]"], "rows": [list(r) for r in self.grouped],
                     "truncated": self.truncated}
-        return {"columns": ["[Total Sales]"], "rows": [list(r) for r in self.single], "truncated": False}
+        if dax in self.SINGLE:
+            return {"columns": ["[Total Sales]"], "rows": [list(r) for r in self.single], "truncated": False}
+        raise AssertionError(f"unmatched stub query: {dax!r}")
+
+    def bound_to(self, ws, project, max_rows) -> bool:
+        """True when at least one call ran and every call got exactly this workspace, project and row cap."""
+        return bool(self.bound) and all(w is ws and p is project and m == max_rows for w, p, m in self.bound)
 
 
 def offline(fails: list) -> None:
@@ -218,6 +231,8 @@ def offline(fails: list) -> None:
     calls = len(stub.calls)
     refused(synthtest.save, ws, project, "again", measures=["[Total Sales]"], code="UNSAFE")
     check(len(stub.calls) == calls, "a query ran although the synthetic folder is not marked")
+    check(len(stub.bound) == len(stub.calls) and stub.bound_to(ws, project, synthtest.MAX_ROWS),
+          "a stubbed query got another workspace, project or row cap")
     synthtest.QUERY = synth.query
     shutil.rmtree(tmp, ignore_errors=True)
 

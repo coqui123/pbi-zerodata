@@ -46,12 +46,36 @@ def main() -> int:
         if not cond:
             fails.append(msg)
 
+    def tree_snapshot():
+        # Every file (by content hash) and every directory under the mirror and the real project, so an
+        # orphan page or visual directory left by a refused copy shows up even when it is empty.
+        snapshot = {}
+        for directory in (project.mirror_report, project.mirror_model, project.report_dir, project.model_dir):
+            for current, dirs, files in os.walk(directory):
+                for name in dirs:
+                    snapshot[os.path.relpath(os.path.join(current, name), ws.root)] = "<dir>"
+                for name in files:
+                    path = os.path.join(current, name)
+                    with open(path, "rb") as f:
+                        snapshot[os.path.relpath(path, ws.root)] = hashlib.sha256(f.read()).hexdigest()
+        return snapshot
+
+    def page_order():
+        return load(os.path.join(project.mirror_report, "definition", "pages", "pages.json")).get("pageOrder")
+
     def refused(fn, *args, code, **kw):
+        # Every refused copy must leave the mirror and the project byte-identical: no file changed,
+        # added or removed, no orphan page or visual directory, and the page order unchanged.
+        before, order = tree_snapshot(), page_order()
         try:
             fn(*args, **kw)
             check(False, f"{fn.__name__} {args[2:]} {kw} should fail with {code}")
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+        after = tree_snapshot()
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        check(not changed, f"refused {fn.__name__} {args[2:]} {kw} changed files: {changed}")
+        check(page_order() == order, f"refused {fn.__name__} {args[2:]} {kw} changed the page order")
 
     tmp = tempfile.mkdtemp(prefix="pbzcomp-")
     root = os.path.join(tmp, "ws")

@@ -55,7 +55,46 @@ def visual_orphans(after):
     return orphans
 
 
+class _WriteFault:
+    """Stands in for common.write_text and forwards *args/**kwargs to the real one.
+
+    Fails once at call `at`, or at the first write to a file named `target` when given;
+    with persistent=True every later call fails too. Records every attempted path.
+    """
+
+    def __init__(self, *, at=None, target=None, persistent=False, record=None):
+        self.real = common.write_text
+        self.at, self.target, self.persistent, self.record = at, target, persistent, record
+        self.paths, self.done, self.failed = [], [], []
+
+    def __call__(self, *args, **kwargs):
+        path = args[0] if args else kwargs["path"]
+        self.paths.append(path)
+        n = len(self.paths)
+        hit = os.path.basename(path) == self.target if self.target else n == self.at
+        if (hit and not self.failed) or (self.persistent and self.failed):
+            self.failed.append(path)
+            if self.record:
+                operation, prestate = self.record
+                ROLLBACK_REGISTRY.append((operation, n, prestate, "persistent" if self.persistent else "fail-once"))
+            raise OSError("disk")
+        result = self.real(*args, **kwargs)
+        self.done.append(path)
+        return result
+
+
 class AuthorAtomicTests(unittest.TestCase):
+    def _assert_fired(self, fault, at, name=None):
+        """The fault fired at write `at`, every earlier write completed first."""
+        self.assertTrue(fault.failed, "the injected write fault never fired")
+        if not fault.persistent:
+            self.assertEqual(len(fault.failed), 1, fault.paths)
+        self.assertGreaterEqual(len(fault.paths), at)
+        self.assertEqual(fault.failed[0], fault.paths[at - 1], fault.paths)
+        self.assertEqual(fault.done[:at - 1], fault.paths[:at - 1], "an earlier write did not complete")
+        if name is not None:
+            self.assertEqual(os.path.basename(fault.failed[0]), name, fault.paths)
+
     def _project(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -106,50 +145,50 @@ class AuthorAtomicTests(unittest.TestCase):
         after = {"pages/p1/visuals/v1/visual.json": b"{}"}
         self.assertTrue(visual_orphans(after))
 
-    def test_page_write_failure_leaves_no_orphan_files(self):
+    def _page_write_failure(self, persistent):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
+        fault = _WriteFault(at=2, persistent=persistent, record=("add_page", "page-existing"))
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                ROLLBACK_REGISTRY.append(("add_page", calls["n"], "page-existing", "persistent"))
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
-
-        with patch("pbz.common.write_text", boom):
+        with patch("pbz.common.write_text", fault):
             with self.assertRaises(PbzError) as caught:
                 author.add_page(ws, project, "Later")
             self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls["n"], 2)
+        self.assertGreaterEqual(len(fault.paths), 2)
+        self._assert_fired(fault, 2)
         self.assertEqual(_new_files(before, _bytes(ws.mirror)), [])
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
-    def test_registration_failure_leaves_report_unchanged(self):
+    def test_page_write_failure_leaves_no_orphan_files(self):
+        self._page_write_failure(persistent=False)
+
+    def test_page_write_persistent_failure_leaves_no_orphan_files(self):
+        self._page_write_failure(persistent=True)
+
+    def _registration_failure(self, persistent):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
+        # The registration phase is the report.json write, after visual.json.
+        fault = _WriteFault(target="report.json", persistent=persistent,
+                            record=("add_visual", "public-contract"))
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                ROLLBACK_REGISTRY.append(("add_visual", calls["n"], "public-contract", "persistent"))
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
-
-        with patch("pbz.common.write_text", boom):
+        with patch("pbz.common.write_text", fault):
             with self.assertRaises(PbzError) as caught:
                 author.add_visual(ws, project, "VizAbc", "Page", ["[M]"])
             self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls["n"], 2)
+        self.assertGreaterEqual(len(fault.paths), 2)
+        self._assert_fired(fault, 2, name="report.json")
         after = _bytes(ws.mirror)
         self.assertEqual(after, before)
         self.assertFalse(visual_orphans(after))
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_registration_failure_leaves_report_unchanged(self):
+        self._registration_failure(persistent=False)
+
+    def test_registration_persistent_failure_leaves_report_unchanged(self):
+        self._registration_failure(persistent=True)
 
 
     def _add_operation(self, operation, ws, project):
@@ -160,22 +199,14 @@ class AuthorAtomicTests(unittest.TestCase):
     def _assert_rollback(self, operation, position, prestate, mode="persistent"):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = 0
+        fault = _WriteFault(at=position, persistent=mode == "persistent", record=(operation, prestate))
 
-        def boom(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == position or (calls > position and mode == "persistent"):
-                ROLLBACK_REGISTRY.append((operation, calls, prestate, mode))
-                raise OSError("disk")
-            return real(*args, **kwargs)
-
-        with patch("pbz.common.write_text", boom):
+        with patch("pbz.common.write_text", fault):
             with self.assertRaises(PbzError) as caught:
                 self._add_operation(operation, ws, project)
         self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls, position)
+        self.assertGreaterEqual(len(fault.paths), position)
+        self._assert_fired(fault, position)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
@@ -192,8 +223,9 @@ class AuthorAtomicTests(unittest.TestCase):
             with patch("pbz.common.write_text", wraps=common.write_text) as counter:
                 self._add_operation(operation, ws, project)
             for position in range(1, counter.call_count + 1):
-                with self.subTest(operation=operation, position=position):
-                    self._assert_rollback(operation, position, prestate)
+                for mode in ("persistent", "fail-once"):
+                    with self.subTest(operation=operation, position=position, mode=mode):
+                        self._assert_rollback(operation, position, prestate, mode=mode)
 
     def test_page_fail_once_rolls_back(self):
         self._assert_rollback("add_page", 1, "page-existing", mode="fail-once")

@@ -207,6 +207,24 @@ var E = Row("Other", "Extra");
         && agg.Rel[3] == 1 && agg.Col.Count == 2 && agg.Col["A"] == 0 && agg.Col["B"] == long.MaxValue);
 }
 
+// PKG-T1-15 (E13-2): RefreshTargets.Decide decision matrix. Green-on-arrival pins for the
+// pure seam (it did not exist on base); the red witness is the T115-E13 call-site pin in
+// tests/test_engine.py.
+{
+    var snapshot = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
+    {
+        ["Calc"] = new[] { "Calculated" },
+        ["Group"] = new[] { "CalculationGroup", "Calculated" },
+        ["Empty"] = Array.Empty<string>(),
+        ["Data"] = new[] { "M" },
+    };
+    Check("refresh-decide-execute", RefreshTargets.Decide(new[] { "Calc", "Group" }, snapshot, true) == RefreshDecision.Execute);
+    Check("refresh-decide-metadataOk-false", RefreshTargets.Decide(new[] { "Calc" }, snapshot, false) == RefreshDecision.Unsupported);
+    Check("refresh-decide-missing-table", RefreshTargets.Decide(new[] { "Calc", "Gone" }, snapshot, true) == RefreshDecision.Unsupported);
+    Check("refresh-decide-zero-partitions", RefreshTargets.Decide(new[] { "Empty" }, snapshot, true) == RefreshDecision.Unsupported);
+    Check("refresh-decide-disallowed-partition-type", RefreshTargets.Decide(new[] { "Data" }, snapshot, true) == RefreshDecision.Unsupported);
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 

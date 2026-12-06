@@ -56,9 +56,11 @@ class ConsumersAtomicTests(unittest.TestCase):
         consumers.add(self.ws, self.project, objects=["[Total Sales]"], label="one")
         before = self._reg()
         real = common.write_text
+        fired = []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             if path.endswith("c2.json"):
+                fired.append(path)
                 raise OSError("cache")
             return real(path, text, bom, root=root)
 
@@ -66,6 +68,7 @@ class ConsumersAtomicTests(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 consumers.add(self.ws, self.project, objects=["Sales"], label="two")
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(fired, "the c2.json write fault never fired")
         self.assertEqual(self._reg(), before)
         self.assertFalse(os.path.exists(consumers._cache_path(self.ws, "c2")))
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
@@ -96,9 +99,11 @@ class ConsumersAtomicTests(unittest.TestCase):
                 json.dump({"datasetReference": {"byConnection": {
                     "connectionString": "Data Source=localhost;Initial Catalog=Parity"}}}, f)
         real = common.write_text
+        fired = []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             if path.endswith("c2.json"):
+                fired.append(path)
                 raise OSError("second")
             return real(path, text, bom, root=root)
 
@@ -106,6 +111,7 @@ class ConsumersAtomicTests(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 consumers.discover(self.ws, self.project, folder, add_matches=True)
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(fired, "the c2.json write fault never fired")
         self.assertIsNone(self._reg())
         self.assertEqual(_bytes(os.path.join(self.ws.private, "consumers")), {})
 

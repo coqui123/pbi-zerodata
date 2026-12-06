@@ -44,29 +44,56 @@ public static class ColumnStats
         var row = rows[0];
         var at = new Dictionary<string, object?>(StringComparer.Ordinal);
         for (int i = 0; i < names.Count; i++) at[Dax.ResultName(names[i])] = row[i];
-        long rowCount = L(at.GetValueOrDefault("r"));
-        var stats = new Dictionary<ColumnMeta, ColStats>();
+        // E08-1: validate the aggregate row before any conversion. Every emitted alias must be
+        // present, and a non-null value must be a type L accepts as numeric; a missing or
+        // wrong-typed value is a malformed row, never a silent zero.
+        var aliases = new List<string> { "r" };
         for (int i = 0; i < usable.Count; i++)
         {
             var c = usable[i];
             string idx = i.ToString(CultureInfo.InvariantCulture);
-            var s = new ColStats
-            {
-                Blanks = L(at.GetValueOrDefault("b" + idx)),
-                Distinct = L(at.GetValueOrDefault("d" + idx)),
-                Negatives = c.IsNumeric && L(at.GetValueOrDefault("n" + idx)) == 1,
-                Future = c.IsDate && L(at.GetValueOrDefault("f" + idx)) == 1,
-            };
-            if (c.IsDate)
-            {
-                var y0 = at.GetValueOrDefault("y" + idx);
-                var y1 = at.GetValueOrDefault("z" + idx);
-                if (y0 != null) s.YearMin = (int)L(y0);
-                if (y1 != null) s.YearMax = (int)L(y1);
-            }
-            stats[c] = s;
+            aliases.Add("b" + idx);
+            aliases.Add("d" + idx);
+            if (c.IsNumeric) aliases.Add("n" + idx);
+            if (c.IsDate) { aliases.Add("f" + idx); aliases.Add("y" + idx); aliases.Add("z" + idx); }
         }
-        return (rowCount, stats);
+        foreach (var alias in aliases)
+        {
+            if (!at.TryGetValue(alias, out var value))
+                throw new EngineException(ErrorClass.OTHER, "stats query returned a malformed row");
+            if (value != null && value is not bool && !Norm.IsNumeric(value))
+                throw new EngineException(ErrorClass.OTHER, "stats query returned a malformed row");
+        }
+        try
+        {
+            long rowCount = L(at.GetValueOrDefault("r"));
+            var stats = new Dictionary<ColumnMeta, ColStats>();
+            for (int i = 0; i < usable.Count; i++)
+            {
+                var c = usable[i];
+                string idx = i.ToString(CultureInfo.InvariantCulture);
+                var s = new ColStats
+                {
+                    Blanks = L(at.GetValueOrDefault("b" + idx)),
+                    Distinct = L(at.GetValueOrDefault("d" + idx)),
+                    Negatives = c.IsNumeric && L(at.GetValueOrDefault("n" + idx)) == 1,
+                    Future = c.IsDate && L(at.GetValueOrDefault("f" + idx)) == 1,
+                };
+                if (c.IsDate)
+                {
+                    var y0 = at.GetValueOrDefault("y" + idx);
+                    var y1 = at.GetValueOrDefault("z" + idx);
+                    if (y0 != null) s.YearMin = (int)L(y0);
+                    if (y1 != null) s.YearMax = (int)L(y1);
+                }
+                stats[c] = s;
+            }
+            return (rowCount, stats);
+        }
+        catch (OverflowException)
+        {
+            throw new EngineException(ErrorClass.OTHER, "stats query returned a malformed row");
+        }
     }
 
     public static long L(object? v) => v switch
@@ -228,9 +255,16 @@ public static class PolicyFile
 {
     public const int DefaultCategoryMax = 50;
 
-    static JsonObject? Read(string? privateDir)
+    enum Snapshot { Absent, Loaded, Invalid }
+
+    // E08-2: three-way classification. Absent keeps the per-field defaults; Invalid (a snapshot
+    // that is present but unreadable, escaping, linked, oversized, unparseable, not a JSON
+    // object, or holding an invalid consumed field) makes both consumers throw instead of
+    // silently falling back to a default or partial policy.
+    static (Snapshot, JsonObject?) Load(string? privateDir)
     {
-        if (string.IsNullOrWhiteSpace(privateDir) || !Path.IsPathFullyQualified(privateDir)) return null;
+        if (string.IsNullOrWhiteSpace(privateDir) || !Path.IsPathFullyQualified(privateDir))
+            return (Snapshot.Absent, null);
         string root;
         string path;
         try
@@ -240,56 +274,74 @@ public static class PolicyFile
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException)
         {
-            return null;
+            return (Snapshot.Absent, null);
         }
         if (!path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            return null;
-        if (!File.Exists(path)) return null;
+            return (Snapshot.Invalid, null);
+        // A link on the file or any ancestor, or a chain that cannot be inspected, is Invalid;
+        // IsLinkDeep is false only when the whole chain was inspected and is link-free.
+        if (LinkGuard.IsLinkDeep(path)) return (Snapshot.Invalid, null);
+        // Read directly instead of File.Exists: Exists is also false for a directory at the
+        // policy path, which is present-but-unreadable (Invalid), not simple non-existence.
+        string text;
         try
         {
-            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return null;
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
-            string text = File.ReadAllText(path);
-            if (text.Length > 1_000_000) return null;
-            return JsonNode.Parse(text) as JsonObject;
+            text = File.ReadAllText(path);
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return null;
+            return (Snapshot.Absent, null);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (Snapshot.Invalid, null);
+        }
+        if (text.Length > 1_000_000) return (Snapshot.Invalid, null);
+        JsonNode? node;
+        try
+        {
+            node = JsonNode.Parse(text);
+        }
+        catch (JsonException)
+        {
+            return (Snapshot.Invalid, null);
+        }
+        if (node is not JsonObject doc) return (Snapshot.Invalid, null);
+        try
+        {
+            int? n = J.Int(doc, "category_max");
+            if (n is < 0) return (Snapshot.Invalid, null);
+            _ = J.StrList(doc, "reveal_columns");
+        }
+        catch (BadRequestException)
+        {
+            return (Snapshot.Invalid, null);
+        }
+        return (Snapshot.Loaded, doc);
     }
 
     public static int CategoryMax(string? privateDir)
     {
-        var doc = Read(privateDir);
-        if (doc == null) return DefaultCategoryMax;
-        try
-        {
-            int? n = J.Int(doc, "category_max");
-            if (n == null || n < 0) return DefaultCategoryMax;
-            return n > 100000 ? 100000 : n.Value;
-        }
-        catch (BadRequestException)
-        {
-            return DefaultCategoryMax;
-        }
+        var (kind, doc) = Load(privateDir);
+        if (kind == Snapshot.Invalid)
+            throw new EngineException(ErrorClass.OTHER, "policy snapshot is unreadable or malformed");
+        if (kind == Snapshot.Absent || doc == null) return DefaultCategoryMax;
+        int? n = J.Int(doc, "category_max");
+        if (n == null) return DefaultCategoryMax;
+        return n > 100000 ? 100000 : n.Value;
     }
 
     public static HashSet<string> RevealColumns(string? privateDir)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var doc = Read(privateDir);
-        if (doc == null) return set;
-        try
-        {
-            var list = J.StrList(doc, "reveal_columns");
-            if (list != null)
-                foreach (var item in list) set.Add(item);
-        }
-        catch (BadRequestException)
-        {
-        }
+        var (kind, doc) = Load(privateDir);
+        if (kind == Snapshot.Invalid)
+            throw new EngineException(ErrorClass.OTHER, "policy snapshot is unreadable or malformed");
+        if (kind == Snapshot.Absent || doc == null) return set;
+        var list = J.StrList(doc, "reveal_columns");
+        if (list != null)
+            foreach (var item in list) set.Add(item);
         return set;
     }
 }

@@ -357,6 +357,16 @@ def test_offline(tmp: Path) -> None:
     expect("closed(): result holds no number", not numbers(got), numbers(got))
     expect("closed(): garbage input -> empty closed shape",
            memory.closed(None) == {"tables": [], "relationships": [], "coverage": "PARTIAL"})
+    # Every valid coverage value survives closed(); an always-PARTIAL closed() fails on FULL.
+    valid_coverage = ("FULL", "PARTIAL")  # written out from pbz/memory.py COVERAGE
+    expect("closed(): the coverage vocabulary is the pinned one", set(memory.COVERAGE) == set(valid_coverage),
+           memory.COVERAGE)
+    for coverage in valid_coverage:
+        got = memory.closed(dict(copy.deepcopy(FAKE), coverage=coverage))
+        expect(f"closed(): coverage {coverage} is preserved", got.get("coverage") == coverage, got.get("coverage"))
+        got = memory.closed({"coverage": coverage})
+        expect(f"closed(): coverage {coverage} is preserved on an otherwise empty response",
+               got == {"tables": [], "relationships": [], "coverage": coverage}, got)
 
     # wrapper: a fixture copy that no Desktop holds -> ENGINE_UNAVAILABLE, nothing saved, nothing charged
     ws = fixture_copy(tmp, "ws")
@@ -438,12 +448,18 @@ def test_offline(tmp: Path) -> None:
         expect("wrapper: strict policy -> strict request", calls[-1][1].get("disclosure") == "strict", calls[-1][1])
         # Round 17: present unusable policy fails closed at load (REFUSED), not silent strict.
         write_policy(ws, {"disclosure": "loose"})
+        n_calls, saved_before, probes_before = len(calls), saved_path.read_bytes(), probes_used(ws)
         refused = False
         try:
             memory.run(ws, project)
         except PbzError as err:
             refused = err.code == "REFUSED"
         expect("wrapper: malformed disclosure fails closed (REFUSED)", refused)
+        expect("wrapper: malformed disclosure calls no engine", len(calls) == n_calls, calls[n_calls:])
+        expect("wrapper: malformed disclosure leaves the saved result byte-identical",
+               saved_path.read_bytes() == saved_before)
+        expect("wrapper: malformed disclosure charges no probe budget", probes_used(ws) == probes_before,
+               {"before": probes_before, "after": probes_used(ws)})
         write_policy(ws, {"disclosure": "shape"})
         saved_path.write_text("{not json", "utf-8")
         expect("load: corrupt file -> None", memory.load(ws, project) is None)

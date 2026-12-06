@@ -57,6 +57,51 @@ def _write(path: str, text: str) -> None:
         f.write(text)
 
 
+def _call(args, kwargs):
+    """(path, bytes written) for a common.write_text(path, text, bom=b"", ...) call."""
+    path = args[0] if args else kwargs["path"]
+    text = args[1] if len(args) > 1 else kwargs["text"]
+    bom = args[2] if len(args) > 2 else kwargs.get("bom", b"")
+    return path, bom + text.encode("utf-8")
+
+
+def _observe(action):
+    """Run `action` with common.write_text spied; return the paths it wrote, in order."""
+    real, paths = common.write_text, []
+
+    def spy(*args, **kwargs):
+        paths.append(_call(args, kwargs)[0])
+        return real(*args, **kwargs)
+
+    with patch("pbz.common.write_text", spy):
+        action()
+    return paths
+
+
+class _WriteFault:
+    """Stands in for common.write_text, forwarding *args/**kwargs to the real one.
+
+    Fails at call `at`, once or (persistent) from there on. Records every attempted path,
+    the writes that completed, and, when the fault fires, the on-disk bytes of those writes.
+    """
+
+    def __init__(self, at, persistent=False):
+        self.real, self.at, self.persistent = common.write_text, at, persistent
+        self.paths, self.done, self.fired, self.landed = [], [], 0, None
+
+    def __call__(self, *args, **kwargs):
+        path, data = _call(args, kwargs)
+        self.paths.append(path)
+        if len(self.paths) == self.at or (self.persistent and len(self.paths) > self.at):
+            self.fired += 1
+            if self.landed is None:
+                self.landed = {p: Path(p).read_bytes() if os.path.isfile(p) else None for p, _d in self.done}
+            raise OSError("disk")
+        result = self.real(*args, **kwargs)
+        self.done.append((path, data))
+        return result
+
+
 class ConsolidateAtomicTests(unittest.TestCase):
     def _project(self, *, family=False, broken=False, unreadable=False):
         tmp = tempfile.TemporaryDirectory()
@@ -115,24 +160,35 @@ class ConsolidateAtomicTests(unittest.TestCase):
                                 similar.canon("2", "T", deps.Resolver(model)).words())
 
     def test_merge_write_failure_rolls_back(self):
+        # Fail the first, an intermediate (the second) and the final write of a successful
+        # merge, each on a fresh fixture, fail-once and persistent. Every write is a
+        # commit_bytes publication: earlier writes hold their new bytes when the fault
+        # fires, then the rollback restores the whole mirror.
         ws, project = self._project()
-        before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
-
-        with patch("pbz.common.write_text", boom):
-            with self.assertRaises(PbzError) as caught:
-                consolidate.merge(ws, project, "Copy", "Keep")
-            self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls["n"], 2)
-        self.assertEqual(_bytes(ws.mirror), before)
-        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        observed = [os.path.basename(p) for p in _observe(lambda: consolidate.merge(ws, project, "Copy", "Keep"))]
+        self.assertGreaterEqual(len(observed), 2, observed)
+        stages = {"first": 1, "final": len(observed)}
+        if len(observed) >= 3:
+            stages["intermediate"] = 2
+        for stage, at in stages.items():
+            for persistent in (False, True):
+                with self.subTest(stage=stage, at=at, persistent=persistent, observed=observed):
+                    ws, project = self._project()
+                    before = _bytes(ws.mirror)
+                    fault = _WriteFault(at, persistent)
+                    with patch("pbz.common.write_text", fault):
+                        with self.assertRaises(PbzError) as caught:
+                            consolidate.merge(ws, project, "Copy", "Keep")
+                        self.assertEqual(caught.exception.code, "FAILED")
+                    self.assertGreaterEqual(fault.fired, 1, "the injected write fault never fired")
+                    if not persistent:
+                        self.assertEqual(fault.fired, 1)
+                    self.assertGreaterEqual(len(fault.paths), at)
+                    self.assertEqual([os.path.basename(p) for p in fault.paths[:at]], observed[:at])
+                    self.assertEqual([p for p, _d in fault.done], fault.paths[:at - 1])
+                    self.assertEqual(fault.landed, dict(fault.done), "an earlier write had not published")
+                    self.assertEqual(_bytes(ws.mirror), before)
+                    self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_merge_broken_pbir_refuses(self):
         ws, project = self._project(broken=True)
@@ -154,9 +210,11 @@ class ConsolidateAtomicTests(unittest.TestCase):
         ws, project = self._project(family=True)
         before = _bytes(ws.mirror)
         real = common.write_text
+        fired = []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             if str(path).endswith(".check.json"):
+                fired.append(path)
                 raise OSError("spec")
             return real(path, text, bom, root=root)
 
@@ -164,6 +222,7 @@ class ConsolidateAtomicTests(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 consolidate.calc_group(ws, project, measures=["[A YTD]", "[B YTD]", "[C YTD]"], name="Time Variants")
             self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(fired, "the .check.json write fault never fired")
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertFalse(os.path.exists(os.path.join(
             project.mirror_model, "definition", "tables", "Time Variants.tmdl")))

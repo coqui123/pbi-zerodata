@@ -238,19 +238,30 @@ class AtomicRefactorTests(unittest.TestCase):
         before = _bytes(ws.mirror)
         real_replace = os.replace
         calls = {"n": 0}
+        attempts = []  # (src, dst, outcome) for every .pbz-tmp -> .tmdl replace, in order
 
         def boom(src, dst):
             # Fail only a real write's .pbz-tmp→dest; leave restore/tmp cleanup intact.
             if str(src).endswith(".pbz-tmp") and str(dst).endswith(".tmdl"):
                 calls["n"] += 1
                 if calls["n"] == 2:
+                    attempts.append((str(src), str(dst), "raised"))
                     raise OSError("replace")
+                result = real_replace(src, dst)
+                attempts.append((str(src), str(dst), "ok"))
+                return result
             return real_replace(src, dst)
 
         with patch("pbz.common.os.replace", boom):
             with self.assertRaises(PbzError) as caught:
                 move.move_measure(ws, project, "Amount", "Metrics")
             self.assertEqual(caught.exception.code, "FAILED")
+        # The injected fault fired at the .pbz-tmp -> .tmdl stage, after one replacement completed.
+        self.assertGreaterEqual(calls["n"], 2, attempts)
+        outcomes = [outcome for _src, _dst, outcome in attempts]
+        self.assertEqual(outcomes.count("raised"), 1, attempts)
+        self.assertEqual(outcomes[:2], ["ok", "raised"], attempts)
+        self.assertTrue(all(dst.endswith(".tmdl") for _src, dst, _o in attempts[:2]), attempts)
         self.assertEqual(_bytes(ws.mirror), before)
         leftovers = list(Path(ws.mirror).rglob("*.pbz-tmp"))
         self.assertEqual(leftovers, [])
