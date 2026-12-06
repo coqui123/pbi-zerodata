@@ -926,6 +926,136 @@ Console.WriteLine("agg recognition acceptance passed");
                not source_changes, {"paths": source_changes})
 
 
+def test_emit_terminal(tmp: Path) -> None:
+    """Offline .NET acceptance: Program.Emit is terminal (E01-2).
+
+    A failed emission (a write fault after partial bytes, a flush fault, or
+    a serialization-stage failure) must never be retried by a later call:
+    the first attempt claims the emission, and every later call returns the
+    first attempt's outcome without writing again. Requires the Windows
+    .NET SDK; no Desktop connection. The harness reaches the private
+    statics by reflection, tolerating the claim field's absence on the
+    base, and collects every failing label before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "emit-terminal"
+    helper.mkdir()
+    artifacts = tmp / "emit-terminal-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Emit.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PbzEngine;
+using System.Reflection;
+
+static FieldInfo F(string name) => typeof(PbzEngine.Program).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!;
+static object LockObj() => F("EmitLock").GetValue(null)!;
+static void Reset(Stream s)
+{
+    lock (LockObj())
+    {
+        F("_emitted").SetValue(null, false);
+        typeof(PbzEngine.Program).GetField("_emitClaimed", BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, false);
+        F("_stdout").SetValue(null, s);
+    }
+}
+static bool Emit(JsonObject? r) => (bool)typeof(PbzEngine.Program).GetMethod("Emit", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object?[] { r })!;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+var resp = new JsonObject { ["ok"] = true, ["verb"] = "ping" };
+
+// A: the write fails after 3 bytes; a second Emit must not retry the write.
+var a = new FaultStream { BytesBeforeThrow = 3 };
+Reset(a);
+Check(!Emit(resp), "A: first Emit returns false");
+Check(!Emit(resp), "A: second Emit returns the first outcome (false)");
+Check(a.WriteAttempts == 1, "A: exactly one write attempt");
+Check(a.Inner.Length == 3, "A: exactly the 3 pre-fault bytes were written");
+
+// B: the flush fails after a full write; a second Emit must not rewrite.
+var b = new FaultStream { ThrowOnFlush = true };
+Reset(b);
+Check(!Emit(resp), "B: first Emit returns false");
+long afterFirst = b.Inner.Length;
+Check(!Emit(resp), "B: second Emit returns the first outcome (false)");
+Check(b.WriteAttempts == 1 && b.Inner.Length == afterFirst, "B: no second write after a flush fault");
+
+// C: a serialization-stage failure (a null response) is terminal too.
+var c = new MemoryStream();
+Reset(c);
+Check(!Emit(null), "C: first Emit returns false");
+Check(!Emit(resp), "C: second Emit returns the first outcome (false)");
+Check(c.Length == 0, "C: nothing was written after the failed first attempt");
+
+// D (control): a successful emission is written exactly once.
+var d = new MemoryStream();
+Reset(d);
+Check(Emit(resp), "D: first Emit returns true");
+Check(Emit(resp), "D: second Emit returns true");
+var outOptions = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+Check(System.Text.Encoding.UTF8.GetString(d.ToArray()) == resp.ToJsonString(outOptions),
+    "D: stream holds exactly one serialization");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("emit terminal acceptance passed");
+
+sealed class FaultStream : Stream
+{
+    public readonly MemoryStream Inner = new();
+    public int WriteAttempts;
+    public int BytesBeforeThrow = -1;
+    public bool ThrowOnFlush;
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        WriteAttempts++;
+        if (BytesBeforeThrow >= 0)
+        {
+            int n = Math.Min(BytesBeforeThrow, count);
+            Inner.Write(buffer, offset, n);
+            throw new IOException("write fault");
+        }
+        Inner.Write(buffer, offset, count);
+    }
+    public override void Flush() { if (ThrowOnFlush) throw new IOException("flush fault"); Inner.Flush(); }
+    public override bool CanWrite => true;
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override long Length => Inner.Length;
+    public override long Position { get => Inner.Position; set => throw new NotSupportedException(); }
+    public override int Read(byte[] b, int o, int c) => throw new NotSupportedException();
+    public override long Seek(long o, SeekOrigin l) => throw new NotSupportedException();
+    public override void SetLength(long v) => throw new NotSupportedException();
+}
+''', "utf-8")
+    label = "offline emit terminal: a failed emission is never retried"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Emit.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"emit terminal acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"emit terminal build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_tuple_hmac_spec() -> None:
     """E18-4: the contract defines a v2 tuple encoding exactly (framing, tags,
     guarantee scope, printed vectors); v1 remains the encoding of record."""
@@ -2946,6 +3076,7 @@ def test_ci_controls() -> None:
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_perf_agg_recognition(tmp)
+    test_emit_terminal(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
