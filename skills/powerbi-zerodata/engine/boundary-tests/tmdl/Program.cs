@@ -289,6 +289,58 @@ foreach (var (name, files, refCount, alternating) in workloads)
     }
 }
 
+// PKG-T1-15 (E15-1): LinkGuard.RefuseDeep ancestor-aware refusal, exercised directly in a
+// real temp tree. Green-on-arrival pins for the pure walk (the seam did not exist on base);
+// the shallow Refuse control proves the pre-existing behavior is unchanged.
+{
+    string root = Directory.CreateTempSubdirectory("pbz-linkdeep-").FullName;
+    try
+    {
+        string plainDir = Path.Combine(root, "plain");
+        Directory.CreateDirectory(plainDir);
+        string plainFile = Path.Combine(plainDir, "target.txt");
+        File.WriteAllText(plainFile, "x");
+        string realDir = Path.Combine(root, "real");
+        Directory.CreateDirectory(realDir);
+        File.WriteAllText(Path.Combine(realDir, "target.txt"), "x");
+        string linkDir = Path.Combine(root, "linked");
+        string linkedFile = Path.Combine(linkDir, "target.txt");
+        string linkedMissing = Path.Combine(linkDir, "missing.txt");
+        string fileLink = Path.Combine(root, "file-link.txt");
+        bool linksOk = true;
+        try
+        {
+            Directory.CreateSymbolicLink(linkDir, realDir);
+            File.CreateSymbolicLink(fileLink, plainFile);
+        }
+        catch (Exception)
+        {
+            linksOk = false;
+        }
+        if (!linksOk)
+        {
+            Console.WriteLine("SKIP linkdeep cases: symbolic link creation is unavailable");
+        }
+        else
+        {
+            bool ThrowsDeep(string p) { try { LinkGuard.RefuseDeep(p); return false; } catch (EngineException) { return true; } }
+            bool ThrowsShallow(string p) { try { LinkGuard.Refuse(p); return false; } catch (EngineException) { return true; } }
+
+            Check("linkdeep-linked-final-component", ThrowsDeep(fileLink), "a linked final component was not refused");
+            Check("linkdeep-linked-ancestor-existing-target", ThrowsDeep(linkedFile), "a target beneath a linked ancestor was not refused");
+            Check("linkdeep-linked-ancestor-missing-target", ThrowsDeep(linkedMissing), "a missing target beneath a linked ancestor was not refused");
+            Check("linkdeep-plain-tree-existing-target", !ThrowsDeep(plainFile), "a plain target was refused");
+            Check("linkdeep-plain-tree-missing-target", !ThrowsDeep(Path.Combine(plainDir, "missing.txt")), "a missing target in a plain tree was refused");
+            Check("linkdeep-shallow-control", !ThrowsShallow(linkedFile) && ThrowsDeep(linkedFile),
+                "the shallow Refuse behavior on a plain target beneath a linked ancestor changed");
+        }
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
 return failures == 0 ? 0 : 1;
 
 namespace PbzEngine

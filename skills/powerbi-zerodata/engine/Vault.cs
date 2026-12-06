@@ -78,7 +78,7 @@ public sealed class Vault
         string path = Path.Combine(privateDir, "key.bin");
         for (int attempt = 0; attempt < 10; attempt++)
         {
-            LinkGuard.Refuse(path);
+            LinkGuard.RefuseDeep(path);
             if (File.Exists(path))
             {
                 byte[] key = Dpapi.Unprotect(File.ReadAllBytes(path));
@@ -119,6 +119,7 @@ public sealed class Vault
     /// <summary>Writes DPAPI(utf8 text) atomically.</summary>
     public static void WriteProtected(string path, string text)
     {
+        LinkGuard.RefuseDeep(path);
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllBytes(tmp, Dpapi.Protect(Encoding.UTF8.GetBytes(text)));
         File.Move(tmp, path, overwrite: true);
@@ -126,6 +127,7 @@ public sealed class Vault
 
     public static void WriteAtomic(string path, string text)
     {
+        LinkGuard.RefuseDeep(path);
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         File.WriteAllText(tmp, text, new UTF8Encoding(false));
         File.Move(tmp, path, overwrite: true);
