@@ -192,7 +192,9 @@
             }
           }
         }
-      }
+      },
+      "if": { "properties": { "status": { "const": "UNSUPPORTED" } } },
+      "then": { "not": { "required": ["objects"] } }
     },
 
     "compiles": {
@@ -300,7 +302,11 @@
               "sign": { "enum": ["NEG", "ZERO", "POS", "BLANK"] }
             },
             "if": { "properties": { "status": { "const": "ERROR" } } },
-            "then": { "required": ["class"], "maxProperties": 4 },
+            "then": {
+              "required": ["class"],
+              "maxProperties": 4,
+              "not": { "anyOf": [ { "required": ["sign"] }, { "required": ["mismatch"] }, { "required": ["groups"] }, { "required": ["offenders_bucket"] } ] }
+            },
             "else": { "not": { "anyOf": [ { "required": ["class"] }, { "required": ["log_id"] } ] } }
           }
         }
@@ -388,6 +394,16 @@
               "mismatch": { "$ref": "#/$defs/mismatch" },
               "class": { "$ref": "#/$defs/errorClass" },
               "log_id": { "$ref": "#/$defs/logId" }
+            },
+            "if": { "properties": { "result": { "const": "ERROR" } } },
+            "then": {
+              "required": ["class"],
+              "not": { "anyOf": [ { "required": ["columns"] }, { "required": ["mismatch"] } ] }
+            },
+            "else": {
+              "not": { "anyOf": [ { "required": ["class"] }, { "required": ["log_id"] } ] },
+              "if": { "properties": { "result": { "not": { "const": "DIFF" } } } },
+              "then": { "not": { "anyOf": [ { "required": ["columns"] }, { "required": ["mismatch"] } ] } }
             }
           }
         }
@@ -412,7 +428,10 @@
               "status": { "enum": ["OK", "EMPTY", "UNSUPPORTED", "ERROR"] },
               "class": { "$ref": "#/$defs/errorClass" },
               "log_id": { "$ref": "#/$defs/logId" }
-            }
+            },
+            "if": { "properties": { "status": { "const": "ERROR" } } },
+            "then": { "required": ["class"] },
+            "else": { "not": { "anyOf": [ { "required": ["class"] }, { "required": ["log_id"] } ] } }
           }
         }
       }

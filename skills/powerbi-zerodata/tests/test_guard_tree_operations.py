@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -62,7 +63,7 @@ class GuardTreeOperations(unittest.TestCase):
         os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules"), exist_ok=True)
         self.assertIsNone(self._shell("Remove-Item pbz-workspace\\node_modules\\pkg"))
 
-    def test_msys_drive_root_and_recursive_forms(self):
+    def test_msys_drive_root_forms(self):
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         drive = os.path.splitdrive(self.root)[0][0].lower()
@@ -71,21 +72,42 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"rm -rf /{drive}/ notes", self.root), "policy")
         top = self.root.split(":", 1)[1].lstrip("\\").split("\\")[0]
         self.assertEqual(self._shell(f"Remove-Item -Recurse -Force /{top}", child), "policy")
+        os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules", "pkg"), exist_ok=True)
+        self.assertEqual(self._shell(f"rd -Recurse -Force /{top}", child), "policy")
+        self.assertEqual(self._shell(f"del -Recurse /{top}", child), "policy")
+        self.assertEqual(self._shell(f"move /{top} D:\\x", child), "policy")
+        self.assertEqual(self._shell("rd /s -x /c", child), "policy")
+        self.assertEqual(self._shell("rd /s -x /c/", child), "policy")
+        self.assertEqual(self._shell("del /s -x /c", child), "policy")
+        self.assertEqual(self._shell("rd /s -x /c"), "policy")
+        self.assertEqual(self._shell("rd /s -x /c/"), "policy")
+        self.assertEqual(self._shell("del /s -x /c"), "policy")
+
+    def test_recursive_long_option_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("rm --recursive ."), "policy")
         self.assertEqual(self._shell("cp --recursive . C:\\empty"), "policy")
+        self.assertIsNone(self._shell("rd /s /q sub"))
+        self.assertIsNone(self._shell("del /s /q sub\\file.txt"))
+        self.assertEqual(self._shell("cp -a . ..\\backup"), "policy")
+        self.assertEqual(self._shell("cp --archive . ..\\backup"), "policy")
+        self.assertEqual(self._shell("cp -a .. ..\\backup", child), "policy")
+        os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules", "pkg"), exist_ok=True)
+        self.assertIsNone(self._shell("cp -a pbz-workspace\\node_modules\\pkg C:\\empty"))
+        self.assertEqual(self._shell("Remove-Item -Recurse -Force -LiteralPath:..", child), "policy")
+        self.assertEqual(self._shell("Copy-Item -Recurse -Path:.. -Destination:D:\\out", child), "policy")
+        self.assertEqual(self._shell("Move-Item -LiteralPath:.. -Destination:D:\\out", child), "policy")
+        self.assertIsNone(self._shell("Remove-Item -Recurse pbz-workspace\\node_modules\\pkg"))
+        self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
+
+    def test_wildcard_and_ancestor_patterns(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
         prefix = os.path.basename(self.root)[:1]
         self.assertEqual(self._shell(f"Remove-Item -Recurse {os.path.join(parent, prefix + '*')}"), "policy")
         self.assertIsNone(self._shell(f"Remove-Item -Recurse {os.path.join(parent, 'workspace-old*')}"))
-        self.assertIsNone(self._shell("rd /s /q sub"))
-        self.assertIsNone(self._shell("del /s /q sub\\file.txt"))
-        sibling = os.path.join(parent, "workspace-old")
-        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR"))
-        self.assertEqual(self._shell("robocopy C:\\empty . /PURGE"), "policy")
-        self.assertEqual(self._shell("robocopy C:\\empty .. /PURGE", child), "policy")
-        self.assertEqual(self._shell("robocopy C:\\empty . /E /PURGE"), "policy")
-        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /PURGE"))
-        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /E /PURGE"))
         drive_root, tail = os.path.splitdrive(self.root)
         parts = [part for part in tail.split("\\") if part]
         if len(parts) >= 2:
@@ -94,23 +116,10 @@ class GuardTreeOperations(unittest.TestCase):
             self.assertEqual(
                 self._shell("Remove-Item -Recurse -Force " + os.path.join(drive_root + "\\", *parts[:-2], pattern)),
                 "policy")
-        self.assertEqual(self._shell("cp -a . ..\\backup"), "policy")
-        self.assertEqual(self._shell("cp --archive . ..\\backup"), "policy")
-        self.assertEqual(self._shell("cp -a .. ..\\backup", child), "policy")
         os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules", "pkg"), exist_ok=True)
-        self.assertIsNone(self._shell("cp -a pbz-workspace\\node_modules\\pkg C:\\empty"))
-        top = self.root.split(":", 1)[1].lstrip("\\").split("\\")[0]
-        self.assertEqual(self._shell(f"rd -Recurse -Force /{top}", child), "policy")
-        self.assertEqual(self._shell(f"del -Recurse /{top}", child), "policy")
-        self.assertEqual(self._shell(f"move /{top} D:\\x", child), "policy")
-        parent = os.path.dirname(self.root)
         name = os.path.basename(self.root)
         bracket = name[:1] + "[" + name[1:] + "]"
         self.assertEqual(self._shell("Remove-Item -Recurse " + os.path.join(parent, bracket)), "policy")
-        self.assertEqual(self._shell("Remove-Item -Recurse -Force -LiteralPath:..", child), "policy")
-        self.assertEqual(self._shell("Copy-Item -Recurse -Path:.. -Destination:D:\\out", child), "policy")
-        self.assertEqual(self._shell("Move-Item -LiteralPath:.. -Destination:D:\\out", child), "policy")
-        self.assertIsNone(self._shell("Remove-Item -Recurse pbz-workspace\\node_modules\\pkg"))
         self.assertEqual(self._shell("Move-Item .pb? ..\\x"), "policy")
         self.assertEqual(self._shell("move .pb* D:\\x"), "policy")
         self.assertEqual(self._shell("Copy-Item -Recurse .pb[z] D:\\out"), "policy")
@@ -123,6 +132,24 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Remove-Item '.pb[z]\\policy.jso[n]'"), "policy")
         self.assertEqual(self._shell("del .pb?\\*.json"), "policy")
         self.assertIsNone(self._shell("rm sub/*.json"))
+        self.assertEqual(self._shell("rd /s/q -x ..", child), "policy")
+
+    def test_robocopy_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        parent = os.path.dirname(self.root)
+        sibling = os.path.join(parent, "workspace-old")
+        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR"))
+        self.assertEqual(self._shell("robocopy C:\\empty . /PURGE"), "policy")
+        self.assertEqual(self._shell("robocopy C:\\empty .. /PURGE", child), "policy")
+        self.assertEqual(self._shell("robocopy C:\\empty . /E /PURGE"), "policy")
+        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /PURGE"))
+        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /E /PURGE"))
+
+    def test_brace_expansion_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules", "pkg"), exist_ok=True)
         self.assertEqual(self._shell("rm -rf ..{,}", child), "policy")
         self.assertEqual(self._shell("rm -rf {..,x}", child), "policy")
         self.assertIsNone(self._shell("rm -rf {a,b}", child))
@@ -142,20 +169,17 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("mv {.pbz,x} D:\\x"), "policy")
         self.assertEqual(self._shell("cp -r {.pbz,x} D:\\out"), "policy")
         self.assertEqual(self._shell("cp -a .p{bz,unused} ..\\archive"), "policy")
-        self.assertEqual(self._shell("rd /s/q -x ..", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/", child), "policy")
-        self.assertEqual(self._shell("del /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c"), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/"), "policy")
-        self.assertEqual(self._shell("del /s -x /c"), "policy")
+
+    def test_escape_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules", "pkg"), exist_ok=True)
         self.assertEqual(self._shell("Remove-Item -Recurse .`.", child), "policy")
         self.assertEqual(self._shell('Remove-Item -Recurse ".`."', child), "policy")
         self.assertEqual(self._shell("rd /s /q .^.", child), "policy")
         self.assertEqual(self._shell("Copy-Item -Recurse .`. D:\\out", child), "policy")
-        self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
-    def test_home_and_dotted_workspace_names(self):
+    def test_dotted_workspace_and_parent_forms(self):
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -163,11 +187,12 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"Copy-Item -Recurse {self.root}. D:\\out", child), "policy")
         self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {parent}.", child), "policy")
         self.assertIsNone(self._shell("Remove-Item -Recurse " + os.path.join(parent, "workspace-old.")))
-        old_home = os.environ.get("HOME")
-        old_profile = os.environ.get("USERPROFILE")
-        os.environ["HOME"] = parent
-        os.environ["USERPROFILE"] = parent
-        try:
+
+    def test_home_and_environment_expansion(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        parent = os.path.dirname(self.root)
+        with mock.patch.dict(os.environ, {"HOME": parent, "USERPROFILE": parent}):
             self.assertEqual(self._shell("rm -rf ~", child), "policy")
             self.assertEqual(self._shell("Remove-Item -Recurse -Force ~", child), "policy")
             self.assertEqual(self._shell("rm -rf ~/*", child), "policy")
@@ -176,39 +201,11 @@ class GuardTreeOperations(unittest.TestCase):
             self.assertEqual(self._shell("rm -rf $HOME", child), "policy")
             self.assertEqual(self._shell("Remove-Item -Recurse $env:USERPROFILE", child), "policy")
             self.assertEqual(self._shell("rm -rf %USERPROFILE%", child), "policy")
-        finally:
-            if old_home is None:
-                os.environ.pop("HOME", None)
-            else:
-                os.environ["HOME"] = old_home
-            if old_profile is None:
-                os.environ.pop("USERPROFILE", None)
-            else:
-                os.environ["USERPROFILE"] = old_profile
-        self.assertEqual(self._shell("Copy-Item -Rec:$true .. D:\\out", child), "policy")
-        self.assertIsNone(self._shell("Copy-Item -Rec:$true sub\\notes D:\\out", child))
-        drive = os.path.splitdrive(self.root)[0]
-        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}..", child), "policy")
-        self.assertEqual(self._shell(f"rd /s /q {drive}..", child), "policy")
-        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}..\\..", child), "policy")
-        self.assertEqual(self._shell(f"rd /s /q {drive}.", self.root), "policy")
-        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}.pbz"), "policy")
-        self.assertIsNone(self._shell(f"Remove-Item -Recurse {drive}sub\\node_modules", child))
-        self.assertEqual(self._shell("del /f/s/q -x *"), "policy")
-        self.assertEqual(self._shell("cp -a ..{,}{,} D:\\out", child), "policy")
-        self.assertEqual(self._shell("mv {..,x}{,} D:\\out", child), "policy")
-        self.assertEqual(self._shell("rd /s/q ..", child), "policy")
-        self.assertEqual(self._shell(f"RD /S/Q {self.root}", child), "policy")
-        self.assertEqual(self._shell("del /f/s/q *"), "policy")
-        self.assertIsNone(self._shell("rd /s/q sub", child))
-        saved_cd = os.environ.pop("CD", None)
-        try:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CD", None)
             self.assertEqual(self._shell("rd /s /q %CD%"), "policy")
             self.assertEqual(self._shell("rd /s /q %CD%\\..", child), "policy")
             self.assertEqual(self._shell("Remove-Item -Recurse !CD!", child), "policy")
-        finally:
-            if saved_cd is not None:
-                os.environ["CD"] = saved_cd
         profile = os.path.expanduser("~")
         if os.name == "nt":
             import ctypes
@@ -218,15 +215,54 @@ class GuardTreeOperations(unittest.TestCase):
                 profile = buf.value
         self.assertEqual(self._shell(f'rm -rf "{profile}"', child), "policy")
         self.assertEqual(self._shell("Remove-Item -Recurse sub\\pkg~1", child), "policy")
-        self.assertEqual(self._shell("Remove-Item -Recurse -Force (Split-Path (Get-Location))", child), "policy")
-        self.assertEqual(self._shell("Copy-Item -Recurse (Resolve-Path ..) D:\\x", child), "policy")
-        self.assertEqual(self._shell("Remove-Item -Recurse (Get-Location).Path"), "policy")
-        self.assertEqual(self._shell("Remove-Item -Recurse [IO.Path]::GetFullPath('..')", child), "policy")
         self.assertEqual(self._shell("TMP=..; rm -rf $TMP", child), "policy")
         self.assertEqual(self._shell('export APPDATA=..; rm -rf "$APPDATA"', child), "policy")
         self.assertEqual(self._shell("rm -rf $PWD/..", child), "policy")
         self.assertEqual(self._shell("HOME=..; rm -rf ~", child), "policy")
         self.assertIsNone(self._shell("rm -rf build", child))
+
+    def test_powershell_subexpression_and_drive_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        drive = os.path.splitdrive(self.root)[0]
+        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}..", child), "policy")
+        self.assertEqual(self._shell(f"rd /s /q {drive}..", child), "policy")
+        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}..\\..", child), "policy")
+        self.assertEqual(self._shell(f"rd /s /q {drive}.", self.root), "policy")
+        self.assertEqual(self._shell(f"Remove-Item -Recurse -Force {drive}.pbz"), "policy")
+        self.assertIsNone(self._shell(f"Remove-Item -Recurse {drive}sub\\node_modules", child))
+        self.assertEqual(self._shell("Remove-Item -Recurse -Force (Split-Path (Get-Location))", child), "policy")
+        self.assertEqual(self._shell("Copy-Item -Recurse (Resolve-Path ..) D:\\x", child), "policy")
+        self.assertEqual(self._shell("Remove-Item -Recurse (Get-Location).Path"), "policy")
+        self.assertEqual(self._shell("Remove-Item -Recurse [IO.Path]::GetFullPath('..')", child), "policy")
+        self.assertEqual(self._shell("New-PSDrive -Name ws -PSProvider FileSystem -Root ..; Remove-Item -Recurse ws:\\", child), "policy")
+        self.assertEqual(self._shell("Remove-Item -Recurse ws:", child), "policy")
+        self.assertEqual(self._shell("Copy-Item -Recurse ws:\\ D:\\out", child), "policy")
+        self.assertEqual(self._shell("rd /s /q W:\\", child), "policy")
+        self.assertIsNone(self._shell("Copy-Item -Recurse sub D:\\out", child))
+
+    def test_recursive_flag_and_glob_delete_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        self.assertEqual(self._shell("Copy-Item -Rec:$true .. D:\\out", child), "policy")
+        self.assertIsNone(self._shell("Copy-Item -Rec:$true sub\\notes D:\\out", child))
+        self.assertEqual(self._shell("del /f/s/q -x *"), "policy")
+        self.assertEqual(self._shell("rd /s/q ..", child), "policy")
+        self.assertEqual(self._shell(f"RD /S/Q {self.root}", child), "policy")
+        self.assertEqual(self._shell("del /f/s/q *"), "policy")
+        self.assertIsNone(self._shell("rd /s/q sub", child))
+        self.assertEqual(self._shell("del /s /q p*"), "policy")
+        self.assertEqual(self._shell("del /s /q pol*.json"), "policy")
+        self.assertEqual(self._shell("del /s /q policy.*"), "policy")
+        self.assertEqual(self._shell("erase /s /q p*"), "policy")
+        self.assertEqual(self._shell("del /s /q ..\\p*", child), "policy")
+        self.assertIsNone(self._shell("del /s /q *.txt", child))
+        self.assertIsNone(self._shell("del /s /q sub\\*.txt", child))
+        self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
+
+    def test_wildcard_bracket_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
         base = os.path.basename(self.root)
         wild = os.path.join(parent, base[:-1] + "[" + base[-1] + "]")
@@ -234,11 +270,12 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"Remove-Item -Recurse {wild}\\*", child), "policy")
         self.assertIsNone(self._shell(f"Copy-Item -Recurse {os.path.join(parent, 'workspace-ol[d]')}\\* D:\\out", child))
         self.assertIsNone(self._shell(f"Copy-Item -Recurse {os.path.join(wild, 'node_modules')} D:\\out", child))
-        self.assertEqual(self._shell("New-PSDrive -Name ws -PSProvider FileSystem -Root ..; Remove-Item -Recurse ws:\\", child), "policy")
-        self.assertEqual(self._shell("Remove-Item -Recurse ws:", child), "policy")
-        self.assertEqual(self._shell("Copy-Item -Recurse ws:\\ D:\\out", child), "policy")
-        self.assertEqual(self._shell("rd /s /q W:\\", child), "policy")
-        self.assertIsNone(self._shell("Copy-Item -Recurse sub D:\\out", child))
+
+    def test_move_and_brace_range_forms(self):
+        child = os.path.join(self.root, "sub")
+        os.makedirs(child, exist_ok=True)
+        self.assertEqual(self._shell("cp -a ..{,}{,} D:\\out", child), "policy")
+        self.assertEqual(self._shell("mv {..,x}{,} D:\\out", child), "policy")
         self.assertEqual(self._shell("Move-Item * ..\\bak"), "policy")
         self.assertEqual(self._shell("Move-Item .\\* D:\\x"), "policy")
         self.assertEqual(self._shell("Move-Item ..\\* D:\\x", child), "policy")
@@ -250,14 +287,6 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("printf x | tee .pb{z..z}/polic{y..y}.json"), "policy")
         self.assertEqual(self._shell("rm -rf ../../w{s..s}", child), "policy")
         self.assertIsNone(self._shell("rm -rf {notes}"))
-        self.assertEqual(self._shell("del /s /q p*"), "policy")
-        self.assertEqual(self._shell("del /s /q pol*.json"), "policy")
-        self.assertEqual(self._shell("del /s /q policy.*"), "policy")
-        self.assertEqual(self._shell("erase /s /q p*"), "policy")
-        self.assertEqual(self._shell("del /s /q ..\\p*", child), "policy")
-        self.assertIsNone(self._shell("del /s /q *.txt", child))
-        self.assertIsNone(self._shell("del /s /q sub\\*.txt", child))
-        self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_existing_short_prefix_is_not_a_policy_name(self):
         """An 8.3 profile directory (`RUNNER~1`) is not `.pbz`. A missing `pkg~1` still is refused."""

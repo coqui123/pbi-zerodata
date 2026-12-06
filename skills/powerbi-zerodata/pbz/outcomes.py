@@ -80,18 +80,21 @@ def envelope(out: dict, diagnostic: bool = False) -> tuple[dict, int]:
     reload = out.get("reload")
     health_code = _health_failure_code(out)
     assertions = any(_row_failed(r) for r in query_rows) or any(_row_failed(r) for r in visual_rows)
+    # Outside diagnostic mode a top-level FAIL/DIFF outranks an UNAVAILABLE code.
+    _post_yield = (not diagnostic and code in UNAVAILABLE
+                   and (out.get("result") in ("FAIL", "DIFF") or out.get("status") == "FAIL"))
     if out.get("result") == "PUSHED" and reload and reload != "RELOADED":
         status, code, rc = "PARTIAL", "APPLIED_RELOAD_FAILED", 5
-    elif out.get("result") == "PARTIAL":
-        status, code, rc = "PARTIAL", "PARTIAL", 5
     elif code == "INTERNAL_ERROR" or out.get("error") == "INTERNAL_ERROR":
         status, code, rc = "FAILED", "INTERNAL_ERROR", 1
+    elif out.get("result") == "PARTIAL":
+        status, code, rc = "PARTIAL", "PARTIAL", 5
     elif code == "OTHER":
         # Engine catch-all. Exit 1 is the shipped FAILED code; OTHER is not a success.
         status, rc = "FAILED", 1
     elif code in BLOCKED:
         status, rc = "BLOCKED", 3
-    elif code in UNAVAILABLE:
+    elif code in UNAVAILABLE and not _post_yield:
         status, rc = "UNAVAILABLE", 4
     elif code in INVALID or out.get("spec_valid") is False:
         if code not in INVALID:
@@ -107,11 +110,13 @@ def envelope(out: dict, diagnostic: bool = False) -> tuple[dict, int]:
             status, code, rc = "FAILED", code if _exec_error(code) else "ASSERTION_FAILED", 1
     elif out.get("ok") is False or out.get("error"):
         status, rc = "FAILED", 2
-    elif out.get("status") == "PROTOCOL_ERROR":
+    elif out.get("status") == "PROTOCOL_ERROR" or out.get("result") == "PROTOCOL_ERROR":
         status, code, rc = "FAILED", "ASSERTION_FAILED", 1
     elif out.get("gate") == "FAIL":
         status, code, rc = "FAILED", "GATE_FAILED", 1
-    elif any(f.get("severity") == "error" for f in out.get("findings", []) if isinstance(f, dict)):
+    elif any(f.get("severity") == "error" for f in (
+            (out.get("findings") if isinstance(out.get("findings"), list) else ()) if _post_yield
+            else out.get("findings", [])) if isinstance(f, dict)):
         status, code, rc = "INVALID", "VALIDATION_FAILED", 2
     elif out.get("status") == "FAIL" or out.get("result") in {"DIFF", "FAIL"}:
         if diagnostic:

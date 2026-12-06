@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import canary_scan
 import run_offline
 from ci_equivalence import compare, serial_inventory, inventory
 from ci_manifest import MANIFEST, allocate
@@ -206,6 +207,7 @@ class SkipCaptureTests(unittest.TestCase):
                 scanner=lambda roots: {'completed': True, 'ok': True})
         self.assertEqual(report['executed'][0]['exit_code'], 0)
         self.assertEqual(report['executed'][0]['error'], 'skip sidecar missing')
+        self.assertFalse(report['ok'])
 
     def test_malformed_sidecar_record_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
@@ -223,6 +225,7 @@ class SkipCaptureTests(unittest.TestCase):
                 scanner=lambda roots: {'completed': True, 'ok': True})
         self.assertEqual(report['executed'][0]['exit_code'], 0)
         self.assertEqual(report['executed'][0]['error'], 'invalid skip sidecar record')
+        self.assertFalse(report['ok'])
 
     def test_wrong_suite_sidecar_record_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
@@ -241,6 +244,7 @@ class SkipCaptureTests(unittest.TestCase):
                 scanner=lambda roots: {'completed': True, 'ok': True})
         self.assertEqual(report['executed'][0]['exit_code'], 0)
         self.assertEqual(report['executed'][0]['error'], 'invalid skip sidecar record')
+        self.assertFalse(report['ok'])
 
     def test_compare_rejects_unapproved_skip(self):
         reference, shards = _reports({'mcp': APPROVED_WINDOWS['mcp'] + [
@@ -385,6 +389,9 @@ class SkipCaptureTests(unittest.TestCase):
                 [{'id': 'control', 'argv': [str(path)]}], output=tmp,
                 scanner=lambda roots: {'completed': True, 'ok': True})
         self.assertIn('SKIP creating a junction is unavailable', report['executed'][0]['skip_reasons'])
+        self.assertEqual(report['executed'][0]['exit_code'], 0)
+        self.assertIsNone(report['executed'][0]['error'])
+        self.assertIs(report['ok'], True)
 
     def test_stale_sidecar_does_not_leak(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
@@ -401,6 +408,116 @@ class SkipCaptureTests(unittest.TestCase):
                 [{'id': 'control', 'argv': [str(path)]}], output=tmp,
                 scanner=lambda roots: {'completed': True, 'ok': True})
         self.assertEqual(report['executed'][0]['skip_reasons'], [])
+        self.assertEqual(report['executed'][0]['exit_code'], 0)
+        self.assertIsNone(report['executed'][0]['error'])
+        self.assertIs(report['ok'], True)
+
+    def _execute_injected(self, tmp, run, scanner=None):
+        if scanner is None:
+            scanner = lambda roots: {'completed': True, 'ok': True}
+        with patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
+            return run_offline.execute(
+                [{'id': 'control', 'argv': ['suite.py']}], output=tmp, run=run, scanner=scanner)
+
+    def test_entry_exception_records_error_detail(self):
+        def run(*args, **kwargs):
+            raise OSError('disk gone')
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._execute_injected(tmp, run)
+        row = report['executed'][0]
+        self.assertEqual(row['error'], 'OSError')
+        self.assertEqual(row.get('error_detail'), 'OSError: disk gone')
+        self.assertFalse(report['ok'])
+
+    def test_scanner_exception_records_error_detail(self):
+        def scanner(roots):
+            raise RuntimeError('boom')
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._execute_injected(
+                tmp, lambda *args, **kwargs: subprocess.CompletedProcess(args, 0), scanner)
+        self.assertEqual(report['scan'], {'ok': False, 'completed': False, 'error': 'RuntimeError'})
+        self.assertEqual(report['error'], 'RuntimeError')
+        self.assertEqual(report.get('error_detail'), 'RuntimeError: boom')
+
+    def test_outer_then_scanner_failure_detail_describes_outer(self):
+        def scanner(roots):
+            raise RuntimeError('boom')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', side_effect=ValueError('outer')), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
+            report = run_offline.execute(
+                [{'id': 'control', 'argv': ['suite.py']}], output=tmp,
+                run=lambda *args, **kwargs: subprocess.CompletedProcess(args, 0), scanner=scanner)
+        self.assertEqual(report['error'], 'ValueError')
+        self.assertEqual(report.get('error_detail'), 'ValueError: outer')
+
+    def test_error_detail_is_redacted(self):
+        canary = canary_scan.CAN['canary-strings'][0]
+        def run(*args, **kwargs):
+            raise OSError('leaked ' + canary)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._execute_injected(tmp, run)
+        row = report['executed'][0]
+        self.assertIn('error_detail', row)
+        self.assertIn('<<REDACTED>>', row['error_detail'])
+        self.assertNotIn(canary, row['error_detail'])
+
+    def test_error_detail_is_bounded(self):
+        def run(*args, **kwargs):
+            raise OSError('x' * 5000)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._execute_injected(tmp, run)
+        row = report['executed'][0]
+        self.assertIn('error_detail', row)
+        self.assertLessEqual(len(row['error_detail']), 600)
+
+    def test_clean_run_has_no_error_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._execute_injected(
+                tmp, lambda *args, **kwargs: subprocess.CompletedProcess(args, 0))
+        self.assertTrue(report['ok'])
+        self.assertNotIn('error_detail', report['executed'][0])
+        self.assertNotIn('error_detail', report)
+
+    def test_nonzero_child_log_is_redacted_and_removed(self):
+        canary = canary_scan.CAN['canary-strings'][0]
+        def run(argv, **kwargs):
+            kwargs['stdout'].write(('child failed ' + canary + '\n').encode('utf-8'))
+            return subprocess.CompletedProcess(argv, 7)
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(stdout):
+                report = run_offline.execute(
+                    [{'id': 'control', 'argv': ['suite.py']}], output=tmp, run=run,
+                    scanner=lambda roots: {'completed': True, 'ok': True})
+            self.assertFalse(Path(tmp, 'control.log').exists())
+        row = report['executed'][0]
+        self.assertEqual(row['exit_code'], 7)
+        self.assertIsNone(row['error'])
+        self.assertIn('<<REDACTED>>', stdout.getvalue())
+        self.assertNotIn(canary, stdout.getvalue())
+        self.assertNotIn(canary, json.dumps(report))
+
+    def test_simultaneous_causes_are_attributed_separately(self):
+        def scanner(roots):
+            raise RuntimeError('scanner exploded')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):
+            path = Path(tmp, 'suite.py')
+            path.write_text(
+                "import os\n"
+                "import sys\n"
+                "with open(os.environ['PBZ_SKIP_SIDECAR'], 'a') as stream:\n"
+                " stream.write('not json\\n')\n"
+                "sys.stderr.write('child stderr text\\n')\n"
+                "sys.exit(7)\n", encoding='utf-8')
+            report = run_offline.execute(
+                [{'id': 'control', 'argv': [str(path)]}], output=tmp, scanner=scanner)
+        row = report['executed'][0]
+        self.assertEqual(row['exit_code'], 7)
+        self.assertEqual(row['error'], 'invalid skip sidecar record')
+        self.assertEqual(report['error'], 'RuntimeError')
+        self.assertIn('error_detail', report)
+        self.assertIn('scanner exploded', report['error_detail'])
+        self.assertFalse(report['scan']['completed'])
+        self.assertFalse(report['ok'])
 
 
 if __name__ == '__main__':

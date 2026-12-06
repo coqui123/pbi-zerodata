@@ -54,7 +54,8 @@ class GuardProtectedMutations(unittest.TestCase):
             "echo x > \"C:\\work space\\.pbz\\policy.json\"",
             "$p='.pbz\\policy.json'; echo x > $p",
         ):
-            self.assertEqual(self._shell(cmd), "policy", cmd)
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._shell(cmd), "policy", cmd)
         self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
 
     def test_wildcard_content_writes_denied(self):
@@ -73,7 +74,8 @@ class GuardProtectedMutations(unittest.TestCase):
             "Set-Content .pbz\\policy.json. x",
             "Set-Content .pbz\\policy.json::$DATA x",
         ):
-            self.assertEqual(self._shell(cmd), "policy", cmd)
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._shell(cmd), "policy", cmd)
         self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
 
     def test_short_names_denied(self):
@@ -84,7 +86,8 @@ class GuardProtectedMutations(unittest.TestCase):
             "Move-Item PBZ~1 ..\\x",
             "echo x > PBZ~1\\POLICY~1.JSO",
         ):
-            self.assertEqual(self._shell(cmd), "policy", cmd)
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._shell(cmd), "policy", cmd)
         if hasattr(guard, "_reset"):
             guard._reset()
         inside = os.path.join(self.root, ".pbz")
@@ -106,9 +109,10 @@ class GuardProtectedMutations(unittest.TestCase):
             "Add-Content policy.jso? x",
             "Clear-Content .\\pol*.json",
         ):
-            if hasattr(guard, "_reset"):
-                guard._reset()
-            self.assertEqual(guard.check_shell(cmd, inside), "policy", cmd)
+            with self.subTest(cmd=cmd):
+                if hasattr(guard, "_reset"):
+                    guard._reset()
+                self.assertEqual(guard.check_shell(cmd, inside), "policy", cmd)
         if hasattr(guard, "_reset"):
             guard._reset()
         self.assertIsNone(guard.check_shell("Set-Content notes.txt x", inside))
