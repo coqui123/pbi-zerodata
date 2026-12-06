@@ -2231,5 +2231,199 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
             self.assertFalse((Path(ws.mirror) / scoped_rel()).exists())
 
 
+
+class SchemaVersionInventoryTests(unittest.TestCase):
+    """PKG-N-03: the recorded PBIR schema-version inventory must match the
+    tokenizer behavior probed here from independent expected data.
+
+    The published sets below were sourced on 2026-12-05 from the per-kind
+    CHANGELOG.md files in microsoft/json-schemas (commit be65eaa) under
+    fabric/item/report/definition, with the next-minor and next-major
+    canonical schema URLs returning HTTP 404 on the same date. The behavior
+    probes use only these sets and tokens.KNOWN_PBIR_SCHEMA, never the
+    registry, so they pass on a base that predates the registry; the
+    registry and documentation assertions are the ones that fail there.
+    """
+
+    PUBLISHED = {
+        "report": {"1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0", "2.1.0",
+                   "3.0.0", "3.1.0", "3.2.0", "3.3.0"},
+        "page": {"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "2.0.0", "2.1.0"},
+        "visualContainer": {
+            "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+            "1.7.0", "1.8.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0",
+            "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0", "2.10.0", "2.11.0",
+            "2.12.0", "2.13.0",
+        },
+    }
+    # Declared in product material but not published (canonical URL 404,
+    # absent from the report changelog); review owned by PKG-N-04.
+    UNPUBLISHED = {("report", "3.4.0")}
+    # The reviewed set, pinned literally: the four modeled rows carry the
+    # IMPLIED BY MODELING basis and visualContainer 2.13.0 was reviewed
+    # under PKG-N-01. Never derived from tokens at assertion time.
+    EXPECTED_REVIEWED = {
+        ("report", "3.3.0"), ("page", "2.1.0"),
+        ("visualContainer", "2.4.0"), ("visualContainer", "2.10.0"),
+        ("visualContainer", "2.13.0"),
+    }
+    RELPATH = {"report": "definition/report.json",
+               "page": "definition/pages/p1/page.json",
+               "visualContainer": "definition/pages/p/visuals/v/visual.json"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tm = tokens.TokenMap(Path(self.tmp.name))
+        self.clf = _Heuristic()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _url(self, kind, version):
+        return tokens.PBIR_SCHEMA_PREFIX + f"{kind}/{version}/schema.json"
+
+    def _body(self, kind, version):
+        if kind == "visualContainer":
+            return {"$schema": self._url(kind, version), "name": "ProbeVisual",
+                    "visual": {"visualType": "card", "title": "Canary Title"}}
+        return {"$schema": self._url(kind, version),
+                "canaryKey": "canaryValue"}
+
+    def _observed(self, kind, version):
+        """The support class the tokenizer observably gives this version."""
+        body = self._body(kind, version)
+        text = json.dumps(body)
+        out = tokens.tokenize_pbir(text, self.RELPATH[kind], None,
+                                   self.clf, self.tm)
+        restored, _unknown = tokens.detokenize_pbir(out, self.tm)
+        if "«payload:schema#" in out:
+            parsed = json.loads(out)
+            self.assertEqual(parsed["$schema"], self._url(kind, version))
+            others = [(k, v) for k, v in parsed.items() if k != "$schema"]
+            self.assertEqual(len(others), 1)
+            (okey, oval), = others
+            self.assertTrue(okey.startswith("«payload:schema#"))
+            self.assertTrue(oval.startswith("«payload:schema#"))
+            self.assertEqual(json.loads(restored), body)
+            return "opaque"
+        if kind == "visualContainer":
+            self.assertIn("ProbeVisual", out)
+            self.assertEqual(restored, text)
+            state, seen = tokens.visual_schema_state(self._url(kind, version))
+            self.assertIn(state, ("known", "unsupported"))
+            self.assertEqual(seen, version)
+            return "modeled" if state == "known" else "generic"
+        self.assertEqual(json.loads(out), body)
+        self.assertEqual(json.loads(restored), body)
+        return "modeled"
+
+    # -- behavior probes (independent data; pass before the registry exists)
+
+    def test_published_versions_probe_with_expected_classes(self):
+        for kind, versions in self.PUBLISHED.items():
+            for version in sorted(versions):
+                with self.subTest(kind=kind, version=version):
+                    expected = ("modeled" if version in
+                                tokens.KNOWN_PBIR_SCHEMA[kind] else
+                                "generic" if kind == "visualContainer"
+                                else "opaque")
+                    self.assertEqual(self._observed(kind, version), expected)
+
+    def test_unpublished_version_probes_with_expected_class(self):
+        for kind, version in sorted(self.UNPUBLISHED):
+            with self.subTest(kind=kind, version=version):
+                self.assertEqual(self._observed(kind, version), "opaque")
+
+    # -- registry assertions (fail before pbz.schemaversions exists)
+
+    def test_registry_covers_exactly_the_sourced_versions(self):
+        from pbz import schemaversions
+        for kind, versions in self.PUBLISHED.items():
+            self.assertEqual(schemaversions.published_versions(kind), versions)
+        unpublished = {(r.kind, r.version) for r in schemaversions.SCHEMA_VERSIONS
+                       if not r.published}
+        self.assertEqual(unpublished, self.UNPUBLISHED)
+        total = sum(len(v) for v in self.PUBLISHED.values()) + len(self.UNPUBLISHED)
+        self.assertEqual(len(schemaversions.SCHEMA_VERSIONS), total)
+
+    def test_registry_rows_match_observed_behavior(self):
+        from pbz import schemaversions
+        for entry in schemaversions.SCHEMA_VERSIONS:
+            with self.subTest(kind=entry.kind, version=entry.version):
+                self.assertEqual(self._observed(entry.kind, entry.version),
+                                 entry.support)
+
+    def test_registry_modeled_sets_match_tokens_known_sets(self):
+        from pbz import schemaversions
+        for kind in self.PUBLISHED:
+            self.assertEqual(schemaversions.modeled_versions(kind),
+                             tokens.KNOWN_PBIR_SCHEMA[kind])
+
+    def test_registry_review_axis_and_invariants(self):
+        from pbz import schemaversions
+        reviewed = {(r.kind, r.version) for r in schemaversions.SCHEMA_VERSIONS
+                    if r.review == "reviewed"}
+        self.assertEqual(reviewed, self.EXPECTED_REVIEWED)
+        self.assertIsNone(schemaversions.row("report", "9.9.9"))
+        seen = set()
+        for entry in schemaversions.SCHEMA_VERSIONS:
+            self.assertNotIn((entry.kind, entry.version), seen)
+            seen.add((entry.kind, entry.version))
+            self.assertIn(entry.review, ("reviewed", "unreviewed"))
+            self.assertIn(entry.support, ("modeled", "generic", "opaque"))
+            if (entry.kind, entry.version) not in self.EXPECTED_REVIEWED:
+                self.assertEqual(entry.review, "unreviewed")
+            if entry.support == "modeled":
+                self.assertEqual(entry.review, "reviewed")
+                self.assertTrue(entry.published)
+                self.assertIn("IMPLIED BY MODELING", entry.note)
+            else:
+                self.assertNotIn("IMPLIED BY MODELING", entry.note)
+            if (entry.kind, entry.version) == ("visualContainer", "2.13.0"):
+                self.assertIn("PKG-N-01", entry.note)
+            if not entry.published:
+                self.assertEqual(entry.review, "unreviewed")
+                self.assertNotEqual(entry.support, "modeled")
+            if entry.kind == "visualContainer":
+                self.assertNotEqual(entry.support, "opaque")
+            else:
+                self.assertNotEqual(entry.support, "generic")
+
+    def test_registry_ordering_is_canonical(self):
+        from pbz import schemaversions
+
+        def semver(v):
+            return tuple(int(p) for p in v.split("."))
+
+        keys = [(r.kind, semver(r.version)) for r in schemaversions.SCHEMA_VERSIONS]
+        kind_rank = {"report": 0, "page": 1, "visualContainer": 2}
+        ordered = sorted(keys, key=lambda kv: (kind_rank[kv[0]], kv[1]))
+        self.assertEqual(keys, ordered)
+
+    def test_support_matrix_document_matches_registry(self):
+        doc = SKILL / "reference" / "pbir-compatibility.md"
+        self.assertTrue(doc.is_file(), "reference/pbir-compatibility.md missing")
+        text = doc.read_text(encoding="utf-8")
+        self.assertEqual(text.count("<!-- schema-matrix:start -->"), 1)
+        self.assertEqual(text.count("<!-- schema-matrix:end -->"), 1)
+        from pbz import schemaversions
+        start = text.index("<!-- schema-matrix:start -->")
+        end = text.index("<!-- schema-matrix:end -->")
+        rows = []
+        for line in text[start:end].splitlines():
+            line = line.strip()
+            if not line.startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if cells[0] == "kind" or set(cells[0]) <= {"-", ":"}:
+                continue
+            kind, version, published, review, support = cells[:5]
+            self.assertIn(published, ("yes", "no"))
+            rows.append((kind, version, published == "yes", review, support))
+        projection = [(r.kind, r.version, r.published, r.review, r.support)
+                      for r in schemaversions.SCHEMA_VERSIONS]
+        self.assertEqual(list(schemaversions.matrix_rows()), projection)
+        self.assertEqual(rows, projection)
+
 if __name__ == "__main__":
     unittest.main()
