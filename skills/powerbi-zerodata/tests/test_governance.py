@@ -184,6 +184,151 @@ def main() -> int:
     check(rp.remove_policy(ws, project, "Fact Sales")["action"] == "removed", "remove policy")
     pushed("refresh policy removal")
 
+    # ---------------------------------------------------------- refresh polling layouts (A-refreshpolicy-1)
+    # The polling expression must be built from the parsed let/in structure, so any
+    # source layout (one-line, `in` sharing a line, trailing comment) yields a polling
+    # query with the same steps, the change-detection step, and exactly one outer `in`.
+    from pbz import lexers, mlineage
+
+    def _ref(name):
+        return name if name.replace("_", "").isalnum() and not name[0].isdigit() else f'#"{name}"'
+
+    def _src_now():
+        _m, mdl = rp._model(project)
+        pp, reg = rp._partition(mdl, mdl.table("Fact Sales"))
+        doc = mdl.docs[pp.file]
+        return doc.text[reg.start:reg.end]
+
+    def _src_set(new):
+        mdef2, mdl = rp._model(project)
+        pp, reg = rp._partition(mdl, mdl.table("Fact Sales"))
+        doc = mdl.docs[pp.file]
+        rp._write(mdef2, pp.file, doc.text[:reg.start] + new + doc.text[reg.end:])
+
+    def _polling_text():
+        _m, mdl = rp._model(project)
+        tt = mdl.table("Fact Sales")
+        rpn = next(ch for ch in tt.node.children if ch.kind == "refreshPolicy")
+        doc = mdl.docs[rpn.file]
+        reg = next(r for r in doc.regions if r.node is rpn and r.prop == "pollingExpression")
+        return doc.text[reg.start:reg.end]
+
+    def _dedent(text):
+        return "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+
+    def _steps_of(src):
+        st, res = mlineage.split_steps(src)
+        return st, res, {n: src[t[0].start:t[-1].end] for n, t in st}
+
+    def _layout(step_names, vals, result, style):
+        body = [f"    {_ref(n)} = {vals[n]}" for n in step_names]
+        if style == "oneline":
+            text = "let " + ", ".join(f"{_ref(n)} = {vals[n]}" for n in step_names) + f" in {_ref(result)}"
+        elif style == "in_with_step":
+            text = "let\n" + ",\n".join(body) + " in\n" + f"    {_ref(result)}"
+        elif style == "in_with_result":
+            text = "let\n" + ",\n".join(body) + f"\nin {_ref(result)}"
+        elif style == "comment":
+            text = "let\n" + ",\n".join(body) + " // chosen columns\nin\n" + f"    {_ref(result)}"
+        else:
+            text = "let\n" + ",\n".join(body) + "\nin\n" + f"    {_ref(result)}"
+        # The partition source region includes each line's four-tab TMDL indent;
+        # without it the parser finds no M expression in the partition at all.
+        return "\n".join("\t\t\t\t" + ln for ln in text.split("\n"))
+
+    def _outer_in_count(text):
+        toks = lexers.significant(lexers.lex_m(text))
+        if not toks or toks[0].kind != "ident" or toks[0].text != "let":
+            return 0
+        depth, count = 0, 0
+        for t in toks[1:]:
+            if t.kind == "op" and t.text in "([{":
+                depth += 1
+            elif t.kind == "op" and t.text in ")]}":
+                depth -= 1
+            elif t.kind == "ident" and t.text == "let":
+                depth += 1
+            elif t.kind == "ident" and t.text == "in":
+                if depth == 0:
+                    count += 1
+                else:
+                    depth -= 1
+        return count
+
+    def _check_polling(label, want_steps, want_ref, comment=False):
+        raw = _polling_text()
+        poll = _dedent(raw)
+        st, res = mlineage.split_steps(poll)
+        check(st is not None and [n for n, _ in st] == want_steps and res == "pbz Change Detection",
+              f"refresh polling {label}: steps/result {[n for n, _ in (st or [])]}/{res}")
+        check(f"List.Max({want_ref}[ShipDateKey])" in poll,
+              f"refresh polling {label}: change detection argument in {poll!r}")
+        check(_outer_in_count(poll) == 1,
+              f"refresh polling {label}: exactly one outer `in` in {poll!r}")
+        if comment:
+            check("// chosen columns" in raw,
+                  f"refresh polling {label}: the trailing comment survives in {raw!r}")
+            lines = poll.splitlines()
+            at = next((i for i, ln in enumerate(lines) if "// chosen columns" in ln), -1)
+            comma_first = at >= 0 and (lines[at].split("//", 1)[0].rstrip().endswith(",")
+                                       or (at > 0 and lines[at - 1].rstrip().endswith(",")))
+            check(comma_first,
+                  f"refresh polling {label}: the separating comma precedes the comment in {poll!r}")
+
+    orig_src = _src_now()
+    sp_path = os.path.join(mdef, "tables", "Fact Sales.tmdl")
+    with open(sp_path, encoding="utf-8", newline="") as fh:
+        orig_file = fh.read()
+    fsteps, fresult, fvals = _steps_of(orig_src)
+    fnames = [n for n, _ in fsteps]
+    try:
+        # Control: the standard multi-line layout. The polling expression must equal
+        # the (filtered) source expression's lines with the comma and the
+        # change-detection step appended, byte for byte (raw region text, including
+        # the four-tab line prefix; only the line separator follows the document).
+        usteps = [n for n in fnames if n != "pbz Incremental Filter"]
+        _src_set(_layout(usteps, fvals, "Kept", "standard"))
+        rp.set_policy(ws, project, "Fact Sales", "DateKey", 3, "year", 10, "day",
+                      detect="ShipDateKey", complete=True)
+        src_lines = [ln.strip("\t") for ln in _src_now().splitlines() if ln.strip()]
+        want = src_lines[:-2]
+        want[-1] = want[-1] + ","
+        want += [f'    #"pbz Change Detection" = List.Max({_ref(fresult)}[ShipDateKey])',
+                 "in", '    #"pbz Change Detection"']
+        raw_poll = _polling_text()
+        eol = "\r\n" if "\r\n" in orig_file else "\n"
+        check(raw_poll == eol.join("\t\t\t\t" + ln for ln in want),
+              f"refresh polling standard layout changed: {raw_poll!r}")
+        rp.remove_policy(ws, project, "Fact Sales")
+        _src_set(orig_src)
+        # Variants (a)-(d) run on both paths: the already-filtered source the section
+        # started from (EXISTING) and the unfiltered source (filter step ADDED).
+        for style in ("oneline", "in_with_step", "in_with_result", "comment"):
+            for path, step_names, result, want_steps, want_ref in (
+                ("existing", fnames, fresult, fnames + ["pbz Change Detection"], _ref(fresult)),
+                ("added", usteps, "Kept",
+                 usteps + ["pbz Incremental Filter", "pbz Change Detection"], '#"pbz Incremental Filter"'),
+            ):
+                label = f"{style}/{path}"
+                try:
+                    _src_set(_layout(step_names, fvals, result, style))
+                    rp.set_policy(ws, project, "Fact Sales", "DateKey", 3, "year", 10, "day",
+                                  detect="ShipDateKey", complete=True)
+                    _check_polling(label, want_steps, want_ref, comment=(style == "comment"))
+                except Exception as exc:  # a raised error is a failed layout, not a crash
+                    check(False, f"refresh polling {label}: raised {type(exc).__name__}: {exc}")
+                finally:
+                    try:
+                        rp.remove_policy(ws, project, "Fact Sales")
+                    except PbzError:
+                        pass
+                    _src_set(orig_src)
+    finally:
+        # Restore the table file's exact saved bytes, whatever state the variants
+        # left behind; the refreshPolicy block lives in the same file.
+        with open(sp_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(orig_file)
+
     # ---------------------------------------------------------------- selective push and revert
     sp = os.path.join(mdef, "tables", "Fact Sales.tmdl")
     text = open(sp, encoding="utf-8", newline="").read()

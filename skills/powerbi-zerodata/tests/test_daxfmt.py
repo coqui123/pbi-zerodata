@@ -58,6 +58,44 @@ class DaxFmtTests(unittest.TestCase):
         self.assertIn("Sales[Amount]", once)
         self.assertEqual(_sig(COUNTISH), _sig(once))
 
+    def test_adjacent_groups_do_not_raise(self):
+        # A-daxfmt-1: an operand that is a parenthesized group directly followed by
+        # another group crashed the spacing pass (TypeError on the _Group node).
+        # The formatter must emit a token-preserving spacing instead.
+        self.assertEqual(daxfmt.format_dax("(1)(2)"), "(1) (2)")
+        self.assertEqual(daxfmt.format_dax("SUM((1)(2))"), "SUM((1) (2))")
+
+    def test_grouping_forms_never_raise_and_preserve_tokens(self):
+        # Class-level (parsing and format exactness): a deterministic enumerated
+        # corpus of nested and adjacent groupings. Formatting must never raise on
+        # a lexable expression, and every non-None output must re-lex to the
+        # identical significant-token stream.
+        atoms = ["1", "X", "T[C]", "'T T'[C]", '"s"']
+        exprs = set()
+        for a in atoms:
+            exprs.add(f"({a})")
+            exprs.add(f"({a})({a})")
+            exprs.add(f"(({a}))")
+            exprs.add(f"SUM(({a}))")
+        for a, b in zip(atoms, atoms[1:] + atoms[:1]):
+            exprs.add(f"({a})({b})")
+            exprs.add(f"({a} + {b})({b})")
+            exprs.add(f"SUM(({a})({b}))")
+            exprs.add(f"({a}) ( {b} )")
+        # Brace groups, unary signs, and mixed operators around adjacent groups.
+        exprs.update({
+            "{1, 2}(1)", "({1, 2})({3})", "SUM({1,2})", "({1})", "(1)={2}", "({1, 2})",
+            "({1,2},{3,4})", "-(1)(2)", "+(1)(2)", "-(1)", "-(1)(2)+(3)(4)",
+            "(1)*(2)", "(1)-(2)", "(1)=(2)", "(1)/(2)", "(1)(2)*(3)", "((1)+(2))((3))",
+            "ROW(\"a\", (1)(2))", "(1)&&(2)", "(1)||(2)", "(1)<=(2)", "((1))((2))",
+            "NOT((1)(2))", "(1) & (2)", "(1)^(2)",
+        })
+        for src in sorted(exprs):
+            with self.subTest(src=src):
+                out = daxfmt.format_dax(src)
+                if out is not None:
+                    self.assertEqual(_sig(src), _sig(out))
+
     def test_run_formats_a_measure_and_leaves_comments(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

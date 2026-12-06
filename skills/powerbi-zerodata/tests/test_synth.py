@@ -566,6 +566,186 @@ class Fixtures
                 finally { beforeInventory.SetValue(null, null); }
             }
         }, null);
+        Check("validation phases share one work budget (E05-4)", () => {
+            // E05-4: one absolute deadline per Run. CollectNames, the deserialize and
+            // Inventory draw on the SAME budget that starts when the run starts;
+            // Guard's +10s is only an outer wait bound, never fresh budget to start
+            // more work. Production members are probed by reflection so this fixture
+            // compiles on the base and fails by assertion.
+            var budgetSource = Path.Combine(args[0], "budget-source");
+            Microsoft.AnalysisServices.Tabular.TmdlSerializer.SerializeDatabaseToFolder(
+                (Microsoft.AnalysisServices.Tabular.Database)Build().Database, budgetSource);
+            var seam = typeof(TmdlValidate).GetField("ElapsedSecondsForTests",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            var beforeInv = typeof(TmdlValidate).GetField("BeforeInventoryForTests",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+            JsonObject RunBudget(string tag)
+            {
+                var priv = Path.Combine(args[0], "budget-private-" + tag);
+                var c = new Ctx("tmdl-validate");
+                var req = Req.Parse(new JsonObject { ["private_dir"] = priv,
+                    ["folder"] = budgetSource, ["timeout_s"] = 30 }.ToJsonString());
+                c.Init(req);
+                return TmdlValidate.Run(req, c);
+            }
+            bool ThrowsTimeout(Action a)
+            {
+                try { a(); return false; }
+                catch (TimeoutException) { return true; }
+            }
+            // Control baseline first: no seam installed (the production clock), so
+            // the zero-clock control below can be compared field by field.
+            var baseline = RunBudget("baseline");
+            try
+            {
+                if (seam == null)
+                    throw new Exception("ElapsedSecondsForTests seam is missing");
+                // W2: the budget is already exhausted before the run starts.
+                seam.SetValue(null, (Func<double>)(() => 10000.0));
+                if (!ThrowsTimeout(() => RunBudget("exhausted")))
+                    throw new Exception("W2: run completed with an exhausted budget");
+                // W4: elapsed is past the work budget but inside Guard's +10 slack;
+                // a fresh per-phase TimeoutSec + 10 would let this run complete.
+                seam.SetValue(null, (Func<double>)(() => 35.0));
+                if (!ThrowsTimeout(() => RunBudget("slack")))
+                    throw new Exception("W4: run completed inside the +10 slack window");
+                // W3: the clock crosses the budget exactly at the Inventory boundary,
+                // after the earlier phases ran live: shared-budget accounting.
+                double clock = 0.0;
+                seam.SetValue(null, (Func<double>)(() => clock));
+                beforeInv.SetValue(null, (Action)(() => { clock = 10000.0; }));
+                try
+                {
+                    if (!ThrowsTimeout(() => RunBudget("inventory")))
+                        throw new Exception("W3: run completed after the budget expired at Inventory");
+                }
+                finally { beforeInv.SetValue(null, null); }
+                // Control: a live budget validates exactly as before — the complete
+                // response matches the no-seam baseline in every content field.
+                seam.SetValue(null, (Func<double>)(() => 0.0));
+                var ok = RunBudget("control");
+                if (ok["valid"]?.GetValue<bool>() != true)
+                    throw new Exception("control: live-budget validation did not succeed: " + ok.ToJsonString());
+                foreach (var field in new[] { "valid", "errors", "missing_refs", "orphan_files" })
+                {
+                    var a = baseline[field]?.ToJsonString();
+                    var b = ok[field]?.ToJsonString();
+                    if (a != b)
+                        throw new Exception("control: zero-clock response differs from the baseline (" + field + "): " + b);
+                }
+            }
+            finally { seam?.SetValue(null, null); beforeInv.SetValue(null, null); }
+        }, null);
+        Check("budget checks fire during traversal and indexing (E05-4)", () => {
+            var budgetSource = Path.Combine(args[0], "budget-source");
+            var seam = typeof(TmdlValidate).GetField("ElapsedSecondsForTests",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            var budgetType = typeof(TmdlValidate).GetNestedType("Budget",
+                BindingFlags.NonPublic | BindingFlags.Public);
+            if (seam == null || budgetType == null)
+                throw new Exception("budget seam or Budget type is missing");
+            var budgetCtor = budgetType.GetConstructor(
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null, new[] { typeof(double) }, null);
+            if (budgetCtor == null) throw new Exception("Budget(double) constructor is missing");
+            object NewBudget() => budgetCtor.Invoke(new object[] { 30.0 });
+            const BindingFlags SF = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+            var collectBase = typeof(TmdlValidate).GetMethod("CollectNames", SF, null, new[] { typeof(string) }, null);
+            var collectBudget = typeof(TmdlValidate).GetMethod("CollectNames", SF, null, new[] { typeof(string), budgetType }, null);
+            var inventoryBase = typeof(TmdlValidate).GetMethod("Inventory", SF, null, new[] { typeof(string) }, null);
+            var inventoryBudget = typeof(TmdlValidate).GetMethod("Inventory", SF, null, new[] { typeof(string), budgetType }, null);
+            var enumerateBudget = typeof(TmdlValidate).GetMethod("EnumerateWithBudget", SF, null,
+                new[] { typeof(Func<string, System.Collections.Generic.IEnumerable<string>>), typeof(string), budgetType }, null);
+            if (collectBudget == null || inventoryBudget == null || enumerateBudget == null)
+                throw new Exception("budget-aware CollectNames/Inventory/EnumerateWithBudget overloads are missing");
+            Exception? Unwrap(Action a) { try { a(); return null; }
+                catch (TargetInvocationException tie) { return tie.InnerException; }
+                catch (Exception ex) { return ex; } }
+            void Drain(object? enumerable)
+            {
+                foreach (var _ in (System.Collections.Generic.IEnumerable<string>)enumerable!) { }
+            }
+            try
+            {
+                // W1: an expired budget refuses each phase immediately; a live budget
+                // returns exactly what the current overloads return.
+                seam.SetValue(null, (Func<double>)(() => 10000.0));
+                if (Unwrap(() => Drain(collectBudget.Invoke(null, new object[] { budgetSource, NewBudget() }))) is not TimeoutException)
+                    throw new Exception("W1: CollectNames did not refuse an expired budget");
+                if (Unwrap(() => inventoryBudget.Invoke(null, new object[] { budgetSource, NewBudget() })) is not TimeoutException)
+                    throw new Exception("W1: Inventory did not refuse an expired budget");
+                seam.SetValue(null, (Func<double>)(() => 0.0));
+                var namesBase = new System.Collections.Generic.HashSet<string>(
+                    (System.Collections.Generic.IEnumerable<string>)collectBase!.Invoke(null, new object[] { budgetSource })!,
+                    StringComparer.OrdinalIgnoreCase);
+                var namesBudget = new System.Collections.Generic.HashSet<string>(
+                    (System.Collections.Generic.IEnumerable<string>)collectBudget.Invoke(null, new object[] { budgetSource, NewBudget() })!,
+                    StringComparer.OrdinalIgnoreCase);
+                if (!namesBase.SetEquals(namesBudget)) throw new Exception("W1: budgeted CollectNames differs from the current overload");
+                var invBase = inventoryBase!.Invoke(null, new object[] { budgetSource })!;
+                var invBudget = inventoryBudget.Invoke(null, new object[] { budgetSource, NewBudget() })!;
+                foreach (var field in new[] { "Item1", "Item2" })
+                {
+                    var a = (System.Collections.Generic.List<string>)invBase.GetType().GetField(field)!.GetValue(invBase)!;
+                    var b = (System.Collections.Generic.List<string>)invBudget.GetType().GetField(field)!.GetValue(invBudget)!;
+                    if (!a.SequenceEqual(b)) throw new Exception("W1: budgeted Inventory differs from the current overload (" + field + ")");
+                }
+                // W5: dedicated deterministic fixtures. (a) Several small files: the
+                // clock crosses the budget after two consultations, so a per-file
+                // check stops mid-walk while a boundary-only check completes.
+                var namesDir = Path.Combine(args[0], "budget-names");
+                Directory.CreateDirectory(namesDir);
+                for (int i = 0; i < 6; i++)
+                    File.WriteAllText(Path.Combine(namesDir, "t" + i + ".tmdl"),
+                        "table T" + i + "\n\tcolumn C\n\t\tdataType: int64\n");
+                int calls = 0;
+                seam.SetValue(null, (Func<double>)(() => { calls++; return calls <= 2 ? 0.0 : 10000.0; }));
+                if (Unwrap(() => Drain(collectBudget.Invoke(null, new object[] { namesDir, NewBudget() }))) is not TimeoutException)
+                    throw new Exception("W5a: CollectNames did not stop when the budget expired mid-traversal");
+                // (b) One file with a few thousand declaration lines. The expiry
+                // threshold is CALIBRATED by an otherwise identical short-file
+                // control: count every clock consultation a live-clock run of the
+                // short file performs (entry refusal, per-directory-entry and
+                // per-file checks, and any first-block check are all included in
+                // that count, since the two folders differ only in line count).
+                // Expiring strictly after that many consultations means every
+                // pre-reading and first-block check still passes on the big file,
+                // so only a check during line reading (per 1024 lines) can stop
+                // the walk; an implementation without one reads the whole file.
+                var shortDir = Path.Combine(args[0], "budget-short");
+                Directory.CreateDirectory(shortDir);
+                File.WriteAllText(Path.Combine(shortDir, "big.tmdl"),
+                    "table Big\n\tcolumn C0\n\t\tdataType: int64\n");
+                int shortCalls = 0;
+                seam.SetValue(null, (Func<double>)(() => { shortCalls++; return 0.0; }));
+                Drain(collectBudget.Invoke(null, new object[] { shortDir, NewBudget() }));
+                if (shortCalls < 1) throw new Exception("W5b: the short-file control consulted no clock");
+                var bigDir = Path.Combine(args[0], "budget-big");
+                Directory.CreateDirectory(bigDir);
+                var big = new System.Text.StringBuilder("table Big\n");
+                for (int i = 0; i < 4000; i++) big.Append("\tcolumn C").Append(i).Append('\n');
+                File.WriteAllText(Path.Combine(bigDir, "big.tmdl"), big.ToString());
+                calls = 0;
+                int threshold = shortCalls;
+                seam.SetValue(null, (Func<double>)(() => { calls++; return calls <= threshold ? 0.0 : 10000.0; }));
+                if (Unwrap(() => Drain(collectBudget.Invoke(null, new object[] { bigDir, NewBudget() }))) is not TimeoutException)
+                    throw new Exception("W5b: CollectNames did not stop when the budget expired during line reading");
+                // W6: the budget-aware enumerator stops mid-enumeration (counting source).
+                int yielded = 0;
+                Func<string, System.Collections.Generic.IEnumerable<string>> counting = d => Enumerable.Range(0, 10)
+                    .Select(i => { yielded++; return Path.Combine(d, "f" + i + ".tmdl"); });
+                calls = 0;
+                seam.SetValue(null, (Func<double>)(() => { calls++; return calls <= 3 ? 0.0 : 10000.0; }));
+                var w6 = Unwrap(() => Drain(enumerateBudget.Invoke(null, new object[] { counting, budgetSource, NewBudget() })));
+                if (w6 is not TimeoutException) throw new Exception("W6: enumerator did not stop when the budget expired mid-enumeration");
+                if (yielded < 1 || yielded >= 10) throw new Exception("W6: enumerator yielded " + yielded + " of 10 entries");
+                seam.SetValue(null, (Func<double>)(() => 0.0));
+                yielded = 0;
+                Drain(enumerateBudget.Invoke(null, new object[] { counting, budgetSource, NewBudget() }));
+                if (yielded != 10) throw new Exception("W6 control: live-budget enumerator yielded " + yielded + " of 10");
+            }
+            finally { seam.SetValue(null, null); }
+        }, null);
         Check("copy timeout retains ownership until worker finishes and recovers stale snapshots", () => {
             var source = Path.Combine(args[0], "timeout-source");
             Microsoft.AnalysisServices.Tabular.TmdlSerializer.SerializeDatabaseToFolder((Microsoft.AnalysisServices.Tabular.Database)Build().Database, source);
