@@ -13,16 +13,46 @@ public static class Compiles
 {
     public const string ProbeMeasure = "__pbz_c";
 
-    public static string Query(string table, string expr)
-        => "DEFINE MEASURE " + Dax.QTable(table) + "[" + ProbeMeasure + "] = " + expr + "\n" +
-           "EVALUATE ROW(\"x\", IF(FALSE(), [" + ProbeMeasure + "]))";
+    public static string Query(string table, string expr) => Query(table, expr, ProbeMeasure);
+
+    public static string Query(string table, string expr, string probeName)
+        => "DEFINE MEASURE " + Dax.QTable(table) + "[" + probeName + "] = " + expr + "\n" +
+           "EVALUATE ROW(\"x\", IF(FALSE(), [" + probeName + "]))";
+
+    /// <summary>The first probe name that collides with nothing: not a model name in
+    /// taken, not a bracketed reference in the expression, and not a bare word in it.
+    /// All comparisons are OrdinalIgnoreCase (DAX identifiers are case-insensitive),
+    /// applied here rather than delegated to the caller's set comparer.</summary>
+    internal static string PickProbeName(string expr, IReadOnlySet<string> taken)
+    {
+        var bracketed = new HashSet<string>(Dax.BracketedNames(expr), StringComparer.OrdinalIgnoreCase);
+        var bare = new HashSet<string>(Dax.BareWords(expr), StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; ; i++)
+        {
+            string candidate = i == 0 ? ProbeMeasure : ProbeMeasure + "_" + i;
+            if (taken.Any(t => string.Equals(t, candidate, StringComparison.OrdinalIgnoreCase))) continue;
+            if (bracketed.Contains(candidate) || bare.Contains(candidate)) continue;
+            return candidate;
+        }
+    }
+
+    /// <summary>The scrubber for one item's error message: the model's known names
+    /// plus that item's chosen probe name, so the generated name survives scrubbing
+    /// exactly as the fixed name did. When the default name was chosen, the scrubber
+    /// is built from the known names alone, identical to the base construction.</summary>
+    internal static Scrubber ItemScrubber(IEnumerable<string> knownNames, string probeName)
+        => string.Equals(probeName, ProbeMeasure, StringComparison.Ordinal)
+            ? new Scrubber(knownNames)
+            : new Scrubber(knownNames.Append(probeName));
 
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
         var items = req.Arr("items") ?? throw new BadRequestException("items is required");
         using var conn = Conn.Open(ctx, port);
-        var scrub = new Scrubber(conn.Meta.KnownNames());
+        var knownNames = conn.Meta.KnownNames().ToList();
+        var scrub = new Scrubber(knownNames);
+        var taken = new HashSet<string>(knownNames, StringComparer.OrdinalIgnoreCase);
         var outItems = new JsonArray();
         foreach (var node in items)
         {
@@ -31,12 +61,14 @@ public static class Compiles
             var res = new JsonObject { ["id"] = id };
             string? query = null;
             string? expr = null;
+            string? probeName = null;
             try
             {
                 string table = J.ReqStr(item, "table");
                 expr = J.ReqStr(item, "expression");
                 Dax.Guard(expr, "expression");
-                query = Query(table, expr);
+                probeName = PickProbeName(expr, taken);
+                query = Query(table, expr, probeName);
                 conn.Rows(query, 1);
                 res["status"] = "PASS";
             }
@@ -50,7 +82,7 @@ public static class Compiles
                 res["class"] = cls.ToString();
                 // Messages only for engine bind errors (metadata level); local request errors carry the class alone.
                 if (ex is not BadRequestException and not EngineException and not TimeoutException)
-                    res["message"] = scrub.Scrub(Errors.Chain(ex), echoes);
+                    res["message"] = (probeName == null ? scrub : ItemScrubber(knownNames, probeName)).Scrub(Errors.Chain(ex), echoes);
                 var logId = ctx.Log(ex, id);
                 if (logId != null) res["log_id"] = logId;
                 if (cls == ErrorClass.TIMEOUT) conn.Reset();
