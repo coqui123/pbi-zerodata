@@ -38,7 +38,7 @@ def _tree(sig, udfs: set[str]):
         elif t.kind == "op" and t.text in OPENERS:
             prev = stack[-1].args[-1][-1] if stack[-1].args[-1] else None
             fn = None
-            if t.text == "(" and prev is not None and prev[0] == "ident" and isinstance(prev, tuple):
+            if t.text == "(" and prev is not None and isinstance(prev, tuple) and prev[0] == "ident":
                 fn = stack[-1].args[-1].pop()[1]
             g = _Group(fn, t.text)
             stack[-1].args[-1].append(g)

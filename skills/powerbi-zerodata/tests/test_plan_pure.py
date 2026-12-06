@@ -466,6 +466,41 @@ class PlanPureTests(unittest.TestCase):
         self.assertIs(out.get("truncated"), True)
         self.assertEqual(out["mapped"], 230)
 
+    def test_pa_load_parse_error_carries_no_source_document(self):
+        # A-pa-2: the sanitized BAD_REQUEST for an unreadable analyzer file must not
+        # retain the parse exception: a JSONDecodeError holds the source document
+        # (and with it any query text) in its `doc` attribute, so no such exception
+        # may be reachable from the raised error through __cause__ or __context__.
+        secret = "EVALUATE SUMMARIZECOLUMNS('Secret Table')"
+        path = os.path.join(self.tmp.name, "pa_malformed.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write('{"events": [{"queryText": "' + secret + '", }]}')
+        with self.assertRaises(PbzError) as caught:
+            pa.load(self.ws, self.project, path)
+        err = caught.exception
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertIsNone(err.__cause__)
+        self.assertIsNone(err.__context__)
+        seen, stack = set(), [err]
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            self.assertNotIsInstance(cur, json.JSONDecodeError)
+            self.assertNotIn(secret, str(cur))
+            doc = getattr(cur, "doc", None)
+            if isinstance(doc, str):
+                self.assertNotIn(secret, doc)
+            for nxt in (cur.__cause__, cur.__context__):
+                if nxt is not None:
+                    stack.append(nxt)
+        # Control: a missing file raises the same sanitized error.
+        with self.assertRaises(PbzError) as missing:
+            pa.load(self.ws, self.project, os.path.join(self.tmp.name, "pa_absent.json"))
+        self.assertEqual(missing.exception.code, "BAD_REQUEST")
+        self.assertIsNone(missing.exception.__context__)
+
     def test_truncation_disclosure_class(self):
         """Every capped surface in this package reports its own total and truncation flag."""
         # findreplace find(): 50 snippets

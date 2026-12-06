@@ -227,6 +227,147 @@ public static class Perf
         return "MID";
     }
 
+    // E06-5: the rewrite outcome is read from a parsed field assignment, never from
+    // a substring. Conservative recognition rule (see CONTRACT.md; not a verified
+    // Desktop payload grammar): the scan respects double-quoted spans (backslash
+    // escapes; an unterminated quote swallows the rest of the text), and an
+    // assignment counts only in field position - a bare field name outside any
+    // quoted string, or a quoted string whose entire content is the name -
+    // followed (after optional whitespace) by ':' or '='. `matchFound` takes a
+    // boolean literal value (bare or quoted); `matchingResult` is true iff its
+    // whole value is `matchFound`. Conflicting parsed outcomes within one event
+    // fail closed to MISS. Returns null when no assignment is recognized.
+    static bool? RewriteOutcome(string text)
+    {
+        bool? outcome = null;
+        bool conflict = false;
+        void Record(bool value)
+        {
+            if (outcome == null) outcome = value;
+            else if (outcome.Value != value) conflict = true;
+        }
+        bool IdentChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+        // Parses a quoted span starting at i (text[i] == '"'). On success returns
+        // the content and the index just past the closing quote; an unterminated
+        // span consumes the rest of the text and reports no content.
+        static int HexVal(char c) => c switch
+        {
+            >= '0' and <= '9' => c - '0',
+            >= 'a' and <= 'f' => c - 'a' + 10,
+            _ => c - 'A' + 10,
+        };
+        (string? Content, int Next) Span(int i)
+        {
+            var sb = new System.Text.StringBuilder();
+            int j = i + 1;
+            while (j < text.Length)
+            {
+                char c = text[j];
+                if (c == '\\' && j + 1 < text.Length)
+                {
+                    // JSON escape semantics: the decoded character is appended, so
+                    // "\true" decodes to a tab plus "rue" and never equals "true".
+                    // A \u escape decodes only when all four following characters
+                    // are ASCII hex digits (checked directly, never via a numeric
+                    // parser, whose whitespace and NUL tolerances would admit
+                    // malformed escapes). Any other escape keeps its backslash,
+                    // which no field name or literal can contain, so it never matches.
+                    char e = text[j + 1];
+                    switch (e)
+                    {
+                        case '"': sb.Append('"'); j += 2; continue;
+                        case '\\': sb.Append('\\'); j += 2; continue;
+                        case '/': sb.Append('/'); j += 2; continue;
+                        case 'b': sb.Append('\b'); j += 2; continue;
+                        case 'f': sb.Append('\f'); j += 2; continue;
+                        case 'n': sb.Append('\n'); j += 2; continue;
+                        case 'r': sb.Append('\r'); j += 2; continue;
+                        case 't': sb.Append('\t'); j += 2; continue;
+                        case 'u' when j + 5 < text.Length
+                                && char.IsAsciiHexDigit(text[j + 2]) && char.IsAsciiHexDigit(text[j + 3])
+                                && char.IsAsciiHexDigit(text[j + 4]) && char.IsAsciiHexDigit(text[j + 5]):
+                            sb.Append((char)((HexVal(text[j + 2]) << 12) | (HexVal(text[j + 3]) << 8)
+                                | (HexVal(text[j + 4]) << 4) | HexVal(text[j + 5])));
+                            j += 6; continue;
+                        default: sb.Append('\\'); sb.Append(e); j += 2; continue;
+                    }
+                }
+                if (c == '"') return (sb.ToString(), j + 1);
+                sb.Append(c);
+                j++;
+            }
+            return (null, text.Length);
+        }
+        int SkipWs(int i) { while (i < text.Length && char.IsWhiteSpace(text[i])) i++; return i; }
+        // After a field name ending at i: optional whitespace, ':' or '=', optional
+        // whitespace, then the value. Returns the parsed value (or null when the
+        // shape is not an assignment) and the index to continue from.
+        (string? Value, int Next) Value(int i, bool bareToken)
+        {
+            int j = SkipWs(i);
+            if (j >= text.Length || (text[j] != ':' && text[j] != '=')) return (null, i);
+            j = SkipWs(j + 1);
+            if (j >= text.Length) return (null, text.Length);
+            if (text[j] == '"')
+            {
+                var (content, next) = Span(j);
+                return content == null ? (null, text.Length) : (content, next);
+            }
+            if (!bareToken && !IdentChar(text[j])) return (null, j);
+            int k = j;
+            while (k < text.Length && IdentChar(text[k])) k++;
+            return k == j ? (null, j) : (text.Substring(j, k - j), k);
+        }
+        void Assignment(string name, string? value)
+        {
+            if (value == null) return;
+            if (name.Equals("matchFound", StringComparison.OrdinalIgnoreCase))
+            {
+                if (value.Equals("true", StringComparison.OrdinalIgnoreCase)) Record(true);
+                else if (value.Equals("false", StringComparison.OrdinalIgnoreCase)) Record(false);
+            }
+            else if (name.Equals("matchingResult", StringComparison.OrdinalIgnoreCase))
+            {
+                Record(value.Equals("matchFound", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        int i = 0;
+        while (i < text.Length)
+        {
+            if (text[i] == '"')
+            {
+                var (content, next) = Span(i);
+                if (content == null) break;
+                if (content.Equals("matchFound", StringComparison.OrdinalIgnoreCase)
+                    || content.Equals("matchingResult", StringComparison.OrdinalIgnoreCase))
+                {
+                    var (value, after) = Value(next, bareToken: true);
+                    Assignment(content, value);
+                    i = Math.Max(after, next);
+                }
+                else i = next;
+                continue;
+            }
+            bool matched = false;
+            foreach (string name in new[] { "matchingResult", "matchFound" })
+            {
+                if (i + name.Length <= text.Length
+                    && string.Compare(text, i, name, 0, name.Length, StringComparison.OrdinalIgnoreCase) == 0
+                    && (i == 0 || !IdentChar(text[i - 1]))
+                    && (i + name.Length >= text.Length || !IdentChar(text[i + name.Length])))
+                {
+                    var (value, after) = Value(i + name.Length, bareToken: true);
+                    Assignment(name, value);
+                    i = Math.Max(after, i + name.Length);
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) i++;
+        }
+        return conflict ? false : outcome;
+    }
+
     static Sample Interpret(List<EngineTrace.Hit> hits, string dax)
     {
         var sample = new Sample();
@@ -265,7 +406,7 @@ public static class Perf
                     break;
                 case "AggregateTableRewriteQuery":
                     if (sample.Agg != "HIT")
-                        sample.Agg = h.Text.Contains("matchFound", StringComparison.OrdinalIgnoreCase) ? "HIT" : "MISS";
+                        sample.Agg = RewriteOutcome(h.Text) == true ? "HIT" : "MISS";
                     break;
             }
         }

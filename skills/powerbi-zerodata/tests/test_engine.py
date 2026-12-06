@@ -837,6 +837,175 @@ try {
                not source_changes, {"paths": source_changes})
 
 
+def test_perf_agg_recognition(tmp: Path) -> None:
+    """Offline .NET acceptance: Perf.Interpret reads the aggregate-rewrite outcome
+    from a parsed field assignment, never from a substring (E06-5).
+
+    Requires the Windows .NET SDK; no Desktop connection. The C# program probes
+    the private Interpret by reflection and collects every failing matrix row.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "agg-recognition"
+    helper.mkdir()
+    artifacts = tmp / "agg-recognition-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Agg.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Reflection;
+using PbzEngine;
+static EngineTrace.Hit Hit(string cls, string text) =>
+    new EngineTrace.Hit { Class = cls, Subclass = "", Text = text, Session = "s1", Duration = 5, ObjectName = "" };
+static string AggOf(params string[] payloads)
+{
+    var hits = new List<EngineTrace.Hit> { Hit("QueryEnd", "EVALUATE {1}") };
+    foreach (var p in payloads) hits.Add(Hit("AggregateTableRewriteQuery", p));
+    var m = typeof(Perf).GetMethod("Interpret", BindingFlags.NonPublic | BindingFlags.Static)!;
+    var sample = m.Invoke(null, new object[] { hits, "EVALUATE {1}" })!;
+    return (string)sample.GetType().GetField("Agg")!.GetValue(sample)!;
+}
+var failures = new List<string>();
+void Row(string label, string expected, params string[] payloads)
+{
+    string got;
+    try { got = AggOf(payloads); }
+    catch (Exception ex) { got = "ERROR " + ex.GetBaseException().GetType().Name; }
+    if (got != expected) failures.Add(label + ": expected " + expected + ", got " + got);
+}
+// E06-5 matrix: the outcome comes from a parsed assignment in field position.
+Row("bare true", "HIT", "matchFound: true");
+Row("bare false", "MISS", "matchFound: false");
+Row("equals form, capitalized name", "HIT", "MatchFound=True");
+Row("quoted key true", "HIT", "\"matchFound\": true");
+Row("json object true", "HIT", "{\"matchFound\":true}");
+Row("quoted key false", "MISS", "\"matchFound\": false");
+Row("quoted value true", "HIT", "\"matchFound\": \"true\"");
+Row("assignment inside another value", "MISS", "{\"note\":\"matchFound: true\"}");
+Row("matchingResult hit", "HIT", "{\"matchingResult\":\"matchFound\"}");
+Row("matchingResult miss", "MISS", "{\"matchingResult\":\"attemptFailed\"}");
+Row("matchingResult inside another value", "MISS", "{\"note\":\"matchingResult: matchFound\"}");
+Row("cross-form conflict in one event", "MISS", "matchFound: false, \"matchingResult\": \"matchFound\"");
+Row("trueish is not a literal", "MISS", "matchFound: trueish");
+Row("bare word in prose", "MISS", "the matchFound token appeared in this event");
+Row("empty text", "MISS", "");
+Row("unterminated quote swallows the rest", "MISS", "{\"note\":\"matchFound: true");
+Row("escaped tab is not true", "MISS", "{\"matchFound\":\"\\true\"}");
+Row("nul-padded unicode escape is malformed", "MISS", "{\"matchFound\":\"\\u074\0rue\"}");
+Row("unicode escape decodes to true", "HIT", "{\"matchFound\":\"\\u0074rue\"}");
+Row("one event false then true", "MISS", "matchFound: false matchFound: true");
+Row("one event true then false", "MISS", "matchFound: true matchFound: false");
+Row("two events false then true", "HIT", "matchFound: false", "matchFound: true");
+Row("two events true then false", "HIT", "matchFound: true", "matchFound: false");
+Row("no rewrite event", "NONE");
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("agg recognition acceptance passed");
+''', "utf-8")
+    label = "offline perf agg recognition: outcome parsed, never substring-matched"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Agg.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"agg recognition acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"agg recognition build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
+def test_tuple_hmac_spec() -> None:
+    """E18-4: the contract defines a v2 tuple encoding exactly (framing, tags,
+    guarantee scope, printed vectors); v1 remains the encoding of record."""
+    contract = (S / "engine" / "CONTRACT.md").read_text(encoding="utf-8")
+    readme = (S / "engine" / "README.md").read_text(encoding="utf-8")
+    key = bytes(range(32))
+
+    def frame(values) -> bytes:
+        out = bytearray(b"pbz-tuple-v2\x00")
+        for v in values:
+            if v is None:
+                tag, nb = "z", b""
+            elif isinstance(v, bool):
+                tag, nb = "b", norm_value(v).encode("utf-8")
+            elif isinstance(v, (int, float)):
+                tag, nb = "n", norm_value(v).encode("utf-8")
+            elif isinstance(v, datetime):
+                tag, nb = "d", norm_value(v).encode("utf-8")
+            else:
+                tag, nb = "s", norm_value(v).encode("utf-8")
+            out += tag.encode("ascii") + str(len(nb)).encode("ascii") + b":" + nb
+        return bytes(out)
+
+    def digest(values) -> str:
+        return hmac_mod.new(key, frame(values), hashlib.sha256).hexdigest()
+
+    vectors = [
+        (("a",), "70627a2d7475706c652d76320073313a61",
+         "667864dbd4fb3b4125fe0a0b348224135338b142c9206382bbc50c064162d16c"),
+        (("a\u001fb", "c"), "70627a2d7475706c652d76320073333a611f6273313a63",
+         "05c754fd8b842195a4fa701c08e5303a1f7a3a874232dc26f3650398769c3f42"),
+        (("a", "b\u001fc"), "70627a2d7475706c652d76320073313a6173333a621f63",
+         "37938a40345f5cf64dbf254b4178de4897029f63f79e5212aae10e33eb4ac30e"),
+        ((None,), "70627a2d7475706c652d7632007a303a",
+         "87f069f1f5a6afc320492c2d07fce813adada3998c0932638728160698d52fdb"),
+        (("∅blank",), "70627a2d7475706c652d76320073383ae28885626c616e6b",
+         "8a58d292fee1a86dd8eaef5040bdab69838e559011927f966143e0aa9e781929"),
+        (("sales", 1, datetime(2026, 1, 2, 3, 4, 5), True, None),
+         "70627a2d7475706c652d76320073353a73616c65736e313a316431393a323032362d30312d30325430333a30343a303562343a747275657a303a",
+         "3878565cd47873f9fc0238d2680d1bf6e858ed4910eb5bb55dad659251da25e2"),
+        (("café ☕",), "70627a2d7475706c652d76320073393a636166c3a920e29895",
+         "bbddd09b2d87f2f39d65cb22a214aa314e698dac3605cbaae1663516aa02f811"),
+        ((), "70627a2d7475706c652d763200",
+         "ae32cb6d2858bc5d1addcf91f39acedb4199b193dbaedbbd4b95f3227a7fcbb7"),
+    ]
+    for values, preimage, dig in vectors:
+        expect(f"tuple v2 vector {values!r}: reference framing matches the printed preimage",
+               frame(values).hex() == preimage)
+        expect(f"tuple v2 vector {values!r}: CONTRACT.md prints preimage and digest on one row",
+               any(preimage in ln and dig in ln for ln in contract.splitlines()))
+        expect(f"tuple v2 vector {values!r}: recomputed digest matches the printed digest",
+               digest(values) == dig)
+    expect("tuple v2: the pair that collides under the v1 join differs under v2",
+           digest(("a\u001fb", "c")) != digest(("a", "b\u001fc")))
+    expect("tuple v2: blank and the literal blank text differ",
+           digest((None,)) != digest(("∅blank",)))
+    expect("tuple v2: the crafted scalar reproduces the 1-tuple preimage (no cross-domain claim)",
+           hmac_hex(key, "pbz-tuple-v2\x00s1:a") == digest(("a",)))
+    expect("tuple v2: CONTRACT.md states the framing, the test key and the tag forms",
+           "pbz-tuple-v2" in contract
+           and "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" in contract
+           and "b4:true" in contract and "b5:false" in contract and "z0:" in contract)
+    expect("tuple v2: README.md names the v2 framing beside the v1 join",
+           "pbz-tuple-v2" in readme and "U+001F" in readme)
+    expect("tuple v2: CONTRACT.md states the comparison rule (same encoding, same use)",
+           "only ever compared against digests of the same encoding and the same use" in contract)
+    expect("tuple v2: CONTRACT.md scopes the guarantee to injectivity within v2",
+           "injective within v2" in contract)
+    expect("tuple v2: CONTRACT.md keeps v1 as the encoding of record",
+           "remains the encoding of record" in contract)
+    expect("tuple v2: CONTRACT.md forbids mixing encodings within one snapshot identity",
+           "never mixed within one snapshot identity" in contract)
+    expect("tuple v2: CONTRACT.md labels the U+001F join as v1",
+           any("U+001F" in ln and "v1" in ln for ln in contract.splitlines()))
+    expect("tuple v2: README.md labels the U+001F join as v1",
+           any("U+001F" in ln and "v1" in ln for ln in readme.splitlines()))
+    expect("tuple v2: README.md states the within-v2 guarantee and the comparison limit",
+           "injective within v2" in readme and "same encoding" in readme)
+
+
 def test_snapshot_core(tmp: Path) -> None:
     """Offline .NET acceptance: execute the production snapshot comparison core on synthetic results.
 
@@ -2776,6 +2945,8 @@ def test_ci_controls() -> None:
 
 def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
+    test_perf_agg_recognition(tmp)
+    test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
     test_tmdl_cleanup(tmp)

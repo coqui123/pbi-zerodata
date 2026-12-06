@@ -13,9 +13,36 @@ namespace PbzEngine;
 public static class TmdlValidate
 {
     internal static Action? BeforeInventoryForTests;
+    internal static Func<double>? ElapsedSecondsForTests;
     internal static Action<string>? AfterCopyFileForTests;
     internal static Action<string>? AfterSnapshotCleanupForTests;
     internal static Action<string>? DuringSnapshotCleanupForTests;
+
+    /// <summary>
+    /// One absolute work budget for a whole validation run (E05-4): every phase
+    /// (name collection, the deserialize, the inventory and its directory
+    /// indexing) draws on the same elapsed clock that starts when the run starts.
+    /// Guard's +10 seconds remains only the outer wait bound inside a Guard call,
+    /// never fresh budget to start more work. Expiry throws TimeoutException with
+    /// Guard's exact message, so classification and the response envelope are
+    /// unchanged.
+    /// </summary>
+    internal sealed class Budget
+    {
+        readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        readonly double _timeoutSec;
+
+        internal Budget(double timeoutSec) => _timeoutSec = timeoutSec;
+
+        internal double Elapsed => ElapsedSecondsForTests?.Invoke() ?? _clock.Elapsed.TotalSeconds;
+
+        internal double Remaining => _timeoutSec - Elapsed;
+
+        internal void ThrowIfExpired()
+        {
+            if (Remaining <= 0) throw new TimeoutException("engine operation exceeded its deadline");
+        }
+    }
 
     static readonly ConcurrentDictionary<string, byte> ActiveSnapshots = new(StringComparer.OrdinalIgnoreCase);
 
@@ -36,6 +63,7 @@ public static class TmdlValidate
 
     public static JsonObject Run(Req req, Ctx ctx)
     {
+        var budget = new Budget(ctx.TimeoutSec);
         string folder = J.ReqStr(req.Obj, "folder");
         if (!Path.IsPathFullyQualified(folder)) throw new BadRequestException("folder must be an absolute path");
         folder = Path.GetFullPath(folder);
@@ -58,16 +86,19 @@ public static class TmdlValidate
         {
             copy = Task.Run(() => CopyTree(folder, snapshot, cancellation.Token));
             // Match Guard's deadline and exception semantics, but retain the worker for cleanup.
+            // The outer wait bound is computed from the run's shared start (E05-4):
+            // TimeoutSec + 10 minus the elapsed already spent, never a fresh window.
             try
             {
-                if (!copy.Wait(TimeSpan.FromSeconds(ctx.TimeoutSec + 10)))
+                double waitSec = ctx.TimeoutSec + 10 - budget.Elapsed;
+                if (waitSec <= 0 || !copy.Wait(TimeSpan.FromSeconds(waitSec)))
                     throw new TimeoutException("engine operation exceeded its deadline");
             }
             catch (AggregateException ae) when (ae.InnerException != null)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ae.InnerException).Throw();
             }
-            return RunSnapshot(req, ctx, snapshot);
+            return RunSnapshot(req, ctx, snapshot, budget);
         }
         finally
         {
@@ -210,16 +241,22 @@ public static class TmdlValidate
         }
     }
 
-    static JsonObject RunSnapshot(Req req, Ctx ctx, string folder)
+    static JsonObject RunSnapshot(Req req, Ctx ctx, string folder, Budget budget)
     {
-        var scrub = new Scrubber(CollectNames(folder));
+        budget.ThrowIfExpired();
+        var scrub = new Scrubber(CollectNames(folder, budget));
         var errors = new JsonArray();
         Database? db = null;
         int? resolutionTotal = null;
         bool resolutionTruncated = false;
         try
         {
-            db = ctx.Guard(() => TmdlSerializer.DeserializeDatabaseFromFolder(folder));
+            // One captured reading decides and sizes the Guard call, so a
+            // non-positive remainder is never passed to Guard (E05-4).
+            double remaining = budget.Remaining;
+            if (remaining <= 0) throw new TimeoutException("engine operation exceeded its deadline");
+            db = ctx.Guard(() => TmdlSerializer.DeserializeDatabaseFromFolder(folder),
+                (int)Math.Ceiling(remaining));
         }
         catch (TmdlFormatException fe)
         {
@@ -253,7 +290,7 @@ public static class TmdlValidate
         }
 
         BeforeInventoryForTests?.Invoke();
-        var (missing, orphans) = Inventory(folder);
+        var (missing, orphans) = Inventory(folder, budget);
         var missingArr = new JsonArray();
         foreach (var m in missing) missingArr.Add(m);
         var orphanArr = new JsonArray();
@@ -347,13 +384,18 @@ public static class TmdlValidate
     }
 
     /// <summary>Object names declared in the TMDL (role members excluded: they are data).</summary>
-    static IEnumerable<string> CollectNames(string folder)
+    static IEnumerable<string> CollectNames(string folder) => CollectNames(folder, null);
+
+    static IEnumerable<string> CollectNames(string folder, Budget? budget)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var f in TmdlFiles(folder))
+        foreach (var f in TmdlFiles(folder, budget))
         {
+            budget?.ThrowIfExpired();
+            int lines = 0;
             foreach (var line in File.ReadLines(f))
             {
+                if (++lines % 1024 == 0) budget?.ThrowIfExpired();
                 var m = DeclRx.Match(line);
                 if (m.Success) names.Add(Unquote(m.Groups["name"].Value));
             }
@@ -368,8 +410,11 @@ public static class TmdlValidate
         return n;
     }
 
-    static (List<string> Missing, List<string> Orphans) Inventory(string folder)
+    static (List<string> Missing, List<string> Orphans) Inventory(string folder) => Inventory(folder, null);
+
+    static (List<string> Missing, List<string> Orphans) Inventory(string folder, Budget? budget)
     {
+        budget?.ThrowIfExpired();
         var refs = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var k in RefDirs.Keys) refs[k] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var indexes = new Dictionary<string, TmdlDirIndex>(StringComparer.Ordinal);
@@ -377,8 +422,12 @@ public static class TmdlValidate
         {
             if (!indexes.TryGetValue(dir, out var index))
             {
+                budget?.ThrowIfExpired();
                 index = TmdlDirIndex.Build(Path.Combine(folder, dir),
-                    p => Directory.EnumerateFiles(p, "*.tmdl"), LinkGuard.Refuse, Directory.Exists);
+                    p => budget == null
+                        ? Directory.EnumerateFiles(p, "*.tmdl")
+                        : EnumerateWithBudget(q => Directory.EnumerateFiles(q, "*.tmdl"), p, budget),
+                    LinkGuard.Refuse, Directory.Exists);
                 indexes.Add(dir, index);
             }
             return index;
@@ -391,6 +440,7 @@ public static class TmdlValidate
             if (!File.Exists(p)) continue;
             foreach (var line in File.ReadLines(p))
             {
+                budget?.ThrowIfExpired();
                 var m = RefRx.Match(line);
                 if (!m.Success) continue;
                 string kind = m.Groups["kind"].Value;
@@ -410,6 +460,7 @@ public static class TmdlValidate
         {
             foreach (var f in IndexFor(dir).Entries.OrderBy(x => x, StringComparer.Ordinal))
             {
+                budget?.ThrowIfExpired();
                 string objName = DecodeName(Path.GetFileNameWithoutExtension(f));
                 if (!refs[kind].Contains(objName)) orphans.Add(dir + "/" + Path.GetFileName(f));
             }
@@ -417,15 +468,31 @@ public static class TmdlValidate
         return (missing.Distinct().ToList(), orphans);
     }
 
-    static IEnumerable<string> TmdlFiles(string folder)
+    /// <summary>Wraps a directory enumeration with a budget check before each
+    /// entry is yielded, so indexing a large directory stays interruptible while
+    /// TmdlDirIndex.Build consumes the enumerator (E05-4).</summary>
+    internal static IEnumerable<string> EnumerateWithBudget(
+        Func<string, IEnumerable<string>> source, string dir, Budget budget)
+    {
+        foreach (var f in source(dir))
+        {
+            budget.ThrowIfExpired();
+            yield return f;
+        }
+    }
+
+    static IEnumerable<string> TmdlFiles(string folder) => TmdlFiles(folder, null);
+
+    static IEnumerable<string> TmdlFiles(string folder, Budget? budget)
     {
         LinkGuard.Refuse(folder);
         foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
         {
+            budget?.ThrowIfExpired();
             LinkGuard.Refuse(entry);
             if (File.GetAttributes(entry).HasFlag(FileAttributes.Directory))
             {
-                foreach (var child in TmdlFiles(entry)) yield return child;
+                foreach (var child in TmdlFiles(entry, budget)) yield return child;
             }
             else if (entry.EndsWith(".tmdl", StringComparison.OrdinalIgnoreCase))
             {
