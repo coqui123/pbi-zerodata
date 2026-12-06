@@ -53,9 +53,10 @@ class GuardFalsePositives(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(allowed), 40)
         for cmd in allowed:
-            if hasattr(guard, "_reset"):
-                guard._reset()
-            self.assertIsNone(guard.check_shell(cmd, self.root), cmd)
+            with self.subTest(cmd=cmd):
+                if hasattr(guard, "_reset"):
+                    guard._reset()
+                self.assertIsNone(guard.check_shell(cmd, self.root), cmd)
 
 
 if __name__ == "__main__":

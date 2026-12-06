@@ -12,11 +12,14 @@ import stat
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
+
+from canary_scan import redact  # noqa: E402
 
 
 REQUIRED_IDS = (
@@ -74,15 +77,28 @@ class RecordingResult(unittest.TestResult):
     def __init__(self):
         super().__init__()
         self.records = []
+        self.details = []  # aligned with records: one detail (or None) per invocation
         self.outcome = None
+        self.detail = None
+        self.active = None
 
     def startTest(self, test):
         super().startTest(test)
         self.outcome = None
+        self.detail = None
+        self.active = test
 
     def stopTest(self, test):
         self.records.append((test.id(), self.outcome or "error"))
+        self.details.append(self.detail)
+        self.active = None
         super().stopTest(test)
+
+    def _store(self, test, text):
+        # Fixture pseudo-tests arrive outside any active invocation and are never attributed.
+        if self.active is not None and (
+                test is self.active or getattr(test, "test_case", None) is self.active):
+            self.detail = text
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -92,19 +108,23 @@ class RecordingResult(unittest.TestResult):
     def addFailure(self, test, err):
         super().addFailure(test, err)
         self.outcome = "failure"
+        self._store(test, "".join(traceback.format_exception(*err)))
 
     def addError(self, test, err):
         super().addError(test, err)
         self.outcome = "error"
+        self._store(test, "".join(traceback.format_exception(*err)))
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
         if self.outcome is None:
             self.outcome = "skipped"
+            self._store(test, reason)
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
         self.outcome = "error"
+        self._store(test, "".join(traceback.format_exception(*err)))
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
@@ -114,6 +134,7 @@ class RecordingResult(unittest.TestResult):
         super().addSubTest(test, subtest, err)
         if err is not None:
             self.outcome = "failure" if issubclass(err[0], test.failureException) else "error"
+            self._store(test, "".join(traceback.format_exception(*err)))
 
 
 def _publish_report(path, text):
@@ -145,6 +166,11 @@ def _publish_report(path, text):
         raise
 
 
+def _bound(text):
+    """Redact first, then keep the last 2000 characters (the exception line)."""
+    return redact(text)[-2000:]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", default="ci-results/posix.json")
@@ -153,8 +179,11 @@ def main(argv=None):
     started = time.monotonic()
     expected = []
     records = []
+    details = []  # aligned with records
     error = None
+    error_detail = None
     cleanup_error = None
+    cleanup_detail = None
     shim = None
     os.environ["PBZ_FAKE_DPAPI"] = "1"
     os.environ["PBZ_TEST_HARNESS"] = "1"
@@ -180,42 +209,58 @@ def main(argv=None):
                 suite = loader.loadTestsFromName(test_id)
                 if loader.errors:
                     records.append((test_id, "error"))
+                    details.append("\n".join(str(e) for e in loader.errors))
                     continue
                 result = RecordingResult()
                 suite.run(result)
                 records.extend(result.records)
+                details.extend(result.details)
                 # Class/module fixture failures may have no startTest/stopTest pair.
                 if result.errors and not any(outcome == "error" for _, outcome in result.records):
                     error = "test fixture error"
+                    error_detail = _bound(result.errors[0][1])
                 if result.skipped:
                     error = "test or fixture skipped"
+                    error_detail = _bound(result.skipped[0][1])
             except Exception as exc:
                 records.append((test_id, "error"))
+                details.append(None)
                 error = f"test execution failed: {exc}"
+                error_detail = _bound(traceback.format_exc())
     except Exception as exc:
         error = str(exc)
+        error_detail = _bound(traceback.format_exc())
     finally:
         if shim is not None:
             try:
                 shutil.rmtree(shim)
             except OSError as exc:
                 cleanup_error = f"shim cleanup failed: {exc}"
+                cleanup_detail = _bound(traceback.format_exc())
     if cleanup_error is not None:
         error = cleanup_error if error is None else error + "; " + cleanup_error
+        if error_detail is None:
+            error_detail = cleanup_detail
 
     passed = (error is None and bool(expected)
               and Counter(i for i, _ in records) == Counter(expected)
               and all(outcome == "passed" for _, outcome in records))
     outcomes = defaultdict(deque)
-    for test_id, outcome in records:
-        outcomes[test_id].append(outcome)
-    rows = [{"id": test_id, "outcome": outcomes[test_id].popleft() if outcomes[test_id] else "error"}
-            for test_id in expected]
+    for (test_id, outcome), detail in zip(records, details):
+        outcomes[test_id].append((outcome, detail))
+    rows = []
+    for test_id in expected:
+        outcome, detail = outcomes[test_id].popleft() if outcomes[test_id] else ("error", None)
+        row = {"id": test_id, "outcome": outcome}
+        if outcome != "passed" and detail is not None:
+            row["detail"] = _bound(detail)
+        rows.append(row)
     report = {"schema": 1, "lane": "posix", "python": platform.python_version(),
               "os": platform.platform(), "seconds": time.monotonic() - started,
               "tests": rows, "passed": passed}
     if error is not None:
         report["error"] = error
+        report["error_detail"] = error_detail
     if Counter(i for i, _ in records) != Counter(expected):
         report["recorded"] = [{"id": i, "outcome": outcome} for i, outcome in records]
     report_path = Path(args.report)
