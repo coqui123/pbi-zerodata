@@ -145,7 +145,7 @@ def _eval_session_start(record_name, label, event, expect_context) -> bool:
 
 
 def _mklink(link, target):
-    """Junction helper. A missing mklink prints SKIP and returns a failed result; it does not raise."""
+    """Junction helper. A missing mklink prints SKIP and returns a failed result; an unexpected creation failure propagates instead of returning."""
     import sys
     sys.path.insert(0, HERE)
     from _junction import make_junction
