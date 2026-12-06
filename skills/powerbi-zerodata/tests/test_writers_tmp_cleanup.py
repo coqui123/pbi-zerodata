@@ -424,5 +424,142 @@ class WriterTmpCleanupTests(unittest.TestCase):
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
 
 
+class JunctionClassificationTests(unittest.TestCase):
+    """R05-4: make_junction classifies failures instead of calling all of them
+    unavailability. Command rows pin os.name around the single call (temp dirs are
+    created in setUp, before any pin) and mock _junction.subprocess.run, so the
+    cases run identically on every platform and on the base helper."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.target = os.path.join(self.tmp.name, "target")
+        os.makedirs(self.target)
+        self.link = os.path.join(self.tmp.name, "link")
+
+    def _invoke(self, tc, link, target, name_pin, run):
+        """Call make_junction under the pin and capture the outcome as
+        (kind, payload, run) with kind in return/skip/assertion/runtime, so a
+        SkipTest from the helper is data for the assertions below, never a skip
+        recorded by this suite."""
+        import _junction
+
+        with patch.object(os, "name", name_pin):
+            with patch.object(_junction.subprocess, "run", run):
+                try:
+                    return "return", _junction.make_junction(tc, link, target), run
+                except unittest.SkipTest as exc:
+                    return "skip", str(exc), run
+                except AssertionError as exc:
+                    return "assertion", str(exc), run
+                except RuntimeError as exc:
+                    return "runtime", str(exc), run
+
+    @staticmethod
+    def _completed(returncode=0, stdout=b"", stderr=b""):
+        return unittest.mock.Mock(
+            return_value=subprocess.CompletedProcess(["cmd"], returncode, stdout, stderr))
+
+    def test_success_returns_true(self):
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(self, self.link, self.target, "nt", run)
+        self.assertEqual((kind, payload), ("return", True))
+        kind, payload, _ = self._invoke(None, self.link, self.target, "nt", run)
+        self.assertEqual((kind, payload), ("return", True))
+
+    def test_missing_cmd_is_unavailable_for_both_callers(self):
+        import _junction
+
+        run = unittest.mock.Mock(side_effect=FileNotFoundError("cmd"))
+        kind, payload, _ = self._invoke(self, self.link, self.target, "nt", run)
+        self.assertEqual((kind, payload), ("skip", _junction._SKIP))
+        self.assertEqual(run.call_count, 1)
+        run = unittest.mock.Mock(side_effect=FileNotFoundError("cmd"))
+        kind, payload, _ = self._invoke(None, self.link, self.target, "nt", run)
+        self.assertEqual((kind, payload), ("return", False))
+        self.assertEqual(run.call_count, 1)
+
+    def test_non_windows_is_unavailable_without_launching(self):
+        import _junction
+
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(self, self.link, self.target, "posix", run)
+        self.assertEqual((kind, payload), ("skip", _junction._SKIP))
+        self.assertEqual(run.call_count, 0)
+        kind, payload, _ = self._invoke(None, self.link, self.target, "posix", run)
+        self.assertEqual((kind, payload), ("return", False))
+        self.assertEqual(run.call_count, 0)
+
+    def test_occupied_link_fails_before_platform_check(self):
+        os.makedirs(self.link)
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(self, self.link, self.target, "posix", run)
+        self.assertEqual(kind, "assertion")
+        self.assertIn(self.link, payload)
+        self.assertEqual(run.call_count, 0)
+        kind, payload, _ = self._invoke(None, self.link, self.target, "posix", run)
+        self.assertEqual(kind, "runtime")
+        self.assertIn(self.link, payload)
+        self.assertEqual(run.call_count, 0)
+
+    def test_missing_target_fails_without_launching(self):
+        missing = os.path.join(self.tmp.name, "no-such-dir")
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(self, self.link, missing, "nt", run)
+        self.assertEqual(kind, "assertion")
+        self.assertIn(missing, payload)
+        self.assertEqual(run.call_count, 0)
+        kind, payload, _ = self._invoke(None, self.link, missing, "nt", run)
+        self.assertEqual(kind, "runtime")
+        self.assertIn(missing, payload)
+        self.assertEqual(run.call_count, 0)
+
+    def test_file_target_fails_without_launching(self):
+        file_target = os.path.join(self.tmp.name, "a-file")
+        with open(file_target, "wb") as handle:
+            handle.write(b"x")
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(self, self.link, file_target, "nt", run)
+        self.assertEqual(kind, "assertion")
+        self.assertIn(file_target, payload)
+        self.assertEqual(run.call_count, 0)
+        kind, payload, _ = self._invoke(None, self.link, file_target, "nt", run)
+        self.assertEqual(kind, "runtime")
+        self.assertIn(file_target, payload)
+        self.assertEqual(run.call_count, 0)
+
+    def test_nonzero_exit_fails_with_diagnostics(self):
+        run = self._completed(1, stdout=b"OUT-TEXT", stderr=b"ERR-TEXT")
+        for tc, expected_kind in ((self, "assertion"), (None, "runtime")):
+            kind, payload, _ = self._invoke(tc, self.link, self.target, "nt", run)
+            self.assertEqual(kind, expected_kind)
+            self.assertTrue(
+                payload.startswith("junction creation failed unexpectedly"), payload)
+            self.assertRegex(payload, r"\b1\b")
+            self.assertIn("OUT-TEXT", payload)
+            self.assertIn("ERR-TEXT", payload)
+            self.assertNotIn("b'OUT-TEXT'", payload)
+            self.assertNotIn("b'ERR-TEXT'", payload)
+
+    def test_launch_permission_error_fails_with_type_name(self):
+        run = unittest.mock.Mock(side_effect=PermissionError("denied"))
+        kind, payload, _ = self._invoke(self, self.link, self.target, "nt", run)
+        self.assertEqual(kind, "assertion")
+        self.assertIn("PermissionError", payload)
+        kind, payload, _ = self._invoke(None, self.link, self.target, "nt", run)
+        self.assertEqual(kind, "runtime")
+        self.assertIn("PermissionError", payload)
+
+    def test_tc_without_skiptest_returns_false_when_unavailable(self):
+        run = self._completed(0)
+        kind, payload, _ = self._invoke(object(), self.link, self.target, "posix", run)
+        self.assertEqual((kind, payload), ("return", False))
+
+    def test_tc_without_fail_raises_runtime_error_on_failure(self):
+        run = self._completed(1, stdout=b"", stderr=b"")
+        kind, payload, _ = self._invoke(object(), self.link, self.target, "nt", run)
+        self.assertEqual(kind, "runtime")
+
+
 if __name__ == "__main__":
     unittest.main()
