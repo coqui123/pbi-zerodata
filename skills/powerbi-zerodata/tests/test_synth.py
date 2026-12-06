@@ -191,6 +191,7 @@ def live(fails: list) -> None:
 # They are deliberately opt-in and fail if the SDK is unavailable; Linux cannot run DPAPI/TOM.
 PROVENANCE_FIXTURES = r'''
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
