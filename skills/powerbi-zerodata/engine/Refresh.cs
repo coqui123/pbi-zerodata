@@ -71,6 +71,37 @@ public static class Refresh
                 server.Connect("Data Source=localhost:" + port.ToString(CultureInfo.InvariantCulture) + ";");
                 return 0;
             }, Math.Min(ctx.TimeoutSec, 60));
+            if (names.Count > 0)
+            {
+                // E13-2: re-validate the requested tables against the execution session's own
+                // metadata before anything executes; the pre-validation above ran on a
+                // different (metadata) connection. Unreadable execution metadata, a vanished
+                // table, an emptied table, or a partition that changed type all refuse with
+                // the same UNSUPPORTED status, before the trace starts and before Execute.
+                var snapshot = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+                bool metadataOk = true;
+                try
+                {
+                    ctx.Guard(() =>
+                    {
+                        var db = server.Databases.FindByName(dbName)
+                            ?? throw new InvalidOperationException("refresh database not found in the execution session");
+                        foreach (var table in db.Model.Tables)
+                        {
+                            var types = new List<string>();
+                            foreach (var partition in table.Partitions) types.Add(partition.SourceType.ToString());
+                            snapshot[table.Name] = types;
+                        }
+                        return 0;
+                    }, Math.Min(ctx.TimeoutSec, 60));
+                }
+                catch (Exception)
+                {
+                    metadataOk = false;
+                }
+                if (RefreshTargets.Decide(names, snapshot, metadataOk) == RefreshDecision.Unsupported)
+                    return Ctx.Ok("refresh", new JsonObject { ["status"] = "UNSUPPORTED" });
+            }
             // A trace that cannot start must not fail the refresh. M partitions already returned UNSUPPORTED.
             trace = EngineTrace.TryStart(server, new[] { "ProgressReportEnd" }, ctx);
             trace?.Arm();
