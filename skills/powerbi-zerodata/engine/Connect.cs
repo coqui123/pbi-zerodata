@@ -234,38 +234,52 @@ public sealed class Conn : IDisposable
         return sb.ToString();
     }
 
-    void Reopen()
+    void Reopen(Meta? expected = null)
     {
         var old = _c;
         _c = null;
         if (old != null) Bounded.Run(() => old.Dispose());
         var c = new AdomdConnection(ConnectionString());
+        bool cDisposed = false;
         try
         {
             _ctx.Guard(() => { c.Open(); return 0; }, Math.Min(_ctx.TimeoutSec, 60));
+            _c = c;
+            var cats = Dmv("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" });
+            if (cats.Count != 1)
+                throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "expected exactly one catalog (Desktop instance)");
+            string name = Convert.ToString(cats[0][0], CultureInfo.InvariantCulture) ?? "";
+            if (name.Length == 0) throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "catalog without a name");
+            string id = name;
+            long compat = cats[0][1] == null || cats[0][1] is DBNull ? 0 : Convert.ToInt64(cats[0][1], CultureInfo.InvariantCulture);
+            _ctx.Guard(() => { c.ChangeDatabase(name); return 0; }, Math.Min(_ctx.TimeoutSec, 60));
+            if (expected != null && (expected.DatabaseName != name || expected.DatabaseId != id || expected.CompatLevel != compat))
+            {
+                _c = null;
+                cDisposed = true;
+                Bounded.Run(() => c.Dispose());
+                throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "the reopened catalog does not match the retained metadata");
+            }
+            Meta.DatabaseName = name;
+            Meta.DatabaseId = id;
+            Meta.CompatLevel = compat;
         }
         catch
         {
-            Bounded.Run(() => { try { c.Close(); } finally { c.Dispose(); } });
+            if (!cDisposed)
+            {
+                _c = null;
+                Bounded.Run(() => { try { c.Close(); } finally { c.Dispose(); } });
+            }
             throw;
         }
-        _c = c;
-        var cats = Dmv("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" });
-        if (cats.Count != 1)
-            throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "expected exactly one catalog (Desktop instance)");
-        string name = Convert.ToString(cats[0][0], CultureInfo.InvariantCulture) ?? "";
-        if (name.Length == 0) throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "catalog without a name");
-        c.ChangeDatabase(name);
-        Meta.DatabaseName = name;
-        Meta.DatabaseId = name;
-        Meta.CompatLevel = cats[0][1] == null || cats[0][1] is DBNull ? 0 : Convert.ToInt64(cats[0][1], CultureInfo.InvariantCulture);
     }
 
     /// <summary>After a timeout the session may still be busy, so the next command uses a fresh connection.</summary>
     public void Reset()
     {
         var keep = Meta;
-        Reopen();
+        Reopen(keep);
         keep.DatabaseName = Meta.DatabaseName;
         Meta = keep;
     }
