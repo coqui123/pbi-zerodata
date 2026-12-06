@@ -19,6 +19,8 @@ sys.path.insert(0, SKILL)
 
 from pbz import capabilities, cli, validate  # noqa: E402
 
+EXPECTED_STATUSES = {"supported", "static_only", "approximate", "unavailable", "unknown", "checklist_only", "available"}
+
 
 class CapabilitiesTests(unittest.TestCase):
     def test_statuses_are_closed_and_native_interactions_unavailable(self):
@@ -45,6 +47,20 @@ class CapabilitiesTests(unittest.TestCase):
         self.assertIn(out["features"]["freshness_publication"]["status"], {"unavailable", "unknown"})
         self.assertEqual(out["features"]["doctor"]["status"], "checklist_only")
         self.assertEqual(out["features"]["isolation"]["status"], "checklist_only")
+
+        # Independent oracle: the closed vocabulary written out, not derived from the module.
+        self.assertEqual(len(capabilities.STATUSES), len(EXPECTED_STATUSES))
+        self.assertEqual(set(capabilities.STATUSES), EXPECTED_STATUSES)
+        self.assertEqual(len(out["statuses"]), len(set(out["statuses"])), out["statuses"])
+        self.assertEqual(set(out["statuses"]), EXPECTED_STATUSES)
+        self.assertTrue(set(out["buckets"]) <= EXPECTED_STATUSES, sorted(out["buckets"]))
+        entries = [name for names in out["buckets"].values() for name in names]
+        self.assertEqual(len(entries), len(set(entries)), "a feature is listed in more than one bucket")
+        self.assertEqual(set(entries), set(out["features"]))
+        for status, names in out["buckets"].items():
+            for name in names:
+                self.assertIn(name, out["features"])
+                self.assertEqual(out["features"][name]["status"], status, name)
 
     def test_report_validator_matches_validate_detection(self):
         present = "available" if os.path.exists(validate.REPORT_AUTHOR) else "unavailable"

@@ -645,14 +645,41 @@ class RecoveryHonestyTests(unittest.TestCase):
     def test_pending_recovery_blocks_every_pull(self):
         self._journal({"version": 1, "state": "APPLYING", "entries": []})
         before = file_map(self.ws.mirror)
+        before_root = file_map(self.ws.root)
+        before_private = file_map(self.ws.private)
         for kwargs in ({}, {"force": True}, {"rebase": True}):
             out = mirror.pull(self.ws, self.project, **kwargs)
             self.assertEqual(out["result"], "RECOVERY_REQUIRED")
             self.assertEqual(file_map(self.ws.mirror), before)
+            self.assertEqual(file_map(self.ws.root), before_root)
+            self.assertEqual(file_map(self.ws.private), before_private)
+
+    def _assert_private_evidence_preserved(self, before_private):
+        # A refused operation leaves the private recovery evidence untouched:
+        # no key is removed and every pre-existing non-guard key survives
+        # byte-identical.
+        # The single tolerated addition is the recovery guard at its exact
+        # path under the transaction directory: recover() creates
+        # .commit-lock.recover (one NUL byte) on every attempt and never
+        # removes it, by design, so all recoverers share one inode across the
+        # rename/create gap. A leftover .commit-lock or .claim-<pid> file is
+        # not tolerated: both are removed before recover() returns.
+        after_private = file_map(self.ws.private)
+        guard = os.path.relpath(
+            os.path.join(mirror._transaction_dir(self.ws, self.project),
+                         ".commit-lock.recover"),
+            self.ws.private).replace("\\", "/")
+        self.assertEqual(set(before_private) - set(after_private), set())
+        self.assertLessEqual(set(after_private) - set(before_private), {guard})
+        for key, payload in before_private.items():
+            if key != guard:
+                self.assertEqual(after_private[key], payload)
 
     def test_malformed_journal_refuses_restore_without_payload(self):
         self._journal({"version": 1, "state": SECRET, "entries": [{"note": SECRET}]})
         before = file_map(self.ws.root)
+        before_private = file_map(self.ws.private)
+        before_outside = sorted(os.listdir(self.tmp.name))
         pending = mirror.pending_recovery(self.ws, self.project)
         self.assertEqual(pending, [{"id": "tx1", "state": "INVALID"}])
         self.assertNotIn(SECRET, json.dumps(pending))
@@ -662,6 +689,8 @@ class RecoveryHonestyTests(unittest.TestCase):
         self.assertNotIn(SECRET, blob)
         self.assertNotIn("note", blob)
         self.assertEqual(file_map(self.ws.root), before)
+        self._assert_private_evidence_preserved(before_private)
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), before_outside)
 
     def _assert_journal_refused(self, state):
         # One isolated journal fault, written for tx1 by the caller. The pending
@@ -780,6 +809,9 @@ class RecoveryHonestyTests(unittest.TestCase):
         journal = os.path.join(outside, "journal.json")
         with open(journal, encoding="utf-8") as handle:
             before = handle.read()
+        trees = (self.ws.root, self.ws.mirror, self.ws.private)
+        before_trees = [file_map(tree) for tree in trees]
+        before_outside = sorted(os.listdir(self.tmp.name))
         try:
             pending = mirror.pending_recovery(self.ws, self.project)
             self.assertEqual(pending, [{"id": "tx1", "state": "UNREADABLE"}])
@@ -788,6 +820,10 @@ class RecoveryHonestyTests(unittest.TestCase):
             self.assertEqual(out["result"], "RECOVERY_REQUIRED")
             with open(journal, encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), before)
+            self.assertEqual(file_map(self.ws.root), before_trees[0])
+            self.assertEqual(file_map(self.ws.mirror), before_trees[1])
+            self._assert_private_evidence_preserved(before_trees[2])
+            self.assertEqual(sorted(os.listdir(self.tmp.name)), before_outside)
         finally:
             os.rmdir(link)
 

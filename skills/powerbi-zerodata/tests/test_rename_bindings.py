@@ -24,6 +24,17 @@ class RenameBindingsTests(unittest.TestCase):
     _project = fixtures.ModelingAtomicTests._project
     _column_project = fixtures.ModelingAtomicTests._column_project
 
+    def _assert_refused(self, ws, code, action):
+        """Full refusal contract: `action()` raises `code`, commits nothing, and leaves the mirror byte-identical."""
+        before = _bytes(ws.mirror)
+        with patch("pbz.rename.commit_bytes") as commit:
+            with self.assertRaises(PbzError) as caught:
+                action()
+        self.assertEqual(caught.exception.code, code)
+        commit.assert_not_called()
+        self.assertEqual(_bytes(ws.mirror), before)
+        return caught.exception
+
     def test_column_rename_to_other_tables_column_name_succeeds(self):
         obj = {"projections": [
             {"Column": {"Expression": {"SourceRef": {"Entity": table}}, "Property": name},
@@ -1491,9 +1502,7 @@ class RenameBindingsTests(unittest.TestCase):
         _write(os.path.join(mdef, "tables", "ΟΣ.tmdl"),
                "table 'ΟΣ'\n\tcolumn Amount\n\t\tdataType: int64\n")
         with patch("pbz.rename.translated_names", return_value={"ος"}):
-            with self.assertRaises(PbzError) as caught:
-                rename.rename(ws, project, "table", "ΟΣ", "Revenue")
-        self.assertEqual(caught.exception.code, "UNSUPPORTED")
+            self._assert_refused(ws, "UNSUPPORTED", lambda: rename.rename(ws, project, "table", "ΟΣ", "Revenue"))
 
     def test_table_rename_into_extension_entity_name_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1501,9 +1510,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales", "measures": [{"name": "A", "expression": "1"}]},
             {"name": "Revenue", "measures": [{"name": "B", "expression": "2"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Revenue")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "Sales", "Revenue"))
 
     def test_table_rename_source_lookup_folds_sigma(self):
         ws, project, mdef = self._column_project()
@@ -1572,9 +1579,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales", "measures": [{"name": "Total", "expression": "2"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "measure", "Net", "Total")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "measure", "Net", "Total"))
 
     def test_table_rename_report_extension_measure_follows(self):
         ws, project, _mdef, path = self._report_project({"refs": [{"queryRef": "Sales.Ext"}]})
@@ -1672,9 +1677,8 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Net", "expression": "7"},
                                             {"name": "Total", "expression": "SUMX('Sales', [Net])"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Net", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Net", table="Sales"))
 
     def test_measure_rename_into_column_on_other_table_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1685,17 +1689,14 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Total", "expression": "SUMX('Other', [Margin])"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "measure", "Margin", "Net")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "measure", "Margin", "Net"))
 
     def test_column_rename_destination_string_owned_by_longer_table_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sales.Amount"}]})
         _write(os.path.join(mdef, "tables", "Sales.Region.tmdl"),
                "table 'Sales.Region'\n\tcolumn Value\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Region.Value", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Region.Value", table="Sales"))
 
     def test_table_rename_destination_string_owned_by_longer_table_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sales.Region.Amount"}]})
@@ -1703,9 +1704,7 @@ class RenameBindingsTests(unittest.TestCase):
                "table Sales\n\tcolumn 'Region.Amount'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Revenue.Region.tmdl"),
                "table 'Revenue.Region'\n\tcolumn Amount\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Revenue")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "Sales", "Revenue"))
 
     def test_column_rename_destination_extending_extension_path_allowed(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1724,9 +1723,8 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"projections": [fld]})
         _write(os.path.join(mdef, "tables", "Other.tmdl"),
                "table Other\n\tcolumn Amount\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Other.Amount", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Other.Amount", table="Sales"))
 
     def test_column_rename_bare_destination_extending_other_path_refused(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"},
@@ -1734,9 +1732,8 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"projections": [fld]})
         _write(os.path.join(mdef, "tables", "Other.tmdl"),
                "table Other\n\tcolumn Metric\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Other.Metric.Level", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Other.Metric.Level", table="Sales"))
 
     def test_table_rename_destination_extending_new_namespace_path_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Orders.Region.Amount.Level"}]})
@@ -1744,9 +1741,7 @@ class RenameBindingsTests(unittest.TestCase):
                "table Orders\n\tcolumn 'Region.Amount.Level'\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Sales.Region.tmdl"),
                "table 'Sales.Region'\n\tcolumn Amount\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Orders", "Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "Orders", "Sales"))
 
     def test_table_rename_retained_suffix_destination_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.X.Level"}]})
@@ -1754,17 +1749,14 @@ class RenameBindingsTests(unittest.TestCase):
                "table A\n\tcolumn X\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "B.X.tmdl"),
                "table 'B.X'\n\tcolumn Level\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "A", "B")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "A", "B"))
 
     def test_column_rename_wrapped_destination_owned_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sum(Sales.Amount)"}]})
         _write(os.path.join(mdef, "tables", "Odd.tmdl"),
                "table 'Sum(Sales'\n\tcolumn 'Revenue)'\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Revenue", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Revenue", table="Sales"))
 
     def test_table_rename_destination_extending_new_entity_extension_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.X.Y.Level"}]})
@@ -1773,9 +1765,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "B.X", "measures": [{"name": "Y", "expression": "1"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "A", "B")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "A", "B"))
 
     def test_table_rename_wrapped_destination_inner_path_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sum(A.X.Level)"}]})
@@ -1783,9 +1773,7 @@ class RenameBindingsTests(unittest.TestCase):
                "table A\n\tcolumn X\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "B.X.tmdl"),
                "table 'B.X'\n\tcolumn Level\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "A", "B")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "A", "B"))
 
     def test_table_rename_to_shorter_name_own_extension_path_follows(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "Sales.Region.Total.Level"}]})
@@ -1843,9 +1831,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Old", "measures": [{"name": "M", "expression": "1"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Old", "Dest")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "Old", "Dest"))
 
     def test_table_rename_emitting_unrecognizable_variation_path_refused(self):
         hl = {"HierarchyLevel": {"Expression": {"Hierarchy": {
@@ -1856,9 +1842,7 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"projections": [hl]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn OrderDate\n\t\tdataType: dateTime\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Calendar")
-        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "Sales", "Calendar"))
 
     def test_table_rename_unrecognizable_path_not_masked_by_longer_column(self):
         hl = {"HierarchyLevel": {"Expression": {"Hierarchy": {
@@ -1869,9 +1853,7 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"projections": [hl]})
         _write(os.path.join(mdef, "tables", "Sales.tmdl"),
                "table Sales\n\tcolumn OrderDate\n\t\tdataType: dateTime\n\tcolumn 'OrderDate.Calendar'\n\t\tdataType: string\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Calendar")
-        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "Sales", "Calendar"))
 
     def test_table_rename_unrecognizable_extension_path_unicode_name_refused(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "İ.M.Calendar.Year"}]})
@@ -1882,9 +1864,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "İ", "measures": [{"name": "M", "expression": "1"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "İ", "Calendar")
-        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "İ", "Calendar"))
 
     def test_table_rename_literal_destination_not_reparsed_as_wrapper(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Totals"}}, "Property": "Amount)"},
@@ -1940,9 +1920,8 @@ class RenameBindingsTests(unittest.TestCase):
                    "table Sales\n\tcolumn Cost\n\t\tdataType: int64\n")
             _write(os.path.join(mdef, "tables", "Sales.Region.tmdl"),
                    "table 'Sales.Region'\n\tcolumn Amount\n\t\tdataType: int64\n")
-            with self.assertRaises(PbzError) as caught:
-                rename.rename(ws, project, "column", "Cost", new_name, table="Sales")
-            self.assertEqual(caught.exception.code, "NAME_TAKEN")
+            self._assert_refused(ws, "NAME_TAKEN",
+                                 lambda: rename.rename(ws, project, "column", "Cost", new_name, table="Sales"))
 
     def test_column_rename_destination_extension_with_mark_inside_name_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1950,9 +1929,8 @@ class RenameBindingsTests(unittest.TestCase):
                "table Sales\n\tcolumn Cost\n\t\tdataType: int64\n")
         _write(os.path.join(mdef, "tables", "Sales.Region.tmdl"),
                "table 'Sales.Region'\n\tcolumn Amount\n\t\tdataType: int64\n")
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Cost", "Region.Amount.İSales.Year", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(
+            ws, project, "column", "Cost", "Region.Amount.İSales.Year", table="Sales"))
 
     def test_column_rename_extension_bare_and_spaced_refs_stay_row_context_follows(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1984,9 +1962,8 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "M", "expression": "SUM([Amount])"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "column", "Amount", "Total", table="Sales")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "column", "Amount", "Total", table="Sales"))
 
     def test_table_rename_capturing_extension_var_refused(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -1998,9 +1975,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [
                 {"name": "M", "expression": "VAR Batch = 1 RETURN COUNTROWS(Sales)"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Batch")
-        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self._assert_refused(ws, "AMBIGUOUS", lambda: rename.rename(ws, project, "table", "Sales", "Batch"))
 
     def test_column_rename_return_keyword_not_a_spaced_qualifier(self):
         ws, project, mdef, path = self._report_project({"refs": []})
@@ -2739,9 +2714,7 @@ class RenameBindingsTests(unittest.TestCase):
     def test_table_rename_breaking_wrapper_refused(self):
         ws, project, mdef, path = self._report_project(
             {"refs": [{"queryRef": "Sum(Sales.Amount)"}]})
-        with self.assertRaises(PbzError) as ctx:
-            rename.rename(ws, project, "table", "Sales", "Sales(")
-        self.assertEqual(ctx.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "table", "Sales", "Sales("))
         got = json.loads(path.read_text())["refs"][0]["queryRef"]
         self.assertEqual(got, "Sum(Sales.Amount)")
 
@@ -2787,9 +2760,7 @@ class RenameBindingsTests(unittest.TestCase):
             outside.unlink(missing_ok=True)
             return  # Windows may not grant symlink creation.
         try:
-            with self.assertRaises(PbzError) as ctx:
-                rename.rename(ws, project, "measure", "Keep", "Margin")
-            self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+            self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
         finally:
             outside.unlink(missing_ok=True)
 
@@ -2927,9 +2898,7 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path = Path(project.mirror_report, "definition", "reportExtensions.json")
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Total", "expression": "2"}]}]}))
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "measure", "Net", "Total")
-        self.assertEqual(caught.exception.code, "NAME_TAKEN")
+        self._assert_refused(ws, "NAME_TAKEN", lambda: rename.rename(ws, project, "measure", "Net", "Total"))
 
     def test_verify_report_parse_failure_refuses_and_pbzerror_passes_through(self):
         ws, project, mdef, _path = self._report_project({})

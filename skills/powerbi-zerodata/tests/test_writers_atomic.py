@@ -34,7 +34,30 @@ def _bytes(root: str) -> dict[str, bytes]:
     return out
 
 
+def _second_write_fault():
+    """common.write_text that fails from the second call on, recording what each call did."""
+    real = common.write_text
+    calls = {"n": 0, "attempted": [], "completed": [], "failed": []}
+
+    def boom(path, text, bom=b"", *, root=None, **_kw):
+        calls["n"] += 1
+        calls["attempted"].append(path)
+        if calls["n"] >= 2:
+            calls["failed"].append(path)
+            raise OSError("disk")
+        result = real(path, text, bom, root=root)
+        calls["completed"].append(path)
+        return result
+
+    return boom, calls
+
+
 class WritersAtomicTests(unittest.TestCase):
+    def _assert_fired_after_first(self, calls):
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual(calls["completed"], calls["attempted"][:1], "the first write did not complete first")
+
     def _project(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -55,20 +78,14 @@ class WritersAtomicTests(unittest.TestCase):
     def test_format_apply_rolls_back(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
+        boom, calls = _second_write_fault()
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 daxfmt.run(ws, project, apply=True)
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertGreaterEqual(calls["n"], 2)
+        self._assert_fired_after_first(calls)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
@@ -91,20 +108,14 @@ class WritersAtomicTests(unittest.TestCase):
                "\tpartition Sales = m\n\t\tmode: import\n"
                "\t\tsource = let x = 1 in x\n")
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
+        boom, calls = _second_write_fault()
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 refreshpolicy.set_policy(ws, project, "Sales", "When", 1, "year", 1, "month")
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertGreaterEqual(calls["n"], 2)
+        self._assert_fired_after_first(calls)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(Path(expr).read_text(encoding="utf-8"), "expression Kept = 1\n")
         self.assertNotIn("refreshPolicy", Path(os.path.join(mdef, "tables", "Sales.tmdl")).read_text(encoding="utf-8"))

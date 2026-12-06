@@ -81,17 +81,20 @@ class ImageAtomicTests(unittest.TestCase):
         self.assertEqual(self._maps(ws, project), before)
 
         ws, project, png = self._project(report='{"resourcePackages":[]}\n', visual="{")
-        before = self._maps(ws, project)
         images.add(ws, project, png)
         item = images.registered(common.read_text(images._report_json(project.mirror_report))[0])
         self.assertEqual(len(item), 1)
         name = next(iter(item))
+        # Taken after the successful add: the refused remove must leave the pending image's
+        # bytes, the report registration and every other pending file exactly as they are.
+        before = self._maps(ws, project)
         with self.assertRaises(PbzError) as caught:
             images.remove(ws, project, name)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("visual.json", caught.exception.detail.replace("\\", "/"))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertTrue(os.path.isfile(os.path.join(images._pending_dir(ws, project), name)))
+        self.assertEqual(self._maps(ws, project), before)
 
     def test_mid_commit_restores_mirror_and_pending_including_orphan(self):
         ws, project, png = self._project()

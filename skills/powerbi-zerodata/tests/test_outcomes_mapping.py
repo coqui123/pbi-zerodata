@@ -246,15 +246,41 @@ class OutcomeMappingTests(unittest.TestCase):
         self.assertTrue(recover_problems(out, bad, 0))
 
     def test_validate_only_appends_no_evidence(self):
-        self._cli(["check", "--validate-only", "{}"])
+        # The same valid spec as test_plan_cli.test_check_accepts_rls_and_perf_specs.
+        spec_doc = {"checks": [
+            {"id": "r1", "kind": "rls", "expect": "EMPTY", "role": "Region Reader"},
+            {"id": "p1", "kind": "perf", "query": "EVALUATE {1}", "expect": "NOT_SLOWER"},
+        ]}
+        spec = json.dumps(spec_doc)
         path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-        else:
-            text = ""
+
+        def evidence_text():
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    return f.read()
+            return ""
+
+        rc, body = self._cli(["check", spec, "--validate-only"])
+        self.assertEqual(rc, 0, body)
+        self.assertIs(body["spec_valid"], True)
+        text = evidence_text()
         self.assertEqual(text.strip(), "")
         self.assertIsNone(evidence.summarize("check", None, {"verb": "check validate", "spec_valid": True}))
+
+        # Control: the same spec without --validate-only does append evidence. The engine-bound run is
+        # replaced by a fixed result; the CLI's evidence path is the real one.
+        seen = []
+
+        def run_checks(ws, project, spec_arg):
+            seen.append(spec_arg)
+            return {"verb": "check", "results": [{"id": "r1", "status": "PASS"}, {"id": "p1", "status": "PASS"}]}
+
+        with patch("pbz.checks.run_checks", run_checks):
+            rc, body = self._cli(["check", spec])
+        self.assertEqual(rc, 0, body)
+        self.assertEqual(seen, [spec_doc])
+        lines = [json.loads(line) for line in evidence_text().splitlines() if line.strip()]
+        self.assertEqual(sorted(line["scope"] for line in lines), ["check:p1", "check:r1"])
 
     def test_synth_evidence_is_scoped_by_name(self):
         evidence.record(self.ws, self.project, "synth-test", "run", {"name": "alpha", "result": "ERROR:SYNTAX"})

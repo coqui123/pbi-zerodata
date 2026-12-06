@@ -152,11 +152,16 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(r['scope'],'worksheet-cell-text')
 
     def test_macros_external_workbooks_and_unsafe_archives_refused(self):
-        for data in [workbook(macro=True),workbook(extra={'xl/externalLinks/externalLink1.xml':'fake'}),
-                     workbook(extra={'../outside.xml':'fake'}),workbook(dtd=True)]:
-            with self.subTest():
+        cases=[('macro-vba-project',workbook(macro=True)),
+               ('external-workbook-link',workbook(extra={'xl/externalLinks/externalLink1.xml':'fake'})),
+               ('parent-directory-part',workbook(extra={'../outside.xml':'fake'})),
+               ('worksheet-dtd-entity',workbook(dtd=True))]
+        for label,data in cases:
+            with self.subTest(case=label):
                 p=self.source('test.xlsx',data);r=consent.request(self.ws,str(p));self.approve(r)
-                with self.assertRaises(PbzError):consent.read(self.ws,r['id'])
+                with self.assertRaises(PbzError) as e:consent.read(self.ws,r['id'])
+                self.assertEqual(e.exception.code,'UNSUPPORTED')
+                self.assertNotIn('CANARY',str(e.exception))
 
     def test_utf16_dtd_is_also_refused(self):
         raw=workbook();source=zipfile.ZipFile(io.BytesIO(raw));buf=io.BytesIO()
@@ -166,7 +171,9 @@ class ConsentTests(unittest.TestCase):
                 if name=='xl/worksheets/sheet1.xml':data=('<!DOCTYPE worksheet [<!ENTITY x "CANARY">]>'+data.decode()).encode('utf-16')
                 dest.writestr(name,data)
         r=consent.request(self.ws,str(self.source('utf16.xlsx',buf.getvalue())));self.approve(r)
-        with self.assertRaises(PbzError):consent.read(self.ws,r['id'])
+        with self.assertRaises(PbzError) as e:consent.read(self.ws,r['id'])
+        self.assertEqual(e.exception.code,'UNSUPPORTED')
+        self.assertNotIn('CANARY',str(e.exception))
 
     def test_unknown_binary_is_unsupported_and_known_images_metadata_only(self):
         with self.assertRaises(PbzError) as e:consent.request(self.ws,str(self.source('file.bin')))
@@ -190,19 +197,26 @@ class ConsentTests(unittest.TestCase):
 
     def test_png_rejects_wrong_scope_or_broken_pixel_stream(self):
         p=self.source('brand.png',png());r=consent.request(self.ws,str(p),'reference');self.approve(r)
-        with self.assertRaises(PbzError):consent.approved_png(self.ws,r['id'])
+        with self.assertRaises(PbzError) as e:consent.approved_png(self.ws,r['id'])
+        self.assertEqual(e.exception.code,'CONSENT_REQUIRED')
+        self.assertNotIn('CANARY',str(e.exception))
         p.write_bytes(png(broken_pixels=True));r=consent.request(self.ws,str(p),'brand-asset');self.approve(r)
-        with self.assertRaises(PbzError):consent.approved_png(self.ws,r['id'])
+        with self.assertRaises(PbzError) as e:consent.approved_png(self.ws,r['id'])
+        self.assertEqual(e.exception.code,'UNSUPPORTED')
+        self.assertNotIn('CANARY',str(e.exception))
 
     def test_model_report_cache_private_and_credentials_are_never_approved(self):
         files=['Model.SemanticModel/definition/model.json','Report.Report/definition/page.json',
                '.pbi/anything.txt','.pbz/policy.json','.aws/config.json','.env','model.tmdl','model.pbix','cache.abf.stale']
         for name in files:
-            with self.subTest(name=name),self.assertRaises(PbzError):
-                consent.request(self.ws,str(self.source(name)))
+            with self.subTest(name=name):
+                with self.assertRaises(PbzError) as e:
+                    consent.request(self.ws,str(self.source(name)))
+                self.assertEqual(e.exception.code,'PROTECTED_SOURCE')
         self.private.mkdir(exist_ok=True)
         private=self.private/'anything.txt';private.write_text('FAKE',encoding='utf-8')
-        with self.assertRaises(PbzError):consent.request(self.ws,str(private))
+        with self.assertRaises(PbzError) as e:consent.request(self.ws,str(private))
+        self.assertEqual(e.exception.code,'PROTECTED_SOURCE')
 
     def test_canonical_private_alias_cannot_receive_consent(self):
         real = self.private
@@ -238,9 +252,13 @@ class ConsentTests(unittest.TestCase):
         with self.assertRaises(PbzError):consent.request(self.ws,str(link))
 
     def test_bad_ids_purpose_and_network_path_refused(self):
-        with self.assertRaises(PbzError):consent.status(self.ws,'../key')
-        with self.assertRaises(PbzError):consent.request(self.ws,str(self.source()),'CANARY purpose')
-        with self.assertRaises(PbzError):consent.request(self.ws,r'\\server\share\file.txt')
+        with self.assertRaises(PbzError) as e:consent.status(self.ws,'../key')
+        self.assertEqual(e.exception.code,'BAD_REQUEST')
+        with self.assertRaises(PbzError) as e:consent.request(self.ws,str(self.source()),'CANARY purpose')
+        self.assertEqual(e.exception.code,'BAD_REQUEST')
+        self.assertNotIn('CANARY',str(e.exception))
+        with self.assertRaises(PbzError) as e:consent.request(self.ws,r'\\server\share\file.txt')
+        self.assertEqual(e.exception.code,'UNSAFE_PATH')
 
     def test_read_limits_fail_before_returning_partial_content(self):
         p=self.source(data=b'SYNTHETIC'*20);r=consent.request(self.ws,str(p));self.approve(r)

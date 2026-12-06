@@ -136,17 +136,27 @@ class ScaffoldAtomicTests(unittest.TestCase):
         before = _bytes(ws.mirror)
         real = common.write_text
         calls = {"n": 0}
+        attempted, completed, failed = [], [], []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             calls["n"] += 1
+            attempted.append(path)
             if calls["n"] >= 2:
+                failed.append(path)
                 raise OSError("disk")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            completed.append(path)
+            return result
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]"])
         self.assertEqual(caught.exception.code, "FAILED")
+        # The fault fired at the second write, after the first write completed.
+        self.assertGreaterEqual(calls["n"], 2, attempted)
+        self.assertTrue(failed, "the injected write fault never fired")
+        self.assertEqual(failed[0], attempted[1])
+        self.assertEqual(completed, attempted[:1])
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 

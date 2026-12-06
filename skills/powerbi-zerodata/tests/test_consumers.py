@@ -294,16 +294,38 @@ def main() -> int:
     lst = keep(consumers.list_(ws, project))
     man = next(c for c in lst["consumers"] if c["kind"] == "manual")
     check(man.get("unresolved") == 1, f"manual unresolved count: {man}")
+    def registry_snapshot():
+        # The registry file and every file and directory of the private consumer cache, by content.
+        snap = {}
+        reg_path = os.path.join(ws.root, *consumers.REG)
+        if os.path.lexists(reg_path):
+            with open(reg_path, "rb") as f:
+                snap["registry"] = f.read()
+        cache = os.path.join(ws.private, consumers.CACHE)
+        for current, dirs, names in os.walk(cache):
+            for name in dirs:
+                snap[os.path.relpath(os.path.join(current, name), ws.private)] = "<dir>"
+            for name in names:
+                path = os.path.join(current, name)
+                with open(path, "rb") as f:
+                    snap[os.path.relpath(path, ws.private)] = f.read()
+        return snap
+
+    before = registry_snapshot()
+    check("registry" in before, "the registry is missing before the refused adds")
     try:
         consumers.add(ws, project, pbix)
         check(False, "duplicate consumer accepted")
     except PbzError as e:
         check(e.code == "NAME_TAKEN", f"duplicate: {e.code}")
+    check(registry_snapshot() == before, "a refused duplicate consumer changed the registry or the cache")
+    before = registry_snapshot()
     try:
         consumers.add(ws, project, os.path.join(ws.mirror, "Parity.Report"))
         check(False, "mirror registered as a consumer")
     except PbzError as e:
         check(e.code == "BAD_REQUEST", f"mirror consumer: {e.code}")
+    check(registry_snapshot() == before, "a refused mirror consumer changed the registry or the cache")
 
     # ---------------------------------------------------------------- missing coverage blocks removal
     rdl = os.path.join(files, "Paged.rdl")

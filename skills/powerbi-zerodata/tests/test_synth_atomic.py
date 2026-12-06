@@ -286,14 +286,49 @@ class SynthAtomicTests(unittest.TestCase):
         canary = target.with_name("CANARY-HARD.tmdl")
         with open(canary, "wb") as f:
             f.write(b"CANARY-HARD")
-        os.link(canary, target.with_name("linked-" + canary.name))
+        linked = target.with_name("linked-" + canary.name)
+        os.link(canary, linked)
+        hardlinked = {os.path.normcase(os.path.abspath(str(p))) for p in (canary, linked)}
+        opened, reads, guarded = [], [], []
+        real_open = open
+        real_source_id = synth._source_id
+
+        # Sentinel on the only read entry point of _capture_source (builtins.open): any open of a
+        # hardlinked source is recorded, and reading its handle raises like the swapped-handle test.
+        def sentinel(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and \
+                    os.path.normcase(os.path.abspath(os.fspath(path))) in hardlinked:
+                opened.append(os.fspath(path))
+
+                def refuse(*_a, **_k):
+                    reads.append(os.fspath(path))
+                    raise AssertionError("the hardlinked source was read before the refusal")
+
+                handle.read = refuse
+            return handle
+
+        # The link guard (lstat + st_nlink) runs in _source_id during the inventory, before any open.
+        def guard(path):
+            try:
+                return real_source_id(path)
+            except PbzError as e:
+                guarded.append((os.path.normcase(os.path.abspath(path)), e.code))
+                raise
+
         before = _files(self.dest)
-        with self.assertRaises(PbzError) as caught:
-            synth.build(self.ws, self.project, rows=20, seed=1)
+        with patch("builtins.open", sentinel), patch("pbz.synth._source_id", guard):
+            with self.assertRaises(PbzError) as caught:
+                synth.build(self.ws, self.project, rows=20, seed=1)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertNotIn("CANARY-HARD", str(caught.exception))
         self.assertEqual(_files(self.dest), before)
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
+        self.assertEqual(opened, [])
+        self.assertEqual(reads, [])
+        self.assertEqual(len(guarded), 1)
+        self.assertIn(guarded[0][0], hardlinked)
+        self.assertEqual(guarded[0][1], "UNSAFE_PATH")
 
     def test_replacement_between_check_and_read_is_refused(self):
         real_open = open

@@ -48,6 +48,53 @@ class PullRefusalTests(unittest.TestCase):
         self.project = self.ws.project()
         mirror.pull(self.ws, self.project)
 
+    def _refusal_snapshot(self):
+        """Every pull-published state a refusal must leave as it was."""
+        from pbz import tokens
+        return {
+            "mirror": file_map(self.ws.mirror),
+            "base": file_map(mirror.base_dir(self.ws, self.project)),
+            "manifest": file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))),
+            "token_map": file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)),
+            "private": file_map(self.ws.private),
+        }
+
+    def _assert_refusal_unchanged(self, before):
+        after = self._refusal_snapshot()
+        for key, value in before.items():
+            self.assertEqual(after[key], value, key)
+        self.assertTrue(no_tmp(self.ws.root))
+        self.assertTrue(no_tmp(self.ws.private))
+
+    def _earlier_pending_edit(self, later_rel):
+        """Give a distinct source file that pull enumerates before `later_rel` a real edit.
+
+        Order is taken from `project_files(project, ws)`, the list `_pull_body` captures in.
+        """
+        order = [rel for rel, _real in mirror.project_files(self.project, self.ws)]
+        rel, real = next((r, p) for r, p in mirror.project_files(self.project)
+                         if r != later_rel and r.lower().endswith(".tmdl")
+                         and os.path.isfile(os.path.join(self.ws.mirror, *r.split("/"))))
+        self.assertLess(order.index(rel), order.index(later_rel))
+        with open(real, "ab") as f:
+            f.write(b"\n")
+        mirror_path = os.path.join(self.ws.mirror, *rel.split("/"))
+        base_path = os.path.join(mirror.base_dir(self.ws, self.project), *rel.split("/"))
+        with open(mirror_path, "rb") as f, open(base_path, "rb") as g:
+            published = (f.read(), g.read())
+        return rel, mirror_path, base_path, published
+
+    def _assert_earlier_edit_unpublished_then_publishes(self, earlier, restore):
+        # The earlier edit is absent after the refusal, and is a real change: once the
+        # late fault is repaired, a forced pull publishes it.
+        _rel, mirror_path, base_path, published = earlier
+        with open(mirror_path, "rb") as f, open(base_path, "rb") as g:
+            self.assertEqual((f.read(), g.read()), published)
+        restore()
+        self.assertEqual(mirror.pull(self.ws, self.project, force=True)["result"], "PULLED")
+        with open(mirror_path, "rb") as f:
+            self.assertNotEqual(f.read(), published[0])
+
     def _enumeration_refusal(self, root_error):
         from unittest.mock import patch
         from pbz import tokens
@@ -96,10 +143,14 @@ class PullRefusalTests(unittest.TestCase):
     def test_bad_utf8_later_file_changes_nothing(self):
         files = mirror.project_files(self.project)
         rel, real = files[-1]
+        earlier = self._earlier_pending_edit(rel)
+        with open(real, "rb") as f:
+            good = f.read()
         with open(real, "wb") as f:
             f.write(b"\xff\xfe not utf-8")
         before_m = file_map(self.ws.mirror)
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "REFUSED")
@@ -109,21 +160,31 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertTrue(no_tmp(self.ws.root))
         self.assertTrue(no_tmp(self.ws.private))
+        self._assert_refusal_unchanged(before)
+
+        def restore():
+            with open(real, "wb") as f:
+                f.write(good)
+        self._assert_earlier_edit_unpublished_then_publishes(earlier, restore)
 
     def test_late_rebase_base_decode_is_closed(self):
         files = mirror.project_files(self.project)
         rel, real = files[-1]
         mirror_path = os.path.join(self.ws.mirror, *rel.split("/"))
         base = os.path.join(mirror.base_dir(self.ws, self.project), *rel.split("/"))
+        earlier = self._earlier_pending_edit(rel)
         with open(mirror_path, "ab") as f:
             f.write(b"\n")
         text, _bom = common.read_text(real)
         with open(real, "wb") as f:
             f.write(text.encode("utf-8") + b"\n")
+        with open(base, "rb") as f:
+            good_base = f.read()
         with open(base, "wb") as f:
             f.write(b"\xff rebase-secret")
         before = (file_map(self.ws.mirror), file_map(mirror.base_dir(self.ws, self.project)),
                   file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))))
+        before_state = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, rebase=True)
         self.assertEqual(caught.exception.code, "REFUSED")
@@ -133,6 +194,12 @@ class PullRefusalTests(unittest.TestCase):
                           file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))), before)
         self.assertTrue(no_tmp(self.ws.root))
         self.assertTrue(no_tmp(self.ws.private))
+        self._assert_refusal_unchanged(before_state)
+
+        def restore():
+            with open(base, "wb") as f:
+                f.write(good_base)
+        self._assert_earlier_edit_unpublished_then_publishes(earlier, restore)
 
     def test_malformed_pbir_refuses_before_publish(self):
         from pbz import tokens
@@ -144,6 +211,7 @@ class PullRefusalTests(unittest.TestCase):
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_tm = file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path))
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "REFUSED")
@@ -153,6 +221,7 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
+        self._assert_refusal_unchanged(before)
         blob = b"".join(file_map(self.ws.mirror).values())
         self.assertNotIn(b"CANARY-SECRET", blob)
 
@@ -194,11 +263,13 @@ class PullRefusalTests(unittest.TestCase):
         with open(real, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         before_m = file_map(self.ws.mirror)
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertNotIn("CANARY-NEST", str(caught.exception))
         self.assertEqual(file_map(self.ws.mirror), before_m)
+        self._assert_refusal_unchanged(before)
 
     def test_non_object_pbir_root_is_refused(self):
         from pbz import tokens
@@ -210,6 +281,7 @@ class PullRefusalTests(unittest.TestCase):
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_tm = file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path))
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "REFUSED")
@@ -219,6 +291,7 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
+        self._assert_refusal_unchanged(before)
 
     def test_parent_junction_under_mirror_refuses_publish(self):
         import subprocess
@@ -241,6 +314,7 @@ class PullRefusalTests(unittest.TestCase):
         before_m = file_map(self.ws.mirror)
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
@@ -250,6 +324,7 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertTrue(no_tmp(outside))
         self.assertTrue(no_tmp(self.ws.mirror))
+        self._assert_refusal_unchanged(before)
         # cleanup junction so TemporaryDirectory can remove the tree
         os.rmdir(definition)
         os.rename(held, definition)
@@ -281,6 +356,7 @@ class PullRefusalTests(unittest.TestCase):
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_out = file_map(outside)
+        before = self._refusal_snapshot()
         with self.assertRaises(common.PbzError) as caught:
             mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
@@ -290,6 +366,7 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(outside), before_out)
         self.assertTrue(no_tmp(self.ws.mirror))
         self.assertTrue(no_tmp(outside))
+        self._assert_refusal_unchanged(before)
 
     def test_rebase_input_under_junction_is_refused_before_read(self):
         import subprocess
@@ -354,6 +431,7 @@ class PullRefusalTests(unittest.TestCase):
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_out = file_map(outside)
+        before = self._refusal_snapshot()
         try:
             with patch("builtins.open", watch):
                 with self.assertRaises(common.PbzError) as caught:
@@ -368,6 +446,7 @@ class PullRefusalTests(unittest.TestCase):
             self.assertEqual(file_map(outside), before_out)
             self.assertTrue(no_tmp(self.ws.mirror))
             self.assertTrue(no_tmp(outside))
+            self._assert_refusal_unchanged(before)
         finally:
             os.rmdir(parent)
             os.rename(held, parent)
@@ -396,6 +475,7 @@ class PullRefusalTests(unittest.TestCase):
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_tm = file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path))
         before_out = file_map(outside)
+        before = self._refusal_snapshot()
         try:
             with self.assertRaises(common.PbzError) as caught:
                 mirror.pull(self.ws, self.project, force=True)
@@ -406,6 +486,7 @@ class PullRefusalTests(unittest.TestCase):
             self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
             self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
             self.assertEqual(file_map(outside), before_out)
+            self._assert_refusal_unchanged(before)
         finally:
             os.rmdir(report)
             os.rename(held, report)
@@ -437,12 +518,14 @@ class PullRefusalTests(unittest.TestCase):
         def boom(*_a, **_k):
             raise common.PbzError("REFUSED", "CANARY-SECRET-DETAIL")
 
+        before = self._refusal_snapshot()
         with patch.object(tokens, "tokenize_pbir", boom):
             with self.assertRaises(common.PbzError) as caught:
                 mirror.pull(self.ws, self.project, force=True)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, rel)
         self.assertNotIn("CANARY-SECRET-DETAIL", str(caught.exception))
+        self._assert_refusal_unchanged(before)
 
 
 if __name__ == "__main__":

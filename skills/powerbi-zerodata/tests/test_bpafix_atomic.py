@@ -21,6 +21,33 @@ from pbz import common, fix, mirror  # noqa: E402
 ROLLBACK_REGISTRY = []
 
 
+class _WriteFault:
+    """Stands in for common.write_text and forwards *args/**kwargs to the real one.
+
+    Fails once at call `at`; with persistent=True every later call fails too.
+    Records every attempted path.
+    """
+
+    def __init__(self, *, at, persistent=False, record=None):
+        self.real = common.write_text
+        self.at, self.persistent, self.record = at, persistent, record
+        self.paths, self.done, self.failed = [], [], []
+
+    def __call__(self, *args, **kwargs):
+        path = args[0] if args else kwargs["path"]
+        self.paths.append(path)
+        n = len(self.paths)
+        if (n == self.at and not self.failed) or (self.persistent and self.failed):
+            self.failed.append(path)
+            if self.record:
+                operation, prestate = self.record
+                ROLLBACK_REGISTRY.append((operation, n, prestate, "persistent" if self.persistent else "fail-once"))
+            raise OSError("disk")
+        result = self.real(*args, **kwargs)
+        self.done.append(path)
+        return result
+
+
 def file_map(root):
     out = {}
     for dirpath, _dirs, names in os.walk(root):
@@ -53,7 +80,18 @@ class BpaFixAtomicTests(unittest.TestCase):
         with open(customer, "w", encoding="utf-8", newline="") as f:
             f.write(text.replace(old, "\t\tlineageTag: 20000000-0000-0000-0000-000000000005\n\t\tsummarizeBy: sum", 1))
 
-    def test_dry_run_unchanged_and_second_write_rolls_back(self):
+    def _assert_fired(self, fault):
+        """The fault fired at write `fault.at` on a planned table file, earlier writes completed first."""
+        at = fault.at
+        self.assertTrue(fault.failed, "the injected write fault never fired")
+        if not fault.persistent:
+            self.assertEqual(len(fault.failed), 1, fault.paths)
+        self.assertGreaterEqual(len(fault.paths), at)
+        self.assertEqual(fault.failed[0], fault.paths[at - 1], fault.paths)
+        self.assertEqual(fault.done[:at - 1], fault.paths[:at - 1], "an earlier write did not complete")
+        self.assertIn(fault.failed[0], self._planned())
+
+    def test_dry_run_leaves_everything_unchanged(self):
         before = file_map(self.project.mirror_model)
         with patch("pbz.fix.commit_bytes") as commit:
             dry = fix.run(self.ws, self.project, [self.rule], dry_run=True)
@@ -61,24 +99,27 @@ class BpaFixAtomicTests(unittest.TestCase):
         self.assertEqual(dry["result"], "DRY_RUN")
         self.assertGreaterEqual(len(dry["files"]), 2)
         self.assertEqual(file_map(self.project.mirror_model), before)
-        real = common.write_text
-        seen = {"n": 0}
 
-        def wrapped(path, text, bom=b"", *, root=None, **_kw):
-            seen["n"] += 1
-            if seen["n"] >= 2:
-                ROLLBACK_REGISTRY.append(("fix", seen["n"], "two-editable-tables", "persistent"))
-                raise OSError("second write")
-            return real(path, text, bom, root=root)
+    def _second_write_failure(self, persistent):
+        before = file_map(self.project.mirror_model)
+        fault = _WriteFault(at=2, persistent=persistent, record=("fix", "two-editable-tables"))
 
-        with patch("pbz.common.write_text", wrapped):
+        with patch("pbz.common.write_text", fault):
             with self.assertRaises(common.PbzError) as caught:
                 fix.run(self.ws, self.project, [self.rule])
         self.assertEqual(caught.exception.code, "FAILED")
+        self._assert_fired(fault)
+        self.assertNotEqual(fault.paths[0], fault.paths[1], "both table files must be written")
         self.assertEqual(file_map(self.project.mirror_model), before)
         for dirpath, _dirs, names in os.walk(self.ws.root):
             for name in names:
                 self.assertFalse(name.endswith(".pbz-tmp"))
+
+    def test_second_write_failure_rolls_back(self):
+        self._second_write_failure(persistent=False)
+
+    def test_second_write_persistent_failure_rolls_back(self):
+        self._second_write_failure(persistent=True)
 
     def test_unreadable_target_refuses_before_write(self):
         before = file_map(self.project.mirror_model)
@@ -99,15 +140,14 @@ class BpaFixAtomicTests(unittest.TestCase):
 
     def test_first_write_rolls_back(self):
         before = file_map(self.project.mirror_model)
+        # Every write fails, starting with the first.
+        fault = _WriteFault(at=1, persistent=True, record=("fix", "two-editable-tables"))
 
-        def boom(*args, **kwargs):
-            ROLLBACK_REGISTRY.append(("fix", 1, "two-editable-tables", "persistent"))
-            raise OSError("first write")
-
-        with patch("pbz.common.write_text", boom):
+        with patch("pbz.common.write_text", fault):
             with self.assertRaises(common.PbzError) as caught:
                 fix.run(self.ws, self.project, [self.rule])
         self.assertEqual(caught.exception.code, "FAILED")
+        self._assert_fired(fault)
         self.assertEqual(file_map(self.project.mirror_model), before)
 
     def _planned(self):
@@ -175,13 +215,13 @@ class BpaFixAtomicTests(unittest.TestCase):
                 fix_mod.commit_bytes(planned)
             return out
 
-        case = BpaFixAtomicTests("test_dry_run_unchanged_and_second_write_rolls_back")
+        case = BpaFixAtomicTests("test_dry_run_leaves_everything_unchanged")
         self.addCleanup(case.doCleanups)
         with patch("pbz.fix.run", commits_during_dry_run):
             case.setUp()
             try:
                 with self.assertRaises(AssertionError):
-                    case.test_dry_run_unchanged_and_second_write_rolls_back()
+                    case.test_dry_run_leaves_everything_unchanged()
             finally:
                 case.tearDown()
 

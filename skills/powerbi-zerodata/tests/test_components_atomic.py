@@ -40,7 +40,88 @@ def _write(path: str, text: str) -> None:
         f.write(text)
 
 
+def _call(args, kwargs):
+    """(path, bytes written) for a common.write_text(path, text, bom=b"", ...) call."""
+    path = args[0] if args else kwargs["path"]
+    text = args[1] if len(args) > 1 else kwargs["text"]
+    bom = args[2] if len(args) > 2 else kwargs.get("bom", b"")
+    return path, bom + text.encode("utf-8")
+
+
+def _observe(action):
+    """Run `action` with common.write_text spied; return the file names it wrote, in order."""
+    real, names = common.write_text, []
+
+    def spy(*args, **kwargs):
+        names.append(os.path.basename(_call(args, kwargs)[0]))
+        return real(*args, **kwargs)
+
+    with patch("pbz.common.write_text", spy):
+        action()
+    return names
+
+
+class _WriteFault:
+    """Stands in for common.write_text, forwarding *args/**kwargs to the real one.
+
+    Fails at call `at`, once or (persistent) from there on. Records every attempted path,
+    the writes that completed, and, when the fault fires, the on-disk bytes of those writes.
+    """
+
+    def __init__(self, at, persistent=False):
+        self.real, self.at, self.persistent = common.write_text, at, persistent
+        self.paths, self.done, self.fired, self.landed = [], [], 0, None
+
+    def __call__(self, *args, **kwargs):
+        path, data = _call(args, kwargs)
+        self.paths.append(path)
+        if len(self.paths) == self.at or (self.persistent and len(self.paths) > self.at):
+            self.fired += 1
+            if self.landed is None:
+                self.landed = {p: Path(p).read_bytes() if os.path.isfile(p) else None for p, _d in self.done}
+            raise OSError("disk")
+        result = self.real(*args, **kwargs)
+        self.done.append((path, data))
+        return result
+
+
 class ComponentsAtomicTests(unittest.TestCase):
+    def _assert_write_failures(self, action, project_kw, check=None):
+        """Fail the first, an intermediate (the second) and the final write of a successful run.
+
+        Each case uses a fresh fixture, fail-once and persistent. Every write is a
+        commit_bytes publication, so the earlier writes must hold their new bytes when
+        the fault fires, and the rollback must then restore the whole mirror.
+        """
+        ws, project = self._project(**project_kw)
+        observed = _observe(lambda: action(ws, project))
+        self.assertGreaterEqual(len(observed), 2, observed)
+        stages = {"first": 1, "final": len(observed)}
+        if len(observed) >= 3:
+            stages["intermediate"] = 2
+        for stage, at in stages.items():
+            for persistent in (False, True):
+                with self.subTest(stage=stage, at=at, persistent=persistent, observed=observed):
+                    ws, project = self._project(**project_kw)
+                    before = _bytes(ws.mirror)
+                    fault = _WriteFault(at, persistent)
+                    with patch("pbz.common.write_text", fault):
+                        with self.assertRaises(PbzError) as caught:
+                            action(ws, project)
+                        self.assertEqual(caught.exception.code, "FAILED")
+                    self.assertGreaterEqual(fault.fired, 1, "the injected write fault never fired")
+                    if not persistent:
+                        self.assertEqual(fault.fired, 1)
+                    self.assertGreaterEqual(len(fault.paths), at)
+                    self.assertEqual([os.path.basename(p) for p in fault.paths[:at]], observed[:at])
+                    self.assertEqual([p for p, _d in fault.done], fault.paths[:at - 1])
+                    self.assertEqual(fault.landed, dict(fault.done), "an earlier write had not published")
+                    self.assertEqual(_bytes(ws.mirror), before)
+                    self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+                    if check:
+                        check(ws, project, before)
+        return observed
+
     def _project(self, *, broken=False, mobile=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -60,24 +141,7 @@ class ComponentsAtomicTests(unittest.TestCase):
         return ws, project
 
     def test_copy_page_write_failure_leaves_no_destination_files(self):
-        ws, project = self._project()
-        before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
-
-        with patch("pbz.common.write_text", boom):
-            with self.assertRaises(PbzError) as caught:
-                components.copy_page(ws, project, "Page", "Copy")
-            self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls["n"], 2)
-        self.assertEqual(_bytes(ws.mirror), before)
-        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        self._assert_write_failures(lambda ws, project: components.copy_page(ws, project, "Page", "Copy"), {})
 
     def test_broken_source_visual_refuses(self):
         ws, project = self._project(broken=True)
@@ -90,27 +154,14 @@ class ComponentsAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_copy_visual_failure_restores_pages_json_and_children(self):
-        ws, project = self._project(mobile=True)
-        before = _bytes(ws.mirror)
-        pages = os.path.join(project.mirror_report, "definition", "pages", "pages.json")
-        pages_before = Path(pages).read_bytes()
-        real = common.write_text
-        calls = {"n": 0}
+        def pages_unchanged(ws, project, before):
+            pages = os.path.join(project.mirror_report, "definition", "pages", "pages.json")
+            self.assertEqual(Path(pages).read_bytes(), before[os.path.relpath(pages, ws.mirror)])
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
-
-        with patch("pbz.common.write_text", boom):
-            with self.assertRaises(PbzError) as caught:
-                components.copy_visual(ws, project, "Page", "v_ok")
-            self.assertEqual(caught.exception.code, "FAILED")
-        self.assertGreaterEqual(calls["n"], 2)
-        self.assertEqual(Path(pages).read_bytes(), pages_before)
-        self.assertEqual(_bytes(ws.mirror), before)
-        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        observed = self._assert_write_failures(
+            lambda ws, project: components.copy_visual(ws, project, "Page", "v_ok"), {"mobile": True},
+            pages_unchanged)
+        self.assertIn("mobile.json", observed)
 
 
 if __name__ == "__main__":
