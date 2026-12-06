@@ -64,6 +64,50 @@ errors, TMDL parse errors). Before output it is scrubbed:
   where `normalize(s) = s.Normalize(FormC).Trim().ToLowerInvariant()` for text; for numbers use
   invariant `R` format of the double rounded to 12 significant digits; dates ISO `yyyy-MM-ddTHH:mm:ss`;
   BLANK -> the literal string `∅blank`.
+- Tuple HMAC (snapshot keys and rows) has two encodings. In v1, a tuple is HMAC'd as its
+  normalized values joined with U+001F, then one HMAC under the single-value rule above; v1
+  remains the encoding of record for all persisted snapshot identities, and no v1 output
+  changes. The v1 join is not injective: the tuples ("a" + U+001F + "b", "c") and
+  ("a", "b" + U+001F + "c") serialize identically, and a blank is indistinguishable from the
+  literal string `∅blank`.
+- The v2 tuple encoding is a byte sequence: the ASCII bytes of `pbz-tuple-v2`, one 0x00 byte,
+  then one frame per value. A frame is one ASCII tag byte, the normalized-text byte length as
+  canonical ASCII decimal (base 10, no leading zeros except `0` itself, no sign), one ASCII
+  `:` byte, then exactly that many bytes of the normalized text as UTF-8 without BOM.
+  Normalization per value is exactly the single-value normalize above; the tag is chosen by
+  the value's type before normalization, mirroring the engine's value switch: `z` blank (null,
+  and DBNull on the engine side; frames as `z0:` with no bytes), `b` boolean (frames as
+  `b4:true` or `b5:false`), `n` number (int64, double and decimal all pass the number
+  normalization first, so 1, 1.0 and 1.00 frame identically), `d` date/time
+  (`yyyy-MM-ddTHH:mm:ss`; DateTimeOffset frames through its DateTime), `s` text, which is also
+  the fallback for every other type (the text normalization of its invariant string form). The
+  literal text `∅blank` frames as `s8:` plus its 8 UTF-8 bytes, so blank and literal differ.
+- Guarantee scope: the v2 framing is injective within v2 over distinct normalized typed
+  sequences, and nothing more is claimed.
+  A digest is only ever compared against digests of the same encoding and the same use;
+  the encoding version is recorded with the snapshot and compared explicitly. The
+  `pbz-tuple-v2` prefix does not make the encodings' byte ranges disjoint: the crafted
+  scalar string `pbz-tuple-v2` + U+0000 + `s1:a` reproduces the v2 preimage of the 1-tuple
+  ("a") byte for byte under the legacy single-value rule, so no cross-encoding or cross-use
+  comparison is ever valid. Single-value `hmac(value)` is unchanged and keeps the
+  blank/literal ambiguity for single values; a 1-element v2 tuple is nevertheless distinct
+  in use from a single-value HMAC.
+  Encodings are never mixed within one snapshot identity; the v1-to-v2 migration mechanism
+  belongs to the tuple-HMAC implementation change (PKG-T4-12 / E15-5), not to this
+  specification.
+- v2 test vectors (test key = the 32 bytes with hex
+  `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`):
+
+  | typed values | framed preimage (hex) | HMAC-SHA256 (hex) |
+  | --- | --- | --- |
+  | ("a") | 70627a2d7475706c652d76320073313a61 | 667864dbd4fb3b4125fe0a0b348224135338b142c9206382bbc50c064162d16c |
+  | ("a\u001fb", "c") | 70627a2d7475706c652d76320073333a611f6273313a63 | 05c754fd8b842195a4fa701c08e5303a1f7a3a874232dc26f3650398769c3f42 |
+  | ("a", "b\u001fc") | 70627a2d7475706c652d76320073313a6173333a621f63 | 37938a40345f5cf64dbf254b4178de4897029f63f79e5212aae10e33eb4ac30e |
+  | (blank) | 70627a2d7475706c652d7632007a303a | 87f069f1f5a6afc320492c2d07fce813adada3998c0932638728160698d52fdb |
+  | ("∅blank") | 70627a2d7475706c652d76320073383ae28885626c616e6b | 8a58d292fee1a86dd8eaef5040bdab69838e559011927f966143e0aa9e781929 |
+  | ("sales", 1, 2026-01-02T03:04:05, true, blank) | 70627a2d7475706c652d76320073353a73616c65736e313a316431393a323032362d30312d30325430333a30343a303562343a747275657a303a | 3878565cd47873f9fc0238d2680d1bf6e858ed4910eb5bb55dad659251da25e2 |
+  | ("café ☕") | 70627a2d7475706c652d76320073393a636166c3a920e29895 | bbddd09b2d87f2f39d65cb22a214aa314e698dac3605cbaae1663516aa02f811 |
+  | () | 70627a2d7475706c652d763200 | ae32cb6d2858bc5d1addcf91f39acedb4199b193dbaedbbd4b95f3227a7fcbb7 |
 
 ## Verbs
 
@@ -385,8 +429,20 @@ Formula-engine time is `QueryEnd` duration minus the sum of storage-engine durat
 clamped at zero. `se_queries` and `dq_events` are `0`, `1_5`, `6_20`, `21_100`, `GT_100`. `cache_hit` is `NONE`
 when there is no cache-match event, `MOST` when cache matches outnumber storage-engine queries, otherwise `SOME`.
 `callback` is true when private storage-engine text contains `CallbackDataID` or `EncodeCallback`; that text is
-never emitted. `agg_rewrite` is `HIT` when rewrite text contains `matchFound`, `MISS` when a rewrite event fired
-without it, and `NONE` when the event did not fire. `duration_band` is `LT_100MS`, `100_500MS`, `500MS_2S`,
+never emitted. `agg_rewrite` is read from a parsed outcome field in the rewrite event text, never from a
+substring: the text is scanned with double-quoted spans respected (JSON-style backslash escapes; an
+unterminated quote swallows the rest of the text), and an assignment counts only in field position (a bare
+field name outside any quoted string, or a quoted string whose entire content is the name, followed after
+optional whitespace by `:` or `=`). Field names and recognized values match case-insensitively. A bare
+field name must not be flanked by identifier characters (letters, digits, underscore) on either side, and
+after a bare boolean literal the next character must not be an identifier character (so `trueish` never
+matches). `matchFound` takes a boolean literal value (`true` or `false`, bare or quoted); `matchingResult`
+is a hit only when its whole value is `matchFound`, and any other parsed value is a miss. Conflicting
+assignments within one event fail closed to `MISS`. `agg_rewrite` is `HIT` when a rewrite event's parsed
+outcome is a hit, `MISS` when a rewrite event fired without one, and `NONE` when the event did not fire;
+a HIT from any one event remains HIT despite MISS outcomes in other events. This is a
+conservative recognition rule for the outcome field, not a verified Desktop payload grammar; the
+`matchingResult` form in particular is unverified against any captured payload. `duration_band` is `LT_100MS`, `100_500MS`, `500MS_2S`,
 `2_10S`, `GT_10S`.
 
 `plan`, when a plan event was captured, counts operator classes as `0`, `1`, `2_5`, `6_20`, `GT_20` only:

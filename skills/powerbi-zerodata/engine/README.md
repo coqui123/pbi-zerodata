@@ -104,7 +104,10 @@ CONTRACT.md v1.4).
     `tests/test_engine.py` (verified against engine output for integers, decimals and dates).
     Int64 values with more than 12 significant digits collapse to the same text (contract rule).
   - dates: `yyyy-MM-ddTHH:mm:ss`; booleans: `true` / `false`; BLANK: the literal string `∅blank`.
-  - tuples (snapshot keys and rows): normalized values joined with U+001F, then one HMAC.
+  - tuples (snapshot keys and rows): v1 joins the normalized values with U+001F, then one HMAC;
+    the v2 framing (`pbz-tuple-v2`, length-prefixed typed frames; see CONTRACT.md "Secrets and
+    HMAC") is injective within v2, and digests are only compared within the same encoding and
+    the same use.
 - v1.1 `word_hmacs` words: split on whitespace, strip non-letters at both ends, keep words with at
   least 3 letters, then `hmac(word)` (reference: `words` in `tests/test_engine.py`).
 - `categories.bin` = DPAPI(UTF-8 JSON `{"T[C]": [values sorted ordinally]}`); `index.json` is plain
