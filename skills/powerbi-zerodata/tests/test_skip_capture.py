@@ -138,6 +138,13 @@ APPROVED_WINDOWS = {
              'needs a non-root POSIX process so journal read permission is enforced'),
         ]
     ],
+    'withheld_files': [
+        'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
+        for test, reason in [
+            ('__main__.WithholdUnknownTests.test_mixed_case_tmdl_withheld_on_disk',
+             'filesystem is case-insensitive: the mixed-case paths name the same directory'),
+        ]
+    ],
 }
 
 
