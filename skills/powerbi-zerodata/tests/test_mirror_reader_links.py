@@ -3,6 +3,7 @@ Run: python tests/test_mirror_reader_links.py
 """
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import tempfile
@@ -12,6 +13,24 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
 from pbz.common import PbzError, _contained, open_mirror_file_readonly, read_checked  # noqa: E402
+
+_HARDLINK_CAPABILITY_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, errno.EOPNOTSUPP}
+
+
+def _hardlink(tc, src, dst):
+    """Create a hardlink, skipping only when the filesystem cannot hardlink at all.
+
+    A missing source or an occupied destination is a fixture failure and
+    propagates; only capability errors (or no os.link at all) skip.
+    """
+    try:
+        os.link(src, dst)
+    except NotImplementedError:
+        tc.skipTest("hardlinks unavailable")
+    except OSError as exc:
+        if exc.errno in _HARDLINK_CAPABILITY_ERRNOS:
+            tc.skipTest("hardlinks unavailable")
+        raise
 
 # Committed inventory. GATED call sites must use the helper. DEFERRED stays residual #8.
 READER_INVENTORY = [
@@ -102,10 +121,7 @@ class MirrorReaderLinks(unittest.TestCase):
             link = os.path.join(tmp, "b.json")
             with open(src, "wb") as handle:
                 handle.write(b"PBZ_CANARY_LINK")
-            try:
-                os.link(src, link)
-            except OSError:
-                self.skipTest("hardlinks unavailable")
+            _hardlink(self, src, link)
             with self.assertRaises(PbzError) as caught:
                 open_mirror_file_readonly(link, mirror_root=tmp)
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
@@ -218,10 +234,7 @@ class MirrorReaderLinks(unittest.TestCase):
             page_dir = os.path.join(tmp, "definition", "pages", "p1")
             os.makedirs(os.path.join(page_dir, "visuals", "v1"))
             link = os.path.join(page_dir, "page.json")
-            try:
-                os.link(src, link)
-            except OSError:
-                self.skipTest("hardlinks unavailable")
+            _hardlink(self, src, link)
             with self.assertRaises(PbzError) as caught:
                 preview._read(Path(link), Path(tmp))
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
@@ -232,75 +245,83 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
             self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
 
-    def test_definition_readers_refuse_hardlink_junction_and_symlink(self):
-        import subprocess
+    def _readers(self, ws, project, link):
         from pbz import a11y, components, images, layout, pbircheck, repair, smoke
-        with tempfile.TemporaryDirectory() as tmp:
-            root = os.path.join(tmp, "pbz-workspace")
-            page = os.path.join(root, "Demo.Report", "definition", "pages", "p1")
-            os.makedirs(page)
-            src = os.path.join(tmp, "real.json")
-            with open(src, "w", encoding="utf-8") as handle:
-                handle.write('{"displayName":"PBZ_CANARY_PAGE"}')
-            link = os.path.join(page, "page.json")
-            try:
-                os.link(src, link)
-            except OSError:
-                self.skipTest("hardlinks unavailable")
-            ws = type("W", (), {"mirror": root})()
-            project = type("P", (), {"ws": ws, "mirror_report": os.path.join(root, "Demo.Report")})()
-            readers = [
-                lambda: layout._load(link),
-                lambda: images._load(link),
-                lambda: pbircheck._load(link),
-                lambda: repair._load(ws, link),
-                lambda: components._load(ws, link),
-                lambda: smoke._read_pbir(link, "page.json"),
-                lambda: a11y._require_json(project, link),
-            ]
-            for reader in readers:
+        return [
+            ("layout", lambda: layout._load(link)),
+            ("images", lambda: images._load(link)),
+            ("pbircheck", lambda: pbircheck._load(link)),
+            ("repair", lambda: repair._load(ws, link)),
+            ("components", lambda: components._load(ws, link)),
+            ("smoke", lambda: smoke._read_pbir(link, "page.json")),
+            ("a11y", lambda: a11y._require_json(project, link)),
+        ]
+
+    def _check_readers(self, ws, project, link):
+        for name, reader in self._readers(ws, project, link):
+            with self.subTest(reader=name):
                 with self.assertRaises(PbzError) as caught:
                     reader()
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
                 self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
+
+    def _reader_fixture(self, tmp):
+        root = os.path.join(tmp, "pbz-workspace")
+        page = os.path.join(root, "Demo.Report", "definition", "pages", "p1")
+        os.makedirs(page)
+        ws = type("W", (), {"mirror": root})()
+        project = type("P", (), {"ws": ws, "mirror_report": os.path.join(root, "Demo.Report")})()
+        return root, page, ws, project
+
+    def test_definition_readers_refuse_hardlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, page, ws, project = self._reader_fixture(tmp)
+            src = os.path.join(tmp, "real.json")
+            with open(src, "w", encoding="utf-8") as handle:
+                handle.write('{"displayName":"PBZ_CANARY_PAGE"}')
+            link = os.path.join(page, "page.json")
+            _hardlink(self, src, link)
+            self._check_readers(ws, project, link)
+
+    def test_definition_readers_refuse_junction(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from _junction import make_junction
+        with tempfile.TemporaryDirectory() as tmp:
+            root, page, ws, project = self._reader_fixture(tmp)
             outside = os.path.join(tmp, "outside")
             os.makedirs(outside)
             with open(os.path.join(outside, "page.json"), "w", encoding="utf-8") as handle:
                 handle.write('{"displayName":"PBZ_CANARY_PAGE"}')
             junction = os.path.join(root, "Demo.Report", "definition", "pages", "j1")
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", junction, outside],
-                                  capture_output=True, text=True)
-            if made.returncode == 0:
-                linked = os.path.join(junction, "page.json")
-                junction_readers = [
-                    lambda: layout._load(linked),
-                    lambda: images._load(linked),
-                    lambda: pbircheck._load(linked),
-                    lambda: repair._load(ws, linked),
-                    lambda: components._load(ws, linked),
-                    lambda: smoke._read_pbir(linked, "page.json"),
-                    lambda: a11y._require_json(project, linked),
-                ]
-                for reader in junction_readers:
-                    with self.assertRaises(PbzError) as caught:
-                        reader()
-                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-                    self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
+            make_junction(self, junction, outside)
+            linked = os.path.join(junction, "page.json")
+            self._check_readers(ws, project, linked)
             nested = os.path.join(tmp, "nested-outside", "pages", "pbz-workspace")
             os.makedirs(nested)
             with open(os.path.join(nested, "page.json"), "w", encoding="utf-8") as handle:
                 handle.write('{"displayName":"PBZ_CANARY_PAGE"}')
             pages = os.path.join(root, "Demo.Report", "definition", "linked-pages")
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", pages, os.path.dirname(nested)],
-                                  capture_output=True, text=True)
-            if made.returncode == 0:
-                with self.assertRaises(PbzError) as caught:
-                    layout._load(os.path.join(pages, "pbz-workspace", "page.json"))
-                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-                self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
+            make_junction(self, pages, os.path.dirname(nested))
+            from pbz import layout
+            with self.assertRaises(PbzError) as caught:
+                layout._load(os.path.join(pages, "pbz-workspace", "page.json"))
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
+
+    def test_definition_readers_refuse_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, page, ws, project = self._reader_fixture(tmp)
+            src = os.path.join(tmp, "real.json")
+            with open(src, "w", encoding="utf-8") as handle:
+                handle.write('{"displayName":"PBZ_CANARY_PAGE"}')
+            link = os.path.join(page, "page.json")
+            try:
+                os.symlink(src, link)
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            self._check_readers(ws, project, link)
 
     def test_contained_refuses_dotdot_through_link(self):
-        import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(tmp, "root")
             outside = os.path.join(tmp, "outside")
@@ -309,16 +330,12 @@ class MirrorReaderLinks(unittest.TestCase):
             with open(os.path.join(outside, "sibling.txt"), "wb") as handle:
                 handle.write(b"PBZ_CANARY_SECRET")
             link = os.path.join(root, "link")
-            made = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", link, outside],
-                capture_output=True,
-                text=True,
-            )
-            if made.returncode != 0:
-                try:
-                    os.symlink(outside, link, target_is_directory=True)
-                except OSError:
-                    self.skipTest("symlinks/junctions unavailable")
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                from _junction import make_junction
+                make_junction(self, link, outside)
             trap = os.path.join(root, "link", "..", "sibling.txt")
             with self.assertRaises(PbzError) as caught:
                 _contained(trap, root)
@@ -369,7 +386,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertTrue(findreplace.find(self.ws, self.project, "KNOWN_INERT_HIT")["snippets"])
         self.assertEqual(findreplace.replace(self.ws, self.project, "KNOWN_INERT_HIT", "other")["text_hits"], 1)
         mirror.snapshot(self.ws, self.project, "safe-control")
-        os.link(self.path, os.path.join(self.tmp.name, "alias"))
+        _hardlink(self, self.path, os.path.join(self.tmp.name, "alias"))
         return os.path.relpath(self.path, self.ws.mirror).replace("\\", "/")
 
     def _refuses(self, call, *, private_unchanged=True, code="REFUSED"):
@@ -402,7 +419,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         fresh = os.path.join(os.path.dirname(self.path), "never-snapshotted.json")
         with open(fresh, "w") as handle:
             handle.write('{"note":"UNIQUE_UNSNAPSHOTTED_INERT"}')
-        os.link(fresh, os.path.join(self.tmp.name, "fresh-alias"))
+        _hardlink(self, fresh, os.path.join(self.tmp.name, "fresh-alias"))
         self._refuses(lambda: mirror.snapshot(self.ws, self.project, "unsafe"))
 
     def test_current_collector_refuses_ambiguous_file(self):
@@ -440,7 +457,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         from pbz import checks, mirror, tmdl
         self._ambiguous()
         model_file = os.path.join(self.project.mirror_model, "definition", "inert.tmdl")
-        os.link(self.path, model_file)
+        _hardlink(self, self.path, model_file)
         self._refuses(lambda: tmdl.load_model(os.path.dirname(model_file), root=self.ws.mirror))
         self.assertTrue(mirror.real_model(self.project).tables)
         self.assertIn("Jane Doe", checks.model_literals(self.project))
@@ -452,7 +469,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         external = os.path.join(self.tmp.name, "excluded-inert")
         with open(external, "wb") as handle:
             handle.write(b"\xff")
-        os.link(external, os.path.join(skipped, "ignored.json"))
+        _hardlink(self, external, os.path.join(skipped, "ignored.json"))
         # A policy exclusion remains skipped even if the excluded entry is unsafe.
         self.assertTrue(mirror.mirror_texts(self.ws, self.project))
         held = self.project.mirror_report + ".held"
@@ -533,7 +550,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         base = os.path.join(mirror.base_dir(self.ws, self.project), *rel.split("/"))
         os.makedirs(os.path.dirname(base), exist_ok=True)
         common.replace_bytes(base, b"KNOWN_INERT_HIT", root=self.ws.private)
-        os.link(base, os.path.join(self.tmp.name, "base-alias"))
+        _hardlink(self, base, os.path.join(self.tmp.name, "base-alias"))
         self._refuses(lambda: mirror._merge3(self.ws, self.project, rel, "other"))
 
     def test_expected_snapshot_refuses_all_writes_before_apply(self):
@@ -591,7 +608,7 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         with open(alias, "wb") as handle:
             handle.write(data)
         os.remove(path)
-        os.link(alias, path)
+        _hardlink(self, alias, path)
         self.assertEqual(os.lstat(path).st_nlink, 2)
         calls = {
             "add": lambda: relate.add(self.ws, self.project, "Sales[Amount]", "Date[Date]", dry_run=True),

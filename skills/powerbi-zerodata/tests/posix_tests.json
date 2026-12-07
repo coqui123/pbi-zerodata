@@ -46,5 +46,11 @@
     "test_snapshot_store.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable",
     "test_doctor_ci.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match"
   ],
-  "exceptions": []
+  "exceptions": [
+    {
+      "id": "test_withheld_files.WithholdUnknownTests.test_mixed_case_tmdl_withheld_on_disk",
+      "rationale": "The mixed-case scenario requires a case-sensitive filesystem, so on Windows the test skips by design; the withheld_files suite has no POSIX executing lane in the POSIX harness.",
+      "owner": "CI"
+    }
+  ]
 }

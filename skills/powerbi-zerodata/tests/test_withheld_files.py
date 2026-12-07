@@ -390,10 +390,10 @@ class WithholdUnknownTests(unittest.TestCase):
         upper.mkdir()
         try:
             lower.mkdir(exist_ok=True)
-        except OSError:
-            return
+        except OSError as exc:
+            self.skipTest(f"case-sensitivity probe could not create the lowercase directory: {exc}")
         if os.path.samefile(upper, lower):
-            return
+            self.skipTest("filesystem is case-insensitive: the mixed-case paths name the same directory")
         self._plant(self.CASE_TABLE,
                     'model\n\tcultureInfo en-US\n\ntable Case\n\n\tmeasure C = "SYNTH-CASE-6T4W-7751"')
         mirror.pull(self.ws, self.project)

@@ -55,7 +55,7 @@ public static class TmdlValidate
     };
 
     static readonly Regex RefRx = new(
-        @"^ref\s+(?<kind>[A-Za-z]+)\s+(?<name>'(?:[^']|'')+'|[^\s]+)\s*$",
+        @"^\s*ref\s+(?<kind>[A-Za-z]+)\s+(?<name>'(?:[^']|'')+'|[^\s]+)\s*$",
         RegexOptions.Compiled);
     static readonly Regex DeclRx = new(
         @"^\s*(?:table|column|measure|hierarchy|level|partition|role|perspective|cultureInfo|expression|calculationItem|tablePermission)\s+(?<name>'(?:[^']|'')+'|[^\s=]+)",
@@ -438,21 +438,29 @@ public static class TmdlValidate
             string p = Path.Combine(folder, top);
             LinkGuard.Refuse(p);
             if (!File.Exists(p)) continue;
+            bool inMultiline = false;
             foreach (var line in File.ReadLines(p))
             {
                 budget?.ThrowIfExpired();
-                var m = RefRx.Match(line);
-                if (!m.Success) continue;
-                string kind = m.Groups["kind"].Value;
-                string name = Unquote(m.Groups["name"].Value);
-                if (kind == "model")
+                if (!inMultiline)
                 {
-                    if (!File.Exists(Path.Combine(folder, "model.tmdl"))) missing.Add("model.tmdl");
-                    continue;
+                    var m = RefRx.Match(line);
+                    if (m.Success)
+                    {
+                        string kind = m.Groups["kind"].Value;
+                        string name = Unquote(m.Groups["name"].Value);
+                        if (kind == "model")
+                        {
+                            if (!File.Exists(Path.Combine(folder, "model.tmdl"))) missing.Add("model.tmdl");
+                        }
+                        else if (RefDirs.TryGetValue(kind, out var dir))
+                        {
+                            refs[kind].Add(name);
+                            if (IndexFor(dir).Find(name) == null) missing.Add(dir + "/" + EncodeName(name) + ".tmdl");
+                        }
+                    }
                 }
-                if (!RefDirs.TryGetValue(kind, out var dir)) continue;
-                refs[kind].Add(name);
-                if (IndexFor(dir).Find(name) == null) missing.Add(dir + "/" + EncodeName(name) + ".tmdl");
+                inMultiline = MultilineStateAfter(line, inMultiline);
             }
         }
         var orphans = new List<string>();
@@ -466,6 +474,64 @@ public static class TmdlValidate
             }
         }
         return (missing.Distinct().ToList(), orphans);
+    }
+
+    /// <summary>Advances the multiline-string state over one line of a scanned file.
+    /// A triple double quote opens or closes a TMDL multiline string only outside
+    /// single-quoted names, normal double-quoted strings, and // comments, so
+    /// delimiter-shaped text in those contexts never changes the state. A quoted
+    /// span left open at end of line ends there.</summary>
+    static bool MultilineStateAfter(string line, bool inMultiline)
+    {
+        int i = 0;
+        while (i < line.Length)
+        {
+            if (inMultiline)
+            {
+                int close = line.IndexOf("\"\"\"", i, StringComparison.Ordinal);
+                if (close < 0) return true;
+                i = close + 3;
+                inMultiline = false;
+                continue;
+            }
+            char c = line[i];
+            if (c == '\'')
+            {
+                int end = SkipQuoted(line, i, '\'');
+                i = end < 0 ? line.Length : end;
+                continue;
+            }
+            if (c == '"')
+            {
+                if (i + 2 < line.Length && line[i + 1] == '"' && line[i + 2] == '"')
+                {
+                    inMultiline = true;
+                    i += 3;
+                    continue;
+                }
+                int end = SkipQuoted(line, i, '"');
+                i = end < 0 ? line.Length : end;
+                continue;
+            }
+            if (c == '/' && i + 1 < line.Length && line[i + 1] == '/') return inMultiline;
+            i++;
+        }
+        return inMultiline;
+    }
+
+    static int SkipQuoted(string s, int start, char quote)
+    {
+        int j = start + 1;
+        while (j < s.Length)
+        {
+            if (s[j] == quote)
+            {
+                if (j + 1 < s.Length && s[j + 1] == quote) { j += 2; continue; }
+                return j + 1;
+            }
+            j++;
+        }
+        return -1;
     }
 
     /// <summary>Wraps a directory enumeration with a budget check before each
