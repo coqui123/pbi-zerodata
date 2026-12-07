@@ -4197,6 +4197,9 @@ hooks = {{"SetHandleInformation": toggle, "AssignProcessToJobObject": assign}}
     real_popen = subprocess.Popen
     children, kills, communicated, responses = [], [], [], []
     def start(argv, **kwargs):
+        forwarded = kwargs.get("creationflags", 0)
+        if forwarded:
+            kwargs["creationflags"] = forwarded & ~getattr(subprocess, "CREATE_SUSPENDED", 4)
         child = real_popen([sys.executable, "-c", {child_script!r}, {str(ready)!r},
                             {str(eof)!r}, {str(release)!r}, {str(self.result)!r}], **kwargs)
         children.append(child)
