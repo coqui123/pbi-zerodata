@@ -1219,7 +1219,7 @@ class Fixtures
             model.Cultures.Add(new Culture
             {
                 Name = "en-US",
-                LinguisticMetadata = new LinguisticMetadata { Content = contentJson, ContentType = ContentType.Json }
+                LinguisticMetadata = new LinguisticMetadata { ContentType = ContentType.Json, Content = contentJson }
             });
             return model;
         }
@@ -1317,11 +1317,118 @@ class Fixtures
 '''
 
 
+CONSTRUCTION_CHECK_FIXTURES = r'''
+using System;
+using System.Reflection;
+using Microsoft.AnalysisServices.Tabular;
+using PbzEngine;
+using P = PbzEngine.SyntheticProvenance;
+
+class Fixtures
+{
+    // TOM creates RowNumber columns internally and the pinned AMO 19.118.3 exposes no
+    // public RowNumberColumn constructor, so the fixture builds one through the
+    // non-public constructor to exercise Provenance.Verify's RowNumber counting.
+    static RowNumberColumn MakeRowNumber(string name)
+    {
+        try
+        {
+            var column = (RowNumberColumn)Activator.CreateInstance(typeof(RowNumberColumn),
+                BindingFlags.Instance | BindingFlags.NonPublic, null, null, null)!;
+            column.Name = name;
+            return column;
+        }
+        catch (Exception ex)
+        {
+            throw new Exception("MakeRowNumber: RowNumberColumn has no usable non-public constructor in the pinned AMO 19.118.3", ex);
+        }
+    }
+
+    static Model Build()
+    {
+        var database = new Database { Name = "Fixture", CompatibilityLevel = 1600 };
+        var model = new Model();
+        database.Model = model;
+        foreach (var name in new[] { "T", "Other", "Private", "LocalDateTable_existing" })
+        {
+            var table = new Table { Name = name, LineageTag = "tag-" + name };
+            if (name == "Private") { table.IsPrivate = true; table.LineageTag = null; }
+            table.Columns.Add(new CalculatedTableColumn { Name = "X", SourceColumn = "[X]", DataType = DataType.Int64 });
+            table.Partitions.Add(new Partition { Name = "P", Source = new CalculatedPartitionSource {
+                Expression = "DATATABLE(\"X\", INTEGER, {{1}})" } });
+            model.Tables.Add(table);
+        }
+        model.Tables["T"].Columns.Add(MakeRowNumber("RowNumber"));
+        model.Tables["T"].Measures.Add(new Measure { Name = "M", Expression = "SUM('T'[X])", FormatString = "0" });
+        model.Tables["T"].Columns.Add(new CalculatedColumn { Name = "C", Expression = "[X] + 1", DataType = DataType.Int64 });
+        var group = new Table { Name = "CG", CalculationGroup = new CalculationGroup() };
+        group.Partitions.Add(new Partition { Name = "CG", Source = new CalculationGroupSource() });
+        group.CalculationGroup.CalculationItems.Add(new CalculationItem { Name = "Item", Expression = "SELECTEDMEASURE()" });
+        model.Tables.Add(group);
+        return model;
+    }
+
+    static int Main()
+    {
+        static Model BuildWithCulture(string contentJson)
+        {
+            var model = Build();
+            model.Cultures.Add(new Culture
+            {
+                Name = "en-US",
+                LinguisticMetadata = new LinguisticMetadata { ContentType = ContentType.Json, Content = contentJson }
+            });
+            return model;
+        }
+        try
+        {
+            var dA = P.Definition(BuildWithCulture("{\"state\":\"on\"}"));
+            var dB = P.Definition(BuildWithCulture("{\"state\":\"off\"}"));
+            Console.WriteLine("E10-2 construction check: OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"E10-2 construction check: FAILED {ex.GetType().FullName}: {ex.Message}");
+            return 1;
+        }
+    }
+}
+'''
+
+
 def provenance_fixtures() -> int:
     if os.name != "nt" or not shutil.which("dotnet"):
         print("FAIL provenance fixtures require Windows DPAPI, TOM and the .NET 10 SDK")
         return 2
     from xml.sax.saxutils import escape
+    try:
+        with tempfile.TemporaryDirectory(prefix="pbz-provenance-check-") as check_dir:
+            with open(os.path.join(check_dir, "Fixtures.csproj"), "w", encoding="utf-8") as f:
+                f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+                        '<TargetFramework>net10.0</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier>'
+                        '</PropertyGroup><ItemGroup><ProjectReference Include="'
+                        + escape(os.path.join(SKILL, "engine", "PbzEngine.csproj"))
+                        + '" /></ItemGroup></Project>')
+            with open(os.path.join(check_dir, "Program.cs"), "w", encoding="utf-8") as f:
+                f.write(CONSTRUCTION_CHECK_FIXTURES)
+            check = subprocess.run(["dotnet", "run", "--project",
+                                    os.path.join(check_dir, "Fixtures.csproj")],
+                                   capture_output=True, timeout=300)
+            check_out = check.stdout.decode("utf-8", "replace")
+            sys.stdout.write(check_out)
+            sys.stdout.write(check.stderr.decode("utf-8", "replace"))
+            check_ok = (check.returncode == 0
+                        and "E10-2 construction check: OK" in check_out.splitlines())
+    except subprocess.TimeoutExpired:
+        print("E10-2 construction check: FAILED (harness timeout); witness not run")
+        return 1
+    except OSError as e:
+        print(f"E10-2 construction check: FAILED (harness error: {e}); witness not run")
+        return 1
+    if not check_ok:
+        print("E10-2 construction check: FAILED (see output above); witness not run")
+        return 1
     with tempfile.TemporaryDirectory(prefix="pbz-provenance-") as tmp:
         with open(os.path.join(tmp, "Fixtures.csproj"), "w", encoding="utf-8") as f:
             f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
