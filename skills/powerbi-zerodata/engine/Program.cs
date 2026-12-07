@@ -15,6 +15,7 @@ public static class Program
 
     static readonly object EmitLock = new();
     static bool _emitted;
+    static bool _emitClaimed;
     static Stream? _stdout;
 
     public static int Main(string[] args)
@@ -77,12 +78,15 @@ public static class Program
         WriteIndented = false,
     };
 
-    /// <summary>Writes the response exactly once. Also used by the timeout watchdog.</summary>
+    /// <summary>Writes the response exactly once. Emission is terminal: the first
+    /// caller claims it before serializing, and every later call writes nothing
+    /// and returns the first attempt's outcome, whether it succeeded or failed.</summary>
     public static bool Emit(JsonObject response)
     {
         lock (EmitLock)
         {
-            if (_emitted) return true;
+            if (_emitClaimed) return _emitted;
+            _emitClaimed = true;
             try
             {
                 var bytes = Encoding.UTF8.GetBytes(response.ToJsonString(OutOptions));

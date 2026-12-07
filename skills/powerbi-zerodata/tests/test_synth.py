@@ -191,6 +191,7 @@ def live(fails: list) -> None:
 # They are deliberately opt-in and fail if the SDK is unavailable; Linux cannot run DPAPI/TOM.
 PROVENANCE_FIXTURES = r'''
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -244,6 +245,69 @@ class Fixtures
         group.CalculationGroup.CalculationItems.Add(new CalculationItem { Name = "Item", Expression = "SELECTEDMEASURE()" });
         model.Tables.Add(group);
         return model;
+    }
+
+    // E10-2: frozen transcription of the base SyntheticProvenance.Canonical and the
+    // base Definition assembly, used as the byte-control oracle. Transcribed from
+    // engine/Provenance.cs at the unit's base and frozen with these tests.
+    static readonly HashSet<string> BaseRuntimeFields = new(StringComparer.Ordinal)
+        { "modifiedTime", "structureModifiedTime", "refreshedTime", "state", "errorMessage" };
+
+    static JsonNode? BaseCanonical(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            var result = new JsonObject();
+            foreach (var entry in obj.OrderBy(e => e.Key, StringComparer.Ordinal))
+                if (!BaseRuntimeFields.Contains(entry.Key)) result[entry.Key] = BaseCanonical(entry.Value);
+            return result;
+        }
+        if (node is JsonArray array)
+        {
+            var result = new JsonArray();
+            var values = array.Where(n => n is not JsonObject o || o["type"]?.ToString() != "rowNumber").ToList();
+            if (values.All(n => n is JsonObject o && o["name"] != null))
+                values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
+            foreach (var value in values) result.Add(BaseCanonical(value));
+            return result;
+        }
+        return node?.DeepClone();
+    }
+
+    static string BaseDefinition(Model model)
+    {
+        foreach (var table in model.Tables)
+        {
+            if (table.Columns.Count(c => c.Type == ColumnType.RowNumber) > 1)
+                throw new BadRequestException("SYNTH_DEFINITION_CHANGED: more than one RowNumber column in a table");
+            if (table.Partitions.Count == 0 || table.Partitions.Any(p =>
+                p.Source is not CalculatedPartitionSource && p.Source is not CalculationGroupSource))
+                throw new BadRequestException("SYNTH_DATA_PARTITION: every table must have only calculated partitions");
+        }
+        var options = new SerializeOptions {
+            IncludeRestrictedInformation = true, IgnoreChildren = false,
+            IgnoreInferredObjects = false, IgnoreInferredProperties = true, IgnoreTimestamps = true
+        };
+        var database = model.Database;
+        var json = JsonNode.Parse(database is null
+            ? JsonSerializer.SerializeObject(model, options)
+            : JsonSerializer.SerializeObject(model, options,
+                database.CompatibilityLevel,
+                database.CompatibilityMode == Microsoft.AnalysisServices.CompatibilityMode.Unknown
+                    ? Microsoft.AnalysisServices.CompatibilityMode.PowerBI : database.CompatibilityMode))!.AsObject();
+        if ((json["tables"] as JsonArray)?.Count != model.Tables.Count)
+            throw new BadRequestException("SYNTH_VERIFICATION_UNAVAILABLE: incomplete table serialization");
+        var definition = new JsonObject { ["version"] = 2 };
+        foreach (var name in new[] { "tables", "relationships", "roles", "expressions", "functions", "cultures", "perspectives" })
+            definition[name] = BaseCanonical(json[name]);
+        return definition.ToJsonString();
+    }
+
+    static JsonNode? ProdCanonical(JsonNode? node)
+    {
+        var method = typeof(P).GetMethod("Canonical", BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(JsonNode) }, null)
+            ?? throw new Exception("SyntheticProvenance.Canonical not found");
+        return (JsonNode?)method.Invoke(null, new object?[] { node });
     }
 
     static int ChildValidate(string[] args)
@@ -1064,8 +1128,270 @@ class Fixtures
                 finally { DisposeChild(recovery, pausedD, resumeD); }
             }
         }, null);
+        // E10-2: synthetic-definition canonicalization is scoped to the two payload
+        // boundaries (extendedProperties values and linguisticMetadata content);
+        // everything outside them keeps the base behavior exactly.
+        void Assert(string name, bool ok)
+        {
+            if (ok) { passed++; Console.WriteLine("PASS " + name); }
+            else { failed++; Console.WriteLine("FAIL " + name); }
+        }
+        static JsonObject Tree(string json) => JsonNode.Parse(json)!.AsObject();
+        const string Payload = "{\"state\":\"on\",\"items\":[{\"name\":\"b\",\"kind\":\"x\"},{\"name\":\"a\"}],\"cols\":[{\"type\":\"rowNumber\",\"name\":\"RN\"}],\"modifiedTime\":\"t\"}";
+        const string PayloadCanonical = "{\"cols\":[{\"name\":\"RN\",\"type\":\"rowNumber\"}],\"items\":[{\"kind\":\"x\",\"name\":\"b\"},{\"name\":\"a\"}],\"modifiedTime\":\"t\",\"state\":\"on\"}";
+        var wrappedExt = Tree("{\"extendedProperties\":[{\"name\":\"x\",\"type\":\"json\",\"value\":" + Payload + "}]}");
+        Assert("E10-2 reflection: an extended property payload is canonicalized only by ordinal key ordering (runtime fields, the rowNumber element, and array order survive)",
+            ProdCanonical(wrappedExt)?.ToJsonString()
+            == Tree("{\"extendedProperties\":[{\"name\":\"x\",\"type\":\"json\",\"value\":" + PayloadCanonical + "}]}").ToJsonString());
+        var wrappedCulture = Tree("{\"cultures\":[{\"linguisticMetadata\":{\"content\":" + Payload + ",\"contentType\":\"json\"},\"name\":\"en-US\"}]}");
+        Assert("E10-2 reflection: a linguisticMetadata content payload is canonicalized only by ordinal key ordering (runtime fields, the rowNumber element, and array order survive)",
+            ProdCanonical(wrappedCulture)?.ToJsonString()
+            == Tree("{\"cultures\":[{\"linguisticMetadata\":{\"content\":" + PayloadCanonical + ",\"contentType\":\"json\"},\"name\":\"en-US\"}]}").ToJsonString());
+        Assert("E10-2 control: a table columns array still loses its rowNumber element",
+            ProdCanonical(Tree("{\"tables\":[{\"columns\":[{\"name\":\"A\"},{\"name\":\"RN\",\"type\":\"rowNumber\"}],\"name\":\"T\"}]}"))?.ToJsonString()
+            == Tree("{\"tables\":[{\"columns\":[{\"name\":\"A\"}],\"name\":\"T\"}]}").ToJsonString());
+        Assert("E10-2 control: runtime fields are still removed from TOM objects",
+            ProdCanonical(Tree("{\"tables\":[{\"name\":\"T\",\"state\":\"x\"}]}"))?.ToJsonString()
+            == Tree("{\"tables\":[{\"name\":\"T\"}]}").ToJsonString());
+        Assert("E10-2 control: an all-named array is still sorted by name",
+            ProdCanonical(Tree("{\"measures\":[{\"name\":\"b\"},{\"name\":\"a\"}]}"))?.ToJsonString()
+            == Tree("{\"measures\":[{\"name\":\"a\"},{\"name\":\"b\"}]}").ToJsonString());
+        Assert("E10-2 control: numeric names sort by ToString ordinal (9 then 10 becomes 10 then 9)",
+            ProdCanonical(Tree("{\"measures\":[{\"name\":9},{\"name\":10}]}"))?.ToJsonString()
+            == Tree("{\"measures\":[{\"name\":10},{\"name\":9}]}").ToJsonString());
+        Assert("E10-2 control: an array with a nameless element keeps its input order",
+            ProdCanonical(Tree("{\"measures\":[{\"name\":\"b\"},{\"other\":1}]}"))?.ToJsonString()
+            == Tree("{\"measures\":[{\"name\":\"b\"},{\"other\":1}]}").ToJsonString());
+        Assert("E10-2 control: role members are not sorted (their elements carry no name)",
+            ProdCanonical(Tree("{\"roles\":[{\"members\":[{\"memberName\":\"z\"},{\"memberName\":\"a\"}],\"name\":\"R\"}]}"))?.ToJsonString()
+            == Tree("{\"roles\":[{\"members\":[{\"memberName\":\"z\"},{\"memberName\":\"a\"}],\"name\":\"R\"}]}").ToJsonString());
+
+        // Production pairs: the emitted shape decides the branch, per the design's
+        // three-outcome classification; the observed branch is printed for the receipts.
+        static Model BuildWithPayload(string payloadJson)
+        {
+            var model = Build();
+            model.Tables["T"].ExtendedProperties.Add(new JsonExtendedProperty { Name = "E102", Value = payloadJson });
+            return model;
+        }
+        static (string Branch, string? Type, bool IsObject) EmittedValue(string definition)
+        {
+            var root = JsonNode.Parse(definition)!.AsObject();
+            foreach (var t in root["tables"]!.AsArray())
+            {
+                var to = t!.AsObject();
+                if (to["name"]?.GetValue<string>() != "T") continue;
+                if (to["extendedProperties"] is not JsonArray ext) return ("missing", null, false);
+                foreach (var e in ext)
+                {
+                    var eo = e!.AsObject();
+                    if (eo["name"]?.GetValue<string>() != "E102") continue;
+                    if (!eo.ContainsKey("value") || eo["value"] == null) return ("missing", null, false);
+                    var v = eo["value"]!;
+                    return (v is JsonObject or JsonArray ? "structured" : "opaque", eo["type"]?.GetValue<string>(), v is JsonObject);
+                }
+                return ("missing", null, false);
+            }
+            return ("missing", null, false);
+        }
+        bool extObject = false;
+        void PairCase(string label, string payloadA, string payloadB)
+        {
+            var dA = P.Definition(BuildWithPayload(payloadA));
+            var dB = P.Definition(BuildWithPayload(payloadB));
+            var (branch, type, isObject) = EmittedValue(dA);
+            if (isObject) extObject = true;
+            Console.WriteLine($"E10-2 {label}: extended property branch = {branch}, emitted type = {type ?? "(none)"}, value is object = {isObject}");
+            if (branch == "missing")
+            {
+                Assert($"E10-2 {label}: the extended property value reaches the emitted definition", false);
+                return;
+            }
+            Assert($"E10-2 {label}: the emitted extended property type is json", type == "json");
+            Assert($"E10-2 {label}: the two authored payloads produce different definitions", dA != dB);
+        }
+        PairCase("pair A (state field)", "{\"other\":1,\"state\":\"on\"}", "{\"other\":1,\"state\":\"off\"}");
+        PairCase("pair B (nested array order)", "{\"items\":[{\"name\":\"b\"},{\"name\":\"a\"}]}", "{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"}]}");
+
+        static Model BuildWithCulture(string contentJson)
+        {
+            var model = Build();
+            model.Cultures.Add(new Culture
+            {
+                Name = "en-US",
+                LinguisticMetadata = new LinguisticMetadata { ContentType = ContentType.Json, Content = contentJson }
+            });
+            return model;
+        }
+        bool cultureObject = false;
+        {
+            var dA = P.Definition(BuildWithCulture("{\"state\":\"on\"}"));
+            var dB = P.Definition(BuildWithCulture("{\"state\":\"off\"}"));
+            var cultures = JsonNode.Parse(dA)!.AsObject()["cultures"] as JsonArray;
+            var lm = cultures is { Count: > 0 } ? cultures[0]!.AsObject()["linguisticMetadata"] : null;
+            string branch;
+            string? contentType = null;
+            if (lm == null) branch = "missing";
+            else if (lm is not JsonObject lmObj) branch = "opaque";
+            else if (!lmObj.ContainsKey("content") || lmObj["content"] == null) branch = "missing";
+            else
+            {
+                contentType = lmObj["contentType"]?.GetValue<string>();
+                branch = lmObj["content"] is JsonObject or JsonArray ? "structured" : "opaque";
+                cultureObject = lmObj["content"] is JsonObject;
+            }
+            Console.WriteLine($"E10-2 culture pair: linguisticMetadata branch = {branch}, contentType = {contentType ?? "(none)"}, content is object = {cultureObject}");
+            if (branch == "missing")
+                Assert("E10-2 culture pair: the linguistic content reaches the emitted definition", false);
+            else
+            {
+                if (branch == "structured")
+                    Assert("E10-2 culture pair: the emitted contentType is json", contentType == "json");
+                Assert("E10-2 culture pair: the two authored contents produce different definitions", dA != dB);
+            }
+        }
+        Console.WriteLine($"E10-2 boundary reachability: extendedProperties reached as object = {extObject}, linguisticMetadata reached as object = {cultureObject}; the design's stop-before-green rule applies when both are false");
+
+        Assert("E10-2 version: Definition carries version 3",
+            JsonNode.Parse(P.Definition(Build()))!.AsObject()["version"]!.GetValue<int>() == 3);
+        static string StripVersion(string definition)
+        {
+            var o = JsonNode.Parse(definition)!.AsObject();
+            o.Remove("version");
+            return o.ToJsonString();
+        }
+        Assert("E10-2 byte control: the frozen transcription carries version 2",
+            JsonNode.Parse(BaseDefinition(Build()))!.AsObject()["version"]!.GetValue<int>() == 2);
+        Assert("E10-2 byte control: Build() definition unchanged modulo the version token",
+            StripVersion(BaseDefinition(Build())) == StripVersion(P.Definition(Build())));
+        static Model BuildEnriched()
+        {
+            var model = Build();
+            var role = new ModelRole { Name = "R1" };
+            role.TablePermissions.Add(new TablePermission { Table = model.Tables["T"], FilterExpression = "1=1" });
+            role.TablePermissions.Add(new TablePermission { Table = model.Tables["Other"], FilterExpression = "1=1" });
+            model.Roles.Add(role);
+            var perspective = new Perspective { Name = "P1" };
+            perspective.PerspectiveTables.Add(new PerspectiveTable { Table = model.Tables["T"] });
+            perspective.PerspectiveTables.Add(new PerspectiveTable { Table = model.Tables["Other"] });
+            model.Perspectives.Add(perspective);
+            model.Relationships.Add(new SingleColumnRelationship
+            {
+                Name = "Rel1",
+                FromColumn = model.Tables["T"].Columns["X"], ToColumn = model.Tables["Other"].Columns["X"],
+                FromCardinality = RelationshipEndCardinality.Many, ToCardinality = RelationshipEndCardinality.One
+            });
+            model.Tables["T"].Annotations.Add(new Annotation { Name = "A1", Value = "v" });
+            return model;
+        }
+        var enriched = BuildEnriched();
+        Assert("E10-2 byte control: the enriched model definition is unchanged modulo the version token",
+            StripVersion(BaseDefinition(enriched)) == StripVersion(P.Definition(enriched)));
+
+        // Recovery: a stale (version 2) manifest is refused, left byte-identical, and
+        // verifies only after regeneration under the current canonicalization.
+        var recoveryMarker = new string('e', 64);
+        var oldDefinition = BaseDefinition(Build());
+        var currentDefinition = P.Definition(Build());
+        P.Save(ctx, recoveryMarker, oldDefinition);
+        var manifestFiles = Directory.GetFiles(args[0], "synth-manifest-" + recoveryMarker + ".bin",
+            SearchOption.AllDirectories);
+        Assert("E10-2 recovery: the manifest file is located", manifestFiles.Length == 1);
+        var manifestBefore = manifestFiles.Length == 1 ? File.ReadAllBytes(manifestFiles[0]) : Array.Empty<byte>();
+        Check("E10-2 recovery: a stale definition is refused",
+            () => P.Verify(ctx, new P.Snapshot(recoveryMarker, "", currentDefinition, "v1"), requireCatalog: false),
+            "SYNTH_DEFINITION_CHANGED");
+        Assert("E10-2 recovery: the manifest bytes are unchanged after the refusal",
+            manifestFiles.Length == 1 && File.ReadAllBytes(manifestFiles[0]).SequenceEqual(manifestBefore));
+        P.Save(ctx, recoveryMarker, currentDefinition);
+        Check("E10-2 recovery: verification passes after regeneration",
+            () => P.Verify(ctx, new P.Snapshot(recoveryMarker, "", currentDefinition, "v1"), requireCatalog: false), null);
+        P.Save(ctx, recoveryMarker, currentDefinition, "catalog-A");
+        Check("E10-2 recovery: the catalog check passes after the catalog save",
+            () => P.Verify(ctx, new P.Snapshot(recoveryMarker, "catalog-A", currentDefinition, "v1")), null);
+
         Console.WriteLine($"{passed} passed, {failed} failed");
         return failed == 0 ? 0 : 1;
+    }
+}
+'''
+
+
+CONSTRUCTION_CHECK_FIXTURES = r'''
+using System;
+using System.Reflection;
+using Microsoft.AnalysisServices.Tabular;
+using PbzEngine;
+using P = PbzEngine.SyntheticProvenance;
+
+class Fixtures
+{
+    // TOM creates RowNumber columns internally and the pinned AMO 19.118.3 exposes no
+    // public RowNumberColumn constructor, so the fixture builds one through the
+    // non-public constructor to exercise Provenance.Verify's RowNumber counting.
+    static RowNumberColumn MakeRowNumber(string name)
+    {
+        try
+        {
+            var column = (RowNumberColumn)Activator.CreateInstance(typeof(RowNumberColumn),
+                BindingFlags.Instance | BindingFlags.NonPublic, null, null, null)!;
+            column.Name = name;
+            return column;
+        }
+        catch (Exception ex)
+        {
+            throw new Exception("MakeRowNumber: RowNumberColumn has no usable non-public constructor in the pinned AMO 19.118.3", ex);
+        }
+    }
+
+    static Model Build()
+    {
+        var database = new Database { Name = "Fixture", CompatibilityLevel = 1600 };
+        var model = new Model();
+        database.Model = model;
+        foreach (var name in new[] { "T", "Other", "Private", "LocalDateTable_existing" })
+        {
+            var table = new Table { Name = name, LineageTag = "tag-" + name };
+            if (name == "Private") { table.IsPrivate = true; table.LineageTag = null; }
+            table.Columns.Add(new CalculatedTableColumn { Name = "X", SourceColumn = "[X]", DataType = DataType.Int64 });
+            table.Partitions.Add(new Partition { Name = "P", Source = new CalculatedPartitionSource {
+                Expression = "DATATABLE(\"X\", INTEGER, {{1}})" } });
+            model.Tables.Add(table);
+        }
+        model.Tables["T"].Columns.Add(MakeRowNumber("RowNumber"));
+        model.Tables["T"].Measures.Add(new Measure { Name = "M", Expression = "SUM('T'[X])", FormatString = "0" });
+        model.Tables["T"].Columns.Add(new CalculatedColumn { Name = "C", Expression = "[X] + 1", DataType = DataType.Int64 });
+        var group = new Table { Name = "CG", CalculationGroup = new CalculationGroup() };
+        group.Partitions.Add(new Partition { Name = "CG", Source = new CalculationGroupSource() });
+        group.CalculationGroup.CalculationItems.Add(new CalculationItem { Name = "Item", Expression = "SELECTEDMEASURE()" });
+        model.Tables.Add(group);
+        return model;
+    }
+
+    static int Main()
+    {
+        static Model BuildWithCulture(string contentJson)
+        {
+            var model = Build();
+            model.Cultures.Add(new Culture
+            {
+                Name = "en-US",
+                LinguisticMetadata = new LinguisticMetadata { ContentType = ContentType.Json, Content = contentJson }
+            });
+            return model;
+        }
+        try
+        {
+            var dA = P.Definition(BuildWithCulture("{\"state\":\"on\"}"));
+            var dB = P.Definition(BuildWithCulture("{\"state\":\"off\"}"));
+            Console.WriteLine("E10-2 construction check: OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"E10-2 construction check: FAILED {ex.GetType().FullName}: {ex.Message}");
+            return 1;
+        }
     }
 }
 '''
@@ -1076,6 +1402,33 @@ def provenance_fixtures() -> int:
         print("FAIL provenance fixtures require Windows DPAPI, TOM and the .NET 10 SDK")
         return 2
     from xml.sax.saxutils import escape
+    try:
+        with tempfile.TemporaryDirectory(prefix="pbz-provenance-check-") as check_dir:
+            with open(os.path.join(check_dir, "Fixtures.csproj"), "w", encoding="utf-8") as f:
+                f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+                        '<TargetFramework>net10.0</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier>'
+                        '</PropertyGroup><ItemGroup><ProjectReference Include="'
+                        + escape(os.path.join(SKILL, "engine", "PbzEngine.csproj"))
+                        + '" /></ItemGroup></Project>')
+            with open(os.path.join(check_dir, "Program.cs"), "w", encoding="utf-8") as f:
+                f.write(CONSTRUCTION_CHECK_FIXTURES)
+            check = subprocess.run(["dotnet", "run", "--project",
+                                    os.path.join(check_dir, "Fixtures.csproj")],
+                                   capture_output=True, timeout=300)
+            check_out = check.stdout.decode("utf-8", "replace")
+            sys.stdout.write(check_out)
+            sys.stdout.write(check.stderr.decode("utf-8", "replace"))
+            check_ok = (check.returncode == 0
+                        and "E10-2 construction check: OK" in check_out.splitlines())
+    except subprocess.TimeoutExpired:
+        print("E10-2 construction check: FAILED (harness timeout); witness not run")
+        return 1
+    except OSError as e:
+        print(f"E10-2 construction check: FAILED (harness error: {e}); witness not run")
+        return 1
+    if not check_ok:
+        print("E10-2 construction check: FAILED (see output above); witness not run")
+        return 1
     with tempfile.TemporaryDirectory(prefix="pbz-provenance-") as tmp:
         with open(os.path.join(tmp, "Fixtures.csproj"), "w", encoding="utf-8") as f:
             f.write('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
@@ -1085,7 +1438,15 @@ def provenance_fixtures() -> int:
                     + '" /></ItemGroup></Project>')
         with open(os.path.join(tmp, "Program.cs"), "w", encoding="utf-8") as f:
             f.write(PROVENANCE_FIXTURES)
-        return subprocess.run(["dotnet", "run", "--project", os.path.join(tmp, "Fixtures.csproj"),
+        project = os.path.join(tmp, "Fixtures.csproj")
+        build = subprocess.run(["dotnet", "build", project],
+                               capture_output=True, timeout=300)
+        print(f"E10-2 compile probe: build exit {build.returncode}")
+        if build.returncode != 0:
+            sys.stdout.write(build.stdout.decode("utf-8", "replace"))
+            sys.stdout.write(build.stderr.decode("utf-8", "replace"))
+            return build.returncode
+        return subprocess.run(["dotnet", "run", "--project", project,
                                "--", os.path.join(tmp, "private")], timeout=300).returncode
 
 
