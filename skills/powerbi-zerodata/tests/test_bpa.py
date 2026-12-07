@@ -423,6 +423,152 @@ def check_regex_compile_refusal(check):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_threshold_bounds(check):
+    """A-bpa-2: an explicit zero threshold takes effect in the excessive rule, and invalid
+    thresholds for the excessive and tall rules are refused as BAD_REQUEST when the rule's
+    check runs. A disabled rule's override is never evaluated."""
+    excessive = "AVOID_EXCESSIVE_BI-DIRECTIONAL_OR_MANY-TO-MANY_RELATIONSHIPS"
+    tall = "AVOID_TALL_PAGES"
+    exc_msg = f"{excessive} threshold must be a non-negative number"
+    tall_msg = "AVOID_TALL_PAGES threshold must be positive"
+    tmp = tempfile.mkdtemp(prefix="pbzbpa2-")
+    try:
+        root = os.path.join(tmp, "ws")
+
+        def model_project(name, tables, rels_text):
+            write(os.path.join(root, f"{name}.pbip"), json.dumps({"version": "1.0", "artifacts": []}))
+            write(os.path.join(root, f"{name}.SemanticModel", "definition.pbism"),
+                  json.dumps({"version": "4.2", "settings": {}}))
+            d = os.path.join(root, f"{name}.SemanticModel", "definition")
+            write(os.path.join(d, "model.tmdl"), "model Model\n\tculture: en-US\n")
+            for tname, text in tables.items():
+                write(os.path.join(d, "tables", f"{tname}.tmdl"), text)
+            write(os.path.join(d, "relationships.tmdl"), rels_text)
+
+        abc = {"A": table("A", col("k", "int64") + col("j", "int64")),
+               "B": table("B", col("k", "int64")),
+               "C": table("C", col("j", "int64")),
+               "D": table("D", col("id", "int64")),
+               "E": table("E", col("id", "int64"))}
+        both = "crossFilteringBehavior: bothDirections"
+        # Share: 1 bad of 4 relationships (share 0.25). Clean: 0 bad of 4. Bad: 1 bad of 2 (share 0.5).
+        model_project("Share", abc, rel("s1", "A.k", "B.k", both) + rel("s2", "A.j", "C.j")
+                      + rel("s3", "D.id", "E.id", "fromCardinality: one") + rel("s4", "B.k", "C.j"))
+        model_project("Clean", abc, rel("c1", "A.k", "B.k") + rel("c2", "A.j", "C.j")
+                      + rel("c3", "D.id", "E.id", "fromCardinality: one") + rel("c4", "B.k", "C.j"))
+        model_project("Bad", abc, rel("b1", "A.k", "B.k", both) + rel("b2", "A.j", "C.j"))
+        model_project("Empty", {"A": table("A", col("k", "int64"))}, "")
+
+        def report_project(name, heights):
+            write(os.path.join(root, f"{name}.pbip"),
+                  json.dumps({"version": "1.0", "artifacts": [{"report": {"path": f"{name}.Report"}}]}))
+            write(os.path.join(root, f"{name}.SemanticModel", "definition.pbism"),
+                  json.dumps({"version": "4.2", "settings": {}}))
+            d = os.path.join(root, f"{name}.SemanticModel", "definition")
+            write(os.path.join(d, "model.tmdl"), "model Model\n\tculture: en-US\n")
+            write(os.path.join(d, "tables", "T.tmdl"), table("T", col("id", "int64")))
+            r = os.path.join(root, f"{name}.Report")
+            wjson(os.path.join(r, "definition.pbir"),
+                  {"version": "4.0", "datasetReference": {"byPath": {"path": f"../{name}.SemanticModel"}}})
+            rd = os.path.join(r, "definition")
+            wjson(os.path.join(rd, "report.json"), {"$schema": SCHEMA_R})
+            wjson(os.path.join(rd, "pages", "pages.json"),
+                  {"pageOrder": [f"pg{i}" for i in range(len(heights))], "activePageName": "pg0"})
+            for i, h in enumerate(heights):
+                pid = f"pg{i}"
+                wjson(os.path.join(rd, "pages", pid, "page.json"),
+                      {"$schema": SCHEMA_P, "name": pid, "displayName": f"Data page {i}",
+                       "displayOption": "FitToPage", "height": h, "width": 1280})
+                v = visual(f"t{i}", "textbox")
+                wjson(os.path.join(rd, "pages", pid, "visuals", v["name"], "visual.json"), v)
+
+        report_project("Tall", [3000, 100])
+        report_project("Flat", [0])
+
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        projects = {}
+        for name in ("Share", "Clean", "Bad", "Empty", "Tall", "Flat"):
+            p = ws.project(name)
+            res = mirror.pull(ws, p)
+            check(not res["lossy_files"], f"A-bpa-2 {name}: lossy files {res['lossy_files']}")
+            projects[name] = p
+
+        counter = [0]
+
+        def run_with(project, scope, payload=None):
+            kw = {}
+            if payload is not None:
+                counter[0] += 1
+                path = os.path.join(tmp, f"overlay{counter[0]}.json")
+                write(path, payload if isinstance(payload, str) else json.dumps(payload))
+                kw["rules_path"] = path
+            return bpa.run(ws, project, scope=scope, **kw)
+
+        def hits(out, rule):
+            return [f for f in out["findings"] if f["rule"] == rule]
+
+        def expect_refusal(fn, message, label):
+            try:
+                fn()
+            except common.PbzError as e:
+                check(e.code == "BAD_REQUEST" and e.detail == message,
+                      f"A-bpa-2 {label}: wrong refusal {e.code}: {e.detail}")
+                return
+            except Exception as e:  # noqa: BLE001
+                check(False, f"A-bpa-2 {label}: raised {type(e).__name__} instead of PbzError BAD_REQUEST")
+                return
+            check(False, f"A-bpa-2 {label}: completed without the BAD_REQUEST refusal")
+
+        # (1) excessive, explicit zero, bad share 0.25 in (0, 0.3]: a hit once zero is honored
+        out = run_with(projects["Share"], "model", {"thresholds": {excessive: 0}})
+        check(bool(hits(out, excessive)), "A-bpa-2 (1) excessive zero threshold: expected a hit at share 0.25")
+        # (2) tall, zero threshold, a page of positive height: refusal, not ZeroDivisionError
+        expect_refusal(lambda: run_with(projects["Tall"], "report", {"thresholds": {tall: 0}}),
+                       tall_msg, "(2) tall zero threshold")
+        # (3) tall, negative threshold: refusal, not garbage hits
+        expect_refusal(lambda: run_with(projects["Tall"], "report", {"thresholds": {tall: -1080}}),
+                       tall_msg, "(3) tall negative threshold")
+        # (4) excessive, negative threshold: refusal
+        expect_refusal(lambda: run_with(projects["Share"], "model", {"thresholds": {excessive: -1}}),
+                       exc_msg, "(4) excessive negative threshold")
+        # (5) excessive, negative threshold, no relationships: refusal precedes the empty return
+        expect_refusal(lambda: run_with(projects["Empty"], "model", {"thresholds": {excessive: -1}}),
+                       exc_msg, "(5) excessive negative threshold, no relationships")
+        # (6) tall, zero threshold, only a height-0 page: refusal precedes page evaluation
+        expect_refusal(lambda: run_with(projects["Flat"], "report", {"thresholds": {tall: 0}}),
+                       tall_msg, "(6) tall zero threshold, flat pages")
+        # (7) NaN threshold for each rule: refusal
+        expect_refusal(lambda: run_with(projects["Share"], "model", '{"thresholds": {"' + excessive + '": NaN}}'),
+                       exc_msg, "(7) excessive NaN threshold")
+        expect_refusal(lambda: run_with(projects["Tall"], "report", '{"thresholds": {"AVOID_TALL_PAGES": NaN}}'),
+                       tall_msg, "(7) tall NaN threshold")
+        # (a) excessive, explicit zero, no bad relationships: no hit
+        out = run_with(projects["Clean"], "model", {"thresholds": {excessive: 0}})
+        check(not hits(out, excessive), "A-bpa-2 (a) excessive zero threshold, no bad relationships: unexpected hit")
+        # (b) excessive, unstated threshold: 0.3 applies (share 0.25 no hit, share 0.5 hit)
+        out = run_with(projects["Share"], "model")
+        check(not hits(out, excessive), "A-bpa-2 (b) excessive unstated threshold: unexpected hit at share 0.25")
+        out = run_with(projects["Bad"], "model")
+        check(bool(hits(out, excessive)), "A-bpa-2 (b) excessive unstated threshold: expected a hit at share 0.5")
+        # (c) tall, unstated threshold: exact excess and an unchanged report score
+        out = run_with(projects["Tall"], "report")
+        check(any(f.get("excess") == 1 and f.get("id") == "pg0" for f in hits(out, tall)),
+              "A-bpa-2 (c) tall unstated threshold: expected the pg0 hit with excess 1")
+        raw = sum(f["severity"] * (1 + f.get("excess", 0)) for f in out["findings"] if f["scope"] == "report")
+        check(_report_score_matches(out["report"]["score"], raw),
+              "A-bpa-2 (c) tall unstated threshold: report score does not match the formula")
+        # (d) a height-0 page at the unstated positive threshold: no hit
+        out = run_with(projects["Flat"], "report")
+        check(not hits(out, tall), "A-bpa-2 (d) height-0 page at the unstated threshold: unexpected hit")
+        # (e) tall disabled with a zero override: the run completes and the rule is reported disabled
+        out = run_with(projects["Tall"], "report", {"disable": [tall], "thresholds": {tall: 0}})
+        check(tall in out["coverage"]["disabled"] and not hits(out, tall),
+              "A-bpa-2 (e) disabled tall rule with a zero override: expected a completed run with the rule disabled")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _model_score_matches(reported, raw, n):
     return reported == round(raw * math.log10(n), 1)
 
@@ -445,6 +591,7 @@ def main() -> int:
 
     check_omitted_probes(check)
     check_regex_compile_refusal(check)
+    check_threshold_bounds(check)
 
     main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
     for p in (main_p, lite_p):
