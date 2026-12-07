@@ -1185,6 +1185,8 @@ sealed class FaultStream : Stream
                           if (changes := _manifest_changes(before, _tree_manifest(source)))}
         expect(f"emit terminal build {attempt + 1}: source trees unchanged",
                not source_changes, {"paths": source_changes})
+
+
 def test_compiles_probe(tmp: Path) -> None:
     """Offline .NET acceptance: the compiles probe measure is isolated (E12-1).
 
