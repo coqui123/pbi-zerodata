@@ -137,6 +137,7 @@ public static class ValueIndex
         string pd = ctx.RequirePrivateDir();
         var vault = Vault.Open(pd);
         using var conn = Conn.Open(ctx, port);
+        string stampBefore = IndexFile.ModelStamp(conn);
 
         var indexCols = new JsonObject();
         var categories = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
@@ -191,12 +192,16 @@ public static class ValueIndex
             outTables.Add(to);
         }
 
+        string stampAfter = IndexFile.ModelStamp(conn);
         var indexDoc = new JsonObject { ["version"] = 2, ["columns"] = indexCols,
             ["database_id"] = conn.Meta.DatabaseId, ["port"] = conn.Port,
-            ["model_stamp"] = IndexFile.ModelStamp(conn) };
-        Vault.WriteAtomic(Path.Combine(pd, "index.json"), indexDoc.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
-        var catJson = JsonSerializer.Serialize(categories, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-        Vault.WriteProtected(Path.Combine(pd, "categories.bin"), catJson);
+            ["model_stamp"] = stampAfter };
+        IndexFile.PublishGuardedIndex(stampBefore, stampAfter, () =>
+        {
+            Vault.WriteAtomic(Path.Combine(pd, "index.json"), indexDoc.ToJsonString(new JsonSerializerOptions { WriteIndented = false }));
+            var catJson = JsonSerializer.Serialize(categories, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+            Vault.WriteProtected(Path.Combine(pd, "categories.bin"), catJson);
+        });
 
         return Ctx.Ok("index", new JsonObject { ["tables"] = outTables });
     }
@@ -372,6 +377,16 @@ public static class IndexFile
         }).ToArray();
         string payload = JsonSerializer.Serialize(new { structure, refreshed = conn.LatestRefresh() });
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
+    }
+
+    /// <summary>Publishes the index only when the model stamp captured before collection
+    /// still equals the stamp computed at document build, so data collected across a
+    /// mid-run refresh is never published under the later refresh's stamp.</summary>
+    internal static void PublishGuardedIndex(string stampBefore, string stampAfter, Action publish)
+    {
+        if (stampBefore != stampAfter)
+            throw new EngineException(ErrorClass.OTHER, "model changed during index run");
+        publish();
     }
 
     public static JsonObject? TryLoad(string privateDir, Conn conn)
