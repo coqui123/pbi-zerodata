@@ -4869,6 +4869,182 @@ class EngineTransportTests(unittest.TestCase):
         self.assertEqual(published, [])
 
 
+class JobContainmentTests(unittest.TestCase):
+    """S01-3: a job-bound engine child is created suspended, assigned to the
+    job, and only then resumed, so no engine code runs before containment.
+
+    Pure fakes: the pbz.engine module's subprocess.Popen, subprocess
+    .STARTUPINFO, ctypes.WinDLL, ctypes.WinError and ctypes.get_last_error
+    references are replaced per case (create=True for the Windows-only
+    attributes POSIX lacks). The cases need neither the engine binary nor
+    Windows. On the base the suspended flag, the resume call, and the
+    assign-resume-communicate order are absent, so the cases that assert
+    them fail; the split controls (no job, handles without a job, and the
+    assignment-failure path) pass before and after.
+    """
+
+    HANDLE = 4660
+
+    def setUp(self):
+        sys.path.insert(0, str(S))
+        from pbz import engine as pbz_engine
+        self.mod = pbz_engine
+
+    def _run(self, *, job=None, handles=(), options=None, assign_ret=1,
+             resume_ret=0, kill_fails=False):
+        import io
+        from unittest import mock
+        events = []
+        child = mock.Mock()
+        child._handle = self.HANDLE
+        child.stdin = mock.Mock()
+        child.stdin.close.side_effect = lambda: events.append("stdin_close")
+
+        def communicate(payload=None, timeout=None):
+            events.append("communicate")
+            return b"canned", None
+
+        def kill():
+            events.append("kill")
+            if kill_fails:
+                raise OSError("kill failed")
+
+        def wait(timeout=None):
+            events.append("wait")
+            if kill_fails:
+                raise OSError("wait failed")
+            return 0
+
+        child.communicate.side_effect = communicate
+        child.kill.side_effect = kill
+        child.wait.side_effect = wait
+        popen_calls = []
+
+        def fake_popen(argv, **kwargs):
+            events.append("spawn")
+            popen_calls.append(kwargs)
+            return child
+
+        class FakeStartupInfo:
+            def __init__(self):
+                self.lpAttributeList = None
+
+        kernel32 = mock.Mock()
+        toggle = mock.Mock(return_value=1)
+        toggle.side_effect = lambda h, mask, flags: events.append(
+            ("toggle", h, flags)) or 1
+        kernel32.SetHandleInformation = toggle
+        assign = mock.Mock(return_value=assign_ret)
+        assign.side_effect = lambda j, h: events.append("assign") or assign_ret
+        kernel32.AssignProcessToJobObject = assign
+        ntdll = mock.Mock()
+        resume = mock.Mock(return_value=resume_ret)
+        resume.side_effect = lambda h: events.append("resume") or resume_ret
+        ntdll.NtResumeProcess = resume
+        dlls = {"kernel32": kernel32, "ntdll": ntdll}
+
+        def fake_windll(name, use_last_error=False):
+            events.append(("windll", name))
+            return dlls[name]
+
+        winerror_calls = []
+
+        def fake_winerror(err):
+            winerror_calls.append(err)
+            return OSError(err, "fake winerror")
+
+        opts = {} if options is None else dict(options)
+        with patch.object(subprocess, "Popen", fake_popen), \
+                patch.object(subprocess, "STARTUPINFO", FakeStartupInfo, create=True), \
+                patch.object(ctypes, "WinDLL", fake_windll, create=True), \
+                patch.object(ctypes, "WinError", fake_winerror, create=True), \
+                patch.object(ctypes, "get_last_error", lambda: 5, create=True):
+            result = self.mod._run_inheriting(["exe"], b"payload", 5, opts,
+                                              (), list(handles), job)
+        return result, events, popen_calls, resume, winerror_calls
+
+    def test_job_success_suspends_assigns_resumes_then_communicates(self):
+        result, events, popen_calls, resume, _ = self._run(
+            job=object(), options={"creationflags": 0x08000000})
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        self.assertEqual(popen_calls[0]["creationflags"], 0x08000004 | 0x08000000)
+        self.assertLess(events.index("assign"), events.index("resume"))
+        self.assertLess(events.index("resume"), events.index("communicate"))
+        self.assertEqual(resume.call_count, 1)
+        arg = resume.call_args[0][0]
+        self.assertIsInstance(arg, ctypes.c_void_p)
+        self.assertEqual(arg.value, self.HANDLE)
+        self.assertEqual(resume.argtypes, [ctypes.c_void_p])
+        self.assertEqual(resume.restype, ctypes.c_long)
+
+    def test_assignment_failure_never_resumes(self):
+        result, events, _, resume, _ = self._run(job=object(), assign_ret=0)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertEqual(resume.call_count, 0)
+        self.assertNotIn("communicate", events)
+        self.assertIn("kill", events)
+
+    def test_resume_failure_terminates_without_communicating(self):
+        result, events, _, resume, winerror_calls = self._run(
+            job=object(), resume_ret=-1073741790)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertNotIn("communicate", events)
+        self.assertIn("kill", events)
+        self.assertIn("stdin_close", events)
+        self.assertEqual(winerror_calls, [])
+
+    def test_resume_failure_with_unconfirmed_cleanup_is_unconfirmed(self):
+        result, events, _, _, _ = self._run(
+            job=object(), resume_ret=-1073741790, kill_fails=True)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "unconfirmed"))
+        self.assertNotIn("communicate", events)
+
+    def test_resume_positive_status_succeeds(self):
+        result, events, _, resume, _ = self._run(job=object(), resume_ret=258)
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        self.assertEqual(resume.call_count, 1)
+
+    def test_resume_non_int_status_is_not_a_failure(self):
+        from unittest import mock
+        result, events, _, resume, _ = self._run(
+            job=object(), resume_ret=mock.Mock())
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        self.assertEqual(resume.call_count, 1)
+
+    def test_no_job_and_no_handles_loads_no_dll(self):
+        result, events, popen_calls, _, _ = self._run()
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        self.assertEqual([e for e in events if isinstance(e, tuple)], [])
+        self.assertNotIn("creationflags", popen_calls[0])
+
+    def test_handles_without_job_loads_kernel32_only(self):
+        result, events, popen_calls, _, _ = self._run(handles=[111, 222])
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        self.assertEqual([e for e in events
+                          if isinstance(e, tuple) and e[0] == "windll"],
+                         [("windll", "kernel32")])
+        self.assertNotIn("creationflags", popen_calls[0])
+        startup = popen_calls[0]["startupinfo"]
+        self.assertEqual(startup.lpAttributeList, {"handle_list": [111, 222]})
+        self.assertLess(events.index(("toggle", 111, 1)), events.index("spawn"))
+        self.assertLess(events.index("spawn"), events.index(("toggle", 111, 0)))
+        self.assertLess(events.index(("toggle", 111, 0)),
+                        events.index("communicate"))
+
+    def test_job_and_handles_split_controls_and_new_assertions(self):
+        result, events, popen_calls, resume, _ = self._run(
+            job=object(), handles=[111], options={"creationflags": 0x08000000})
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        startup = popen_calls[0]["startupinfo"]
+        self.assertEqual(startup.lpAttributeList, {"handle_list": [111]})
+        self.assertLess(events.index(("toggle", 111, 1)), events.index("spawn"))
+        self.assertLess(events.index("spawn"), events.index(("toggle", 111, 0)))
+        self.assertLess(events.index(("toggle", 111, 0)), events.index("assign"))
+        self.assertEqual(popen_calls[0]["creationflags"], 0x08000004 | 0x08000000)
+        self.assertLess(events.index("assign"), events.index("resume"))
+        self.assertLess(events.index("resume"), events.index("communicate"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline", action="store_true", help="skip verbs that need Power BI Desktop")
@@ -4876,7 +5052,7 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep the temporary private_dir")
     args = ap.parse_args()
 
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "JobContainmentTests"], module=sys.modules[__name__]))
     if not scanner_tests.wasSuccessful():
         return 1
     if not EXE.is_file():
