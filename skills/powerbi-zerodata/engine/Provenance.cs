@@ -58,7 +58,18 @@ public static class SyntheticProvenance
         {
             var result = new JsonObject();
             foreach (var entry in obj.OrderBy(e => e.Key, StringComparer.Ordinal))
-                if (!RuntimeFields.Contains(entry.Key)) result[entry.Key] = Canonical(entry.Value);
+            {
+                if (RuntimeFields.Contains(entry.Key)) continue;
+                // Two declared payload boundaries: an extended property's "value" and a
+                // linguistic metadata object's "content" are authored payloads, not TOM
+                // structure, so inside them only ordinal key ordering applies.
+                if (entry.Key == "extendedProperties" && entry.Value is JsonArray properties)
+                    result[entry.Key] = CanonicalExtendedProperties(properties);
+                else if (entry.Key == "linguisticMetadata" && entry.Value is JsonObject metadata)
+                    result[entry.Key] = CanonicalBoundaryObject(metadata, "content");
+                else
+                    result[entry.Key] = Canonical(entry.Value);
+            }
             return result;
         }
         if (node is JsonArray array)
@@ -69,6 +80,51 @@ public static class SyntheticProvenance
             if (values.All(n => n is JsonObject o && o["name"] != null))
                 values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
             foreach (var value in values) result.Add(Canonical(value));
+            return result;
+        }
+        return node?.DeepClone();
+    }
+
+    // The boundary container keeps the base treatment; only the named entry is a payload.
+    static JsonObject CanonicalBoundaryObject(JsonObject obj, string payloadKey)
+    {
+        var result = new JsonObject();
+        foreach (var entry in obj.OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            if (RuntimeFields.Contains(entry.Key)) continue;
+            result[entry.Key] = entry.Key == payloadKey ? CanonicalPayload(entry.Value) : Canonical(entry.Value);
+        }
+        return result;
+    }
+
+    static JsonArray CanonicalExtendedProperties(JsonArray array)
+    {
+        var result = new JsonArray();
+        var values = array.Where(n => n is not JsonObject o || o["type"]?.ToString() != "rowNumber").ToList();
+        if (values.All(n => n is JsonObject o && o["name"] != null))
+            values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
+        foreach (var value in values)
+            result.Add(value is JsonObject element && element.ContainsKey("value")
+                ? CanonicalBoundaryObject(element, "value")
+                : Canonical(value));
+        return result;
+    }
+
+    // Inside a payload, runtime-field removal, rowNumber filtering, and array sorting
+    // stop; ordinal object-key ordering continues.
+    static JsonNode? CanonicalPayload(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            var result = new JsonObject();
+            foreach (var entry in obj.OrderBy(e => e.Key, StringComparer.Ordinal))
+                result[entry.Key] = CanonicalPayload(entry.Value);
+            return result;
+        }
+        if (node is JsonArray array)
+        {
+            var result = new JsonArray();
+            foreach (var value in array) result.Add(CanonicalPayload(value));
             return result;
         }
         return node?.DeepClone();
@@ -104,7 +160,7 @@ public static class SyntheticProvenance
         // level and other Desktop model defaults are not part of the executable object definition.
         if ((json["tables"] as JsonArray)?.Count != model.Tables.Count)
             throw new BadRequestException("SYNTH_VERIFICATION_UNAVAILABLE: incomplete table serialization");
-        var definition = new JsonObject { ["version"] = 2 };
+        var definition = new JsonObject { ["version"] = 3 };
         foreach (var name in new[] { "tables", "relationships", "roles", "expressions", "functions", "cultures", "perspectives" })
             definition[name] = Canonical(json[name]);
         return definition.ToJsonString();
