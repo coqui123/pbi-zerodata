@@ -1055,6 +1055,268 @@ sealed class StubVault
                not source_changes, {"paths": source_changes})
 
 
+def test_emit_terminal(tmp: Path) -> None:
+    """Offline .NET acceptance: Program.Emit is terminal (E01-2).
+
+    A failed emission (a write fault after partial bytes, a flush fault, or
+    a serialization-stage failure) must never be retried by a later call:
+    the first attempt claims the emission, and every later call returns the
+    first attempt's outcome without writing again. Requires the Windows
+    .NET SDK; no Desktop connection. The harness reaches the private
+    statics by reflection, tolerating the claim field's absence on the
+    base, and collects every failing label before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "emit-terminal"
+    helper.mkdir()
+    artifacts = tmp / "emit-terminal-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Emit.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PbzEngine;
+using System.Reflection;
+
+static FieldInfo F(string name) => typeof(PbzEngine.Program).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!;
+static object LockObj() => F("EmitLock").GetValue(null)!;
+static void Reset(Stream s)
+{
+    lock (LockObj())
+    {
+        F("_emitted").SetValue(null, false);
+        typeof(PbzEngine.Program).GetField("_emitClaimed", BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, false);
+        F("_stdout").SetValue(null, s);
+    }
+}
+static bool Emit(JsonObject? r) => (bool)typeof(PbzEngine.Program).GetMethod("Emit", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object?[] { r })!;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+var resp = new JsonObject { ["ok"] = true, ["verb"] = "ping" };
+
+// A: the write fails after 3 bytes; a second Emit must not retry the write.
+var a = new FaultStream { BytesBeforeThrow = 3 };
+Reset(a);
+Check(!Emit(resp), "A: first Emit returns false");
+Check(!Emit(resp), "A: second Emit returns the first outcome (false)");
+Check(a.WriteAttempts == 1, "A: exactly one write attempt");
+Check(a.Inner.Length == 3, "A: exactly the 3 pre-fault bytes were written");
+
+// B: the flush fails after a full write; a second Emit must not rewrite.
+var b = new FaultStream { ThrowOnFlush = true };
+Reset(b);
+Check(!Emit(resp), "B: first Emit returns false");
+long afterFirst = b.Inner.Length;
+Check(!Emit(resp), "B: second Emit returns the first outcome (false)");
+Check(b.WriteAttempts == 1 && b.Inner.Length == afterFirst, "B: no second write after a flush fault");
+
+// C: a serialization-stage failure (a null response) is terminal too.
+var c = new MemoryStream();
+Reset(c);
+Check(!Emit(null), "C: first Emit returns false");
+Check(!Emit(resp), "C: second Emit returns the first outcome (false)");
+Check(c.Length == 0, "C: nothing was written after the failed first attempt");
+
+// D (control): a successful emission is written exactly once.
+var d = new MemoryStream();
+Reset(d);
+Check(Emit(resp), "D: first Emit returns true");
+Check(Emit(resp), "D: second Emit returns true");
+var outOptions = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+Check(System.Text.Encoding.UTF8.GetString(d.ToArray()) == resp.ToJsonString(outOptions),
+    "D: stream holds exactly one serialization");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("emit terminal acceptance passed");
+
+sealed class FaultStream : Stream
+{
+    public readonly MemoryStream Inner = new();
+    public int WriteAttempts;
+    public int BytesBeforeThrow = -1;
+    public bool ThrowOnFlush;
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        WriteAttempts++;
+        if (BytesBeforeThrow >= 0)
+        {
+            int n = Math.Min(BytesBeforeThrow, count);
+            Inner.Write(buffer, offset, n);
+            throw new IOException("write fault");
+        }
+        Inner.Write(buffer, offset, count);
+    }
+    public override void Flush() { if (ThrowOnFlush) throw new IOException("flush fault"); Inner.Flush(); }
+    public override bool CanWrite => true;
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override long Length => Inner.Length;
+    public override long Position { get => Inner.Position; set => throw new NotSupportedException(); }
+    public override int Read(byte[] b, int o, int c) => throw new NotSupportedException();
+    public override long Seek(long o, SeekOrigin l) => throw new NotSupportedException();
+    public override void SetLength(long v) => throw new NotSupportedException();
+}
+''', "utf-8")
+    label = "offline emit terminal: a failed emission is never retried"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Emit.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"emit terminal acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"emit terminal build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
+def test_compiles_probe(tmp: Path) -> None:
+    """Offline .NET acceptance: the compiles probe measure is isolated (E12-1).
+
+    PickProbeName must avoid model measures, bracketed references, and bare
+    words already in the submitted expression (all case-insensitive, with
+    DAX-aware lexing so bracket text inside strings and comments is not a
+    reference), and the per-item scrubber must preserve exactly the chosen
+    probe name. Requires the Windows .NET SDK; no Desktop connection. The
+    harness reaches the new internal members by reflection and falls back
+    to the base public surface, so the collision and seam cases fail on
+    the base; failing labels are collected before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "compiles-probe"
+    helper.mkdir()
+    artifacts = tmp / "compiles-probe-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Probe.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+var pickM = typeof(Compiles).GetMethod("PickProbeName", BindingFlags.NonPublic | BindingFlags.Static);
+var query3M = typeof(Compiles).GetMethods(BindingFlags.Public | BindingFlags.Static)
+    .FirstOrDefault(m => m.Name == "Query" && m.GetParameters().Length == 3);
+var itemScrubM = typeof(Compiles).GetMethod("ItemScrubber", BindingFlags.NonPublic | BindingFlags.Static);
+
+string Pick(string expr, IReadOnlySet<string> taken) =>
+    pickM == null ? Compiles.ProbeMeasure : (string)pickM.Invoke(null, new object[] { expr, taken })!;
+string QueryFor(string table, string expr, string name) =>
+    query3M == null ? Compiles.Query(table, expr) : (string)query3M.Invoke(null, new object[] { table, expr, name })!;
+Scrubber? TryItemScrub(IEnumerable<string> names, string probe) =>
+    itemScrubM == null ? null : (Scrubber)itemScrubM.Invoke(null, new object[] { names, probe })!;
+
+var empty = new HashSet<string>();
+// Selection cases.
+Check(Pick("1 + 1", empty) == "__pbz_c", "S1: no collision keeps the default probe");
+Check(QueryFor("Sales", "1 + 1", "__pbz_c") == Compiles.Query("Sales", "1 + 1"), "S1: default query is byte-identical to base");
+string expr2 = "IF(FALSE(), [__pbz_c], 1)";
+string pick2 = Pick(expr2, empty);
+string query2 = QueryFor("Sales", expr2, pick2);
+Check(pick2 == "__pbz_c_1", "S2: a bracketed reference moves the probe");
+Check(query2.Contains("[__pbz_c_1] = " + expr2 + "\n"), "S2: DEFINE uses the chosen name and the expression is unchanged");
+Check(query2.EndsWith("IF(FALSE(), [__pbz_c_1]))"), "S2: EVALUATE references the chosen name");
+Check(Pick("1", new HashSet<string> { "__PBZ_C" }) == "__pbz_c_1", "S3: a taken default-comparer set still blocks case-insensitively");
+Check(Pick("[__PBZ_C_2]", new HashSet<string> { "__PBZ_C", "__pbz_c_1" }) == "__pbz_c_3", "S4: taken names and a bracketed reference chain to the third candidate");
+Check(Pick("VAR __pbz_c = 1 RETURN __pbz_c", empty) == "__pbz_c_1", "S5: a bare word moves the probe");
+string expr6 = "\"[__pbz_c]\"";
+Check(Pick(expr6, empty) == "__pbz_c" && QueryFor("Sales", expr6, "__pbz_c") == Compiles.Query("Sales", expr6),
+    "S6: bracket text inside a string literal is not a reference");
+string expr7 = "1 /* [__pbz_c] */";
+Check(Pick(expr7, empty) == "__pbz_c" && QueryFor("Sales", expr7, "__pbz_c") == Compiles.Query("Sales", expr7),
+    "S7: bracket text inside a comment is not a reference");
+Check(Pick("\"[\" & [__pbz_c]", empty) == "__pbz_c_1", "S8: a genuine reference after a string literal moves the probe");
+Check(Pick("'Sales'[__pbz_c]", empty) == "__pbz_c_1", "S9: a qualified reference moves the probe");
+
+// Scrub seam cases. modelNames obeys the hygiene rule: no name in it is, or
+// tokenizes to, any probe-family name the cases use.
+var modelNames = new List<string> { "Sales", "Amount", "Person" };
+var collisionNames = new List<string>(modelNames) { "__pbz_c" };
+var seam = TryItemScrub(modelNames, "__pbz_c_1");
+Check(seam != null, "seam: ItemScrubber exists");
+if (seam != null)
+{
+    Check(seam.Scrub("The measure [__pbz_c_1] failed").Contains("__pbz_c_1"), "P1: bracketed chosen name preserved");
+    Check(seam.Scrub("The measure '__pbz_c_1' failed").Contains("__pbz_c_1"), "P2: quoted chosen name preserved");
+    Check(seam.Scrub("The measure [__PBZ_C_1] failed").Contains("__PBZ_C_1"), "P3: preservation is case-insensitive");
+    Check(seam.Scrub("token __pbz_c_1 here").Contains("__pbz_c_1"), "P4: unquoted chosen name preserved on the collision path");
+    Check(!seam.Scrub("The measure [__pbz_c_2] failed").Contains("pbz_c_2"), "M1: the next family name stays masked");
+    Check(!seam.Scrub("The measure [__pbz_c_] failed").Contains("pbz_c_"), "M2: the bare suffix form stays masked");
+    Check(!seam.Scrub("The measure [__pbz_c_1a] failed").Contains("pbz_c_1a"), "M3: the extended suffix stays masked");
+    Check(!seam.Scrub("The measure [__pbz_cx] failed").Contains("pbz_cx"), "M4: the lookalike name stays masked");
+    Check(!seam.Scrub("token __pbz_c here").Contains("__pbz_c"), "M5: unquoted default name stays masked under the suffixed scrubber");
+    var defSeam = TryItemScrub(modelNames, "__pbz_c");
+    var plain = new Scrubber(modelNames);
+    Check(defSeam != null, "seam: ItemScrubber exists for the default branch");
+    if (defSeam != null)
+        foreach (var msg in new[] { "The measure [__pbz_c_1] failed", "The measure [__pbz_c] failed", "token __pbz_c here", "token __pbz_c_1 here" })
+            Check(defSeam.Scrub(msg) == plain.Scrub(msg), "D1: the default branch is byte-identical to the base scrubber for: " + msg);
+    var colSeam = TryItemScrub(collisionNames, "__pbz_c_1");
+    Check(colSeam != null, "seam: ItemScrubber exists for the collision set");
+    if (colSeam != null)
+    {
+        Check(colSeam.Scrub("token __pbz_c here").Contains("__pbz_c"), "C-seam: unquoted default name preserved through the model name");
+        Check(colSeam.Scrub("The measure [__pbz_c_1] failed").Contains("__pbz_c_1"), "C-seam: chosen name preserved alongside the collision");
+    }
+}
+// Controls (green on base and after): the plain constructor's name-set semantics.
+Check(new Scrubber(collisionNames).Scrub("token __pbz_c here").Contains("__pbz_c"),
+    "C-control: a plain scrubber preserves a model name's unquoted form");
+Check(!new Scrubber(modelNames).Scrub("The measure [__pbz_c_1] failed").Contains("__pbz_c_1"),
+    "F-control: a plain scrubber masks the suffixed probe name");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("compiles probe acceptance passed");
+''', "utf-8")
+    label = "offline compiles probe: probe measure isolated from model and expression"
+    compiles_cs = (S / "engine" / "Compiles.cs").read_text(encoding="utf-8")
+    expect("E12-1 pin: exactly one KnownNames() call in Compiles.cs",
+           compiles_cs.count("KnownNames()") == 1,
+           {"count": compiles_cs.count("KnownNames()")})
+    expect("E12-1 pin: the item error path goes through ItemScrubber(knownNames, probeName)",
+           "ItemScrubber(knownNames, probeName)" in compiles_cs, {})
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Probe.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"compiles probe acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"compiles probe build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_index_stamp_binding(tmp: Path) -> None:
     """Offline .NET acceptance: the index model stamp binds the data collected (E08-4).
 
@@ -3176,6 +3438,8 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_perf_agg_recognition(tmp)
     test_word_index_flags(tmp)
     test_index_stamp_binding(tmp)
+    test_emit_terminal(tmp)
+    test_compiles_probe(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
@@ -3246,6 +3510,79 @@ def test_offline(env: Env, tmp: Path) -> None:
     expect("tmdl orphan: orphan_files = tables/Notes.tmdl, still valid", r and r["valid"] is True and r["orphan_files"] == ["tables/Notes.tmdl"], r)
     r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(tmp / "nope")}, "tmdl-no-folder")
     expect("tmdl missing folder -> BAD_REQUEST", r and r["class"] == "BAD_REQUEST", r)
+
+    # tmdl-validate: indented reference lines (E05-3, redesign revision 2). Each
+    # variant makes the indented line the target's only reference and preserves
+    # the rest. The inventory is asserted on its own expect; where the hosted
+    # logs witness the serializer's SYNTAX error for model.tmdl on both the base
+    # and the fixed tree, a separate companion expect pins that error surface
+    # (class SYNTAX, file model.tmdl; the message and line are not matched).
+    # The serializer rejects an indented ref line itself, so no case here
+    # asserts valid is True for an indented-ref file.
+    def e053_syntax(r):
+        return any(e.get("class") == "SYNTAX" and e.get("file") == "model.tmdl"
+                   for e in ((r or {}).get("errors") or []))
+
+    d = variant("e053sp", "model.tmdl", "ref table Notes", "  ref table Notes")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-spaces")
+    expect("tmdl indented ref (spaces) inventory: existing target is neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented ref (spaces) serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053tab", "model.tmdl", "ref table Notes", "\tref table Notes")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-tab")
+    expect("tmdl indented ref (tab) inventory: existing target is neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented ref (tab) serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053miss", "model.tmdl", "ref table Notes", "ref table Notes\n  ref table Ghost")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-indent-missing")
+    expect("tmdl indented ref to a missing target inventory: missing_refs = tables/Ghost.tmdl, invalid",
+           r and r["valid"] is False and r["missing_refs"] == ["tables/Ghost.tmdl"] and r["orphan_files"] == [], r)
+    d = tmp / "e053quoted"
+    shutil.copytree(MODEL_DEF, d)
+    (d / "tables" / "Notes.tmdl").rename(d / "tables" / "Quoted Name.tmdl")
+    qf = d / "tables" / "Quoted Name.tmdl"
+    qtext = qf.read_text("utf-8")
+    qf.write_text(qtext.replace("table Notes", "table 'Quoted Name'").replace(
+        "partition Notes = m", "partition 'Quoted Name' = m"), "utf-8")
+    mf = d / "model.tmdl"
+    mtext = mf.read_text("utf-8")
+    mf.write_text(mtext.replace('annotation PBI_QueryOrder = ["Notes"]',
+                                'annotation PBI_QueryOrder = ["Quoted Name"]').replace(
+        "ref table Notes", "  ref table 'Quoted Name'"), "utf-8")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-quoted")
+    expect("tmdl indented quoted ref inventory: neither missing nor orphan",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl indented quoted ref serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053resume", "model.tmdl", "ref table Notes",
+                "ref table Notes\nannotation PBI_E053Context = \"\"\"\n\tref table Ghost\n\"\"\"\n  ref table Specter")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-resumes")
+    expect("tmdl recognition resumes after a multiline string inventory: missing_refs = tables/Specter.tmdl",
+           r and r["valid"] is False and r["missing_refs"] == ["tables/Specter.tmdl"] and r["orphan_files"] == [], r)
+    d = variant("e053comment", "model.tmdl", "ref table Notes", "ref table Notes\n// \"\"\"\n  ref table Specter")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-comment")
+    expect("tmdl comment delimiter text does not suppress a genuine ref inventory: missing_refs = tables/Specter.tmdl",
+           r and r["missing_refs"] == ["tables/Specter.tmdl"] and r["orphan_files"] == [], r)
+    # E05-3 controls: pass before and after. The multiline control's fixture
+    # shape is itself rejected by the serializer, so it asserts the inventory
+    # outcome (the string content is not a directive) plus the SYNTAX companion.
+    d = variant("e053ctx", "model.tmdl", "ref table Notes",
+                "ref table Notes\nannotation PBI_E053Context = \"\"\"\n\tref table Ghost\n\"\"\"")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-context")
+    expect("tmdl multiline string content is not a directive inventory: no missing or orphans from the content",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    expect("tmdl multiline string content serializer companion: SYNTAX in model.tmdl", e053_syntax(r), r)
+    d = variant("e053qdelim", "model.tmdl", "ref table Person", "ref table 'A\"\"\"B'\nref table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-quoted-delim")
+    expect("tmdl quoted name containing a delimiter sequence: Person stays referenced, exact missing entry",
+           r and r["orphan_files"] == [] and r["missing_refs"] == ["tables/A%22%22%22B.tmdl"], r)
+    d = variant("e053norm", "model.tmdl", "ref table Person", "annotation PBI_E053Normal = \"a\"\"\"\nref table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-normal-string")
+    expect("tmdl normal string containing a delimiter sequence: Person stays referenced",
+           r and r["missing_refs"] == [] and r["orphan_files"] == [], r)
+    d = variant("e053prose", "model.tmdl", "ref table Person", " reference table Person")
+    r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(d)}, "tmdl-e05-3-prose")
+    expect("tmdl prose line is not a directive: orphan_files = tables/Person.tmdl",
+           r and r["orphan_files"] == ["tables/Person.tmdl"] and r["missing_refs"] == [], r)
 
     # tmdl-validate: inventory parity cases (P2 commit 1)
     from _junction import make_junction
