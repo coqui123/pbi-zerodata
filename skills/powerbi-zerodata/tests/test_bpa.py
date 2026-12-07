@@ -569,6 +569,45 @@ def check_threshold_bounds(check):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_explicit_is_hidden(check):
+    """A-tmdl-1: an explicit `isHidden: false` on a table or a column loads as not
+    hidden; the bare flag and `isHidden: true` load as hidden, and no property at
+    all loads as not hidden."""
+    from pbz import tmdl
+    tmp = tempfile.mkdtemp(prefix="pbzbpa-ishidden-")
+    try:
+        mdef = os.path.join(tmp, "definition")
+        write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Vis\nref table Plain\n")
+        write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1600\n")
+        write(os.path.join(mdef, "tables", "Vis.tmdl"),
+              "table Vis\n\tisHidden: false\n\tlineageTag: 00000000-0000-0000-0000-000000000001\n\n"
+              + col("ShownKey", "int64", "isHidden: false", "summarizeBy: none")
+              + col("BareKey", "int64", "isHidden", "summarizeBy: none")
+              + col("TrueKey", "int64", "isHidden: true", "summarizeBy: none")
+              + col("PlainKey", "int64", "summarizeBy: none")
+              + m_part("Vis"))
+        write(os.path.join(mdef, "tables", "Plain.tmdl"),
+              table("Plain", col("OnlyKey", "int64", "summarizeBy: none")))
+        model = tmdl.load_model(mdef)
+        vis = model.tables["Vis"]
+        check(vis.hidden is False, f"A-tmdl-1: table with isHidden: false loaded hidden={vis.hidden}")
+        cols = vis.columns
+        check(cols["ShownKey"].hidden is False,
+              f"A-tmdl-1: column with isHidden: false loaded hidden={cols['ShownKey'].hidden}")
+        check(cols["BareKey"].hidden is True,
+              f"A-tmdl-1: column with a bare isHidden flag loaded hidden={cols['BareKey'].hidden}")
+        check(cols["TrueKey"].hidden is True,
+              f"A-tmdl-1: column with isHidden: true loaded hidden={cols['TrueKey'].hidden}")
+        check(cols["PlainKey"].hidden is False,
+              f"A-tmdl-1: column with no isHidden loaded hidden={cols['PlainKey'].hidden}")
+        plain = model.tables["Plain"]
+        check(plain.hidden is False, f"A-tmdl-1: table with no isHidden loaded hidden={plain.hidden}")
+        check(plain.columns["OnlyKey"].hidden is False,
+              f"A-tmdl-1: Plain column loaded hidden={plain.columns['OnlyKey'].hidden}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _model_score_matches(reported, raw, n):
     return reported == round(raw * math.log10(n), 1)
 
@@ -592,6 +631,7 @@ def main() -> int:
     check_omitted_probes(check)
     check_regex_compile_refusal(check)
     check_threshold_bounds(check)
+    check_explicit_is_hidden(check)
 
     main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
     for p in (main_p, lite_p):
