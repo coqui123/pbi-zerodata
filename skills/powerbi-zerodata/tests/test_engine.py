@@ -1055,8 +1055,6 @@ sealed class StubVault
                not source_changes, {"paths": source_changes})
 
 
-
-
 def test_emit_terminal(tmp: Path) -> None:
     """Offline .NET acceptance: Program.Emit is terminal (E01-2).
 
