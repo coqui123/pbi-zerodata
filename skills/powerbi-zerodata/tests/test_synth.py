@@ -1290,7 +1290,7 @@ class Fixtures
 
         // Recovery: a stale (version 2) manifest is refused, left byte-identical, and
         // verifies only after regeneration under the current canonicalization.
-        var recoveryMarker = new string('d', 64);
+        var recoveryMarker = new string('e', 64);
         var oldDefinition = BaseDefinition(Build());
         var currentDefinition = P.Definition(Build());
         P.Save(ctx, recoveryMarker, oldDefinition);
