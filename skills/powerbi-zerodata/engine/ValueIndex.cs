@@ -171,22 +171,9 @@ public static class ValueIndex
                     }
                     if (values != null && NameLikeColumn.IsMatch(c.Name))
                     {
-                        var words = new HashSet<string>(StringComparer.Ordinal);
-                        bool wordCapped = false;
-                        foreach (var v in values)
-                        {
-                            foreach (var w in Words(v))
-                            {
-                                if (words.Count >= valueCap)
-                                {
-                                    wordCapped = true;
-                                    break;
-                                }
-                                words.Add(vault.Hmac(w));
-                            }
-                            if (wordCapped) break;
-                        }
-                        entry["word_hmacs"] = ToArr(words.OrderBy(h => h, StringComparer.Ordinal));
+                        var (wordHmacs, wordCapped) = CollectWords(values, valueCap, vault.Hmac,
+                            cls == "high" && s.Distinct > valueCap);
+                        entry["word_hmacs"] = ToArr(wordHmacs);
                         if (wordCapped) entry["word_capped"] = true;
                     }
                 }
@@ -226,6 +213,30 @@ public static class ValueIndex
             else if (r[0] != null) list.Add(Convert.ToString(r[0], CultureInfo.InvariantCulture) ?? "");
         list.Sort(StringComparer.Ordinal);
         return list;
+    }
+
+    /// <summary>Word HMACs for one column's values, capped at cap distinct words. A word
+    /// already collected is never a cap event: the cap trips only when a genuinely new
+    /// word arrives at a full set. sourceTruncated marks that the value list itself was
+    /// truncated upstream, so words from unvisited values are missing even when the
+    /// visited words fit. Returns the ordinally sorted HMACs and the capped flag.</summary>
+    internal static (List<string> Hmacs, bool Capped) CollectWords(
+        IEnumerable<string> values, int cap, Func<string, string> hmac, bool sourceTruncated)
+    {
+        var words = new HashSet<string>(StringComparer.Ordinal);
+        bool refused = false;
+        foreach (var v in values)
+        {
+            foreach (var w in Words(v))
+            {
+                string h = hmac(w);
+                if (words.Contains(h)) continue;
+                if (words.Count >= cap) { refused = true; break; }
+                words.Add(h);
+            }
+            if (refused) break;
+        }
+        return (words.OrderBy(h => h, StringComparer.Ordinal).ToList(), refused || sourceTruncated);
     }
 
     /// <summary>Whitespace-separated words, non-letters stripped at both ends, kept when they hold at least 3 letters.</summary>
