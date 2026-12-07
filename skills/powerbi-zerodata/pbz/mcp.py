@@ -150,9 +150,11 @@ def _bounded_output(command, cwd, env, timeout, mid=0):
     return p.returncode, data if not error else b"", error
 
 
-def _operation_error(tool, code):
+def _operation_error(tool, code, detail=None):
     body = {"ok": False, "error": code}
-    if code == "TIMEOUT":
+    if detail is not None:
+        body["detail"] = detail
+    elif code == "TIMEOUT":
         body["detail"] = f"{tool.name} took longer than {tool.timeout}s"
     if not tool.read_only:
         body.update(outcome="UNKNOWN", recovery="Run the recover tool to inspect the journal before retrying.")
@@ -815,7 +817,7 @@ def call_tool(name: str, args: dict, workspace: str | None, project: str | None,
     text = text.strip()
     if not text:  # stderr can echo inputs: never forward it
         err = "BAD_ARGUMENTS" if code == 2 else "INTERNAL_ERROR"
-        return _result({"ok": False, "error": err, "detail": f"see the {name} tool's input schema"}, True)
+        return _operation_error(tool, err, detail=f"see the {name} tool's input schema")
     result = {"content": [{"type": "text", "text": text}], "isError": code != 0}
     return _wire_response({"jsonrpc": "2.0", "id": 0, "result": result}, tool)["result"]
 
