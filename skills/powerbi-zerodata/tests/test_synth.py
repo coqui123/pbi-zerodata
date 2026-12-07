@@ -293,8 +293,8 @@ class Fixtures
             ? JsonSerializer.SerializeObject(model, options)
             : JsonSerializer.SerializeObject(model, options,
                 database.CompatibilityLevel,
-                database.CompatibilityMode == CompatibilityMode.Unknown
-                    ? CompatibilityMode.PowerBI : database.CompatibilityMode))!.AsObject();
+                database.CompatibilityMode == Microsoft.AnalysisServices.CompatibilityMode.Unknown
+                    ? Microsoft.AnalysisServices.CompatibilityMode.PowerBI : database.CompatibilityMode))!.AsObject();
         if ((json["tables"] as JsonArray)?.Count != model.Tables.Count)
             throw new BadRequestException("SYNTH_VERIFICATION_UNAVAILABLE: incomplete table serialization");
         var definition = new JsonObject { ["version"] = 2 };
@@ -1267,13 +1267,13 @@ class Fixtures
         static Model BuildEnriched()
         {
             var model = Build();
-            var role = new Role { Name = "R1" };
+            var role = new ModelRole { Name = "R1" };
             role.TablePermissions.Add(new TablePermission { Table = model.Tables["T"], FilterExpression = "1=1" });
             role.TablePermissions.Add(new TablePermission { Table = model.Tables["Other"], FilterExpression = "1=1" });
             model.Roles.Add(role);
             var perspective = new Perspective { Name = "P1" };
-            perspective.Tables.Add(new PerspectiveTable { Table = model.Tables["T"] });
-            perspective.Tables.Add(new PerspectiveTable { Table = model.Tables["Other"] });
+            perspective.PerspectiveTables.Add(new PerspectiveTable { Table = model.Tables["T"] });
+            perspective.PerspectiveTables.Add(new PerspectiveTable { Table = model.Tables["Other"] });
             model.Perspectives.Add(perspective);
             model.Relationships.Add(new SingleColumnRelationship
             {
@@ -1331,7 +1331,15 @@ def provenance_fixtures() -> int:
                     + '" /></ItemGroup></Project>')
         with open(os.path.join(tmp, "Program.cs"), "w", encoding="utf-8") as f:
             f.write(PROVENANCE_FIXTURES)
-        return subprocess.run(["dotnet", "run", "--project", os.path.join(tmp, "Fixtures.csproj"),
+        project = os.path.join(tmp, "Fixtures.csproj")
+        build = subprocess.run(["dotnet", "build", project],
+                               capture_output=True, timeout=300)
+        print(f"E10-2 compile probe: build exit {build.returncode}")
+        if build.returncode != 0:
+            sys.stdout.write(build.stdout.decode("utf-8", "replace"))
+            sys.stdout.write(build.stderr.decode("utf-8", "replace"))
+            return build.returncode
+        return subprocess.run(["dotnet", "run", "--project", project,
                                "--", os.path.join(tmp, "private")], timeout=300).returncode
 
 
