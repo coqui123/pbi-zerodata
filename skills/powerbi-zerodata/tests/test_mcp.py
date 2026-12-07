@@ -665,6 +665,31 @@ assert peak < 2000000, peak
             self.assertEqual(body["outcome"], "UNKNOWN")
             self.assertIn("recover", body["recovery"])
 
+    def test_empty_output_writer_gets_recovery_fields(self):
+        # Empty stdout means the CLI may have written before dying: a writable
+        # tool's body must carry the outcome/recovery fields _operation_error
+        # adds, with this branch's detail preserved.
+        for code, err in ((2, "BAD_ARGUMENTS"), (1, "INTERNAL_ERROR")):
+            with self.subTest(code=code):
+                with patch.object(mcp, "_bounded_output", return_value=(code, b"", None)):
+                    result = mcp.call_tool("rename", {"kind": "column", "old": "A", "new": "B"}, os.getcwd(), None)
+                body = json.loads(result["content"][0]["text"])
+                self.assertTrue(result["isError"])
+                self.assertEqual(body, {"ok": False, "error": err,
+                                        "detail": "see the rename tool's input schema",
+                                        "outcome": "UNKNOWN",
+                                        "recovery": "Run the recover tool to inspect the journal before retrying."})
+
+    def test_empty_output_reader_body_unchanged(self):
+        for code, err in ((2, "BAD_ARGUMENTS"), (1, "INTERNAL_ERROR")):
+            with self.subTest(code=code):
+                with patch.object(mcp, "_bounded_output", return_value=(code, b"", None)):
+                    result = mcp.call_tool("status", {}, os.getcwd(), None)
+                body = json.loads(result["content"][0]["text"])
+                self.assertTrue(result["isError"])
+                self.assertEqual(body, {"ok": False, "error": err,
+                                        "detail": "see the status tool's input schema"})
+
     def test_timeout_kills_descendant_with_inherited_stdout(self):
         holder = {}
 
