@@ -1317,6 +1317,105 @@ Console.WriteLine("compiles probe acceptance passed");
                not source_changes, {"paths": source_changes})
 
 
+def test_index_stamp_binding(tmp: Path) -> None:
+    """Offline .NET acceptance: the index model stamp binds the data collected (E08-4).
+
+    Run captures the model stamp before collection and publishes through
+    IndexFile.PublishGuardedIndex, which refuses (EngineException,
+    ErrorClass.OTHER) without invoking the publish action when the stamp
+    computed at document build differs, so a mid-run refresh cannot publish
+    data collected under one refresh under another refresh's stamp. The
+    offline witness is the seam plus source pins: a full Run drive needs a
+    live Conn (Desktop), and TryLoad acceptance stays covered by the
+    existing Desktop-only test_live_index_binding control. Requires the
+    Windows .NET SDK; no Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    valueindex_cs = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
+    loop_at = valueindex_cs.find("foreach (var t in conn.Meta.UserTables)")
+    capture_at = valueindex_cs.find("string stampBefore = IndexFile.ModelStamp(conn);")
+    expect("E08-4 pin: the before-stamp is captured before the per-table loop",
+           0 <= capture_at < loop_at, {"capture_at": capture_at, "loop_at": loop_at})
+    expect("E08-4 pin: publication goes through PublishGuardedIndex(stampBefore, stampAfter, ...)",
+           "PublishGuardedIndex(stampBefore, stampAfter," in valueindex_cs, {})
+    expect("E08-4 pin: the stored stamp is the single after-value variable, not a third computation",
+           '["model_stamp"] = stampAfter' in valueindex_cs
+           and '["model_stamp"] = IndexFile.ModelStamp' not in valueindex_cs, {})
+    expect("E08-4 pin: exactly two prefixed ModelStamp computations in Run (before and after)",
+           valueindex_cs.count("IndexFile.ModelStamp(conn)") == 2,
+           {"count": valueindex_cs.count("IndexFile.ModelStamp(conn)")})
+    guard_at = valueindex_cs.find("PublishGuardedIndex(stampBefore, stampAfter,")
+    atomic_at = valueindex_cs.find('Vault.WriteAtomic(Path.Combine(pd, "index.json")')
+    protected_at = valueindex_cs.find('Vault.WriteProtected(Path.Combine(pd, "categories.bin")')
+    expect("E08-4 pin: both artifact writes occur after the guarded call, in their original order",
+           0 <= guard_at < atomic_at < protected_at,
+           {"guard_at": guard_at, "atomic_at": atomic_at, "protected_at": protected_at})
+    helper = tmp / "index-stamp-binding"
+    helper.mkdir()
+    artifacts = tmp / "index-stamp-binding-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "Stamp.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+var seam = typeof(IndexFile).GetMethod("PublishGuardedIndex", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+Check(seam != null, "seam: PublishGuardedIndex exists");
+if (seam != null)
+{
+    string dir = Path.Combine(Path.GetTempPath(), "pbz-e084-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    string sentinel = Path.Combine(dir, "index.json");
+    File.WriteAllText(sentinel, "SENTINEL");
+    int calls = 0;
+    Action publish = () => { calls++; File.WriteAllText(sentinel, "OVERWRITTEN"); };
+    Exception? caught = null;
+    try { seam.Invoke(null, new object[] { "stamp-a", "stamp-b", publish }); }
+    catch (TargetInvocationException tie) { caught = tie.InnerException; }
+    Check(caught != null && caught.GetType().Name == "EngineException", "mismatch: an EngineException is thrown");
+    Check(caught?.GetType().GetProperty("Class")?.GetValue(caught)?.ToString() == "OTHER",
+        "mismatch: the error class is OTHER");
+    Check(caught != null && caught.Message.Contains("model changed during index run"),
+        "mismatch: the message names the mid-run change");
+    Check(calls == 0, "mismatch: the publish action is never invoked");
+    Check(File.ReadAllText(sentinel) == "SENTINEL", "mismatch: the pre-existing artifact keeps its bytes");
+    calls = 0;
+    seam.Invoke(null, new object[] { "stamp-a", "stamp-a", publish });
+    Check(calls == 1, "match: the publish action is invoked exactly once");
+    Directory.Delete(dir, true);
+}
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("index stamp binding acceptance passed");
+''', "utf-8")
+    label = "offline index stamp binding: publication refuses a mid-run model change"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "Stamp.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"index stamp binding acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        source_changes = {str(source): changes for source, before in source_manifests.items()
+                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
+        expect(f"index stamp binding build {attempt + 1}: source trees unchanged",
+               not source_changes, {"paths": source_changes})
+
+
 def test_tuple_hmac_spec() -> None:
     """E18-4: the contract defines a v2 tuple encoding exactly (framing, tags,
     guarantee scope, printed vectors); v1 remains the encoding of record."""
@@ -3338,6 +3437,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_grouped_streaming(tmp)
     test_perf_agg_recognition(tmp)
     test_word_index_flags(tmp)
+    test_index_stamp_binding(tmp)
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
     test_tuple_hmac_spec()
