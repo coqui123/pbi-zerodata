@@ -3783,6 +3783,9 @@ finally:
     real_popen = subprocess.Popen
     ready = Path({str(ready)!r})
     def start(argv, **kwargs):
+        forwarded = kwargs.get("creationflags", 0)
+        if forwarded:
+            kwargs["creationflags"] = forwarded & ~getattr(subprocess, "CREATE_SUSPENDED", 4)
         child = real_popen([sys.executable, "-c", {script!r}, {str(ready)!r}, {str(done)!r},
                             {str(release)!r}, {str(self.result)!r}, mode], **kwargs)
         deadline = time.monotonic() + 10
