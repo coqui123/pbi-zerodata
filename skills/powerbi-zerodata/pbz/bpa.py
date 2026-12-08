@@ -526,11 +526,15 @@ def _rel_same(cx, rule):
 
 @check("AVOID_EXCESSIVE_BI-DIRECTIONAL_OR_MANY-TO-MANY_RELATIONSHIPS")
 def _excessive(cx, rule):
+    raw = cx.threshold(rule)
+    limit = float(0.3 if raw is None else raw)
+    if not (limit >= 0):
+        raise PbzError("BAD_REQUEST",
+                       "AVOID_EXCESSIVE_BI-DIRECTIONAL_OR_MANY-TO-MANY_RELATIONSHIPS threshold must be a non-negative number")
     n = len(cx.rels)
     if not n:
         return 0, []
     bad = sum(1 for r in cx.rels if r.both) + sum(1 for r in cx.rels if _card(r, "to") == "many" and _card(r, "from") != "one")
-    limit = float(cx.threshold(rule) or 0.3)
     return 1, [Hit("model", "model", node=cx.model.model_node, detail=f"{bad} of {n}")] if bad / n > limit else []
 
 
@@ -1000,6 +1004,8 @@ def _visible_special(cx, rule):
 @check("AVOID_TALL_PAGES")
 def _tall(cx, rule):
     thr = float(cx.threshold(rule))
+    if not (thr > 0):
+        raise PbzError("BAD_REQUEST", "AVOID_TALL_PAGES threshold must be positive")
     pages = list(_pages(cx))
     hits = []
     for rep, p in pages:
