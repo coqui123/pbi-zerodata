@@ -74,7 +74,10 @@ def envelope(out: dict, diagnostic: bool = False) -> tuple[dict, int]:
     known = BLOCKED | UNAVAILABLE | INVALID | {"ROLLED_BACK", "FAILED", "INTERNAL_ERROR", "OTHER"}
     code = next((c for c in candidates if isinstance(c, str) and (c in known or _exec_error(c))),
                 str(out.get("error") or out.get("result") or out.get("status") or out.get("action") or "OK"))
-    query_rows = [r for r in out.get("results", []) + out.get("queries", []) if isinstance(r, dict)]
+    results = out.get("results")
+    queries = out.get("queries")
+    query_rows = [r for r in (results if results is not None else []) + (queries if queries is not None else [])
+                  if isinstance(r, dict)]
     visual_rows = [r for r in out.get("visuals") or [] if isinstance(r, dict)]
     status, rc = "SUCCEEDED", 0
     reload = out.get("reload")
