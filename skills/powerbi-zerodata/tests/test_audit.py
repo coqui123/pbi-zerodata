@@ -361,6 +361,15 @@ def main() -> int:
           "baseline saved")
     saved = open(os.path.join(ws.pbz_dir, "audit", "baselines", "b1.json"), encoding="utf-8").read()
     check("Jane Doe" not in saved and "SUMX" not in saved, "baseline holds fingerprints and names only")
+    # A-audit-1: a filter must not make a still-produced baseline finding look resolved
+    def _iter_entry(entries):
+        return [x for x in entries if x["rule"] == "ITERATOR_MEASURE_CALL" and x["object"] == "[Iter Call]"]
+    for label, kw in [("rule filter", {"rules": ["NESTED_ITERATOR"]}),
+                      ("severity filter", {"min_severity": "high"}),
+                      ("category filter", {"category": "design"})]:
+        r = audit.run(ws, project, since="b1", **kw)
+        check(not _iter_entry(r["baseline"]["resolved"]) and not _iter_entry(r["baseline"].get("not_rechecked", [])),
+              f"filtered audit ({label}): present-but-filtered baseline finding is not resolved: {r['baseline']}")
     append("tables/Sales.tmdl", "\n\tmeasure 'Iter Call 2' = SUMX(Sales, [Total Sales] + 1)\n"
                                 "\t\tlineageTag: 20000000-0000-0000-0000-000000000040\n")
     r = audit.run(ws, project, since="b1", fail_on="new")
@@ -390,6 +399,9 @@ def main() -> int:
     r = audit.run(ws, project, since="b1")
     check(any(x["rule"] == "ITERATOR_MEASURE_CALL" and x["object"] == "[Iter Call]" for x in r["baseline"]["resolved"]),
           f"resolved finding listed: {r['baseline']['resolved']}")
+    r = audit.run(ws, project, since="b1", rules=["NESTED_ITERATOR"])
+    check(any(x["rule"] == "ITERATOR_MEASURE_CALL" and x["object"] == "[Iter Call]" for x in r["baseline"]["resolved"]),
+          f"filtered audit: removed baseline finding is still resolved: {r['baseline']['resolved']}")
     check(audit.waive(ws, project, new[0]["id"], None, remove=True)["result"] == "REMOVED", "unwaive")
     try:
         audit.run(ws, project, fail_on="new")
