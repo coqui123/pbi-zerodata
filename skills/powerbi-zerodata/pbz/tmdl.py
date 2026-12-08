@@ -511,14 +511,14 @@ def load_model(definition_dir: str, texts: dict | None = None, *, root: str | No
             if node.kind == "table" and node.parent is None:
                 t = model.tables.setdefault(node.name, Table(node.name, relp))
                 t.file = relp
-                t.hidden = "isHidden" in node.props
+                t.hidden = node.flag("isHidden")
                 t.node = node
             elif node.kind == "column" and node.parent and node.parent.kind == "table":
                 t = model.tables.setdefault(node.parent.name, Table(node.parent.name, relp))
                 t.columns[node.name] = Column(
                     t.name, node.name, node.props.get("dataType", "").strip(), any(r.kind == "dax" for r in doc.regions_for(node)),
                     unquote(node.props.get("sourceColumn", "").strip()), unquote(node.props.get("sortByColumn", "").strip()),
-                    "isHidden" in node.props, node)
+                    node.flag("isHidden"), node)
             elif node.kind == "measure" and node.parent and node.parent.kind == "table":
                 t = model.tables.setdefault(node.parent.name, Table(node.parent.name, relp))
                 reg = next((r for r in doc.regions_for(node) if r.kind == "dax"), None)
