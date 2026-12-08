@@ -26,9 +26,11 @@ CANARY = b"CANARY-SPEC-SECRET"
 
 
 class _HandleTracker:
-    """Counts reads of one candidate file through every Python read route.
+    """Counts reads of one candidate file through the read routes a load can take.
 
-    Keyed on the requested path at open time, never on the returned handle, so a
+    The counted routes are os.read on a tracked descriptor, and read, readline,
+    readlines, read1, readinto, readinto1, peek, and iteration on a wrapped
+    handle. Keyed on the requested path at open time, never on the returned handle, so a
     descriptor substituted for the candidate (an os.open swap) is still tracked:
     os.open calls for the candidate record the returned descriptor, os.read calls
     on a recorded descriptor count, and handles returned by builtins.open or
@@ -37,7 +39,7 @@ class _HandleTracker:
     """
 
     def __init__(self, candidate, base_watch=None):
-        self.candidate = os.path.abspath(candidate)
+        self.candidate = os.fsdecode(os.path.abspath(os.fspath(candidate)))
         self.base_watch = base_watch
         self.count = 0
         self.fds = set()
@@ -46,11 +48,13 @@ class _HandleTracker:
     def __enter__(self):
         self._os_open = os.open
         self._os_read = os.read
+        self._os_close = os.close
         self._open = open
         self._io_open = io.open
         self._patches = [
             patch("os.open", self._track_os_open),
             patch("os.read", self._track_os_read),
+            patch("os.close", self._track_os_close),
             patch("builtins.open", self._track_open),
             patch("io.open", self._track_io_open),
         ]
@@ -65,14 +69,20 @@ class _HandleTracker:
 
     def _key(self, target):
         if isinstance(target, (str, bytes, os.PathLike)):
-            return os.path.abspath(os.fspath(target))
+            return os.fsdecode(os.path.abspath(os.fspath(target)))
         return None
 
     def _track_os_open(self, target, flags, mode=0o777, **kwargs):
         fd = self._os_open(target, flags, mode, **kwargs)
         if self._key(target) == self.candidate:
             self.fds.add(fd)
+        else:
+            self.fds.discard(fd)
         return fd
+
+    def _track_os_close(self, fd, *args, **kwargs):
+        self.fds.discard(fd)
+        return self._os_close(fd, *args, **kwargs)
 
     def _track_os_read(self, fd, n):
         if fd in self.fds:
@@ -113,12 +123,18 @@ class _HandleTracker:
                 tracker.count += 1
                 return self._raw.readinto1(*args, **kwargs)
 
+            def peek(self, *args, **kwargs):
+                tracker.count += 1
+                return self._raw.peek(*args, **kwargs)
+
             def __iter__(self):
                 self._it = iter(self._raw)
                 return self
 
             def __next__(self):
                 tracker.count += 1
+                if self._it is None:
+                    self._it = iter(self._raw)
                 return next(self._it)
 
             def __enter__(self):
@@ -137,11 +153,19 @@ class _HandleTracker:
 
     def _track_open(self, target, *args, **kwargs):
         raw = self._open(target, *args, **kwargs)
-        return self._wrap(raw) if self._tracked(target) else raw
+        if self._tracked(target):
+            return self._wrap(raw)
+        if isinstance(target, (str, bytes, os.PathLike)):
+            self.fds.discard(raw.fileno())
+        return raw
 
     def _track_io_open(self, target, *args, **kwargs):
         raw = self._io_open(target, *args, **kwargs)
-        return self._wrap(raw) if self._tracked(target) else raw
+        if self._tracked(target):
+            return self._wrap(raw)
+        if isinstance(target, (str, bytes, os.PathLike)):
+            self.fds.discard(raw.fileno())
+        return raw
 SPEC = {"checks": [{"id": "c1", "kind": "compiles", "expr": "1"}]}
 TASK = {"tasks": [{"id": "R1", "source": {"file": "Tasks.xlsx", "sheet": "Tasks", "cells": ["A1"]}}]}
 
@@ -482,6 +506,61 @@ class SpecInputGateTests(unittest.TestCase):
         self.assertGreater(n, 0)
         self.assertGreater(len(chunk), 0)
         self.assertGreaterEqual(tracker.count, 2)
+
+        with _HandleTracker(path) as tracker:
+            with open(path, "rb") as handle:
+                peeked = handle.peek(4)
+        self.assertIsInstance(peeked, bytes)
+        self.assertGreater(len(peeked), 0)
+        self.assertGreaterEqual(tracker.count, 1)
+
+        with _HandleTracker(path) as tracker:
+            with open(os.fsencode(path), "rb") as handle:
+                handle.read()
+        self.assertGreaterEqual(tracker.count, 1)
+
+        lines_path = os.path.join(self.tmp.name, "lines.json")
+        self._file(lines_path, b"first\nsecond\n")
+        with _HandleTracker(lines_path) as tracker:
+            handle = open(lines_path, "rb")
+            first = next(handle)
+            handle.close()
+        self.assertEqual(first, b"first\n")
+        self.assertEqual(tracker.count, 1)
+
+        with _HandleTracker(path) as tracker:
+            fd = os.open(path, os.O_RDONLY)
+            os.close(fd)
+            self.assertNotIn(fd, tracker.fds)
+        self.assertEqual(tracker.count, 0)
+
+        with _HandleTracker(path) as tracker:
+            stale = os.open(other, os.O_RDONLY)
+            os.close(stale)
+            tracker.fds.add(stale)
+            reused = os.open(other, os.O_RDONLY)
+            self.assertEqual(reused, stale)
+            os.read(reused, 2)
+            os.close(reused)
+            self.assertEqual(tracker.count, 0)
+
+        with _HandleTracker(path) as tracker:
+            stale = os.open(other, os.O_RDONLY)
+            os.close(stale)
+            tracker.fds.add(stale)
+            with open(other, "rb") as handle:
+                self.assertEqual(handle.fileno(), stale)
+                os.read(handle.fileno(), 2)
+            self.assertEqual(tracker.count, 0)
+
+        with _HandleTracker(path) as tracker:
+            stale = os.open(other, os.O_RDONLY)
+            os.close(stale)
+            tracker.fds.add(stale)
+            with io.open(other, "rb") as handle:
+                self.assertEqual(handle.fileno(), stale)
+                os.read(handle.fileno(), 2)
+            self.assertEqual(tracker.count, 0)
 
 
 if __name__ == "__main__":
