@@ -950,6 +950,8 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         elif a.cmd == "health":
             out = checks.health(ws, project)
         elif a.cmd == "check":
+            if a.spec is not None and a.spec_opt is not None:
+                raise PbzError("BAD_REQUEST", "spec given twice: pass it once, as the positional argument or with --spec")
             spec_arg = a.spec or a.spec_opt
             if not spec_arg:
                 raise PbzError("BAD_REQUEST", "spec required")
