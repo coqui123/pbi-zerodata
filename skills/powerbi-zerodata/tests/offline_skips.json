@@ -1,5 +1,8 @@
 {
   "windows": {
+    "withheld_files": [
+      "PBZ_SKIP {\"test\": \"__main__.WithholdUnknownTests.test_mixed_case_tmdl_withheld_on_disk\", \"reason\": \"filesystem is case-insensitive: the mixed-case paths name the same directory\"}"
+    ],
     "doctor_ci": [
       "PBZ_SKIP {\"test\": \"__main__.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match\", \"reason\": \"needs a non-root POSIX process so directory read permission is enforced\"}"
     ],
