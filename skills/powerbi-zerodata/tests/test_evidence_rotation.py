@@ -333,12 +333,13 @@ class EvidenceRotationTests(unittest.TestCase):
                     evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
             self.assertEqual(_tree_bytes(self.ws.pbz_dir), tree)
         records_before = evidence.verify_chain(self.ws)["records"]
+        entry = _entry(dt.date.today().isoformat() + "T00:00:03", 3)
         with patch.object(evidence, "_prune", side_effect=OSError("fixture")):
-            evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:03", 3)])
+            evidence._append_lines(self.ws, [entry])
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
         self.assertEqual(evidence.verify_chain(self.ws)["records"], records_before + 1)
         tip = json.loads(open(path, "rb").read().decode("utf-8").strip().splitlines()[-1])
-        self.assertEqual(tip["ts"], dt.date.today().isoformat() + "T00:00:03")
+        self.assertEqual(tip["ts"], entry["ts"])
         self.assertEqual(tip["summary"]["warnings"], 3)
 
     def test_cr_is_normalized_before_the_mac(self):
