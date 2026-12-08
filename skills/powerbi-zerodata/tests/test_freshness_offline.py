@@ -86,6 +86,36 @@ class FreshnessOfflineTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(out))
         self.assertEqual(set(out), {"ok", "verb", "refresh", "source_publication", "coverage", "note"})
 
+    def test_naive_timestamps_are_unknown(self):
+        # A-freshness-1: a timezone-naive refreshed timestamp is not classifiable;
+        # it must not be silently read as UTC.
+        recent_naive = (self.now - dt.timedelta(hours=1)).replace(tzinfo=None).isoformat()
+        out = freshness.classify_partitions([{"refreshed": recent_naive}], now=self.now, max_age_hours=24)
+        self.assertEqual(out["refresh"], "UNKNOWN")
+        self.assertEqual(out["coverage"], "PARTIAL")
+        old_naive = (self.now - dt.timedelta(hours=72)).replace(tzinfo=None).isoformat()
+        out = freshness.classify_partitions([{"refreshed": old_naive}], now=self.now, max_age_hours=24)
+        self.assertEqual(out["refresh"], "UNKNOWN")
+        self.assertEqual(out["coverage"], "PARTIAL")
+
+    def test_aware_classifications_unchanged(self):
+        # Controls for A-freshness-1: aware outcomes and the naive-cutoff refusal
+        # are exactly as on base.
+        recent = (self.now - dt.timedelta(hours=1)).isoformat()
+        out = freshness.classify_partitions([{"refreshed": recent}], now=self.now, max_age_hours=24)
+        self.assertEqual((out["refresh"], out["coverage"]), ("FRESH", "COMPLETE"))
+        old = (self.now - dt.timedelta(hours=72)).isoformat()
+        out = freshness.classify_partitions([{"refreshed": old}], now=self.now, max_age_hours=24)
+        self.assertEqual((out["refresh"], out["coverage"]), ("STALE", "COMPLETE"))
+        out = freshness.classify_partitions([{"refreshed": None}], now=self.now, max_age_hours=24)
+        self.assertEqual((out["refresh"], out["coverage"]), ("UNKNOWN", "PARTIAL"))
+        future = (self.now + dt.timedelta(hours=1)).isoformat()
+        out = freshness.classify_partitions([{"refreshed": future}], now=self.now, max_age_hours=24)
+        self.assertEqual((out["refresh"], out["coverage"]), ("UNKNOWN", "PARTIAL"))
+        with self.assertRaises(PbzError) as caught:
+            freshness._instant("2026-06-01T11:00:00")
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
     def test_malformed_closed_fields_stay_closed(self):
         out = self.capture({"ok": True, "refresh": [], "coverage": "COMPLETE"})
         self.assertEqual(out["refresh"], "UNKNOWN")

@@ -22,6 +22,7 @@ from pathlib import Path
 ENGINE_EXE = Path(__file__).resolve().parent.parent / "engine" / "bin" / "pbz-engine.exe"
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CREATE_SUSPENDED = getattr(subprocess, "CREATE_SUSPENDED", 0x00000004)
 
 
 def _fail(verb: str, cls: str) -> dict:
@@ -278,6 +279,9 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
         elif pass_fds:
             options["pass_fds"] = pass_fds
 
+        if job is not None:
+            options["creationflags"] = options.get("creationflags", 0) | _CREATE_SUSPENDED
+
         try:
             if handles:
                 set_inheritable(True)
@@ -297,6 +301,13 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
             assign.restype = ctypes.c_int
             if not assign(job, int(child._handle)):
                 raise ctypes.WinError(ctypes.get_last_error())
+            ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+            resume = ntdll.NtResumeProcess
+            resume.argtypes = [ctypes.c_void_p]
+            resume.restype = ctypes.c_long
+            status = resume(ctypes.c_void_p(int(child._handle)))
+            if isinstance(status, int) and status < 0:
+                raise OSError(f"NtResumeProcess failed with status {status}")
         phase = "communicate"
         stdout, _ = child.communicate(payload, timeout=timeout)
         return stdout, None, "may_have_been_sent"
