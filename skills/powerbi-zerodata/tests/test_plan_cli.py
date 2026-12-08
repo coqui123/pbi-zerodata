@@ -232,6 +232,38 @@ class PlanCliWireTests(unittest.TestCase):
         model = tmdl.load_model(os.path.join(self.project.mirror_model, "definition"))
         self.assertEqual(validate.circular_dependencies(model), [])
 
+    def test_check_spec_given_twice_is_refused(self):
+        # PKG-T1-22 (A-cli-4): a positional spec and --spec together silently
+        # resolved to the positional value (an empty positional silently yielded
+        # to the option); supplying both must refuse before any spec is loaded.
+        detail = "spec given twice: pass it once, as the positional argument or with --spec"
+        for argv in (
+            ["check", "{}", "--spec", "{}"],
+            ["check", "{\"checks\":[]}", "--spec", "{\"checks\":[{\"name\":\"x\"}]}"],
+            ["check", "", "--spec", "{\"checks\":[]}"],
+            ["check", "{\"checks\":[]}", "--spec", ""],
+        ):
+            rc, body, _err = self._cli(argv)
+            self.assertNotEqual(rc, 0, (argv, body))
+            self.assertEqual(body["error"], "BAD_REQUEST", (argv, body))
+            self.assertEqual(body["detail"], detail, (argv, body))
+
+    def test_check_single_spec_paths_unchanged(self):
+        # Controls for A-cli-4: single-spec and no-spec behavior is unchanged.
+        for argv in (
+            ["check", "{\"checks\":[]}", "--validate-only"],
+            ["check", "--spec", "{\"checks\":[]}", "--validate-only"],
+        ):
+            rc, body, _err = self._cli(argv)
+            self.assertEqual(rc, 0, (argv, body))
+            self.assertEqual(body["verb"], "check validate", (argv, body))
+            self.assertTrue(body["spec_valid"], (argv, body))
+        for argv in (["check"], ["check", ""]):
+            rc, body, _err = self._cli(argv)
+            self.assertNotEqual(rc, 0, (argv, body))
+            self.assertEqual(body["error"], "BAD_REQUEST", (argv, body))
+            self.assertEqual(body["detail"], "spec required", (argv, body))
+
     def test_changes_against_a_semantic_model_is_refused(self):
         raw = os.path.join(self.root, "Parity.SemanticModel")
         rc, body, _err = self._cli(["changes", "--against", raw])
