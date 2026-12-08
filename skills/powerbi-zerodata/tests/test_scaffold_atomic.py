@@ -94,9 +94,13 @@ class ScaffoldAtomicTests(unittest.TestCase):
     def test_second_relate_invalid_writes_nothing(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]", "'Missing'[When]"])
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError) as caught:
+                scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]", "'Missing'[When]"])
         self.assertIn(caught.exception.code, {"NOT_FOUND", "BAD_REQUEST"})
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_duplicate_endpoint_refused(self):
