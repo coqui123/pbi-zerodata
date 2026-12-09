@@ -6,6 +6,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -16,6 +17,9 @@ import xml.etree.ElementTree as ET
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL))
 from pbz import preview  # noqa: E402
+from pbz import changes  # noqa: E402
+from pbz import deps  # noqa: E402
+from pbz import evidence  # noqa: E402
 from pbz import consent  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -301,6 +305,232 @@ class ChangesPreviewTests(unittest.TestCase):
         edits = rename.dax_ref_edits(doc.text, reg.start, reg.end, 'measure',
                                      'Sales', 'x', 'Renamed', 'Sales', res=deps.Resolver(model))
         self.assertEqual(edits, [(bindings[0].start, bindings[0].end, '[Renamed]')])
+
+
+class ChangesCollisionTests(unittest.TestCase):
+    """A-changes-1: owned-child expression regions of the same kind and property
+    must not overwrite each other in a Rec's exprs; later occurrences are stored
+    under #N-suffixed part labels (kind-segment suffix for source-ending parts),
+    so every child expression survives into the diff. evidence.classify is not
+    modified; its outcomes are pinned for the records this unit makes visible."""
+
+    PRE = 'Synthetic.SemanticModel/definition/'
+
+    def side(self, text, fname='tables/Sales.tmdl'):
+        project = SimpleNamespace(name='Synthetic')
+        return changes._model_side({self.PRE + fname: text}, project)
+
+    def diff(self, ta, tb, fname='tables/Sales.tmdl'):
+        ra, ma = self.side(ta, fname)
+        rb, mb = self.side(tb, fname)
+        return changes._compare_model(ra, rb, deps.Resolver(ma), deps.Resolver(mb))
+
+    def rec(self, recs, kind, name):
+        found = [r for r in recs if r.kind == kind and r.name == name]
+        self.assertEqual(len(found), 1, f'{kind} {name}: {recs}')
+        return found[0]
+
+    def records(self, recs, kind, name):
+        return [r for r in recs if r.get('kind') == kind and r.get('name') == name]
+
+    @staticmethod
+    def fsd(txt):
+        return f'\t\tformatStringDefinition = "{txt}"\n'
+
+    @staticmethod
+    def src(txt):
+        return f'\t\tformatStringDefinition =\n\t\t\tsource = "{txt}"\n'
+
+    @staticmethod
+    def kpi(val):
+        return f'\t\tkpi =\n\t\t\tpartitionHint = {val}\n'
+
+    @staticmethod
+    def meas(children='', expr='1', name='M', desc=None):
+        d = f'\t/// {desc}\n' if desc else ''
+        return f"table Sales\n{d}\tmeasure {name} = {expr}\n{children}"
+
+    @staticmethod
+    def col(children, name='C'):
+        return f'\tcolumn {name}\n\t\tdataType: int64\n{children}'
+
+    def test_01_side_holds_both_children(self):
+        recs, _ = self.side(self.meas(self.fsd('0.0') + self.fsd('0.00')))
+        r = self.rec(recs, 'measure', 'M')
+        self.assertEqual(r.exprs['formatStringDefinition.expression'], ('dax', '"0.0"'))
+        self.assertEqual(r.exprs['formatStringDefinition.expression#2'], ('dax', '"0.00"'))
+
+    def test_02_body_differs_when_first_child_changes(self):
+        ra, _ = self.side(self.meas(self.fsd('0.0') + self.fsd('0.00')))
+        rb, _ = self.side(self.meas(self.fsd('0.5') + self.fsd('0.00')))
+        self.assertNotEqual(self.rec(ra, 'measure', 'M').body(),
+                            self.rec(rb, 'measure', 'M').body())
+
+    def test_03_diff_first_child_changed(self):
+        out = self.diff(self.meas(self.fsd('0.0') + self.fsd('0.00')),
+                        self.meas(self.fsd('0.5') + self.fsd('0.00')))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['status'], 'modified')
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'formatStringDefinition.expression',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'LOGIC')
+
+    def test_04_diff_second_child_changed_uses_suffixed_label(self):
+        out = self.diff(self.meas(self.fsd('0.0') + self.fsd('0.00')),
+                        self.meas(self.fsd('0.0') + self.fsd('0.5')))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['status'], 'modified')
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'formatStringDefinition.expression#2',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'LOGIC')
+
+    def test_05_source_collision_uses_kind_segment_suffix(self):
+        recs, _ = self.side(self.meas(self.src('a') + self.src('b')))
+        r = self.rec(recs, 'measure', 'M')
+        self.assertEqual(r.exprs['formatStringDefinition.source'], ('dax', '"a"'))
+        self.assertEqual(r.exprs['formatStringDefinition#2.source'], ('dax', '"b"'))
+
+    def test_06_source_classify_pin(self):
+        out = self.diff(self.meas(self.src('a') + self.src('b')),
+                        self.meas(self.src('a') + self.src('c')))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'formatStringDefinition#2.source',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'REFRESH_REQUIRED')
+
+    def test_07_partition_hint_newly_visible(self):
+        out = self.diff(self.meas(self.kpi(1) + self.kpi(2)),
+                        self.meas(self.kpi(9) + self.kpi(2)))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'kpi.partitionHint',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'REFRESH_REQUIRED')
+
+    def test_08_rename_consequence_measure(self):
+        out = self.diff(self.meas(self.fsd('0.0') + self.fsd('0.00')),
+                        self.meas(self.fsd('0.5') + self.fsd('0.00'), name='M2'))
+        statuses = {(r['name'], r['status']) for r in out if r['kind'] == 'measure'}
+        self.assertEqual(statuses, {('M', 'removed'), ('M2', 'added')}, out)
+        for r in out:
+            if r['kind'] == 'measure':
+                self.assertEqual(evidence.classify(r, 'model'), 'LOGIC')
+        # Control: a rename with no child edit still reports renamed.
+        out = self.diff(self.meas(self.fsd('0.0') + self.fsd('0.00')),
+                        self.meas(self.fsd('0.0') + self.fsd('0.00'), name='M2'))
+        found = self.records(out, 'measure', 'M2')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['status'], 'renamed')
+        self.assertEqual(evidence.classify(found[0], 'model'), 'LOGIC')
+
+    def test_08b_rename_consequence_column(self):
+        ta = 'table T\n' + self.col(self.fsd('0.0') + self.fsd('0.00'))
+        tb = 'table T\n' + self.col(self.fsd('0.5') + self.fsd('0.00'), name='C2')
+        out = self.diff(ta, tb, 'tables/T.tmdl')
+        statuses = {(r['name'], r['status']) for r in out if r['kind'] == 'column'}
+        self.assertEqual(statuses, {('C', 'removed'), ('C2', 'added')}, out)
+        for r in out:
+            if r['kind'] == 'column':
+                self.assertEqual(evidence.classify(r, 'model'), 'REFRESH_REQUIRED')
+
+    def test_08c_match_reassignment(self):
+        ta = 'table T\n' + self.col(self.fsd('0.0') + self.fsd('9.9'), name='A')
+        tb = ('table T\n' + self.col(self.fsd('0.5') + self.fsd('9.9'), name='B')
+              + self.col(self.fsd('0.0') + self.fsd('9.9'), name='C'))
+        out = self.diff(ta, tb, 'tables/T.tmdl')
+        by_name = {r['name']: r for r in out if r['kind'] == 'column'}
+        self.assertEqual(by_name['C']['status'], 'renamed')
+        self.assertEqual(by_name['C']['renamed_from'], 'A')
+        self.assertEqual(evidence.classify(by_name['C'], 'model'), 'METADATA_ONLY')
+        self.assertEqual(by_name['B']['status'], 'added')
+        self.assertEqual(evidence.classify(by_name['B'], 'model'), 'REFRESH_REQUIRED')
+
+    @staticmethod
+    def collapsed(recs):
+        """Emulate base _model_side exprs: later occurrences overwrite under the
+        bare key, so each suffixed group collapses to its last child's value."""
+        out = []
+        for r in recs:
+            exprs = {}
+            for part, val in r.exprs.items():
+                exprs[re.sub(r'#\d+(?=\.|$)', '', part)] = val
+            out.append(changes.Rec(r.kind, r.table, r.name, r.file, r.lt, r.pkey,
+                                   dict(r.props), exprs, r.desc, dict(r.ann), r.members))
+        return out
+
+    def base_diff(self, ta, tb, fname='tables/Sales.tmdl'):
+        ra, ma = self.side(ta, fname)
+        rb, mb = self.side(tb, fname)
+        return changes._compare_model(self.collapsed(ra), self.collapsed(rb),
+                                      deps.Resolver(ma), deps.Resolver(mb))
+
+    def test_08c_base_pairing_control(self):
+        # The design pins both pairings: on base behavior the hidden first child
+        # makes A match B first; after the fix only C matches A.
+        ta = 'table T\n' + self.col(self.fsd('0.0') + self.fsd('9.9'), name='A')
+        tb = ('table T\n' + self.col(self.fsd('0.5') + self.fsd('9.9'), name='B')
+              + self.col(self.fsd('0.0') + self.fsd('9.9'), name='C'))
+        out = self.base_diff(ta, tb, 'tables/T.tmdl')
+        by_name = {r['name']: r for r in out if r['kind'] == 'column'}
+        self.assertEqual(by_name['B']['status'], 'renamed')
+        self.assertEqual(by_name['B']['renamed_from'], 'A')
+        self.assertEqual(evidence.classify(by_name['B'], 'model'), 'METADATA_ONLY')
+        self.assertEqual(by_name['C']['status'], 'added')
+        self.assertEqual(evidence.classify(by_name['C'], 'model'), 'REFRESH_REQUIRED')
+
+    def test_09_mixed_edit_class_change(self):
+        out = self.diff(self.meas(self.src('a') + self.src('b'), expr='1'),
+                        self.meas(self.src('a2') + self.src('b'), expr='2'))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        parts = {p['part'] for p in found[0]['expressions']}
+        self.assertEqual(parts, {'expression', 'formatStringDefinition.source'})
+        self.assertEqual(evidence.classify(found[0], 'model'), 'REFRESH_REQUIRED')
+
+    def test_10_metadata_to_logic_class_change(self):
+        out = self.diff(self.meas(self.fsd('0.0') + self.fsd('0.00'), desc='hello'),
+                        self.meas(self.fsd('0.5') + self.fsd('0.00'), desc='world'))
+        found = self.records(out, 'measure', 'M')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['description'], 'changed')
+        self.assertIn('expressions', found[0])
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'formatStringDefinition.expression',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'LOGIC')
+
+    def test_11_column_modified_pin(self):
+        ta = 'table T\n' + self.col(self.fsd('0.0') + self.fsd('0.00'))
+        tb = 'table T\n' + self.col(self.fsd('0.5') + self.fsd('0.00'))
+        out = self.diff(ta, tb, 'tables/T.tmdl')
+        found = self.records(out, 'column', 'C')
+        self.assertEqual(len(found), 1, out)
+        self.assertEqual(found[0]['status'], 'modified')
+        self.assertEqual(found[0]['expressions'],
+                         [{'part': 'formatStringDefinition.expression',
+                           'class': 'literal_only', 'literals_changed': 1}])
+        self.assertEqual(evidence.classify(found[0], 'model'), 'RECALC_REQUIRED')
+
+    def test_controls_non_colliding_unchanged(self):
+        recs, _ = self.side(self.meas(self.fsd('0.0')))
+        r = self.rec(recs, 'measure', 'M')
+        self.assertEqual(r.exprs, {'expression': ('dax', '1'),
+                                   'formatStringDefinition.expression': ('dax', '"0.0"')})
+        children = (self.fsd('0.0')
+                    + '\t\tkpi =\n\t\t\ttargetExpression = 5\n\t\t\tstatusExpression = 6\n')
+        recs, _ = self.side(self.meas(children))
+        r = self.rec(recs, 'measure', 'M')
+        self.assertEqual(set(r.exprs), {'expression', 'formatStringDefinition.expression',
+                                        'kpi.targetExpression', 'kpi.statusExpression'})
+        out = self.diff(self.meas(self.fsd('0.0')), self.meas(self.fsd('0.0')))
+        self.assertEqual(self.records(out, 'measure', 'M'), [])
 
 
 if __name__ == '__main__':
