@@ -264,6 +264,79 @@ class PlanCliWireTests(unittest.TestCase):
             self.assertEqual(body["error"], "BAD_REQUEST", (argv, body))
             self.assertEqual(body["detail"], "spec required", (argv, body))
 
+    def _unused_with_mocks(self, argv):
+        from unittest.mock import Mock, patch
+        names = ("restore", "remove", "report", "what_if")
+        mocks = {n: Mock(return_value={"verb": "unused", "action": n}) for n in names}
+        verify = Mock(return_value={"verb": "unused", "action": "verify"})
+        with patch("pbz.unused.restore", mocks["restore"]), \
+                patch("pbz.unused.remove", mocks["remove"]), \
+                patch("pbz.unused.report", mocks["report"]), \
+                patch("pbz.unused.what_if", mocks["what_if"]), \
+                patch("pbz.engdeps.verify", verify):
+            rc, body, _err = self._cli(argv)
+        mocks["verify"] = verify
+        return rc, body, mocks
+
+    def _assert_conflict_refused(self, argv, base_called):
+        rc, body, mocks = self._unused_with_mocks(argv)
+        self.assertNotEqual(rc, 0, (argv, body))
+        self.assertEqual(body["error"], "BAD_REQUEST", (argv, body))
+        self.assertEqual(body["detail"], "use only one of --remove, --restore, --verify-engine",
+                         (argv, body))
+        called = [n for n, m in mocks.items() if m.call_count]
+        self.assertEqual(called, [], (argv, called))
+
+    def test_unused_remove_and_restore_conflict(self):
+        # PKG-T1-22 (A-cli-3): on base the restore handler silently runs.
+        self._assert_conflict_refused(["unused", "--remove", "--restore", "STAMP"], "restore")
+
+    def test_unused_remove_and_verify_conflict(self):
+        self._assert_conflict_refused(["unused", "--remove", "--verify-engine"], "remove")
+
+    def test_unused_restore_and_verify_conflict(self):
+        self._assert_conflict_refused(["unused", "--restore", "STAMP", "--verify-engine"], "restore")
+
+    def test_unused_all_three_actions_conflict(self):
+        self._assert_conflict_refused(
+            ["unused", "--remove", "--restore", "STAMP", "--verify-engine"], "restore")
+
+    def test_unused_empty_restore_and_remove_conflict(self):
+        # An explicitly supplied empty stamp still counts as selecting --restore;
+        # on base it is falsy in the elif chain and remove silently runs.
+        self._assert_conflict_refused(["unused", "--restore", "", "--remove"], "remove")
+
+    def test_unused_single_action_paths_unchanged(self):
+        # Controls for A-cli-3: single-action, report, and --what-if behavior.
+        rc, _body, mocks = self._unused_with_mocks(["unused", "--restore", "STAMP"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocks["restore"].call_count, 1)
+        rc, _body, mocks = self._unused_with_mocks(["unused", "--restore", ""])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocks["restore"].call_count, 0)
+        self.assertEqual(mocks["report"].call_count, 1)
+        rc, _body, mocks = self._unused_with_mocks(["unused", "--verify-engine"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocks["verify"].call_count, 1)
+        rc, _body, mocks = self._unused_with_mocks(["unused", "--remove"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocks["remove"].call_count, 1)
+        self.assertEqual(mocks["restore"].call_count, 0)
+        self.assertEqual(mocks["verify"].call_count, 0)
+        rc, _body, mocks = self._unused_with_mocks(["unused", "--what-if", "--restore", ""])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocks["what_if"].call_count, 1)
+        whatif_detail = "--what-if does not run with remove, restore or verify-engine"
+        for argv in (
+            ["unused", "--what-if", "--remove"],
+            ["unused", "--what-if", "--remove", "--verify-engine"],
+            ["unused", "--what-if", "--restore", "", "--remove"],
+        ):
+            rc, body, _mocks = self._unused_with_mocks(argv)
+            self.assertNotEqual(rc, 0, (argv, body))
+            self.assertEqual(body["error"], "BAD_REQUEST", (argv, body))
+            self.assertEqual(body["detail"], whatif_detail, (argv, body))
+
     def test_changes_against_a_semantic_model_is_refused(self):
         raw = os.path.join(self.root, "Parity.SemanticModel")
         rc, body, _err = self._cli(["changes", "--against", raw])
