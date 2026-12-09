@@ -112,6 +112,19 @@ def _model_side(texts: dict, project) -> tuple[list[Rec], object]:
                     continue
                 if reg.kind in ("dax", "m"):
                     part = reg.prop if reg.node is node else f"{reg.node.kind}.{reg.prop}"
+                    if reg.node is not node and part in r.exprs:
+                        n = 2
+                        if part.endswith("source"):
+                            cand = f"{reg.node.kind}#{n}.{reg.prop}"
+                            while cand in r.exprs:
+                                n += 1
+                                cand = f"{reg.node.kind}#{n}.{reg.prop}"
+                        else:
+                            cand = f"{part}#{n}"
+                            while cand in r.exprs:
+                                n += 1
+                                cand = f"{part}#{n}"
+                        part = cand
                     r.exprs[part] = (reg.kind, doc.text[reg.start:reg.end])
                 elif reg.kind == "text" and reg.node is node:
                     r.desc += doc.text[reg.start:reg.end]
