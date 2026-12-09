@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 
 from . import props
 from .common import PbzError
@@ -33,6 +34,79 @@ class Refused(Exception):
         self.reason = reason
 
 
+_SIMPLE_ESCAPES = {
+    "n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"',
+}
+_HEX = set("0123456789abcdefABCDEF")
+
+
+def _unescape(content: str) -> str:
+    """Decode backslash escapes at string level, preserving non-ASCII characters.
+
+    Mirrors the unicode_escape behavior the lexer relied on for ASCII literals,
+    with three stated exceptions: a malformed escape raises Refused("BAD_ESCAPE")
+    instead of UnicodeDecodeError, a named escape must resolve to exactly one
+    code point, and a trailing backslash is kept instead of raising.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(content):
+        ch = content[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= len(content):
+            out.append("\\")
+            break
+        nxt = content[i + 1]
+        if nxt == "\n":
+            # Line continuation, as in the base decoder. Unreachable through
+            # _lex (the tokenizer refuses such a literal with BAD_TOKEN), but
+            # handled so the decoder stays equivalent on every input.
+            i += 2
+        elif nxt in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[nxt])
+            i += 2
+        elif nxt in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[nxt]
+            digits = content[i + 2: i + 2 + width]
+            if len(digits) != width or any(c not in _HEX for c in digits):
+                raise Refused("BAD_ESCAPE")
+            point = int(digits, 16)
+            if point > 0x10FFFF:
+                raise Refused("BAD_ESCAPE")
+            out.append(chr(point))
+            i += 2 + width
+        elif nxt == "N":
+            if i + 2 >= len(content) or content[i + 2] != "{":
+                raise Refused("BAD_ESCAPE")
+            end = content.find("}", i + 3)
+            if end < 0:
+                raise Refused("BAD_ESCAPE")
+            try:
+                resolved = unicodedata.lookup(content[i + 3: end])
+            except (KeyError, UnicodeError):
+                # Unknown name (KeyError), or a name lookup itself cannot
+                # encode, e.g. one containing a lone surrogate (UnicodeError).
+                raise Refused("BAD_ESCAPE") from None
+            if len(resolved) != 1:
+                raise Refused("BAD_ESCAPE")
+            out.append(resolved)
+            i = end + 1
+        elif nxt in "01234567":
+            j = i + 1
+            while j < len(content) and j < i + 4 and content[j] in "01234567":
+                j += 1
+            out.append(chr(int(content[i + 1: j], 8)))
+            i = j
+        else:
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out)
+
+
 def _lex(text: str) -> list[tuple[str, str]]:
     out, i = [], 0
     while i < len(text):
@@ -44,7 +118,7 @@ def _lex(text: str) -> list[tuple[str, str]]:
         if raw.strip() == "":
             continue
         if raw[0] in "\"'":
-            out.append(("str", bytes(raw[1:-1], "utf-8").decode("unicode_escape")))
+            out.append(("str", _unescape(raw[1:-1])))
         elif raw[0].isdigit():
             out.append(("num", raw))
         elif raw[0].isalpha() or raw[0] == "_":
