@@ -950,6 +950,8 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         elif a.cmd == "health":
             out = checks.health(ws, project)
         elif a.cmd == "check":
+            if a.spec is not None and a.spec_opt is not None:
+                raise PbzError("BAD_REQUEST", "spec given twice: pass it once, as the positional argument or with --spec")
             spec_arg = a.spec or a.spec_opt
             if not spec_arg:
                 raise PbzError("BAD_REQUEST", "spec required")
@@ -994,6 +996,8 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                 if a.remove or a.restore or a.verify_engine:
                     raise PbzError("BAD_REQUEST", "--what-if does not run with remove, restore or verify-engine")
                 out = unused.what_if(ws, project)
+            elif sum((bool(a.remove), a.restore is not None, bool(a.verify_engine))) > 1:
+                raise PbzError("BAD_REQUEST", "use only one of --remove, --restore, --verify-engine")
             elif a.restore:
                 out = unused.restore(ws, project, a.restore)
             elif a.remove:
