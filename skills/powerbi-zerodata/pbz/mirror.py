@@ -1225,6 +1225,102 @@ def _candidate_root(text: str):
     return root
 
 
+_GROW_TO_FIT = {"expr": {"Literal": {"Value": "'growToFit'"}}}
+_SCOPED_EDITS_HINT = ("visualContainer 2.13.0 table visuals accept only a position.width number or "
+                      "columnHeaders.columnAdjustment='growToFit'; revert the other changes in the mirror "
+                      "or make them in Power BI Desktop")
+
+
+def _py_paths(a, b, path: tuple = ()) -> list[tuple]:
+    """Every path where two plain JSON values differ (object keys str, array indexes int)."""
+    if type(a) is not type(b):
+        return [path]
+    if isinstance(a, dict):
+        out = []
+        for key, value in a.items():
+            if key not in b:
+                out.append(path + (key,))
+            else:
+                out += _py_paths(value, b[key], path + (key,))
+        return out + [path + (key,) for key in b if key not in a]
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return [path]
+        return [p for i, (x, y) in enumerate(zip(a, b)) for p in _py_paths(x, y, path + (i,))]
+    return [] if a == b else [path]
+
+
+def _default_header(entries: list):
+    """Index of the single selector-less columnHeaders entry, None when absent, "ambiguous" when many."""
+    found = None
+    for index, entry in enumerate(entries):
+        if isinstance(entry, dict) and entry.get("selector") is None:
+            if found is not None:
+                return "ambiguous"
+            found = index
+    return found
+
+
+def _grow_to_fit(doc) -> object:
+    """The default columnHeaders columnAdjustment value of a plain document, or None."""
+    visual = doc.get("visual") if isinstance(doc.get("visual"), dict) else {}
+    objects = visual.get("objects") if isinstance(visual.get("objects"), dict) else {}
+    headers = objects.get("columnHeaders")
+    if not isinstance(headers, list):
+        return None
+    for entry in headers:
+        if isinstance(entry, dict) and entry.get("selector") is None:
+            props = entry.get("properties")
+            return props.get("columnAdjustment") if isinstance(props, dict) else None
+    return None
+
+
+def _scoped_edit_refusal(real_root, cand_root) -> dict | None:
+    """Refusal fields when a verified scoped edit carries unrelated changes, else None.
+
+    The scoped edits are a position.width number and columnAdjustment='growToFit' on the
+    default columnHeaders entry (created when absent). When the candidate makes one of them,
+    it must be exactly the real document with those edits applied: every other entry,
+    selector-specific entry and opaque value stays unchanged. A candidate with neither
+    edit is left to the generic guard. Paths name object members and array indexes only,
+    never a value.
+    """
+    real, cand = pbir.to_py(real_root), pbir.to_py(cand_root)
+    real_pos = real.get("position") if isinstance(real.get("position"), dict) else {}
+    cand_pos = cand.get("position") if isinstance(cand.get("position"), dict) else {}
+    numeric = (int, float)
+    width = cand_pos.get("width") if "width" in cand_pos else None
+    width_changed = (width is not None and width != real_pos.get("width")
+                     and type(width) in numeric and type(real_pos.get("width")) in numeric)
+    grow_changed = _grow_to_fit(cand) == _GROW_TO_FIT and _grow_to_fit(real) != _GROW_TO_FIT
+    if not (width_changed or grow_changed):
+        return None
+    expected = copy.deepcopy(real)
+    if width_changed:
+        expected.setdefault("position", {})["width"] = width
+    if grow_changed:
+        evisual = expected.setdefault("visual", {})
+        eobjects = evisual.setdefault("objects", {}) if isinstance(evisual, dict) else None
+        entries = eobjects.setdefault("columnHeaders", []) if isinstance(eobjects, dict) else None
+        if not isinstance(entries, list):
+            return {"paths": ["visual.objects.columnHeaders"]}
+        index = _default_header(entries)
+        if index == "ambiguous":
+            return {"paths": ["visual.objects.columnHeaders"]}
+        if index is None:
+            entries.append({"properties": {"columnAdjustment": copy.deepcopy(_GROW_TO_FIT)}})
+        else:
+            entry = entries[index]
+            props = entry.setdefault("properties", {}) if isinstance(entry, dict) else None
+            if not isinstance(props, dict):
+                return {"paths": [f"visual.objects.columnHeaders.{index}.properties"]}
+            props["columnAdjustment"] = copy.deepcopy(_GROW_TO_FIT)
+    if cand == expected:
+        return None
+    paths = [".".join(str(part) for part in path) for path in _py_paths(expected, cand)]
+    return {"paths": paths or ["visual.objects.columnHeaders"]}
+
+
 def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], files: dict,
                        new_real: dict) -> dict | None:
     """The generic guard for a changed visual whose real file declares an unmodeled
@@ -1232,7 +1328,9 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
     since pull, the detokenized candidate must parse as a JSON object with ASCII number
     spellings only, and the candidate's $schema bytes must equal the real file's.
     Every other change is carried, whether it came from pbz edit, style, or a direct
-    edit of the mirror file. Known-version and unrecognized visuals get no guard here.
+    edit of the mirror file, except a 2.13.0 tableEx width or growToFit set: that scoped
+    edit must stand alone (see _scoped_edit_refusal). Known-version and unrecognized
+    visuals get no guard here.
     """
     for rel in changed:
         if rel.rsplit("/", 1)[-1].lower() != "visual.json" or not tokens._report_document(rel):
@@ -1249,7 +1347,7 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
             real_root = pbir.parse_json(real_text)
         except (UnicodeDecodeError, pbir.JsonError):
             continue  # not recognizable; the existing flows govern this file
-        state, _version = tokens.visual_schema_state(real_root.get("$schema"))
+        state, version = tokens.visual_schema_state(real_root.get("$schema"))
         if state != "unsupported":
             continue
         cand_text = new_real[rel][0]
@@ -1264,6 +1362,13 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
         if cand_slice != real_slice:
             return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel,
                     "paths": ["$schema"], "hint": _UNSUPPORTED_HINT}
+        visual = real_root.get("visual")
+        kind = visual.get("visualType") if isinstance(visual, pbir.JObj) else None
+        if version == "2.13.0" and isinstance(kind, pbir.JStr) and kind.value == "tableEx":
+            refusal = _scoped_edit_refusal(real_root, cand_root)
+            if refusal is not None:
+                return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel,
+                        **refusal, "hint": _SCOPED_EDITS_HINT}
     return None
 
 

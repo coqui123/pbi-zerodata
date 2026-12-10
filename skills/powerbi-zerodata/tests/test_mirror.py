@@ -2745,9 +2745,9 @@ def test_edit_resolution_scenarios():
 def grow_to_fit_scenarios(check):
     """PKG-N-17: `pbz style --set columnHeaders.columnAdjustment=growToFit` on a 2.13.0 (unmodeled)
     tableEx reaches the real file through preflight and push. The default entry is updated in place or
-    created, selector entries stay as authored, an escaped $schema spelling survives the style write,
-    and mirror edits bundled with the style set keep the generic guard's outcomes. No preflight or push
-    result discloses the bound literal."""
+    created, selector entries and masked properties stay as authored, an escaped $schema spelling
+    survives the style write, and a mirror edit bundled with the style set is refused by the scoped
+    guard. No preflight or push result discloses the bound literal."""
     from pbz.common import PbzError
 
     def lit(value):
@@ -2803,6 +2803,16 @@ def grow_to_fit_scenarios(check):
         with styled(label, visual_text(table(headers))) as (root, ws, project):
             carried(label, root, ws, project, table(outcome))
 
+    # ------------------------------------------------ a masked header property is merged, not replaced
+    label = "N-17 case 5b masked header property"
+    owner = "header-owner@example.invalid"
+    headers = [{"properties": {"wordWrap": lit("true"), "privateHeaderProp": owner}}]
+    with styled(label, visual_text(table(headers))) as (root, ws, project):
+        check("«pii#" in published_visual(ws), f"{label}: the mirror masks the header value")
+        carried(label, root, ws, project,
+                table([{"properties": {"wordWrap": lit("true"), "privateHeaderProp": owner,
+                                        "columnAdjustment": grow}}]))
+
     # ------------------------------------------------ an escaped $schema spelling survives the style write
     label = "N-17 case 5 escaped $schema"
     escaped = SCOPED_SCHEMA.replace("/", "\\/")
@@ -2840,9 +2850,14 @@ def grow_to_fit_scenarios(check):
     with styled(label, visual_text(table())) as (root, ws, project):
         write(str(Path(ws.mirror) / scoped_rel()),
               replace_once(published_visual(ws), '"height": 300.5', '"height": 301.5'))
-        expected = table(created)
-        expected["position"]["height"] = 301.5
-        carried(label, root, ws, project, expected)
+        tree = read_tree(project.report_dir)
+        results = {"preflight": preflight_visual(ws, project, only=only), "push": push_visual(ws, project)}
+        for step, result in results.items():
+            check(result.get("result") == "UNSUPPORTED" and result.get("paths") == ["position.height"],
+                  f"{label}: {step} refuses the bundled change: {result}")
+            check(LEDGER_CANARY not in json.dumps(result),
+                  f"{label}: the {step} result does not disclose the bound literal")
+        check(read_tree(project.report_dir) == tree, f"{label}: the real report is unchanged")
 
     # ------------------------------------------------ vocabulary control
     label = "N-17 case 9 vocabulary control"
