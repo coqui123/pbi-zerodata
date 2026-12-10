@@ -120,7 +120,9 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(open(self.state, encoding="utf-8").read(), raw)
 
-    def test_page_segment_skips_escape_and_reraises_checked_read(self):
+    def test_page_segment_skips_escape(self):
+        if os.name != "nt":
+            self.skipTest("a backslash relative path designates an escape only on Windows")
         outside = os.path.join(self.tmp.name, "outside")
         os.makedirs(outside)
         outside_page = os.path.join(outside, "page.json")
@@ -148,6 +150,13 @@ class HandoffAtomicTests(unittest.TestCase):
             path.unlink()
         self.assertEqual(Path(outside_page).read_bytes(), payload)
 
+    def test_checked_read_failure_propagates(self):
+        outside = os.path.join(self.tmp.name, "outside-checked")
+        os.makedirs(outside)
+        outside_page = os.path.join(outside, "page.json")
+        payload = b'{"displayName":"OUTSIDE"}'
+        with open(outside_page, "wb") as f:
+            f.write(payload)
         self._log(json.dumps({
             "project": "Parity",
             "stamp": "2026-01-02T00:00:00",
@@ -166,7 +175,6 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(list(Path(self.tmp.name).rglob("HANDOFF.md")), [])
         self.assertEqual(Path(outside_page).read_bytes(), payload)
-
 
     def test_handoff_problems_flags_missing_handoff(self):
         with tempfile.TemporaryDirectory() as root:
