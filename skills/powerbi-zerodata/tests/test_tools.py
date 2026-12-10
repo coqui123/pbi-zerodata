@@ -348,6 +348,20 @@ def main() -> int:
     ch2 = keep(changes.run(ws, project, "previous", "last"))
     check({(r["kind"], r["name"], r["status"]) for r in ch2.get("model", [])} ==
           {(r["kind"], r["name"], r["status"]) for r in ch.get("model", [])}, "previous -> last differs from pending")
+
+    def normalized(records, drop=()):
+        return sorted(json.dumps({k: v for k, v in r.items() if k not in drop}, sort_keys=True, default=str)
+                      for r in records)
+
+    # changes.run attaches "impact" to model records only when the comparison target is
+    # the live mirror (b_name == "mirror" in pbz/changes.py), so ch carries it and ch2
+    # never does; that one field is excluded on model records. Every other field of
+    # every record, and every report record in full, must match exactly, with
+    # multiplicity preserved (sorted lists, not sets).
+    check(normalized(ch2.get("model", []), {"impact"}) == normalized(ch.get("model", []), {"impact"}),
+          "previous -> last model records differ from pending beyond impact")
+    check(normalized(ch2.get("report", [])) == normalized(ch.get("report", [])),
+          "previous -> last report records differ from pending")
     check(keep(changes.run(ws, project))["result"] == "NO_CHANGES", "pending changes after push")
 
     # ---- docs
