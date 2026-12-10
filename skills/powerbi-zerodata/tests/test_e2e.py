@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(SKILL, "pbz", "cli.py")
@@ -43,8 +44,15 @@ class Runner:
         self.log: list[str] = []
 
     def pbz(self, *args, timeout=1800) -> dict:
-        p = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.ws, env=self.env,
-                           capture_output=True, timeout=timeout)
+        try:
+            p = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.ws, env=self.env,
+                               capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            out = (e.output or b"").decode("utf-8", errors="replace")
+            err = (e.stderr or b"").decode("utf-8", errors="replace")
+            self.outputs += [out, err]  # partial output is agent-visible too; the leak scan must see it
+            self.log.append(f"pbz {args[0]} -> TIMEOUT after {timeout}s")
+            raise
         out = p.stdout.decode("utf-8", errors="replace")
         err = p.stderr.decode("utf-8", errors="replace")
         self.outputs += [out, err]  # agent-visible; the request text itself is the agent's own words
@@ -97,6 +105,7 @@ def main() -> int:
     hours_value = b["canary-numbers"][0]
     req_errfn, req_conv, req_col = b["canary-request-strings"][0:3]
     identifier_canaries = {s for s in b["canary-strings"] if "_NOCOL_" in s}  # column name in a broken measure
+    scenario_error = None
     tmp = tempfile.mkdtemp(prefix="pbz-e2e-")
     ws_dir = os.path.join(tmp, "ws")
     shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
@@ -301,28 +310,40 @@ def main() -> int:
             f.write(f"Owner {person} logged {hours_value} hours; 42% blank; cost $1,234; contact {email}.\n")
         res = r.pbz("memscrub", "--dir", memdir, "--show", "note.md")
         expect(res.get("error") == "HUMAN_ONLY" and "scrubbed_text" not in res, f"memscrub: {res}")
+    except Exception:
+        scenario_error = traceback.format_exc()
     finally:
-        close_desktop(r)
+        try:
+            close_desktop(r)
+        except Exception:
+            fails.append(f"cleanup failed: {traceback.format_exc(limit=3)}")
 
+    if scenario_error is not None:
+        fails.append("the scenario raised an exception; its traceback is printed below")
     # exemptions: labels of columns pbz itself treats as categories (readable by design), and
     # identifiers written into DAX. Personal / ID columns must never be exempt.
-    from pbz import policy as policy_mod, tmdl as tmdl_mod
-    from pbz.classify import Classifier
-    ws = Workspace(ws_dir)
-    ws.private = os.path.join(private_root, ws.id)
-    clf = Classifier(tmdl_mod.load_model(os.path.join(ws_dir, "Canary.SemanticModel", "definition")), ws.private,
-                     policy_mod.load(ws))
-    raw = dpapi.read_protected(os.path.join(ws.private, "categories.bin"))
-    category_values = set()
-    for lab, vals in (json.loads(raw) if raw else {}).items():
-        t, c = lab[:lab.index("[")], lab[lab.index("[") + 1:-1]
-        if clf.column_class(t, c) == "category":
-            category_values |= {v for v in vals if isinstance(v, str)}
-    exempt = identifier_canaries | {s for s in strings if s in category_values}
-    sensitive_cols = ["Person[Name]", "Person[Email]", "Project[Title]", "ExceptionType[Code]", "Hours[Person]"]
-    expect(all(clf.column_class(*[x.rstrip("]") for x in s.split("[")]) == "sensitive" for s in sensitive_cols),
-           "a personal / ID column is not classified sensitive")
-    text = visible_text(r)
+    try:
+        from pbz import policy as policy_mod, tmdl as tmdl_mod
+        from pbz.classify import Classifier
+        ws = Workspace(ws_dir)
+        ws.private = os.path.join(private_root, ws.id)
+        clf = Classifier(tmdl_mod.load_model(os.path.join(ws_dir, "Canary.SemanticModel", "definition")), ws.private,
+                         policy_mod.load(ws))
+        raw = dpapi.read_protected(os.path.join(ws.private, "categories.bin"))
+        category_values = set()
+        for lab, vals in (json.loads(raw) if raw else {}).items():
+            t, c = lab[:lab.index("[")], lab[lab.index("[") + 1:-1]
+            if clf.column_class(t, c) == "category":
+                category_values |= {v for v in vals if isinstance(v, str)}
+        exempt = identifier_canaries | {s for s in strings if s in category_values}
+        sensitive_cols = ["Person[Name]", "Person[Email]", "Project[Title]", "ExceptionType[Code]", "Hours[Person]"]
+        expect(all(clf.column_class(*[x.rstrip("]") for x in s.split("[")]) == "sensitive" for s in sensitive_cols),
+               "a personal / ID column is not classified sensitive")
+        text = visible_text(r)
+    except Exception:
+        fails.append(f"exemption construction failed: {traceback.format_exc(limit=3)}")
+        exempt = identifier_canaries
+        text = "\n".join(r.outputs)
     scan = text
     for e in sorted(exempt, key=len, reverse=True):
         scan = scan.replace(e, "")
@@ -332,6 +353,9 @@ def main() -> int:
     expect(not leaks, f"CANARY LEAK: {sorted(set(leaks))}")
     print("exempt (by design):", sorted(exempt))
     print("steps:", "; ".join(r.log))
+    if scenario_error is not None:
+        print("scenario exception:")
+        print(scenario_error)
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
