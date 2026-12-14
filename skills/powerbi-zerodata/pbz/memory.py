@@ -168,6 +168,7 @@ def run(ws, project, predicates: bool = True) -> dict:
     port = desktop.require_port(project)
     if not checks.spend(ws, "probes"):
         return {"verb": "memory", "status": "BUDGET", "note": "daily probe budget reached; the user can reset it"}
+    rev_before = _rev(ws, project)
     res = engine_call("memory", {"private_dir": ws.private, "port": port, "disclosure": disclosure,
                                  "predicates": bool(predicates)}, timeout=1800)
     if not isinstance(res, dict) or res.get("ok") is not True:
@@ -178,7 +179,7 @@ def run(ws, project, predicates: bool = True) -> dict:
         body = _strip_bands(body)
     doc = {"verb": "memory", "project": project.name,
            "saved_at": dt.datetime.now().replace(microsecond=0).isoformat(),
-           "mirror_rev": _rev(ws, project), "disclosure": disclosure, **body}
+           "mirror_rev": rev_before, "disclosure": disclosure, **body}
     write_text(path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n", root=ws.root)
     return {"verb": "memory", "project": project.name, **body, "saved": SAVED}
 

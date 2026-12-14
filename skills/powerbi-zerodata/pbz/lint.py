@@ -62,10 +62,15 @@ def run(model) -> list[dict]:
         for fn, tab in _whole_table_calls(m.expression):
             if tab.lower() not in names:
                 continue
-            hit = sorted(d for d in expanded(model, tab) & dates if d != tab)
+            resolved = tab
+            if tab not in model.tables:
+                matches = [t for t in model.tables if t.lower() == tab.lower()]
+                if len(matches) == 1:
+                    resolved = matches[0]
+            hit = sorted(d for d in expanded(model, resolved) & dates if d != resolved)
             if hit:
                 out.append({"severity": "warning", "code": "EXPANDED_TABLE_CLEARS_DATE", "where": f"{m.table}[{m.name}]",
-                            "message": f"{fn}('{tab}') also clears filters on {', '.join(hit)} through the expanded "
+                            "message": f"{fn}('{resolved}') also clears filters on {', '.join(hit)} through the expanded "
                                        f"table. Scope it to columns or use ALLSELECTED for the selected window."})
         sig = lexers.significant(lexers.lex_dax(m.expression))
         for i, t in enumerate(sig):

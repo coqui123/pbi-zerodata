@@ -256,6 +256,75 @@ def check_unstated_compat(check):
               f"unstated variant {variant}: database.tmdl presence unchanged")
 
 
+def check_lint_casing(check):
+    """A-lint-1: a whole-table call whose table name is accepted case-insensitively
+    must traverse the expanded table under the model's stored spelling, so the
+    EXPANDED_TABLE_CLEARS_DATE finding is not silently missed; an ambiguous
+    duplicate-spelling model keeps the caller's spelling (today's behavior)."""
+    from pbz import lint
+
+    def rel(rid, frm, to):
+        return (f"relationship {rid}\n\tfromColumn: {frm}\n\ttoColumn: {to}\n\n")
+
+    def table(name, cols, measures=""):
+        out = f"table {name}\n"
+        for c, dt in cols:
+            out += f"\tcolumn {c}\n\t\tdataType: {dt}\n\n"
+        return out + measures
+
+    def meas(name, expr):
+        return f"\tmeasure {name} = {expr}\n\n"
+
+    def hits(texts):
+        model = tmdl.load_model("", texts)
+        return [f for f in lint.run(model) if f["code"] == "EXPANDED_TABLE_CLEARS_DATE"]
+
+    def finding(where, call, cleared):
+        return {"severity": "warning", "code": "EXPANDED_TABLE_CLEARS_DATE", "where": where,
+                "message": f"ALL('{call}') also clears filters on {cleared} through the expanded "
+                           "table. Scope it to columns or use ALLSELECTED for the selected window."}
+
+    base = {"tables/Sales.tmdl": table("Sales", [("DateKey", "dateTime")]),
+            "tables/Calendar.tmdl": table("Calendar", [("Date", "dateTime")]),
+            "relationships.tmdl": rel("r0000001", "Sales.DateKey", "Calendar.Date")}
+
+    texts = dict(base)
+    texts["tables/Sales.tmdl"] = table("Sales", [("DateKey", "dateTime")],
+                                       meas("M", "COUNTROWS(ALL('sales'))"))
+    check(hits(texts) == [finding("Sales[M]", "Sales", "Calendar")],
+          f"lint casing (1): mis-cased 'sales' resolves to the stored spelling: {hits(texts)}")
+
+    texts = dict(base)
+    texts["tables/Sales.tmdl"] = table("Sales", [("DateKey", "dateTime")],
+                                       meas("M", "COUNTROWS(ALL('Sales'))"))
+    check(hits(texts) == [finding("Sales[M]", "Sales", "Calendar")],
+          f"lint casing (2): correctly cased 'Sales' finding unchanged: {hits(texts)}")
+
+    texts = {"tables/Other.tmdl": table("Other", [("k", "int64")],
+                                        meas("M", "COUNTROWS(ALL('other'))"))}
+    check(hits(texts) == [],
+          f"lint casing (3): no date table in the expanded set reports nothing: {hits(texts)}")
+
+    texts = dict(base)
+    texts["tables/Calendar.tmdl"] = table("Calendar", [("Date", "dateTime")],
+                                          meas("M", "COUNTROWS(ALL('calendar'))"))
+    check(hits(texts) == [],
+          f"lint casing (4): the date table does not clear itself: {hits(texts)}")
+
+    texts = {"tables/Sales.tmdl": table("Sales", [("DateKey", "dateTime")],
+                                         meas("M1", "COUNTROWS(ALL('Sales'))")
+                                         + meas("M2", "COUNTROWS(ALL('SALES'))")
+                                         + meas("M3", "COUNTROWS(ALL('sales'))")),
+             "tables/SALES.tmdl": table("SALES", [("DateKey2", "dateTime")]),
+             "tables/Calendar.tmdl": table("Calendar", [("Date", "dateTime")]),
+             "tables/Calendar2.tmdl": table("Calendar2", [("Date", "dateTime")]),
+             "relationships.tmdl": rel("r0000001", "Sales.DateKey", "Calendar.Date")
+             + rel("r0000002", "SALES.DateKey2", "Calendar2.Date")}
+    check(hits(texts) == [finding("Sales[M1]", "Sales", "Calendar"),
+                          finding("Sales[M2]", "SALES", "Calendar2")],
+          f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -279,6 +348,7 @@ def main() -> int:
 
     check_param_types(check)
     check_unstated_compat(check)
+    check_lint_casing(check)
 
     def pushed(label):
         res = mirror.push(ws, project)
