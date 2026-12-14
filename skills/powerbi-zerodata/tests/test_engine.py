@@ -4614,12 +4614,17 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
              patch.object(subprocess, "run", side_effect=error) as run, \
              patch.object(sys.modules[__name__], "expect") as record:
             test_grouped_streaming(Path(directory))
-            record.assert_called_once()
-            name, ok, detail = record.call_args.args
+            self.assertEqual(record.call_count, 2)
+            name, ok, detail = record.call_args_list[0].args
             self.assertIn("offline grouped streaming", name)
             self.assertFalse(ok)
             self.assertIn(type(error).__name__, detail["reason"])
             self.assertIn(str(error), detail["reason"])
+            mname, mok, mdetail = record.call_args_list[1].args
+            self.assertEqual(mname, "grouped streaming build 1: source trees unchanged")
+            self.assertTrue(mok)
+            self.assertEqual(mdetail["paths"], {})
+            self.assertTrue(mdetail["after_failure"])
             command = run.call_args.args[0]
             artifacts = Path(directory) / "grouped-streaming-artifacts"
             self.assertEqual(command[command.index("--artifacts-path") + 1], str(artifacts))
@@ -4630,6 +4635,267 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
 
     def test_timeout_is_recorded(self):
         self.assert_launch_failure(subprocess.TimeoutExpired(["dotnet", "run"], 300))
+
+    def test_timeout_mutation_is_recorded_by_manifest_check(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            def fake_run(command, **kwargs):
+                project = Path(command[command.index("--project") + 1])
+                (project.parent / "probe.txt").write_text("mutated", "utf-8")
+                raise subprocess.TimeoutExpired(command, 300)
+            with patch.object(subprocess, "run", side_effect=fake_run), \
+                    patch.object(sys.modules[__name__], "expect") as record:
+                test_grouped_streaming(Path(directory))
+            self.assertEqual(record.call_count, 2)
+            self.assertFalse(record.call_args_list[0].args[1])
+            mname, mok, mdetail = record.call_args_list[1].args
+            self.assertEqual(mname, "grouped streaming build 1: source trees unchanged")
+            self.assertFalse(mok)
+            self.assertTrue(mdetail["after_failure"])
+            self.assertTrue(any("probe.txt" in change
+                                for changes in mdetail["paths"].values()
+                                for change in changes))
+
+    def test_all_build_sites_check_manifests_after_timeout(self):
+        from unittest.mock import patch
+        sites = [
+            (test_grouped_streaming, "grouped streaming"),
+            (test_perf_agg_recognition, "agg recognition"),
+            (test_word_index_flags, "word index flags"),
+            (test_emit_terminal, "emit terminal"),
+            (test_compiles_probe, "compiles probe"),
+            (test_index_stamp_binding, "index stamp binding"),
+            (test_snapshot_core, "snapshot core"),
+            (test_numeric_precision, "numeric precision"),
+            (test_tmdl_cleanup, "tmdl cleanup"),
+            (test_truncation_seams, "truncation seams"),
+            (test_numeric_boundaries, "numeric boundaries"),
+        ]
+        for func, label in sites:
+            with self.subTest(site=label), tempfile.TemporaryDirectory() as directory:
+                def fake_run(command, **kwargs):
+                    project = Path(command[command.index("--project") + 1])
+                    (project.parent / "probe.txt").write_text("mutated", "utf-8")
+                    raise subprocess.TimeoutExpired(command, 300)
+                with patch.object(subprocess, "run", side_effect=fake_run), \
+                        patch.object(sys.modules[__name__], "expect") as record:
+                    func(Path(directory))
+                manifest_records = [c.args for c in record.call_args_list
+                                    if c.args[0] == f"{label} build 1: source trees unchanged"]
+                self.assertEqual(len(manifest_records), 1)
+                self.assertFalse(manifest_records[0][1])
+                self.assertTrue(manifest_records[0][2]["after_failure"])
+                self.assertTrue(any("probe.txt" in change
+                                    for changes in manifest_records[0][2]["paths"].values()
+                                    for change in changes))
+                manifest_index = next(i for i, c in enumerate(record.call_args_list)
+                                      if c.args[0] == f"{label} build 1: source trees unchanged")
+                launch_records = [c.args for c in record.call_args_list[:manifest_index]
+                                  if not c.args[1] and "TimeoutExpired" in str(c.args[2])]
+                self.assertTrue(launch_records)
+
+    def test_manifest_reread_failure_is_per_root(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root_a = Path(directory) / "a"
+            root_b = Path(directory) / "b"
+            root_a.mkdir(); root_b.mkdir()
+            (root_b / "new.txt").write_text("x", "utf-8")
+            manifests = {root_a: {}, root_b: {}}
+            real = _tree_manifest
+            def flaky(root):
+                if root == root_a:
+                    raise OSError("unreadable")
+                return real(root)
+            with patch.object(sys.modules[__name__], "_tree_manifest", flaky), \
+                    patch.object(sys.modules[__name__], "expect") as record:
+                result = _expect_sources_unchanged("probe build 1: source trees unchanged",
+                                                   manifests, after_failure=True)
+            self.assertFalse(result)
+            record.assert_called_once()
+            name, ok, detail = record.call_args.args
+            self.assertFalse(ok)
+            self.assertIn(str(root_a), detail["unreadable"])
+            self.assertIn("OSError", detail["unreadable"][str(root_a)])
+            self.assertTrue(any("new.txt" in c for c in detail["paths"][str(root_b)]))
+
+    def test_launch_failure_plus_reread_failure_preserves_both_records(self):
+        from unittest.mock import patch
+        real = _tree_manifest
+        calls = {"n": 0}
+        def flaky(root):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise OSError("unreadable")
+            return real(root)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(subprocess, "run",
+                             side_effect=subprocess.TimeoutExpired(["dotnet", "run"], 300)), \
+                patch.object(sys.modules[__name__], "_tree_manifest", flaky), \
+                patch.object(sys.modules[__name__], "expect") as record:
+            test_grouped_streaming(Path(directory))
+        self.assertEqual(record.call_count, 2)
+        self.assertFalse(record.call_args_list[0].args[1])
+        mname, mok, mdetail = record.call_args_list[1].args
+        self.assertFalse(mok)
+        self.assertEqual(len(mdetail["unreadable"]), 1)
+        self.assertGreaterEqual(calls["n"], 4)
+
+    def test_success_plus_reread_failure_does_not_propagate(self):
+        from unittest.mock import patch
+        real = _tree_manifest
+        calls = {"n": 0}
+        def flaky(root):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise OSError("unreadable")
+            return real(root)
+        completed = subprocess.CompletedProcess(
+            ["dotnet"], 0, stdout=b"grouped streaming acceptance passed", stderr=b"")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(subprocess, "run", return_value=completed), \
+                patch.object(sys.modules[__name__], "_tree_manifest", flaky), \
+                patch.object(sys.modules[__name__], "expect") as record:
+            test_grouped_streaming(Path(directory))
+        manifest_records = [c.args for c in record.call_args_list
+                            if "source trees unchanged" in c.args[0]]
+        self.assertTrue(manifest_records)
+        self.assertFalse(manifest_records[0][1])
+        self.assertEqual(len(manifest_records[0][2]["unreadable"]), 1)
+
+
+class FinalizationTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self._results = []
+        patcher = patch.object(sys.modules[__name__], "RESULTS", self._results)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_case(self, body_exc=None, scan_exc=None, cleanup_exc=None):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        events = []
+
+        def fake_scan(env):
+            events.append("scan")
+            if scan_exc is not None:
+                raise scan_exc
+
+        def cleanup():
+            events.append("cleanup")
+            if cleanup_exc is not None:
+                raise cleanup_exc
+
+        out = io.StringIO()
+        raised = None
+        with patch.object(sys.modules[__name__], "scan_all", fake_scan), \
+                contextlib.redirect_stdout(out):
+            try:
+                with _scan_before_cleanup(object(), cleanup):
+                    events.append("body")
+                    if body_exc is not None:
+                        raise body_exc
+            except BaseException as exc:  # noqa: BLE001 - identity asserted below
+                raised = exc
+        return events, raised, out.getvalue()
+
+    def test_success_scans_once_before_cleanup(self):
+        events, raised, _ = self.run_case()
+        self.assertIsNone(raised)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_body_failure_still_scans_before_cleanup(self):
+        body = RuntimeError("body")
+        events, raised, _ = self.run_case(body_exc=body)
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_body_and_scan_failure_preserves_body_and_prints_secondary(self):
+        body = RuntimeError("body")
+        events, raised, out = self.run_case(body_exc=body, scan_exc=ValueError("scan"))
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+        self.assertIn("FAIL canary scan: secondary failure", out)
+        self.assertIn(("canary scan: secondary failure", False), self._results)
+
+    def test_scan_only_failure_propagates(self):
+        scan = ValueError("scan")
+        events, raised, _ = self.run_case(scan_exc=scan)
+        self.assertIs(raised, scan)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_body_and_cleanup_failure_preserves_body(self):
+        body = RuntimeError("body")
+        events, raised, out = self.run_case(body_exc=body, cleanup_exc=OSError("cleanup"))
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+        self.assertIn("FAIL cleanup: secondary failure", out)
+        self.assertIn(("cleanup: secondary failure", False), self._results)
+
+    def test_scan_and_cleanup_failure_preserves_scan(self):
+        scan = ValueError("scan")
+        events, raised, out = self.run_case(scan_exc=scan, cleanup_exc=OSError("cleanup"))
+        self.assertIs(raised, scan)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+        self.assertIn("FAIL cleanup: secondary failure", out)
+        self.assertIn(("cleanup: secondary failure", False), self._results)
+
+    def test_all_three_failures_preserve_body(self):
+        body = RuntimeError("body")
+        events, raised, out = self.run_case(
+            body_exc=body, scan_exc=ValueError("scan"), cleanup_exc=OSError("cleanup"))
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+        self.assertIn("FAIL canary scan: secondary failure", out)
+        self.assertIn("FAIL cleanup: secondary failure", out)
+        self.assertIn(("canary scan: secondary failure", False), self._results)
+        self.assertIn(("cleanup: secondary failure", False), self._results)
+
+    def test_cleanup_only_failure_propagates(self):
+        cleanup = OSError("cleanup")
+        events, raised, _ = self.run_case(cleanup_exc=cleanup)
+        self.assertIs(raised, cleanup)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_body_failure_plus_scan_interrupt_preserves_body(self):
+        body = RuntimeError("body")
+        events, raised, out = self.run_case(body_exc=body, scan_exc=KeyboardInterrupt())
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+        self.assertIn("FAIL canary scan: secondary failure", out)
+        self.assertIn(("canary scan: secondary failure", False), self._results)
+
+    def test_body_interrupt_still_scans_before_cleanup(self):
+        body = KeyboardInterrupt()
+        events, raised, _ = self.run_case(body_exc=body)
+        self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_run_engine_phases_scans_before_removing_dirs(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory) / "tmp"
+            tmp.mkdir()
+            env = Env()
+            env.pd = Path(directory) / "private"
+            env.pd.mkdir()
+            seen = []
+
+            def fake_scan(scan_env):
+                seen.append((tmp.is_dir(), env.pd.is_dir()))
+
+            args = SimpleNamespace(offline=True, close=False, keep=False)
+            with patch.object(sys.modules[__name__], "test_fixture_sanity",
+                              side_effect=RuntimeError("phase")), \
+                    patch.object(sys.modules[__name__], "scan_all", fake_scan):
+                with self.assertRaises(RuntimeError):
+                    _run_engine_phases(env, tmp, args, {})
+            self.assertEqual(seen, [(True, True)])
+            self.assertFalse(tmp.exists())
+            self.assertFalse(env.pd.exists())
 
 
 class ProjectionTests(unittest.TestCase):
@@ -5052,7 +5318,7 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep the temporary private_dir")
     args = ap.parse_args()
 
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "JobContainmentTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "JobContainmentTests", "FinalizationTests"], module=sys.modules[__name__]))
     if not scanner_tests.wasSuccessful():
         return 1
     if not EXE.is_file():
