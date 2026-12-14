@@ -56,7 +56,10 @@ def main() -> int:
     pbz("set", "[Sales Copy]", "description=Copy for testing")
     sales = tmdl.load_model(os.path.join(project.mirror_model, "definition")).tables["Sales"]
     path = os.path.join(project.mirror_model, "definition", *sales.file.split("/"))
-    text = open(path, encoding="utf-8").read().replace("SUM(Sales[Amount])", "SUM(Sales[Amount]) * 1", 1)
+    original = open(path, encoding="utf-8").read()
+    check("SUM(Sales[Amount])" in original, "fixture measure expression present before the edit")
+    text = original.replace("SUM(Sales[Amount])", "SUM(Sales[Amount]) * 1", 1)
+    check(text != original and "SUM(Sales[Amount]) * 1" in text, "the edit changed the measure expression")
     open(path, "w", encoding="utf-8", newline="").write(text)
     pbz("add", "page", "Flow Lab")
     r = evidence.review(ws, project)
@@ -67,8 +70,7 @@ def main() -> int:
     check(os.path.exists(os.path.join(ws.mirror, "REVIEW.md")) and "Changes by release class" in
           open(os.path.join(ws.mirror, "REVIEW.md"), encoding="utf-8").read(), "REVIEW.md")
     logic = [c for c in r["changes"] if c["class"] == "LOGIC"]
-    if "SUM(Sales[Amount]) * 1" in text:
-        check(logic and any("compiles" in t for t in r["suggested_tests"]), f"logic change and suggested tests: {r['changes']}")
+    check(logic and any("compiles" in t for t in r["suggested_tests"]), f"logic change and suggested tests: {r['changes']}")
     pbz("validate")
     res = pbz("push")
     check(res.get("result") == "PUSHED", f"push: {res.get('result')}")
