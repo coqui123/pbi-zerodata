@@ -423,8 +423,10 @@ def record_authored(ws, before: dict, after: dict) -> int:
         return 0
     with _StateLock(ws):
         st = _load_state(ws)
-        authored = set(st["ledger"]["authored"]) | {_h(x) for x in new}
-        st["ledger"]["authored"] = sorted(authored)[-5000:]
+        batch = sorted({_h(x) for x in new})
+        batch_set = set(batch)
+        kept = [h for h in st["ledger"]["authored"] if h not in batch_set]
+        st["ledger"]["authored"] = (kept + batch)[-5000:]
         _save_state(ws, st)
     return len(new)
 
