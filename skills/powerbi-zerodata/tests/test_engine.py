@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
@@ -387,6 +388,64 @@ def _manifest_changes(before: dict[str, str], after: dict[str, str]) -> list[str
         elif before[path] != after[path]:
             changes.append(f"content-changed: {path}")
     return sorted(changes)
+
+
+def _expect_sources_unchanged(label: str, source_manifests: dict,
+                              after_failure: bool = False) -> bool:
+    """Record one source-integrity result, checking every root even if one
+    cannot be re-read. An after-failure record is a point-in-time snapshot:
+    a timed-out build's descendants may still write after it is taken."""
+    changes: dict[str, list[str]] = {}
+    unreadable: dict[str, str] = {}
+    for root, before in source_manifests.items():
+        try:
+            after = _tree_manifest(root)
+        except OSError as exc:
+            unreadable[str(root)] = f"{type(exc).__name__}: {exc}"
+            continue
+        root_changes = _manifest_changes(before, after)
+        if root_changes:
+            changes[str(root)] = root_changes
+    return expect(label, not changes and not unreadable,
+                  {"paths": changes, "unreadable": unreadable,
+                   "after_failure": after_failure})
+
+
+@contextlib.contextmanager
+def _scan_before_cleanup(env: Env, cleanup):
+    """Run the canary scan exactly once after the body, before cleanup, on
+    success or failure. Exception precedence is body, then scan, then
+    cleanup; secondary failures are recorded with expect (which prints
+    immediately) and never replace the primary."""
+    primary: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        primary = exc
+    try:
+        scan_all(env)
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+        else:
+            try:
+                expect("canary scan: secondary failure", False,
+                       {"reason": f"{type(exc).__name__}: {exc}"})
+            except BaseException:
+                pass  # reporting must not bypass cleanup or mask the primary
+    try:
+        cleanup()
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+        else:
+            try:
+                expect("cleanup: secondary failure", False,
+                       {"reason": f"{type(exc).__name__}: {exc}"})
+            except BaseException:
+                pass  # reporting must not mask the primary
+    if primary is not None:
+        raise primary
 
 
 def test_grouped_streaming(tmp: Path) -> None:
@@ -826,15 +885,14 @@ try {
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"grouped streaming build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"grouped streaming acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"grouped streaming build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"grouped streaming build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_perf_agg_recognition(tmp: Path) -> None:
@@ -915,15 +973,14 @@ Console.WriteLine("agg recognition acceptance passed");
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"agg recognition build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"agg recognition acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"agg recognition build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"agg recognition build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_word_index_flags(tmp: Path) -> None:
@@ -1044,15 +1101,14 @@ sealed class StubVault
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"word index flags build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"word index flags acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"word index flags build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"word index flags build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_emit_terminal(tmp: Path) -> None:
@@ -1174,15 +1230,14 @@ sealed class FaultStream : Stream
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"emit terminal build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"emit terminal acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"emit terminal build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"emit terminal build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_compiles_probe(tmp: Path) -> None:
@@ -1306,15 +1361,14 @@ Console.WriteLine("compiles probe acceptance passed");
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"compiles probe build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"compiles probe acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"compiles probe build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"compiles probe build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_index_stamp_binding(tmp: Path) -> None:
@@ -1405,15 +1459,14 @@ Console.WriteLine("index stamp binding acceptance passed");
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"index stamp binding build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"index stamp binding acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"index stamp binding build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"index stamp binding build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_tuple_hmac_spec() -> None:
@@ -1833,15 +1886,14 @@ Environment.ExitCode = failures.Count == 0 ? 0 : 1;
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"snapshot core build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"snapshot core acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"snapshot core build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"snapshot core build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_numeric_precision(tmp: Path) -> None:
@@ -1927,15 +1979,14 @@ Console.WriteLine("numeric precision acceptance passed");
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"numeric precision build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"numeric precision acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"numeric precision build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"numeric precision build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_tmdl_cleanup(tmp: Path) -> None:
@@ -2536,15 +2587,14 @@ return failures.Count == 0 ? 0 : 1;
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"tmdl cleanup build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"tmdl cleanup acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"tmdl cleanup build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"tmdl cleanup build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_truncation_seams(tmp: Path) -> None:
@@ -2852,15 +2902,14 @@ Console.WriteLine("truncation seams acceptance passed");
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"truncation seams build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             return
         expect(f"{label} (build {attempt + 1})",
                proc.returncode == 0 and b"truncation seams acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"truncation seams build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"truncation seams build {attempt + 1}: source trees unchanged", source_manifests)
 
     defs = SCHEMA["$defs"]
     mem = defs["memory"]; tv = defs["tmdlValidate"]
@@ -3035,6 +3084,8 @@ return 0;
                                   capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"numeric boundaries build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
             break
         out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
         # The harness prints one line per collected failure; surface each as its own
@@ -3048,10 +3099,7 @@ return 0;
                proc.returncode == 0 and b"numeric boundaries acceptance passed" in proc.stdout,
                {"exit": proc.returncode, "failures": failure_count,
                 "stderr": proc.stderr.decode("utf-8", "replace")})
-        source_changes = {str(source): changes for source, before in source_manifests.items()
-                          if (changes := _manifest_changes(before, _tree_manifest(source)))}
-        expect(f"numeric boundaries build {attempt + 1}: source trees unchanged",
-               not source_changes, {"paths": source_changes})
+        _expect_sources_unchanged(f"numeric boundaries build {attempt + 1}: source trees unchanged", source_manifests)
     for lab in last_labels:
         expect(f"numeric boundaries check: {lab}", False)
 
@@ -4708,7 +4756,7 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
                     raise OSError("unreadable")
                 return real(root)
             with patch.object(sys.modules[__name__], "_tree_manifest", flaky), \
-                    patch.object(sys.modules[__name__], "expect") as record:
+                    patch.object(sys.modules[__name__], "expect", return_value=False) as record:
                 result = _expect_sources_unchanged("probe build 1: source trees unchanged",
                                                    manifests, after_failure=True)
             self.assertFalse(result)
@@ -4871,6 +4919,25 @@ class FinalizationTests(unittest.TestCase):
         body = KeyboardInterrupt()
         events, raised, _ = self.run_case(body_exc=body)
         self.assertIs(raised, body)
+        self.assertEqual(events, ["body", "scan", "cleanup"])
+
+    def test_secondary_reporting_failure_still_cleans_up(self):
+        from unittest.mock import patch
+        body = RuntimeError("body")
+        events = []
+        def fake_scan(env):
+            events.append("scan")
+            raise ValueError("scan")
+        def cleanup():
+            events.append("cleanup")
+        with patch.object(sys.modules[__name__], "scan_all", fake_scan), \
+                patch.object(sys.modules[__name__], "expect",
+                             side_effect=BrokenPipeError("pipe")):
+            with self.assertRaises(RuntimeError) as caught:
+                with _scan_before_cleanup(object(), cleanup):
+                    events.append("body")
+                    raise body
+        self.assertIs(caught.exception, body)
         self.assertEqual(events, ["body", "scan", "cleanup"])
 
     def test_run_engine_phases_scans_before_removing_dirs(self):
@@ -5311,6 +5378,25 @@ class JobContainmentTests(unittest.TestCase):
         self.assertLess(events.index("resume"), events.index("communicate"))
 
 
+def _run_engine_phases(env: Env, tmp: Path, args, key_holder: dict) -> None:
+    def cleanup() -> None:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not args.keep:
+            shutil.rmtree(env.pd, ignore_errors=True)
+        if env.pid and (args.close or env.opened_here):
+            print("INFO closing fixture Desktop:", close_desktop(env.pid), flush=True)
+
+    with _scan_before_cleanup(env, cleanup):
+        test_fixture_sanity()
+        test_norm_reference()
+        test_offline(env, tmp)
+        test_result_guard_battery()
+        if not args.offline and ensure_desktop(env):
+            test_perf_baseline_workloads(env)
+            test_live(env, key_holder)
+            test_live_index_binding(env, tmp)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--offline", action="store_true", help="skip verbs that need Power BI Desktop")
@@ -5330,22 +5416,7 @@ def main() -> int:
     env.pd = Path(tempfile.mkdtemp(prefix="test-engine-", dir=base))
     tmp = Path(tempfile.mkdtemp(prefix="pbz-tmdl-"))
     key_holder: dict = {}
-    try:
-        test_fixture_sanity()
-        test_norm_reference()
-        test_offline(env, tmp)
-        test_result_guard_battery()
-        if not args.offline and ensure_desktop(env):
-            test_perf_baseline_workloads(env)
-            test_live(env, key_holder)
-            test_live_index_binding(env, tmp)
-        scan_all(env)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        if not args.keep:
-            shutil.rmtree(env.pd, ignore_errors=True)
-        if env.pid and (args.close or env.opened_here):
-            print("INFO closing fixture Desktop:", close_desktop(env.pid), flush=True)
+    _run_engine_phases(env, tmp, args, key_holder)
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0
