@@ -38,7 +38,8 @@ def classify_partitions(partitions, *, now, max_age_hours) -> dict:
         state = "UNKNOWN"
         if isinstance(raw, str):
             try:
-                instant = _aware(dt.datetime.fromisoformat(raw.replace("Z", "+00:00")))
+                parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                instant = _aware(parsed) if parsed.tzinfo is not None else None
             except ValueError:
                 instant = None
             if instant is not None:

@@ -121,9 +121,13 @@ class AtomicRefactorTests(unittest.TestCase):
         path = os.path.join(project.mirror_model, "definition", "tables", "Metrics.tmdl")
         _write(path, METRICS + "\tpartition Metrics = m\n\t\tsource = try let Sales = 1 in Sales otherwise Sales\n")
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Revenue")
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError) as caught:
+                rename.rename(ws, project, "table", "Sales", "Revenue")
         self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_column_rename_rls_and_uncertain_candidate_atomicity(self):
@@ -142,8 +146,12 @@ class AtomicRefactorTests(unittest.TestCase):
         unknown = os.path.join(mdef, "tables", "Unknown.tmdl")
         _write(unknown, "table Unknown\n\tmeasure Ambiguous = [Qty]\n")
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError):
-            rename.rename(ws, project, "column", "Qty", "New", table="Sales")
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError):
+                rename.rename(ws, project, "column", "Qty", "New", table="Sales")
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertEqual(_bytes(ws.mirror), before)
         _write(unknown, "table Unknown\n")
         rename.rename(ws, project, "column", "Qty", "New", table="Sales")
@@ -156,9 +164,13 @@ class AtomicRefactorTests(unittest.TestCase):
     def test_shared_alias_leaves_mirror_unchanged(self):
         ws, project = self._project(shared=True, culture=True, perspective=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            move.move_measure(ws, project, "Amount", "Metrics")
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(ws, project, "Amount", "Metrics")
         self.assertEqual(caught.exception.code, "UNSUPPORTED")
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertIn("v_bad/visual.json", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
         sales = before[os.path.join("Mini.SemanticModel", "definition", "tables", "Sales.tmdl")]
@@ -167,18 +179,26 @@ class AtomicRefactorTests(unittest.TestCase):
     def test_pbir_parse_failure_leaves_mirror_unchanged(self):
         ws, project = self._project(broken=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            move.move_measure(ws, project, "Amount", "Metrics")
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(ws, project, "Amount", "Metrics")
         self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertIn("v_broken/visual.json", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_rename_parse_failure_leaves_mirror_unchanged(self):
         ws, project = self._project(broken=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            rename.rename(ws, project, "table", "Sales", "Clients")
+        with patch("pbz.common.write_text", wraps=common.write_text) as wt, \
+             patch("pbz.common.replace_bytes", wraps=common.replace_bytes) as rb:
+            with self.assertRaises(PbzError) as caught:
+                rename.rename(ws, project, "table", "Sales", "Clients")
         self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(wt.call_count, 0)
+        self.assertEqual(rb.call_count, 0)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertTrue(os.path.isfile(os.path.join(
             project.mirror_model, "definition", "tables", "Sales.tmdl")))

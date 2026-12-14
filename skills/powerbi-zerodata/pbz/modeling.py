@@ -206,6 +206,8 @@ def format_expression(ws, project, measure: str, dax: str | None, upgrade: bool 
                                                            for u in d.unresolved})))
         cur, _db = compat_level(mdef)
         need = COMPAT["formatStringDefinition"]
+        if cur is None:
+            raise PbzError("COMPAT_LEVEL", f"formatStringDefinition needs compatibility level {need}; the model does not state one")
         if cur is not None and cur < need:
             if not upgrade:
                 raise PbzError("COMPAT_LEVEL", f"formatStringDefinition needs compatibility level {need}; the model is at {cur}. "
@@ -289,6 +291,8 @@ def function_add(ws, project, name: str, params: str, body: str, upgrade: bool =
     ops = []
     cur, _db = compat_level(mdef)
     need = COMPAT["function"]
+    if cur is None:
+        raise PbzError("COMPAT_LEVEL", f"function needs compatibility level {need}; the model does not state one")
     if cur is not None and cur < need:
         if not upgrade:
             raise PbzError("COMPAT_LEVEL", f"function needs compatibility level {need}; the model is at {cur}. "
@@ -528,6 +532,8 @@ def function_import(ws, project, path: str) -> dict:
         _check_body(model, params, body)
     cur, _db = compat_level(mdef)
     need = COMPAT["function"]
+    if cur is None:
+        raise PbzError("COMPAT_LEVEL", f"function needs compatibility level {need}; the model does not state one")
     if cur is not None and cur < need:
         raise PbzError("COMPAT_LEVEL", f"function needs compatibility level {need}; the model is at {cur}")
     compile_status = _compile_functions(ws, project, model, items)

@@ -300,6 +300,36 @@ class PerfDisclosureTests(unittest.TestCase):
         self.assertNotIn("status", out)
         self.assertNotIn("NO_BASELINE", json.dumps(out))
 
+    def test_shape_drops_unexpected_fields_at_both_levels(self):
+        body = _perf_body()
+        body["unexpected_top"] = SENTINEL
+        body["plan"]["unexpected_nested"] = SENTINEL
+        out = perf._closed(body, self.ws)
+        self.assertEqual(set(out), {
+            "verb", "timing", "duration_band", "fe_share", "se_queries", "dq_events",
+            "cache_hit", "callback", "agg_rewrite", "trace", "verdict", "baseline", "plan",
+        })
+        self.assertEqual(set(out["plan"]), {
+            "CallbackDataID", "Spool_Iterator", "CrossApply", "LargeMaterialization",
+        })
+        self.assertEqual(out["plan"]["CallbackDataID"], "1")
+        self.assertEqual(out["plan"]["Spool_Iterator"], "0")
+        self.assertEqual(out["plan"]["CrossApply"], "2_5")
+        self.assertEqual(out["plan"]["LargeMaterialization"], "GT_20")
+        self.assertEqual(out["duration_band"], "100_500MS")
+        self.assertEqual(out["fe_share"], "HIGH")
+        self.assertEqual(out["se_queries"], "1_5")
+        self.assertEqual(out["dq_events"], "0")
+        self.assertEqual(out["cache_hit"], "SOME")
+        self.assertEqual(out["timing"], "BANDED")
+        self.assertIs(out["callback"], False)
+        self.assertEqual(out["agg_rewrite"], "MISS")
+        self.assertEqual(out["trace"], "CAPTURED")
+        self.assertEqual(out["verdict"], "SAME")
+        self.assertEqual(out["baseline"], "MISSING")
+        self.assertEqual(out["verb"], "perf")
+        self.assertNotIn(SENTINEL, json.dumps(out))
+
     def test_strict_drops_magnitude_bands_only(self):
         self._strict()
         out = perf._closed(_perf_body(), self.ws)

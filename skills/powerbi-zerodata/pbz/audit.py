@@ -1149,6 +1149,7 @@ def run(ws, project, rules: list[str] | None = None, category: str | None = None
             seen_ids.add(f["id"])
             uniq.append(f)
     out_f = uniq
+    all_ids = {f["id"] for f in out_f}
     if rules:
         out_f = [f for f in out_f if f["rule"] in rules]
     if category:
@@ -1187,7 +1188,7 @@ def run(ws, project, rules: list[str] | None = None, category: str | None = None
         old = {r["id"]: r for r in base.get("findings", [])}
         for f in active:
             f["status"] = "persistent" if f["id"] in old else "new"
-        now = {f["id"] for f in out_f}
+        now = all_ids
         resolved, unchecked = [], []
         for i, r in old.items():
             if i in now:

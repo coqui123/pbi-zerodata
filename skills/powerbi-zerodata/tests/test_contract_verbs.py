@@ -1056,9 +1056,13 @@ _P1 = ("FAILED", "INTERNAL_ERROR", 1)
 # A-outcomes-2 CHANGED rows: (payload, expected head triple, modes). Red on base.
 _CHANGED = [
     ({"result": "PARTIAL", "error": "INTERNAL_ERROR"}, _P1, (False, True)),
+    # A-outcomes-1 (PKG-T1-22): an explicit null results behaves like a missing key.
+    ({"result": "PARTIAL", "error": "INTERNAL_ERROR", "results": None}, _P1, (False, True)),
     ({"result": "PARTIAL", "status": "INTERNAL_ERROR"}, _P1, (False, True)),
     ({"result": "PARTIAL", "action": "INTERNAL_ERROR"}, _P1, (False, True)),
     ({"result": "PROTOCOL_ERROR"}, _ASSERTION, (False, True)),
+    # A-outcomes-1 (PKG-T1-22): an explicit null results behaves like a missing key.
+    ({"result": "PROTOCOL_ERROR", "results": None}, _ASSERTION, (False, True)),
     ({"result": "PROTOCOL_ERROR", "verb": "health", "errors": [{"class": "SYNTAX"}]}, _ASSERTION, (False, True)),
     ({"result": "PROTOCOL_ERROR", "findings": None}, _ASSERTION, (False, True)),
     ({"result": "PROTOCOL_ERROR", "status": "FAIL"}, _ASSERTION, (True,)),
@@ -1129,8 +1133,6 @@ _CONTROL = [
 # CONTROL rows that raise TypeError on base and head alike, both modes.
 _CONTROL_RAISES = [
     {"result": "FAIL", "findings": None},
-    {"result": "PARTIAL", "error": "INTERNAL_ERROR", "results": None},
-    {"result": "PROTOCOL_ERROR", "results": None},
 ]
 
 

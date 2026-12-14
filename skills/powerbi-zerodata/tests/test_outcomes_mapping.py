@@ -181,6 +181,43 @@ class OutcomeMappingTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(evidence._outcome(["INVALID"]), "FAIL")
 
+    def test_null_row_collections_behave_like_missing(self):
+        failing = [{"id": "x", "status": "INVALID"}]
+        # results null, queries populated: same classification as results absent,
+        # the populated rows still classify, and the null key is preserved.
+        env_null, rc_null = outcomes.envelope({"results": None, "queries": failing})
+        env_absent, rc_absent = outcomes.envelope({"queries": failing})
+        self.assertEqual(env_null["outcome"], env_absent["outcome"])
+        self.assertEqual(rc_null, rc_absent)
+        self.assertEqual(rc_null, 1)
+        self.assertIsNone(env_null["results"])
+        # queries null, results populated: symmetric.
+        env_null, rc_null = outcomes.envelope({"results": failing, "queries": None})
+        env_absent, rc_absent = outcomes.envelope({"results": failing})
+        self.assertEqual(env_null["outcome"], env_absent["outcome"])
+        self.assertEqual(rc_null, rc_absent)
+        self.assertEqual(rc_null, 1)
+        self.assertIsNone(env_null["queries"])
+        # both null: same as both absent, both keys preserved.
+        env_null, rc_null = outcomes.envelope({"results": None, "queries": None})
+        env_absent, rc_absent = outcomes.envelope({})
+        self.assertEqual(env_null["outcome"], env_absent["outcome"])
+        self.assertEqual(rc_null, rc_absent)
+        self.assertEqual(rc_null, 0)
+        self.assertIsNone(env_null["results"])
+        self.assertIsNone(env_null["queries"])
+
+    def test_malformed_row_collections_still_raise(self):
+        # Only null is normalized; malformed falsy values keep raising TypeError.
+        for bad in (False, ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError):
+                    outcomes.envelope({"results": bad})
+                with self.assertRaises(TypeError):
+                    outcomes.envelope({"results": bad, "queries": []})
+                with self.assertRaises(TypeError):
+                    outcomes.envelope({"queries": bad})
+
     def test_diagnostic_stays_exit_zero(self):
         payload = {"verb": "check", "results": [{"id": "c1", "status": "FAIL"}]}
         env, rc = outcomes.envelope(payload, diagnostic=True)

@@ -28,6 +28,16 @@ def _entry(ts: str, n: int) -> dict:
             "summary": {"errors": 0, "warnings": n, "outcome": "PASS"}}
 
 
+def _tree_bytes(root: str) -> dict:
+    out = {}
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            with open(path, "rb") as handle:
+                out[os.path.relpath(path, root)] = handle.read()
+    return out
+
+
 def _race_writer(root, private, kind, entered, release, ready, acknowledgements, archived):
     ws = Workspace(root)
     ws.private = private
@@ -309,18 +319,28 @@ class EvidenceRotationTests(unittest.TestCase):
         with open(path, "w") as handle:
             handle.write(json.dumps(obj) + "\n")
         corrupt = open(path, "rb").read()
+        tree = _tree_bytes(self.ws.pbz_dir)
         with self.assertRaises(PbzError):
             evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
         self.assertEqual(open(path, "rb").read(), corrupt)
+        self.assertEqual(_tree_bytes(self.ws.pbz_dir), tree)
         with open(path, "wb") as handle:
             handle.write(original)
         for target in ("_stamp", "_rotate"):
+            tree = _tree_bytes(self.ws.pbz_dir)
             with self._cap(700), patch.object(evidence, target, side_effect=OSError("fixture")):
                 with self.assertRaises(PbzError):
                     evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
+            self.assertEqual(_tree_bytes(self.ws.pbz_dir), tree)
+        records_before = evidence.verify_chain(self.ws)["records"]
+        entry = _entry(dt.date.today().isoformat() + "T00:00:03", 3)
         with patch.object(evidence, "_prune", side_effect=OSError("fixture")):
-            evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:03", 3)])
+            evidence._append_lines(self.ws, [entry])
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        self.assertEqual(evidence.verify_chain(self.ws)["records"], records_before + 1)
+        tip = json.loads(open(path, "rb").read().decode("utf-8").strip().splitlines()[-1])
+        self.assertEqual(tip["ts"], entry["ts"])
+        self.assertEqual(tip["summary"]["warnings"], 3)
 
     def test_cr_is_normalized_before_the_mac(self):
         evidence._append_lines(self.ws, [{"k": "a\r\nb"}])

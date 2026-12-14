@@ -443,6 +443,28 @@ def test_offline(tmp: Path) -> None:
         memory.run(ws, project, predicates=False)
         expect("wrapper: predicates=False reaches the engine", calls[-1][1].get("predicates") is False, calls[-1][1])
         expect("load: a new run is current again", (memory.load(ws, project) or {}).get("stale") is False)
+        # A-memory-1: a mirror change made DURING the engine call must not be
+        # recorded as the revision the saved bands describe.
+        rev_pre = memory._rev(ws, project)
+
+        def midrun_call(verb, req, timeout=120):
+            calls.append((verb, req))
+            (mdef / "midrun.tmdl").write_text("table MidRun\n", "utf-8")
+            return copy.deepcopy(FAKE)
+
+        memory.engine_call = midrun_call
+        memory.run(ws, project)
+        memory.engine_call = fake_call
+        rev_post = memory._rev(ws, project)
+        expect("mid-run edit: the mirror revision provably moves during the call",
+               rev_pre is not None and rev_post is not None and rev_pre != rev_post,
+               {"pre": rev_pre, "post": rev_post})
+        doc_mid = json.loads(saved_path.read_text("utf-8"))
+        expect("mid-run edit: the saved revision is the one the run started from",
+               doc_mid.get("mirror_rev") == rev_pre, doc_mid.get("mirror_rev"))
+        loaded = memory.load(ws, project)
+        expect("mid-run edit: load() reports the saved result stale",
+               loaded and loaded.get("stale") is True, loaded)
         write_policy(ws, {"disclosure": "strict"})
         memory.run(ws, project)
         expect("wrapper: strict policy -> strict request", calls[-1][1].get("disclosure") == "strict", calls[-1][1])

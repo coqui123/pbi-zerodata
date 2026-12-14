@@ -232,6 +232,39 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(_bytes(ws.mirror), removed)
 
+    def test_restore_failure_after_first_write_rolls_back(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        out = unused.remove(ws, project, only=["measure"])
+        removed = _bytes(ws.mirror)
+        real = common.write_text
+        calls = {"n": 0}
+        at_fault = {}
+
+        def boom(path, text, bom=b"", *, root=None, **_kw):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                at_fault["bytes"] = _bytes(ws.mirror)
+                raise OSError("injected")
+            return real(path, text, bom, root=root)
+
+        with patch("pbz.common.write_text", boom):
+            with self.assertRaises(PbzError) as caught:
+                unused.restore(ws, project, out["restore_point"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertIn("no file changed", caught.exception.detail)
+        self.assertEqual(calls["n"], 2)
+        self.assertNotEqual(at_fault["bytes"], removed)
+        self.assertEqual(_bytes(ws.mirror), removed)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+        result = unused.restore(ws, project, out["restore_point"])
+        self.assertEqual(result["result"], "RESTORED")
+        payload = {k: v for k, v in _bytes(ws.mirror).items()
+                   if not k.replace("\\", "/").startswith(".pbz-trash/")}
+        expected = {k: v for k, v in before.items()
+                    if not k.replace("\\", "/").startswith(".pbz-trash/")}
+        self.assertEqual(payload, expected)
+
     def test_conflict_refuses_before_write(self):
         ws, project = self._project()
         out = unused.remove(ws, project, only=["measure"])

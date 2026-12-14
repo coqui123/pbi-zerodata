@@ -174,6 +174,157 @@ def check_param_types(check):
             check(e.code == "BAD_REQUEST", f"A-modeling-4: {params}: {e.code} (want BAD_REQUEST)")
 
 
+def check_unstated_compat(check):
+    """A-modeling-1: an unstated compatibility level refuses the three guarded write
+    paths (format_expression set path, function_add, function_import) with the
+    unstated message, before any file is written; upgrade=True does not rescue it.
+    The format_expression removal path has no compat check, on base or after."""
+    import hashlib
+    import json
+
+    def snapshot(directory):
+        out = {}
+        for base, _dirs, files in os.walk(directory):
+            for name in files:
+                p = os.path.join(base, name)
+                with open(p, "rb") as fh:
+                    out[os.path.relpath(p, directory)] = hashlib.sha256(fh.read()).hexdigest()
+        return out
+
+    def refused_unstated(fn, *args, want, **kw):
+        try:
+            fn(*args, **kw)
+            check(False, f"{fn.__name__} should refuse an unstated level")
+        except PbzError as e:
+            check(e.code == "COMPAT_LEVEL" and e.detail == want,
+                  f"{fn.__name__}: {e.code} {e.detail} (want COMPAT_LEVEL {want!r})")
+
+    tmp = tempfile.mkdtemp(prefix="pbzmodel-unstated-")
+    root = os.path.join(tmp, "ws")
+    test_parity.build(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "private")
+    project = ws.project()
+    mirror.pull(ws, project)
+    mdef = os.path.join(project.mirror_model, "definition")
+    dbpath = os.path.join(mdef, "database.tmdl")
+
+    # Stated-low control (the fixture states 1600, below the function need of
+    # 1702): function_import refuses with the stated message and writes
+    # nothing, on base and after; it has no upgrade setting.
+    lowfile = os.path.join(root, "importedLow.json")
+    common.write_text(lowfile, json.dumps([{"name": "StatedLowFn", "parameters": "x : NUMERIC",
+                                            "expression": "x + 1"}]))
+    before_low = snapshot(mdef)
+    refused_unstated(md.function_import, ws, project, lowfile,
+                     want="function needs compatibility level 1702; the model is at 1600")
+    check(snapshot(mdef) == before_low, "stated-low control: function_import created or changed a file")
+
+    # Removal control, arranged while the level is still stated: set a dynamic
+    # format through the upgrade path, strip the level line, then remove it.
+    md.format_expression(ws, project, "[Total Sales]", '"#,0"', upgrade=True)
+    text, bom = common.read_text(dbpath)
+    common.write_text(dbpath, "".join(l for l in text.splitlines(keepends=True)
+                                      if "compatibilityLevel" not in l), bom)
+    r = md.format_expression(ws, project, "[Total Sales]", None)
+    m = tmdl.load_model(mdef).measure("Total Sales")
+    check(r["result"] == "REMOVED" and not any(c.kind == "formatStringDefinition" for c in m.node.children),
+          f"removal on an unstated level behaves as on base: {r}")
+
+    fmt_msg = "formatStringDefinition needs compatibility level 1601; the model does not state one"
+    fn_msg = "function needs compatibility level 1702; the model does not state one"
+    for variant, tag in (("no-line", "Noline"), ("absent", "Absent")):
+        if variant == "absent":
+            os.remove(dbpath)
+        fnfile = os.path.join(root, f"imported{tag}.json")
+        common.write_text(fnfile, json.dumps([{"name": f"ImportedFn{tag}", "parameters": "x : NUMERIC",
+                                               "expression": "x + 1"}]))
+        before = snapshot(mdef)
+        for i, upgrade in enumerate((False, True)):
+            refused_unstated(md.format_expression, ws, project, "[Total Sales]", '"#,0"',
+                             want=fmt_msg, upgrade=upgrade)
+            check(snapshot(mdef) == before,
+                  f"unstated variant {variant}: format_expression (upgrade={upgrade}) created or changed a file")
+            refused_unstated(md.function_add, ws, project, f"NewFn{tag}{i}", "x : NUMERIC", "x + 1",
+                             want=fn_msg, upgrade=upgrade)
+            check(snapshot(mdef) == before,
+                  f"unstated variant {variant}: function_add (upgrade={upgrade}) created or changed a file")
+        refused_unstated(md.function_import, ws, project, fnfile, want=fn_msg)
+        check(snapshot(mdef) == before,
+              f"unstated variant {variant}: function_import created or changed a file")
+        check(os.path.exists(dbpath) == (variant == "no-line"),
+              f"unstated variant {variant}: database.tmdl presence unchanged")
+
+
+def check_lint_casing(check):
+    """A-lint-1: a whole-table call whose table name is accepted case-insensitively
+    must traverse the expanded table under the model's stored spelling, so the
+    EXPANDED_TABLE_CLEARS_DATE finding is not silently missed; an ambiguous
+    duplicate-spelling model keeps the caller's spelling (today's behavior)."""
+    from pbz import lint
+
+    def rel(rid, frm, to):
+        return (f"relationship {rid}\n\tfromColumn: {frm}\n\ttoColumn: {to}\n\n")
+
+    def table(name, cols, measures=""):
+        out = f"table {name}\n"
+        for c, dt in cols:
+            out += f"\tcolumn {c}\n\t\tdataType: {dt}\n\n"
+        return out + measures
+
+    def meas(name, expr):
+        return f"\tmeasure {name} = {expr}\n\n"
+
+    def hits(texts):
+        model = tmdl.load_model("", texts)
+        return [f for f in lint.run(model) if f["code"] == "EXPANDED_TABLE_CLEARS_DATE"]
+
+    def finding(where, call, cleared):
+        return {"severity": "warning", "code": "EXPANDED_TABLE_CLEARS_DATE", "where": where,
+                "message": f"ALL('{call}') also clears filters on {cleared} through the expanded "
+                           "table. Scope it to columns or use ALLSELECTED for the selected window."}
+
+    base = {"tables/Sales.tmdl": table("Sales", [("DateKey", "dateTime")]),
+            "tables/Calendar.tmdl": table("Calendar", [("Date", "dateTime")]),
+            "relationships.tmdl": rel("r0000001", "Sales.DateKey", "Calendar.Date")}
+
+    texts = dict(base)
+    texts["tables/Sales.tmdl"] = table("Sales", [("DateKey", "dateTime")],
+                                       meas("M", "COUNTROWS(ALL('sales'))"))
+    check(hits(texts) == [finding("Sales[M]", "Sales", "Calendar")],
+          f"lint casing (1): mis-cased 'sales' resolves to the stored spelling: {hits(texts)}")
+
+    texts = dict(base)
+    texts["tables/Sales.tmdl"] = table("Sales", [("DateKey", "dateTime")],
+                                       meas("M", "COUNTROWS(ALL('Sales'))"))
+    check(hits(texts) == [finding("Sales[M]", "Sales", "Calendar")],
+          f"lint casing (2): correctly cased 'Sales' finding unchanged: {hits(texts)}")
+
+    texts = {"tables/Other.tmdl": table("Other", [("k", "int64")],
+                                        meas("M", "COUNTROWS(ALL('other'))"))}
+    check(hits(texts) == [],
+          f"lint casing (3): no date table in the expanded set reports nothing: {hits(texts)}")
+
+    texts = dict(base)
+    texts["tables/Calendar.tmdl"] = table("Calendar", [("Date", "dateTime")],
+                                          meas("M", "COUNTROWS(ALL('calendar'))"))
+    check(hits(texts) == [],
+          f"lint casing (4): the date table does not clear itself: {hits(texts)}")
+
+    texts = {"tables/Sales.tmdl": table("Sales", [("DateKey", "dateTime")],
+                                         meas("M1", "COUNTROWS(ALL('Sales'))")
+                                         + meas("M2", "COUNTROWS(ALL('SALES'))")
+                                         + meas("M3", "COUNTROWS(ALL('sales'))")),
+             "tables/SALES.tmdl": table("SALES", [("DateKey2", "dateTime")]),
+             "tables/Calendar.tmdl": table("Calendar", [("Date", "dateTime")]),
+             "tables/Calendar2.tmdl": table("Calendar2", [("Date", "dateTime")]),
+             "relationships.tmdl": rel("r0000001", "Sales.DateKey", "Calendar.Date")
+             + rel("r0000002", "SALES.DateKey2", "Calendar2.Date")}
+    check(hits(texts) == [finding("Sales[M1]", "Sales", "Calendar"),
+                          finding("Sales[M2]", "SALES", "Calendar2")],
+          f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -196,6 +347,8 @@ def main() -> int:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
     check_param_types(check)
+    check_unstated_compat(check)
+    check_lint_casing(check)
 
     def pushed(label):
         res = mirror.push(ws, project)
