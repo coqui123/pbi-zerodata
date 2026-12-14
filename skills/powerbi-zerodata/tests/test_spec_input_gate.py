@@ -1378,6 +1378,13 @@ class SpecInputGateTests(unittest.TestCase):
                     pass
 
         for which in ("builtins", "io"):
+            native = open if which == "builtins" else io.open
+            base_fd = os.open(path, os.O_RDONLY)
+            base_ref = IndexRef(base_fd)
+            with self.assertRaises(LookupError):
+                native(base_ref, "r", encoding="no-such-codec")
+            baseline = base_ref.calls
+            self.assertGreaterEqual(baseline, 1)
             with _HandleTracker(path) as tracker:
                 opener = open if which == "builtins" else io.open
                 fail_fd = os.open(path, os.O_RDONLY)
@@ -1403,8 +1410,13 @@ class SpecInputGateTests(unittest.TestCase):
                 idx_ref = IndexRef(idx_fd)
                 with self.assertRaises(LookupError):
                     opener(idx_ref, "r", encoding="no-such-codec")
-                self.assertEqual(idx_ref.calls, 1)
+                self.assertEqual(idx_ref.calls, baseline)
                 self.assertNotIn(idx_fd, tracker.fds)
+            base2_fd = os.open(path, os.O_RDONLY)
+            base2_ref = IndexRef(base2_fd)
+            with self.assertRaises(LookupError):
+                native(base2_ref, "r", encoding="no-such-codec")
+            self.assertEqual(base2_ref.calls, baseline)
 
 
 if __name__ == "__main__":
