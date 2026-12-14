@@ -68,6 +68,7 @@ REQUIRED_IDS = (
     'test_snapshot_store.SnapshotPairPublicationTests.test_case_33_posix_drain_probe_excludes_contender',
     'test_snapshot_store.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable',
     'test_doctor_ci.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match',
+    'test_bookmarks_atomic.BookmarkResolutionTests.test_find_case_variant_ids',
 )
 
 
