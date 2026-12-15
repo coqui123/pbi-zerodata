@@ -929,6 +929,8 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
                           "outcome": "PASS" if ready else _outcome([str(blocked or out.get("result") or "NOT_READY")])}
     if verb in ("health", "check", "snapshot", "smoke") and blocked in ("BUDGET", "ENGINE_UNAVAILABLE", "UNSUPPORTED"):
         return "EXECUTED", {"outcome": _outcome([blocked]), "status": blocked, "executed": False}
+    if verb == "health" and out.get("status") in ("ERROR", "FAIL"):
+        return "EXECUTED", {"outcome": "FAIL", "status": out["status"], "executed": False}
     if out.get("ok") is False:
         return None
     if verb == "health":
