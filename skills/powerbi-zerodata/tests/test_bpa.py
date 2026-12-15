@@ -423,6 +423,54 @@ def check_regex_compile_refusal(check):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_nonascii_literals(check):
+    """A-ruleset-1: string literals in rule expressions keep their non-ASCII characters
+    (the lexer must not reinterpret UTF-8 bytes as code points), ASCII escapes decode
+    exactly as before, and malformed escapes are refused as BAD_ESCAPE."""
+    from pbz import ruleset, tmdl
+
+    def strs(expr):
+        return [v for k, v in ruleset._lex(expr) if k == "str"]
+
+    got = strs('Name = "café"')
+    check(got == ["café"], f"A-ruleset-1: café literal decoded as {got}")
+    check(strs('Name = "日本語"') == ["日本語"], "A-ruleset-1: Japanese literal not preserved")
+    check(strs('Name = "café\\n"') == ["café\n"], "A-ruleset-1: mixed literal café + newline decoded wrongly")
+    escapes = [
+        ("\\n", "\n"), ("\\t", "\t"), ("\\r", "\r"), ("\\a", "\a"), ("\\b", "\b"),
+        ("\\f", "\f"), ("\\v", "\v"), ("\\\\", "\\"), ("\\x41", "A"), ("\\'", "'"),
+        ('\\"', '"'), ("\\u0041", "A"), ("\\U0001F600", "\U0001F600"),
+        ("\\101", "A"), ("\\N{LATIN CAPITAL LETTER A}", "A"), ("\\q", "\\q"),
+    ]
+    for raw, expected in escapes:
+        got = strs(f'Name = "a{raw}b"')
+        check(got == [f"a{expected}b"], f"A-ruleset-1: escape {raw!r} decoded as {got!r}, expected a{expected!r}b")
+    for bad in ('Name = "a\\x4"', 'Name = "a\\U00110000"', 'Name = "a\\N{KEYCAP DIGIT ONE}"'):
+        try:
+            result = ruleset.classify(bad)
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-ruleset-1: classify({bad!r}) raised {type(e).__name__} instead of refusing BAD_ESCAPE")
+            continue
+        check(result == ("REFUSED", "BAD_ESCAPE"), f"A-ruleset-1: classify({bad!r}) == {result}, expected BAD_ESCAPE refusal")
+    tmp = tempfile.mkdtemp(prefix="pbzbpa-nonascii-")
+    try:
+        mdef = os.path.join(tmp, "definition")
+        write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Sales\n")
+        write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1600\n")
+        write(os.path.join(mdef, "tables", "Sales.tmdl"),
+              "table Sales\n\tmeasure 'Café' = 1\n\tmeasure Total = 2\n"
+              "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n")
+        model = tmdl.load_model(mdef)
+        document = ruleset.load_document(json.dumps({"Rules": [
+            {"ID": "CAFE", "Name": "cafe", "Scope": "Measure", "Expression": 'Name = "Café"'},
+        ]}))
+        result = ruleset.evaluate(model, document)
+        check([(f["rule"], f["object"]) for f in result["findings"]] == [("CAFE", "Café")],
+              f"A-ruleset-1: evaluate findings {result['findings']} (the Café rule must match the Café measure)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def check_threshold_bounds(check):
     """A-bpa-2: an explicit zero threshold takes effect in the excessive rule, and invalid
     thresholds for the excessive and tall rules are refused as BAD_REQUEST when the rule's
@@ -630,6 +678,7 @@ def main() -> int:
 
     check_omitted_probes(check)
     check_regex_compile_refusal(check)
+    check_nonascii_literals(check)
     check_threshold_bounds(check)
     check_explicit_is_hidden(check)
 
