@@ -202,6 +202,86 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertIn('"suppressData": true', text)
 
 
+class BookmarkResolutionTests(unittest.TestCase):
+    """A-bookmarks-2: a reference that names an ID resolves to that ID's owner in
+    find() and add() alike; case-insensitive ambiguity is an explicit error."""
+
+    def _project(self, two_visuals=False, bookmark_files=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        ws = common.Workspace(root)
+        _write(os.path.join(root, "Mini.pbip"), "{}")
+        project = common.Project(ws, "Mini")
+        base = os.path.join(project.mirror_report, "definition")
+        _write(os.path.join(base, "pages", "p1", "page.json"), PAGE)
+        _write(os.path.join(base, "pages", "pages.json"), '{"pageOrder": ["p1"]}\n')
+        visuals = [VISUAL]
+        if two_visuals:
+            visuals = [
+                dict(VISUAL, name="2", position={"x": 10, "y": 10, "z": 0, "width": 100, "height": 80, "tabOrder": 0}),
+                dict(VISUAL, name="v1", position={"x": 200, "y": 10, "z": 0, "width": 100, "height": 80, "tabOrder": 1}),
+            ]
+        for v in visuals:
+            _write(os.path.join(base, "pages", "p1", "visuals", v["name"], "visual.json"), json.dumps(v))
+        for bid, display in (bookmark_files or {}).items():
+            _write(os.path.join(base, "bookmarks", bid + ".bookmark.json"), json.dumps({"displayName": display}))
+        return ws, project
+
+    def test_hide_by_id_names_the_id_owner(self):
+        ws, project = self._project(two_visuals=True)
+        out = bookmarks.add(ws, project, "Bm", "Page", hide=["2"])
+        self.assertEqual(out["hidden"], ["2"])
+
+    def test_hide_controls(self):
+        ws, project = self._project(two_visuals=True)
+        self.assertEqual(bookmarks.add(ws, project, "BmA", "Page", hide=["1"])["hidden"], ["2"])
+        self.assertEqual(bookmarks.add(ws, project, "BmB", "Page", hide=["v1"])["hidden"], ["v1"])
+
+    def test_find_id_beats_display_name(self):
+        _ws, project = self._project(bookmark_files={"BookmarkAAA": "BookmarkBBB", "BookmarkBBB": "Other"})
+        self.assertEqual(bookmarks.find(project, "BookmarkBBB"), "BookmarkBBB")
+        self.assertEqual(bookmarks.find(project, "other"), "BookmarkBBB")
+
+    def test_find_ambiguous_display_name(self):
+        _ws, project = self._project(bookmark_files={"BookmarkC1": "Other", "BookmarkC2": "Other"})
+        with self.assertRaises(PbzError) as caught:
+            bookmarks.find(project, "Other")
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
+    def test_find_unknown_and_plain(self):
+        _ws, project = self._project(bookmark_files={"BookmarkX": "Plain"})
+        with self.assertRaises(PbzError) as caught:
+            bookmarks.find(project, "Nope")
+        self.assertEqual(caught.exception.code, "NOT_FOUND")
+        self.assertEqual(bookmarks.find(project, "plain"), "BookmarkX")
+        self.assertEqual(bookmarks.find(project, "BookmarkX"), "BookmarkX")
+
+    def _assert_case_variant_ids(self, project):
+        self.assertEqual(bookmarks.find(project, "BookmarkAAA"), "BookmarkAAA")
+        self.assertEqual(bookmarks.find(project, "bookmarkaaa"), "bookmarkaaa")
+        with self.assertRaises(PbzError) as caught:
+            bookmarks.find(project, "BOOKMARKAAA")
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertIn("BOOKMARKAAA", str(caught.exception))
+        self.assertIn("BookmarkAAA", str(caught.exception))
+        self.assertIn("bookmarkaaa", str(caught.exception))
+        self.assertEqual(bookmarks.find(project, "second"), "bookmarkaaa")
+
+    def test_find_case_variant_ids(self):
+        _ws, project = self._project(bookmark_files={"BookmarkAAA": "First", "bookmarkaaa": "Second"})
+        bdir = os.path.join(project.mirror_report, "definition", "bookmarks")
+        if not {"BookmarkAAA.bookmark.json", "bookmarkaaa.bookmark.json"} <= set(os.listdir(bdir)):
+            self.skipTest("filesystem cannot represent case-variant bookmark files")
+        self._assert_case_variant_ids(project)
+
+    def test_find_case_variant_ids_mapping(self):
+        _ws, project = self._project()
+        mapping = {"BookmarkAAA": {"displayName": "First"}, "bookmarkaaa": {"displayName": "Second"}}
+        with patch.object(bookmarks, "_all", return_value=mapping):
+            self._assert_case_variant_ids(project)
+
+
 class ZRollbackCensus(unittest.TestCase):
     def test_rollback_census(self):
         ROLLBACK_REGISTRY.clear()
