@@ -222,5 +222,61 @@ class InteractionsStatic(unittest.TestCase):
         self.assertNotIn("evidence", src)
 
 
+def _lit(value):
+    return {"expr": {"Literal": {"Value": f"'{value}'"}}}
+
+
+class HoverTargetTests(unittest.TestCase):
+    """A-interaction-1: a hover case naming a target is a contract about that page only."""
+
+    @staticmethod
+    def _pages(objects):
+        visual = {"visual": {"visualType": "card", "visualContainerObjects": objects}}
+        return {
+            "p1": ({}, {"v1": visual}),
+            "p2": ({"pageBinding": {"type": "Tooltip"}}, {}),
+            "p3": ({"pageBinding": {"type": "Tooltip"}}, {}),
+        }
+
+    @staticmethod
+    def _case(target=None):
+        case = {"id": "h", "action": "hover", "page": "p1", "visual": "v1"}
+        if target is not None:
+            case["target"] = target
+        return case
+
+    HEADER_HELP = {
+        "visualHeader": [{"properties": {"showTooltipButton": _lit("true")}}],
+        "visualHeaderTooltip": [{"properties": {"text": _lit("hint")}}],
+    }
+    SECTION_P3 = {"visualTooltip": [{"properties": {"section": _lit("p3")}}]}
+    LINK_TOOLTIP = {"visualLink": [{"properties": {"enabledTooltip": _lit("true")}}]}
+    DISABLED_TOOLTIP = {"visualLink": [{"properties": {"enabledTooltip": _lit("false")}}]}
+
+    def test_targeted_header_help_nonexistent_target(self):
+        self.assertEqual(
+            interactiontest._one_case(self._case("nope"), self._pages(self.HEADER_HELP)), "MISMATCH")
+
+    def test_targeted_section_other_page(self):
+        self.assertEqual(
+            interactiontest._one_case(self._case("p2"), self._pages(self.SECTION_P3)), "MISMATCH")
+
+    def test_targeted_section_named_page(self):
+        self.assertEqual(
+            interactiontest._one_case(self._case("p3"), self._pages(self.SECTION_P3)), "MATCH")
+
+    def test_untargeted_controls(self):
+        self.assertEqual(interactiontest._one_case(self._case(), self._pages(self.HEADER_HELP)), "MATCH")
+        self.assertEqual(interactiontest._one_case(self._case(), self._pages(self.LINK_TOOLTIP)), "MATCH")
+
+    def test_disabled_tooltip_untargeted(self):
+        self.assertEqual(
+            interactiontest._one_case(self._case(), self._pages(self.DISABLED_TOOLTIP)), "MISMATCH")
+
+    def test_targeted_link_tooltip(self):
+        self.assertEqual(
+            interactiontest._one_case(self._case("p2"), self._pages(self.LINK_TOOLTIP)), "MISMATCH")
+
+
 if __name__ == "__main__":
     unittest.main()
