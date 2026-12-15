@@ -3649,6 +3649,24 @@ def scoped_edit_guard_scenarios(check):
                   f"{label}: {step} refuses internal: {outcome}")
         check(read_tree(project.report_dir) == tree, f"{label}: real report unchanged")
 
+    label = "scoped post-conversion value error"
+    with ledger_workspace({"k_tbl": visual_text(table())}) as (root, ws, project):
+        mirror.pull(ws, project)
+        doc = json.loads(published_visual(ws))
+        doc["position"]["height"] = 301.5
+        write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+        tree = read_tree(project.report_dir)
+        with patch.object(mirror, "_grow_changed", side_effect=ValueError("forced"), create=True):
+            pre = preflight_visual(ws, project, only=only)
+            result = push_visual(ws, project)
+        for step, outcome in (("preflight", pre), ("push", result)):
+            check(outcome.get("result") == "UNSUPPORTED"
+                  and outcome.get("reason") == "scoped_guard_internal"
+                  and outcome.get("paths") == ["visual"]
+                  and "could not verify" in outcome.get("hint", ""),
+                  f"{label}: {step} refuses internal: {outcome}")
+        check(read_tree(project.report_dir) == tree, f"{label}: real report unchanged")
+
 
 def test_scoped_edit_guard_scenarios():
     """Pytest entry point for the same scenarios the offline script runs."""

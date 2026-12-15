@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import datetime as dt
 import copy
+from collections import Counter
+from decimal import Decimal, InvalidOperation
 import difflib
 import hashlib
 import json
@@ -1226,13 +1228,53 @@ def _candidate_root(text: str):
 
 
 _GROW_TO_FIT = {"expr": {"Literal": {"Value": "'growToFit'"}}}
-_SCOPED_EDITS_HINT = ("visualContainer 2.13.0 table visuals accept only a position.width number or "
-                      "columnHeaders.columnAdjustment='growToFit'; revert the other changes in the mirror "
-                      "or make them in Power BI Desktop")
+_SCOPED_EDITS_HINT = ("visualContainer 2.13.0 table visuals accept a position.width number and/or "
+                      "columnHeaders.columnAdjustment='growToFit', with nothing else riding along; "
+                      "revert the other changes in the mirror or make them in Power BI Desktop")
+_MALFORMED_SCOPED_HINT = ("the visualContainer 2.13.0 table visual has an ambiguous or malformed "
+                          "columnHeaders or position shape, so the scoped edit cannot be verified; "
+                          "fix the shape in Power BI Desktop")
+_INTERNAL_SCOPED_HINT = ("the scoped-edit guard could not verify this visual; no change was pushed; "
+                         "make the edit in Power BI Desktop")
+
+
+def _scoped_py(node):
+    """Plain value of a pbir AST node with JSON numbers as exact Decimals.
+
+    Raises ValueError on a non-ASCII number spelling (the real document does
+    not pass _candidate_root) and InvalidOperation on a token outside
+    Decimal range; the caller turns both into a fail-closed refusal.
+    """
+    if isinstance(node, pbir.JObj):
+        return {key.value: _scoped_py(value) for key, value in node.pairs}
+    if isinstance(node, pbir.JArr):
+        return [_scoped_py(item) for item in node.items]
+    if isinstance(node, pbir.JStr):
+        return node.value
+    if node.raw == "true":
+        return True
+    if node.raw == "false":
+        return False
+    if node.raw == "null":
+        return None
+    if not tokens.ASCII_NUMBER_RE.fullmatch(node.raw):
+        raise ValueError("non-ASCII number spelling")
+    number = Decimal(node.raw)
+    if not number.is_finite():
+        raise ValueError("unrepresentable scoped number")
+    return number
 
 
 def _py_paths(a, b, path: tuple = ()) -> list[tuple]:
-    """Every path where two plain JSON values differ (object keys str, array indexes int)."""
+    """Every path where two scoped-converted JSON values differ.
+
+    Decimals compare numerically (1 == 1.0); bool is distinct from numbers;
+    object key order is insignificant; array order and length are significant.
+    """
+    if isinstance(a, bool) or isinstance(b, bool):
+        return [] if type(a) is type(b) and a == b else [path]
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        return [] if isinstance(a, Decimal) and isinstance(b, Decimal) and a == b else [path]
     if type(a) is not type(b):
         return [path]
     if isinstance(a, dict):
@@ -1250,75 +1292,190 @@ def _py_paths(a, b, path: tuple = ()) -> list[tuple]:
     return [] if a == b else [path]
 
 
-def _default_header(entries: list):
-    """Index of the single selector-less columnHeaders entry, None when absent, "ambiguous" when many."""
-    found = None
-    for index, entry in enumerate(entries):
-        if isinstance(entry, dict) and entry.get("selector") is None:
-            if found is not None:
-                return "ambiguous"
-            found = index
-    return found
+def _canon(value):
+    """Hashable canonical key under the scoped comparator's equality."""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, Decimal):
+        return ("num", value)
+    if isinstance(value, dict):
+        return ("obj", tuple(sorted((key, _canon(item)) for key, item in value.items())))
+    if isinstance(value, list):
+        return ("arr", tuple(_canon(item) for item in value))
+    return ("lit", value)
 
 
-def _grow_to_fit(doc) -> object:
-    """The default columnHeaders columnAdjustment value of a plain document, or None."""
+def _headers(doc):
+    """(state, entries): state is absent, list, or malformed for columnHeaders."""
     visual = doc.get("visual") if isinstance(doc.get("visual"), dict) else {}
-    objects = visual.get("objects") if isinstance(visual.get("objects"), dict) else {}
-    headers = objects.get("columnHeaders")
-    if not isinstance(headers, list):
-        return None
-    for entry in headers:
-        if isinstance(entry, dict) and entry.get("selector") is None:
-            props = entry.get("properties")
-            return props.get("columnAdjustment") if isinstance(props, dict) else None
-    return None
+    objects = visual.get("objects")
+    if not isinstance(objects, dict) or "columnHeaders" not in objects:
+        return ("absent", [])
+    headers = objects["columnHeaders"]
+    return ("list", headers) if isinstance(headers, list) else ("malformed", [])
+
+
+def _is_default(entry) -> bool:
+    return isinstance(entry, dict) and entry.get("selector") is None
+
+
+def _has_grow(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    props = entry.get("properties")
+    return isinstance(props, dict) and not _py_paths(props.get("columnAdjustment"), _GROW_TO_FIT)
+
+
+def _identity(entry):
+    """Canonical entry identity stripped of selector and columnAdjustment."""
+    stripped = {key: value for key, value in entry.items() if key != "selector"}
+    props = stripped.get("properties")
+    if isinstance(props, dict):
+        stripped = {**stripped,
+                    "properties": {k: v for k, v in props.items() if k != "columnAdjustment"}}
+    return _canon(stripped)
+
+
+def _grow_changed(real, cand) -> bool:
+    """True when a selector-less growToFit is gained or transferred.
+
+    Fires on a selector-less grow count increase, a directional membership
+    transfer between selector classes, a selector-specific grow gain beside
+    an existing default grow, or any semantic header change in an ambiguous
+    document outside the pure non-grow insertion/deletion exception.
+    Enforcement is per document.
+    """
+    _, real_entries = _headers(real)
+    _, cand_entries = _headers(cand)
+    real_default = [e for e in real_entries if _is_default(e)]
+    cand_default = [e for e in cand_entries if _is_default(e)]
+    cand_grow = sum(1 for e in cand_default if _has_grow(e))
+    if not cand_grow:
+        return False
+    if cand_grow > sum(1 for e in real_default if _has_grow(e)):
+        return True
+    def counts(entries, default):
+        return Counter(_identity(e) for e in entries
+                       if isinstance(e, dict) and _is_default(e) is default)
+    real_sl, cand_sl = counts(real_entries, True), counts(cand_entries, True)
+    real_ss, cand_ss = counts(real_entries, False), counts(cand_entries, False)
+    for key in set(real_sl) | set(cand_sl) | set(real_ss) | set(cand_ss):
+        if (real_sl[key] > cand_sl[key] and cand_ss[key] > real_ss[key]) or \
+                (real_ss[key] > cand_ss[key] and cand_sl[key] > real_sl[key]):
+            return True
+    # A selector-specific grow appearing beside an existing default grow is
+    # indistinguishable from a membership transfer with property edits.
+    real_ss_grow = sum(1 for e in real_entries
+                       if isinstance(e, dict) and not _is_default(e) and _has_grow(e))
+    cand_ss_grow = sum(1 for e in cand_entries
+                       if isinstance(e, dict) and not _is_default(e) and _has_grow(e))
+    if cand_ss_grow > real_ss_grow and sum(1 for e in real_default if _has_grow(e)):
+        return True
+    if (len(real_default) >= 2 or len(cand_default) >= 2) \
+            and _py_paths(_headers(real)[1], _headers(cand)[1]):
+        # Ambiguous defaults: any header change beside a grow refuses, except a
+        # pure non-grow selector-less insertion/deletion that leaves grow
+        # carriers and selector entries untouched.
+        def _pure_insert_delete(short, long):
+            inserted = []
+            idx = 0
+            for entry in long:
+                if idx < len(short) and _canon(entry) == _canon(short[idx]):
+                    idx += 1
+                else:
+                    inserted.append(entry)
+            return idx == len(short) and all(
+                isinstance(e, dict) and _is_default(e) and not _has_grow(e)
+                for e in inserted)
+        index_gain = len(real_default) >= 2 and len(cand_default) >= 2 and any(
+            _has_grow(cand_default[i])
+            and not (_has_grow(real_default[i]) if i < len(real_default) else False)
+            for i in range(len(cand_default)))
+        insertion = _pure_insert_delete(real_entries, cand_entries)
+        deletion = _pure_insert_delete(cand_entries, real_entries) and [
+            i for i, e in enumerate(real_default) if _has_grow(e)] == [
+            i for i, e in enumerate(cand_default) if _has_grow(e)]
+        if not deletion and not (insertion and not index_gain):
+            return True
+    return False
 
 
 def _scoped_edit_refusal(real_root, cand_root) -> dict | None:
-    """Refusal fields when a verified scoped edit carries unrelated changes, else None.
+    """Refusal fields when a scoped edit carries unrelated changes, else None.
 
-    The scoped edits are a position.width number and columnAdjustment='growToFit' on the
-    default columnHeaders entry (created when absent). When the candidate makes one of them,
-    it must be exactly the real document with those edits applied: every other entry,
-    selector-specific entry and opaque value stays unchanged. A candidate with neither
-    edit is left to the generic guard. Paths name object members and array indexes only,
-    never a value.
+    The scoped edits are setting position.width to a JSON number (creation and
+    repair included) and gaining columnAdjustment='growToFit' on the default
+    columnHeaders entry; the pair may land together. The candidate must then
+    equal the real document with those edits applied, under exact Decimal
+    comparison. Ambiguous or malformed header shapes refuse when a grow
+    transition engages. Enforcement is per document: a scoped edit in one
+    visual does not restrict generic edits in another. Conversion failures
+    refuse fail-closed even without a transition; otherwise candidates with
+    neither transition are left to the generic guard, subject to the
+    enumerated conservative grow triggers. Paths name object members and
+    array indexes only.
     """
-    real, cand = pbir.to_py(real_root), pbir.to_py(cand_root)
+    try:
+        return _scoped_edit_check(real_root, cand_root)
+    except Exception:
+        return {"reason": "scoped_guard_internal", "paths": ["visual"]}
+
+
+def _scoped_edit_check(real_root, cand_root) -> dict | None:
+    try:
+        real, cand = _scoped_py(real_root), _scoped_py(cand_root)
+    except (ValueError, InvalidOperation):
+        return {"reason": "malformed_scoped_shape", "paths": ["visual"]}
     real_pos = real.get("position") if isinstance(real.get("position"), dict) else {}
     cand_pos = cand.get("position") if isinstance(cand.get("position"), dict) else {}
-    numeric = (int, float)
-    width = cand_pos.get("width") if "width" in cand_pos else None
-    width_changed = (width is not None and width != real_pos.get("width")
-                     and type(width) in numeric and type(real_pos.get("width")) in numeric)
-    grow_changed = _grow_to_fit(cand) == _GROW_TO_FIT and _grow_to_fit(real) != _GROW_TO_FIT
+    width = cand_pos.get("width")
+    width_changed = isinstance(width, Decimal) and (
+        not isinstance(real_pos.get("width"), Decimal) or width != real_pos["width"])
+    grow_changed = _grow_changed(real, cand)
     if not (width_changed or grow_changed):
         return None
+    if width_changed and "position" in real and not isinstance(real["position"], dict):
+        return {"reason": "malformed_scoped_shape", "paths": ["position"]}
+    if grow_changed:
+        refusal = _malformed_headers_refusal(real, cand)
+        if refusal is not None:
+            return refusal
     expected = copy.deepcopy(real)
     if width_changed:
         expected.setdefault("position", {})["width"] = width
     if grow_changed:
         evisual = expected.setdefault("visual", {})
-        eobjects = evisual.setdefault("objects", {}) if isinstance(evisual, dict) else None
-        entries = eobjects.setdefault("columnHeaders", []) if isinstance(eobjects, dict) else None
-        if not isinstance(entries, list):
-            return {"paths": ["visual.objects.columnHeaders"]}
-        index = _default_header(entries)
-        if index == "ambiguous":
-            return {"paths": ["visual.objects.columnHeaders"]}
+        eobjects = evisual.setdefault("objects", {})
+        entries = eobjects.setdefault("columnHeaders", [])
+        index = next((i for i, e in enumerate(entries) if _is_default(e)), None)
         if index is None:
             entries.append({"properties": {"columnAdjustment": copy.deepcopy(_GROW_TO_FIT)}})
         else:
-            entry = entries[index]
-            props = entry.setdefault("properties", {}) if isinstance(entry, dict) else None
-            if not isinstance(props, dict):
-                return {"paths": [f"visual.objects.columnHeaders.{index}.properties"]}
-            props["columnAdjustment"] = copy.deepcopy(_GROW_TO_FIT)
-    if cand == expected:
-        return None
+            entries[index].setdefault("properties", {})["columnAdjustment"] = \
+                copy.deepcopy(_GROW_TO_FIT)
     paths = [".".join(str(part) for part in path) for path in _py_paths(expected, cand)]
-    return {"paths": paths or ["visual.objects.columnHeaders"]}
+    return {"paths": paths} if paths else None
+
+
+def _malformed_headers_refusal(real, cand) -> dict | None:
+    """Enumerated ambiguous/malformed header refusals for a grow transition."""
+    for doc in (real, cand):
+        visual = doc.get("visual") if isinstance(doc.get("visual"), dict) else {}
+        if "objects" in visual and not isinstance(visual["objects"], dict):
+            return {"reason": "malformed_scoped_shape",
+                    "paths": ["visual.objects.columnHeaders"]}
+        state, entries = _headers(doc)
+        if state == "malformed" or any(not isinstance(e, dict) for e in entries) \
+                or sum(1 for e in entries if _is_default(e)) >= 2:
+            return {"reason": "malformed_scoped_shape",
+                    "paths": ["visual.objects.columnHeaders"]}
+    _, entries = _headers(real)
+    for index, entry in enumerate(entries):
+        if _is_default(entry) and "properties" in entry \
+                and not isinstance(entry["properties"], dict):
+            return {"reason": "malformed_scoped_shape",
+                    "paths": [f"visual.objects.columnHeaders.{index}.properties"]}
+    return None
 
 
 def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], files: dict,
@@ -1327,9 +1484,11 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
     visualContainer version (state "unsupported"). The real file must not have drifted
     since pull, the detokenized candidate must parse as a JSON object with ASCII number
     spellings only, and the candidate's $schema bytes must equal the real file's.
-    Every other change is carried, whether it came from pbz edit, style, or a direct
-    edit of the mirror file, except a 2.13.0 tableEx width or growToFit set: that scoped
-    edit must stand alone (see _scoped_edit_refusal). Known-version and unrecognized
+    Other changes are carried, whether they came from pbz edit, style, or a direct
+    edit of the mirror file, except a 2.13.0 tableEx width set or growToFit gain and
+    the enumerated conservative grow triggers and conversion failures in
+    _scoped_edit_refusal: those scoped
+    edits may land together but carry nothing else (see _scoped_edit_refusal). Known-version and unrecognized
     visuals get no guard here.
     """
     for rel in changed:
@@ -1367,8 +1526,11 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
         if version == "2.13.0" and isinstance(kind, pbir.JStr) and kind.value == "tableEx":
             refusal = _scoped_edit_refusal(real_root, cand_root)
             if refusal is not None:
+                hint = {"malformed_scoped_shape": _MALFORMED_SCOPED_HINT,
+                        "scoped_guard_internal": _INTERNAL_SCOPED_HINT}.get(
+                            refusal.get("reason"), _SCOPED_EDITS_HINT)
                 return {"verb": "push", "project": project.name, "result": "UNSUPPORTED", "file": rel,
-                        **refusal, "hint": _SCOPED_EDITS_HINT}
+                        **refusal, "hint": hint}
     return None
 
 
