@@ -124,7 +124,11 @@ def _text(raw: str) -> str:
 def _measure_expr(model, ref: str) -> dict:
     m = re.match(r"^\s*(?:'((?:[^']|'')+)'|([^\[\]']*?))?\s*\[(.+)\]\s*$", ref)
     meas = model.measure(m.group(3)) if m else None
-    if meas is None:
+    qualifier = ""
+    if m:
+        qualifier = (m.group(1).replace("''", "'") if m.group(1) is not None
+                     else (m.group(2) or "").strip())
+    if meas is None or (qualifier and meas.table.lower() != qualifier.lower()):
         raise PbzError("NOT_FOUND", f"measure {ref} (field values come from a measure)")
     return {"expr": {"Measure": {"Expression": {"SourceRef": {"Entity": meas.table}}, "Property": meas.name}}}
 
