@@ -291,12 +291,16 @@ def _one_case(case, pages) -> str:
             help_text = _props("visualHeaderTooltip")
             tooltip = _props("visualTooltip")
             header = _props("visualHeader")
-            ok = bool(_literal(help_text, "text")) and _literal(header, "showTooltipButton") == "true"
-            ok |= _enabled(_literal(link, "tooltip")) or _enabled(_literal(link, "enabledTooltip"))
-            target = _literal(tooltip, "section")
-            tip = pages.get(target, ({}, {}))[0] if target in pages else {}
+            section = _literal(tooltip, "section")
+            tip = pages.get(section, ({}, {}))[0] if section in pages else {}
             binding = tip.get("pageBinding", {}) if isinstance(tip, dict) else {}
-            ok |= bool(isinstance(binding, dict) and binding.get("type") == "Tooltip")
+            section_ok = isinstance(binding, dict) and binding.get("type") == "Tooltip"
+            if case.get("target") is not None:
+                ok = section == case["target"] and section_ok
+            else:
+                ok = bool(_literal(help_text, "text")) and _literal(header, "showTooltipButton") == "true"
+                ok |= _enabled(_literal(link, "tooltip")) or _enabled(_literal(link, "enabledTooltip"))
+                ok |= section_ok
             internal = "TOOLTIP_CONTRACT"
         else:
             ok, internal = False, "UNKNOWN_TYPE"
