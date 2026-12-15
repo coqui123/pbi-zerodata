@@ -290,6 +290,7 @@ def main() -> int:
     masked_form_scenarios(check)
     edit_resolution_scenarios(check)
     grow_to_fit_scenarios(check)
+    scoped_edit_guard_scenarios(check)
     scan_disclosure(check)
     for f in fails:
         print("FAIL", f)
@@ -2868,6 +2869,797 @@ def grow_to_fit_scenarios(check):
         check(code == "BAD_REQUEST", f"{label}: an unknown member is refused with BAD_REQUEST, got {code}")
         check((Path(ws.mirror) / scoped_rel()).read_bytes() == before,
               f"{label}: the refusal leaves the mirror unchanged")
+
+
+
+def scoped_edit_guard_scenarios(check):
+    import decimal as _decimal
+    """PR #98: scoped width/grow edits on a 2.13.0 tableEx stand alone.
+
+    Direct mirror edits through preflight and push: grow gains and transfers,
+    width creation and repair, ambiguous or malformed headers, and bundled
+    changes refuse with named paths; edits carrying neither transition stay
+    under the generic guard.
+    """
+    def lit(value):
+        return {"expr": ledger_literal(value)}
+
+    grow = lit("'growToFit'")
+    grow_entry = {"properties": {"columnAdjustment": grow}}
+    only = [str(scoped_rel("k_tbl")).replace("\\", "/")]
+
+    def table(headers=None, position="KEEP"):
+        body = ledger_visual()
+        if headers is not None:
+            body["visual"]["objects"]["columnHeaders"] = headers
+        if position != "KEEP":
+            body["position"] = position
+        return body
+
+    def run_case(label, authored, mutate, expect):
+        with ledger_workspace({"k_tbl": visual_text(authored)}) as (root, ws, project):
+            mirror.pull(ws, project)
+            doc = json.loads(published_visual(ws))
+            mutate(doc)
+            write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+            tree = read_tree(project.report_dir)
+            try:
+                pre = preflight_visual(ws, project, only=only)
+                result = push_visual(ws, project)
+            except Exception as err:  # parent implementation may crash; red must complete
+                check(False, f"{label}: raised {type(err).__name__}: {err}")
+                return
+            if expect is None:
+                check(pre.get("result") == "PREFLIGHT_OK", f"{label}: preflight passes: {pre}")
+                check(result.get("result") == "PUSHED", f"{label}: push carries: {result}")
+                real_doc = json.loads((root / scoped_rel()).read_bytes().decode("utf-8"))
+                check(type(real_doc.get("position", {}).get("width"))
+                      is type(doc.get("position", {}).get("width"))
+                      and real_doc.get("position") == doc.get("position")
+                      and real_doc["visual"]["objects"].get("columnHeaders")
+                      == doc["visual"]["objects"].get("columnHeaders")
+                      and sorted(real_doc) == sorted(doc),
+                      f"{label}: real report holds the edited document")
+            else:
+                for step, outcome in (("preflight", pre), ("push", result)):
+                    check(outcome.get("result") == "UNSUPPORTED"
+                          and all(outcome.get(k) == v for k, v in expect.items()
+                                  if k != "hint_contains"),
+                          f"{label}: {step} refuses {expect}: {outcome}")
+                    if "hint_contains" in expect:
+                        check(expect["hint_contains"] in outcome.get("hint", ""),
+                              f"{label}: {step} hint: {outcome}")
+                    elif expect.get("reason") == "malformed_scoped_shape":
+                        check("ambiguous or malformed" in outcome.get("hint", "")
+                              and "revert the other changes" not in outcome.get("hint", ""),
+                              f"{label}: {step} malformed hint: {outcome}")
+                    elif "reason" not in expect:
+                        check("nothing else riding along" in outcome.get("hint", "")
+                              and "reason" not in outcome,
+                              f"{label}: {step} scoped hint: {outcome}")
+                check(read_tree(project.report_dir) == tree, f"{label}: real report unchanged")
+            check(LEDGER_CANARY not in json.dumps(pre) and LEDGER_CANARY not in json.dumps(result),
+                  f"{label}: results do not disclose the bound literal")
+
+    def headers_of(doc):
+        return doc["visual"]["objects"].setdefault("columnHeaders", [])
+
+    def set_headers(value):
+        return lambda doc: doc["visual"]["objects"].__setitem__("columnHeaders", value)
+
+    def bundled(mutate):
+        def apply(doc):
+            mutate(doc)
+            doc["position"]["height"] = 301.5
+        return apply
+
+    malformed = {"reason": "malformed_scoped_shape", "paths": ["visual.objects.columnHeaders"]}
+    height = {"paths": ["position.height"]}
+
+    # grow gains that escaped first-entry detection
+    run_case("scoped F1a second entry grows bundled",
+             table([grow_entry, {"properties": {}}]),
+             bundled(set_headers([grow_entry, grow_entry])), malformed)
+    run_case("scoped F1b second grow entry added bundled",
+             table([{"properties": {"wordWrap": lit("true")}}]),
+             bundled(lambda doc: headers_of(doc).append(grow_entry)), malformed)
+    run_case("scoped SW2 ambiguous swap bundled",
+             table([grow_entry, {"properties": {}}]),
+             bundled(set_headers([{"properties": {}}, grow_entry])), malformed)
+    run_case("scoped SW1 ambiguous swap control",
+             table([{"properties": {}}, grow_entry]),
+             bundled(set_headers([grow_entry, {"properties": {}}])), malformed)
+    entry_a = {"properties": {"columnAdjustment": grow, "wordWrap": lit("true")}}
+    entry_b = {"properties": {"wordWrap": lit("false")}}
+    run_case("scoped SW4 signature-preserving swap bundled",
+             table([entry_a, entry_b]),
+             bundled(set_headers([{**entry_b, "properties": {**entry_b["properties"],
+                                                              "columnAdjustment": grow}},
+                                  {"properties": {"wordWrap": lit("true")}}])), malformed)
+    run_case("scoped SW3 membership swap bundled",
+             table([entry_a, {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             bundled(set_headers([
+                 {"selector": {"metadata": "Ledger.Status"},
+                  "properties": {"columnAdjustment": grow, "wordWrap": lit("true")}},
+                 grow_entry])),
+             {"paths": ["position.height", "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment"]})
+    run_case("scoped SW2 plus property edit bundled",
+             table([grow_entry, {"properties": {}}]),
+             bundled(set_headers([{"properties": {"wordWrap": lit("true")}}, grow_entry])),
+             malformed)
+    run_case("scoped SW2 plus extra entry bundled",
+             table([grow_entry, {"properties": {}}]),
+             bundled(set_headers([{"properties": {}}, grow_entry, {"properties": {}}])),
+             malformed)
+    run_case("scoped SW4 plus extra entry bundled",
+             table([entry_a, entry_b]),
+             bundled(set_headers([{**entry_b, "properties": {**entry_b["properties"],
+                                                              "columnAdjustment": grow}},
+                                  {"properties": {"wordWrap": lit("true")}},
+                                  {"properties": {}}])), malformed)
+    run_case("scoped insert non-grow before carrier generic",
+             table([grow_entry]),
+             set_headers([{"properties": {}}, grow_entry]), None)
+    run_case("scoped delete non-grow before carrier ambiguous refuses",
+             table([{"properties": {}}, grow_entry]), set_headers([grow_entry]), malformed)
+    run_case("scoped colliding membership indistinguishable generic",
+             table([grow_entry, {"selector": {"metadata": "Ledger.Status"},
+                                 "properties": {"columnAdjustment": grow}}]),
+             set_headers([{"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"columnAdjustment": grow}}, grow_entry]), None)
+    run_case("scoped selector grow gain beside default refuses",
+             table([grow_entry, {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             set_headers([{"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"columnAdjustment": grow}}, grow_entry]),
+             {"paths": ["visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment"]})
+    # malformed header classes on grow gain
+    run_case("scoped F2b non-dict entry preserved grow append",
+             table(["junk"]), lambda doc: headers_of(doc).append(grow_entry), malformed)
+    run_case("scoped non-dict entry preserved grow merge",
+             table(["junk", {"properties": {}}]),
+             set_headers(["junk", grow_entry]), malformed)
+    run_case("scoped candidate introduces non-dict entry with grow",
+             table(), set_headers([grow_entry, "junk"]), malformed)
+    run_case("scoped FB1 non-list headers replaced by grow list",
+             table({"a": 1}), set_headers([grow_entry]), malformed)
+    run_case("scoped M2 non-dict properties",
+             table([{"properties": "junk"}]), set_headers([grow_entry]),
+             {"reason": "malformed_scoped_shape",
+              "paths": ["visual.objects.columnHeaders.0.properties"]})
+    # width creation and repair are scoped
+    no_width = {k: v for k, v in ledger_visual()["position"].items() if k != "width"}
+    run_case("scoped F3a width created bundled", table(position=no_width),
+             bundled(lambda doc: doc["position"].__setitem__("width", 250)), height)
+    run_case("scoped F3b width created alone", table(position=no_width),
+             lambda doc: doc["position"].__setitem__("width", 250), None)
+    run_case("scoped F3c width repaired bundled",
+             table(position={**ledger_visual()["position"], "width": "wide"}),
+             bundled(lambda doc: doc["position"].__setitem__("width", 250)), height)
+    run_case("scoped width true to 1 bundled",
+             table(position={**ledger_visual()["position"], "width": True}),
+             bundled(lambda doc: doc["position"].__setitem__("width", 1)), height)
+    run_case("scoped width false to 0 bundled",
+             table(position={**ledger_visual()["position"], "width": False}),
+             bundled(lambda doc: doc["position"].__setitem__("width", 0)), height)
+    run_case("scoped width true to 1 alone",
+             table(position={**ledger_visual()["position"], "width": True}),
+             lambda doc: doc["position"].__setitem__("width", 1), None)
+    run_case("scoped absent position created with width only",
+             {k: v for k, v in table().items() if k != "position"},
+             lambda doc: doc.__setitem__("position", {"width": 250}), None)
+    run_case("scoped present null position width set",
+             table(position=None), lambda doc: doc.__setitem__("position", {"width": 250}),
+             {"reason": "malformed_scoped_shape", "paths": ["position"]})
+    # pair and comparator exactness
+    run_case("scoped width and grow pair alone", table(),
+             lambda doc: (doc["position"].__setitem__("width", 250),
+                           headers_of(doc).append(grow_entry)), None)
+    run_case("scoped width bundled bool swap", table(),
+             lambda doc: (doc["position"].__setitem__("width", 250),
+                           doc.__setitem__("isHidden", 0)),
+             {"paths": ["isHidden"]})
+    run_case("scoped grow bundled bool swap", table(),
+             lambda doc: (headers_of(doc).append(grow_entry), doc.__setitem__("isHidden", 0)),
+             {"paths": ["isHidden"]})
+    # neither transition: generic guard carries
+    run_case("scoped height only generic", table([grow_entry]),
+             lambda doc: doc["position"].__setitem__("height", 301.5), None)
+    run_case("scoped colliding identities height only",
+             table([grow_entry, {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             lambda doc: doc["position"].__setitem__("height", 301.5), None)
+    run_case("scoped selector append beside existing grow",
+             table([grow_entry]),
+             lambda doc: headers_of(doc).append(
+                 {"selector": {"metadata": "Ledger.Status"}, "properties": {}}), None)
+    run_case("scoped simultaneous property edits existing grow",
+             table([{"properties": {"columnAdjustment": grow, "wordWrap": lit("true")}},
+                    {"selector": {"metadata": "Ledger.Status"},
+                     "properties": {"wordWrap": lit("true")}}]),
+             set_headers([{"properties": {"columnAdjustment": grow, "wordWrap": lit("false")}},
+                          {"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"wordWrap": lit("false")}}]), None)
+    run_case("scoped partial grow removal ambiguous refuses",
+             table([grow_entry, grow_entry]), set_headers([grow_entry, {"properties": {}}]),
+             malformed)
+    run_case("scoped complete grow removal generic",
+             table([grow_entry]), bundled(set_headers([{"properties": {}}])), None)
+    run_case("scoped non-grow entry deleted beside grow",
+             table([grow_entry, {"properties": {}}]), set_headers([grow_entry]), None)
+    run_case("scoped width removal generic", table(),
+             bundled(lambda doc: doc["position"].pop("width")), None)
+    run_case("scoped selector null default grow alone",
+             table([{"selector": None, "properties": {}}]),
+             set_headers([{"selector": None, "properties": {"columnAdjustment": grow}}]), None)
+    run_case("scoped selector null creation refuses",
+             table(), set_headers([{"selector": None,
+                                    "properties": {"columnAdjustment": grow}}]),
+             {"paths": ["visual.objects.columnHeaders.0.selector"]})
+    # width-only asymmetry: unchanged malformed headers pass
+    run_case("scoped width only unchanged ambiguous headers",
+             table([grow_entry, {"properties": {}}]),
+             lambda doc: doc["position"].__setitem__("width", 250), None)
+    run_case("scoped width only unchanged non-list headers",
+             table({"a": 1}), lambda doc: doc["position"].__setitem__("width", 250), None)
+    run_case("scoped width only unchanged non-dict entry",
+             table(["junk"]), lambda doc: doc["position"].__setitem__("width", 250), None)
+
+    # revision 38 insertion/deletion predicate fixtures
+    n_entry = {"properties": {}}
+    run_case("scoped insert non-grow after carrier generic",
+             table([grow_entry]), set_headers([grow_entry, n_entry]), None)
+    run_case("scoped insert non-grow after carrier bundled generic",
+             table([grow_entry]), bundled(set_headers([grow_entry, n_entry])), None)
+    run_case("scoped insert non-grow before carrier bundled generic",
+             table([grow_entry]), bundled(set_headers([n_entry, grow_entry])), None)
+    run_case("scoped ambiguous insert shifting grow refuses",
+             table([grow_entry, n_entry]),
+             set_headers([n_entry, grow_entry, n_entry]), malformed)
+    run_case("scoped ambiguous insert shifting grow bundled refuses",
+             table([grow_entry, n_entry]),
+             bundled(set_headers([n_entry, grow_entry, n_entry])), malformed)
+    run_case("scoped ambiguous insert onto absent ordinal refuses",
+             table([n_entry, grow_entry]),
+             set_headers([n_entry, n_entry, grow_entry]), malformed)
+    run_case("scoped ambiguous insert onto absent ordinal bundled refuses",
+             table([n_entry, grow_entry]),
+             bundled(set_headers([n_entry, n_entry, grow_entry])), malformed)
+    run_case("scoped delete preceding non-grow bundled refuses",
+             table([n_entry, grow_entry]), bundled(set_headers([grow_entry])), malformed)
+    run_case("scoped delete trailing non-grow bundled generic",
+             table([grow_entry, n_entry]), bundled(set_headers([grow_entry])), None)
+
+    run_case("scoped ambiguous insert preserving ordinals generic",
+             table([grow_entry, n_entry]),
+             set_headers([grow_entry, n_entry, n_entry]), None)
+    run_case("scoped ambiguous insert preserving ordinals bundled generic",
+             table([grow_entry, n_entry]),
+             bundled(set_headers([grow_entry, n_entry, n_entry])), None)
+
+    # independently discriminating membership-transfer fixtures
+    a_grow = {"properties": {"columnAdjustment": grow, "wordWrap": lit("true")}}
+    b_sel = {"selector": {"metadata": "Ledger.Status"},
+             "properties": {"wordWrap": lit("false")}}
+    run_case("scoped rule ii only membership exchange refuses",
+             table([a_grow, b_sel]),
+             set_headers([{"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"wordWrap": lit("true")}},
+                          {"properties": {"columnAdjustment": grow,
+                                          "wordWrap": lit("false")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment"]})
+    run_case("scoped rule iv only selector grow increase refuses",
+             table([a_grow, b_sel]),
+             set_headers([{"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}},
+                          {"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#445566'")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.wordWrap",
+                        "visual.objects.columnHeaders.0.properties.fontColor",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+    # selector-specific entry becoming sole default grow carrier (rule i)
+    run_case("scoped selector entry becomes sole carrier refuses",
+             table([{"selector": {"metadata": "Ledger.Status"},
+                     "properties": {"wordWrap": lit("true")}}]),
+             set_headers([{"properties": {"wordWrap": lit("false"),
+                                          "columnAdjustment": grow}}]),
+             {"paths": ["visual.objects.columnHeaders"]})
+    run_case("scoped selector entry becomes sole carrier bundled refuses",
+             table([{"selector": {"metadata": "Ledger.Status"},
+                     "properties": {"wordWrap": lit("true")}}]),
+             bundled(set_headers([{"properties": {"wordWrap": lit("false"),
+                                                  "columnAdjustment": grow}}])),
+             {"paths": ["position.height", "visual.objects.columnHeaders"]})
+    # overlapping residual: rule iii fires despite identity changes
+    run_case("scoped overlapping residual ambiguous refuses",
+             table([a_grow, n_entry,
+                    {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             set_headers([{"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"wordWrap": lit("false")}},
+                          n_entry,
+                          {"properties": {"columnAdjustment": grow,
+                                          "wordWrap": lit("true")}}]),
+             malformed)
+    run_case("scoped overlapping residual ambiguous bundled refuses",
+             table([a_grow, n_entry,
+                    {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             bundled(set_headers([{"selector": {"metadata": "Ledger.Status"},
+                                   "properties": {"wordWrap": lit("false")}},
+                                  n_entry,
+                                  {"properties": {"columnAdjustment": grow,
+                                                  "wordWrap": lit("true")}}])),
+             malformed)
+
+    # width engagement takes precedence over grow-generic exceptions
+    def width_and(mutate):
+        def apply(doc):
+            doc["position"]["width"] = 250
+            mutate(doc)
+        return apply
+    run_case("scoped width plus generic insertion refuses",
+             table([grow_entry]),
+             width_and(set_headers([n_entry, grow_entry])),
+             {"paths": ["visual.objects.columnHeaders"]})
+    run_case("scoped width plus complete grow removal refuses",
+             table([grow_entry]),
+             width_and(set_headers([n_entry])),
+             {"paths": ["visual.objects.columnHeaders.0.properties.columnAdjustment"]})
+    run_case("scoped width plus identity cancellation refuses",
+             table([grow_entry, {"selector": {"metadata": "Ledger.Status"},
+                                 "properties": {"columnAdjustment": grow}}]),
+             width_and(set_headers([{"selector": {"metadata": "Ledger.Status"},
+                                     "properties": {"columnAdjustment": grow}},
+                                    grow_entry])),
+             {"paths": ["visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector"]})
+
+    # missing discriminating controls (design revision 40)
+    junk_objects = table()
+    junk_objects["visual"]["objects"] = "junk"
+    run_case("scoped non-dict objects grow refuses",
+             junk_objects,
+             lambda doc: doc["visual"].__setitem__(
+                 "objects", {"columnHeaders": [grow_entry]}),
+             malformed)
+    def width_and_ambiguous_gain(doc):
+        doc["position"] = {"width": 250}
+        doc["visual"]["objects"]["columnHeaders"] = [grow_entry, grow_entry]
+    run_case("scoped malformed position and headers precedence",
+             table([grow_entry, n_entry], position=None),
+             width_and_ambiguous_gain,
+             {"reason": "malformed_scoped_shape", "paths": ["position"]})
+    run_case("scoped overlapping header classes precedence",
+             table([{"properties": "junk"}, "junk"]),
+             set_headers([grow_entry, "junk"]),
+             malformed)
+    run_case("scoped width grow and height refuses",
+             table(), bundled(width_and(
+                 lambda doc: headers_of(doc).append(grow_entry))),
+             {"paths": ["position.height"]})
+    run_case("scoped rule ii only bundled refuses",
+             table([a_grow, b_sel]),
+             bundled(set_headers([{"selector": {"metadata": "Ledger.Status"},
+                                   "properties": {"wordWrap": lit("true")}},
+                                  {"properties": {"columnAdjustment": grow,
+                                                  "wordWrap": lit("false")}}])),
+             {"paths": ["position.height",
+                        "visual.objects.columnHeaders.0.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment"]})
+    run_case("scoped rule iv only bundled refuses",
+             table([a_grow, b_sel]),
+             bundled(set_headers([{"properties": {"columnAdjustment": grow,
+                                                  "fontColor": lit("'#112233'")}},
+                                  {"selector": {"metadata": "Ledger.Status"},
+                                   "properties": {"columnAdjustment": grow,
+                                                  "fontColor": lit("'#445566'")}}])),
+             {"paths": ["position.height",
+                        "visual.objects.columnHeaders.0.properties.wordWrap",
+                        "visual.objects.columnHeaders.0.properties.fontColor",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+    # opposing identity deltas from property edits alone refuse conservatively
+    run_case("scoped opposing deltas property edits refuse",
+             table([a_grow, b_sel]),
+             set_headers([{"properties": {"columnAdjustment": grow,
+                                          "wordWrap": lit("false")}},
+                          {"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"wordWrap": lit("true")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.wordWrap.expr.Literal.Value",
+                        "visual.objects.columnHeaders.1.properties.wordWrap.expr.Literal.Value"]})
+    # changed identities, selector-grow count unchanged, no trigger: generic
+    run_case("scoped changed identities no trigger generic",
+             table([a_grow, b_sel]),
+             set_headers([{"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}},
+                          {"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"fontColor": lit("'#445566'")}}]),
+             None)
+
+    run_case("scoped width number to non-number bundled generic",
+             table(), bundled(lambda doc: doc["position"].__setitem__("width", "wide")),
+             None)
+    run_case("scoped non-dict entry replaced without grow generic",
+             table(["junk"]), set_headers([n_entry]), None)
+    run_case("scoped selector removal beside existing grow generic",
+             table([grow_entry, {"selector": {"metadata": "Ledger.Status"},
+                                 "properties": {"wordWrap": lit("true")}}]),
+             set_headers([grow_entry]), None)
+    run_case("scoped selector reorder beside existing grow generic",
+             table([grow_entry,
+                    {"selector": {"metadata": "Ledger.Status"}, "properties": {}},
+                    {"selector": {"metadata": "Ledger.Account"}, "properties": {}}]),
+             set_headers([grow_entry,
+                          {"selector": {"metadata": "Ledger.Account"}, "properties": {}},
+                          {"selector": {"metadata": "Ledger.Status"}, "properties": {}}]),
+             None)
+
+    # unilateral membership transfers (rule ii, one identity crosses)
+    run_case("scoped unilateral transfer to selector refuses",
+             table([a_grow, b_sel]),
+             set_headers([{"selector": {"metadata": "Ledger.Account"},
+                           "properties": {"wordWrap": lit("true")}},
+                          {"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+    run_case("scoped unilateral transfer to default refuses",
+             table([a_grow, b_sel]),
+             set_headers([{"properties": {"columnAdjustment": grow,
+                                          "wordWrap": lit("false")}},
+                          {"selector": {"metadata": "Ledger.Account"},
+                           "properties": {"fontColor": lit("'#112233'")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.wordWrap.expr.Literal.Value",
+                        "visual.objects.columnHeaders.1.selector.metadata",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+    run_case("scoped unilateral transfer bundled refuses",
+             table([a_grow, b_sel]),
+             bundled(set_headers([{"selector": {"metadata": "Ledger.Account"},
+                                   "properties": {"wordWrap": lit("true")}},
+                                  {"properties": {"columnAdjustment": grow,
+                                                  "fontColor": lit("'#112233'")}}])),
+             {"paths": ["position.height",
+                        "visual.objects.columnHeaders.0.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+
+    # canonical identity equality: 1 == 1.0 same carrier, true != 1,
+    # distinct close decimals are different carriers
+    def carrier(value):
+        return {"properties": {"columnAdjustment": grow, "tabOrder": value}}
+    def carrier_sel(value):
+        return {"selector": {"metadata": "Ledger.Status"},
+                "properties": {"tabOrder": value}}
+    run_case("scoped identity integer float same carrier refuses",
+             table([carrier(1), b_sel]),
+             set_headers([carrier_sel(1.0),
+                          {"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}}]),
+             {"paths": ["visual.objects.columnHeaders.0.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.0.selector",
+                        "visual.objects.columnHeaders.1.selector",
+                        "visual.objects.columnHeaders.1.properties.wordWrap",
+                        "visual.objects.columnHeaders.1.properties.columnAdjustment",
+                        "visual.objects.columnHeaders.1.properties.fontColor"]})
+    run_case("scoped identity bool int different carrier generic",
+             table([carrier(True), b_sel]),
+             set_headers([carrier_sel(1),
+                          {"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}}]),
+             None)
+    run_case("scoped identity close decimals different carrier generic",
+             table([carrier(9007199254740993), b_sel]),
+             set_headers([carrier_sel(9007199254740992),
+                          {"properties": {"columnAdjustment": grow,
+                                          "fontColor": lit("'#112233'")}}]),
+             None)
+
+    # ambiguous carrier property edit without grow relocation (rule iii)
+    run_case("scoped ambiguous carrier property edit refuses",
+             table([a_grow, n_entry]),
+             set_headers([{"properties": {"columnAdjustment": grow,
+                                          "wordWrap": lit("false")}}, n_entry]),
+             malformed)
+    run_case("scoped ambiguous carrier property edit bundled refuses",
+             table([a_grow, n_entry]),
+             bundled(set_headers([{"properties": {"columnAdjustment": grow,
+                                                  "wordWrap": lit("false")}},
+                                  n_entry])),
+             malformed)
+
+    run_case("scoped ambiguous non-carrier property edit refuses",
+             table([grow_entry, n_entry]),
+             set_headers([grow_entry,
+                          {"properties": {"wordWrap": lit("true")}}]),
+             malformed)
+    run_case("scoped ambiguous non-carrier property edit bundled refuses",
+             table([grow_entry, n_entry]),
+             bundled(set_headers([grow_entry,
+                                  {"properties": {"wordWrap": lit("true")}}])),
+             malformed)
+    run_case("scoped ambiguous selector edit beside refuses",
+             table([grow_entry, n_entry, b_sel]),
+             set_headers([grow_entry, n_entry,
+                          {"selector": {"metadata": "Ledger.Status"},
+                           "properties": {"wordWrap": lit("true")}}]),
+             malformed)
+    def junk_position_width(doc):
+        doc["position"] = {"width": 250}
+        doc["visual"]["objects"]["columnHeaders"] = [grow_entry]
+    run_case("scoped malformed position junk refuses",
+             table(position="junk"),
+             junk_position_width,
+             {"reason": "malformed_scoped_shape", "paths": ["position"]})
+
+    # per-document enforcement boundary: width in A, generic height in B
+    label = "scoped multi-document width plus generic height"
+    with ledger_workspace({"k_tbl": visual_text(table()),
+                           "k_tbl2": visual_text(table())}) as (root, ws, project):
+        mirror.pull(ws, project)
+        doc_a = json.loads(published_visual(ws, "k_tbl"))
+        doc_a["position"]["width"] = 250
+        write(str(Path(ws.mirror) / scoped_rel("k_tbl")), json.dumps(doc_a, indent=2))
+        doc_b = json.loads(published_visual(ws, "k_tbl2"))
+        doc_b["position"]["height"] = 301.5
+        write(str(Path(ws.mirror) / scoped_rel("k_tbl2")), json.dumps(doc_b, indent=2))
+        both = [str(scoped_rel(name)).replace("\\", "/") for name in ("k_tbl", "k_tbl2")]
+        pre = preflight_visual(ws, project, only=both)
+        result = push_visual(ws, project)
+        check(pre.get("result") == "PREFLIGHT_OK", f"{label}: preflight passes: {pre}")
+        check(result.get("result") == "PUSHED", f"{label}: push carries: {result}")
+        real_a = json.loads((root / scoped_rel("k_tbl")).read_bytes().decode("utf-8"))
+        real_b = json.loads((root / scoped_rel("k_tbl2")).read_bytes().decode("utf-8"))
+        check(real_a.get("position") == doc_a.get("position"),
+              f"{label}: visual A holds the width edit")
+        check(real_b.get("position") == doc_b.get("position"),
+              f"{label}: visual B holds the height edit")
+
+    # raw-text precision and internal-error cases
+    def raw_case(label, authored, before, after, expect):
+        with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
+            mirror.pull(ws, project)
+            text = published_visual(ws)
+            for old, new in (before if isinstance(before, list) else [(before, after)]):
+                text = replace_once(text, old, new)
+            write(str(Path(ws.mirror) / scoped_rel()), text)
+            tree = read_tree(project.report_dir)
+            try:
+                pre = preflight_visual(ws, project, only=only)
+                result = push_visual(ws, project)
+            except Exception as err:  # parent implementation may crash; red must complete
+                check(False, f"{label}: raised {type(err).__name__}: {err}")
+                return
+            if expect is None:
+                check(pre.get("result") == "PREFLIGHT_OK", f"{label}: preflight passes: {pre}")
+                check(result.get("result") == "PUSHED", f"{label}: push carries: {result}")
+                real_doc = json.loads((root / scoped_rel()).read_bytes().decode("utf-8"),
+                                      parse_float=_decimal.Decimal)
+                cand_doc = json.loads(text, parse_float=_decimal.Decimal)
+                check(real_doc.get("position") == cand_doc.get("position")
+                      and real_doc.get("visual", {}).get("objects", {}).get("columnHeaders")
+                      == cand_doc.get("visual", {}).get("objects", {}).get("columnHeaders"),
+                      f"{label}: real report holds the edited document")
+            else:
+                for step, outcome in (("preflight", pre), ("push", result)):
+                    check(outcome.get("result") == "UNSUPPORTED"
+                          and all(outcome.get(k) == v for k, v in expect.items()
+                                  if k != "hint_contains"),
+                          f"{label}: {step} refuses {expect}: {outcome}")
+                    if "hint_contains" in expect:
+                        check(expect["hint_contains"] in outcome.get("hint", ""),
+                              f"{label}: {step} hint: {outcome}")
+                    elif expect.get("reason") == "malformed_scoped_shape":
+                        check("ambiguous or malformed" in outcome.get("hint", "")
+                              and "revert the other changes" not in outcome.get("hint", ""),
+                              f"{label}: {step} malformed hint: {outcome}")
+                    elif "reason" not in expect:
+                        check("nothing else riding along" in outcome.get("hint", "")
+                              and "reason" not in outcome,
+                              f"{label}: {step} scoped hint: {outcome}")
+                check(read_tree(project.report_dir) == tree, f"{label}: real report unchanged")
+
+    raw_case("scoped precision bundled decimal", visual_text(table()),
+             [('"width": 920.75', '"width": 250'),
+              ('"height": 300.5', '"height": 300.50000000000001')], None, height)
+    raw_case("scoped precision width detection", visual_text(table()),
+             [('"width": 920.75', '"width": 920.75000000000001'),
+              ('"height": 300.5', '"height": 301.5')], None, height)
+    raw_case("scoped equivalent width spelling bundled generic", visual_text(table()),
+             [('"width": 920.75', '"width": 920.750'),
+              ('"height": 300.5', '"height": 301.5')], None, None)
+
+    # Decimal conversion is independent of ambient context traps
+    huge = "1e1000000000000000000"
+    conversion = {"reason": "malformed_scoped_shape", "paths": ["visual"]}
+    raw_case("scoped huge exponent candidate width", visual_text(table()),
+             '"width": 920.75', f'"width": {huge}', conversion)
+    _ctx = _decimal.getcontext()
+    _was = _ctx.traps[_decimal.InvalidOperation]
+    _ctx.traps[_decimal.InvalidOperation] = False
+    try:
+        raw_case("scoped huge exponent candidate width trap off", visual_text(table()),
+                 '"width": 920.75', f'"width": {huge}', conversion)
+    finally:
+        _ctx.traps[_decimal.InvalidOperation] = _was
+    raw_case("scoped huge exponent real height generic edit",
+             visual_text(table()).replace('"height": 300.5', f'"height": {huge}'),
+             '"width": 920.75', '"width": 250', conversion)
+    # validation precedence: invalid candidate spelling stays unparseable
+    raw_case("scoped invalid candidate number spelling", visual_text(table()),
+             '"width": 920.75', '"width": +250',
+             {"reason": "unparseable_candidate"})
+
+    # conversion matrix: trap settings x document side x candidate kind
+    for trap in (True, False):
+        _ctx.traps[_decimal.InvalidOperation] = trap
+        try:
+            raw_case(f"scoped huge exponent candidate generic trap {trap}",
+                     visual_text(table()),
+                     '"height": 300.5', f'"height": {huge}', conversion)
+            raw_case(f"scoped huge exponent real generic trap {trap}",
+                     visual_text(table()).replace(
+                         '"height": 300.5', f'"height": {huge}'),
+                     f'"height": {huge}', '"height": 301.5', conversion)
+            raw_case(f"scoped huge exponent real scoped trap {trap}",
+                     visual_text(table()).replace(
+                         '"height": 300.5', f'"height": {huge}'),
+                     [(f'"height": {huge}', '"height": 301.5'),
+                      ('"width": 920.75', '"width": 250')], None, conversion)
+            raw_case(f"scoped huge exponent candidate scoped trap {trap}",
+                     visual_text(table()),
+                     '"width": 920.75', f'"width": {huge}', conversion)
+        finally:
+            _ctx.traps[_decimal.InvalidOperation] = _was
+    # exact numeric comparison: precision, underflow, overflow, equivalence
+    raw_case("scoped close decimals bundled refuse",
+             visual_text(table()).replace(
+                 '"width": 920.75', '"width": 1.00000000000000001'),
+             [('"width": 1.00000000000000001', '"width": 1.00000000000000002'),
+              ('"height": 300.5', '"height": 301.5')], None, height)
+    raw_case("scoped underflow width bundled refuse",
+             visual_text(table()).replace('"width": 920.75', '"width": 1e-400'),
+             [('"width": 1e-400', '"width": 0'),
+              ('"height": 300.5', '"height": 301.5')], None, height)
+    raw_case("scoped overflow width bundled refuse",
+             visual_text(table()).replace('"width": 920.75', '"width": 1e400'),
+             [('"width": 1e400', '"width": 2e400'),
+              ('"height": 300.5', '"height": 301.5')], None, height)
+    raw_case("scoped equivalent integer spelling bundled generic",
+             visual_text(table()).replace('"width": 920.75', '"width": 250.0'),
+             [('"width": 250.0', '"width": 250'),
+              ('"height": 300.5', '"height": 301.5')], None, None)
+    # validation precedence: schema mismatch keeps existing refusal
+    raw_case("scoped schema mismatch boundary", visual_text(table()),
+             'visualContainer/2.13.0/schema.json',
+             'visualContainer/2.12.0/schema.json',
+             {"paths": ["$schema"], "hint_contains": "$schema"})
+    raw_case("scoped schema mismatch precedence over conversion", visual_text(table()),
+             [('visualContainer/2.13.0/schema.json',
+               'visualContainer/2.12.0/schema.json'),
+              ('"width": 920.75', '"width": 1e1000000000000000000')], None,
+             {"paths": ["$schema"], "hint_contains": "$schema"})
+
+    # validation precedence: real document rejected by pbir.parse_json
+    label = "scoped duplicate key real document boundary"
+    dup_text = visual_text(table()).replace(
+        '"position":',
+        '"position": {"x": 1, "y": 2, "z": 3, "width": 100, "height": 50}, "position":', 1)
+    with ledger_workspace({"k_tbl": dup_text}) as (root, ws, project):
+        try:
+            mirror.pull(ws, project)
+            check(False, f"{label}: pull refuses the unparseable real document")
+        except common.PbzError as err:
+            check(err.code == "REFUSED" and "visual.json" in str(err),
+                  f"{label}: pull refuses before the scoped guard: {err}")
+
+    # real-side numeric token accepted by pbir.parse_json but rejected by
+    # tokens.ASCII_NUMBER_RE (unicode digit in the raw token)
+    raw_case("scoped unicode digit real width",
+             visual_text(table()).replace('"width": 920.75', '"width": 1\u0662'),
+             '"height": 300.5', '"height": 301.5',
+             {"reason": "unparseable_candidate"})
+
+    raw_case("scoped unicode digit real width replaced",
+             visual_text(table()).replace('"width": 920.75', '"width": 1\u0662'),
+             '"width": 1\u0662', '"width": 250',
+             {"reason": "malformed_scoped_shape", "paths": ["visual"]})
+    run_case("scoped selector null default grow bundled refuses",
+             table([{"selector": None, "properties": {}}]),
+             bundled(set_headers([{"selector": None,
+                                   "properties": {"columnAdjustment": grow}}])),
+             height)
+    run_case("scoped ambiguous selector edit beside bundled refuses",
+             table([grow_entry, n_entry, b_sel]),
+             bundled(set_headers([grow_entry, n_entry,
+                                  {"selector": {"metadata": "Ledger.Status"},
+                                   "properties": {"wordWrap": lit("true")}}])),
+             malformed)
+    run_case("scoped M2 non-dict properties indexed",
+             table([b_sel, {"properties": "junk"}]),
+             set_headers([b_sel, grow_entry]),
+             {"reason": "malformed_scoped_shape",
+              "paths": ["visual.objects.columnHeaders.1.properties"]})
+
+    raw_case("scoped identity close decimals raw different carrier generic",
+             visual_text(table([carrier(111), b_sel])).replace(
+                 '"tabOrder": 111', '"tabOrder": 1.00000000000000001'),
+             [('      "columnHeaders": [\n        {\n          "properties": {',
+               '      "columnHeaders": [\n        {\n'
+               '          "selector": {"metadata": "Ledger.Account"},\n'
+               '          "properties": {'),
+              ('            "columnAdjustment": {\n'
+               '              "expr": {\n'
+               '                "Literal": {\n'
+               '                  "Value": "\'growToFit\'"\n'
+               '                }\n'
+               '              }\n'
+               '            },\n'
+               '            "tabOrder": 1.00000000000000001',
+               '            "tabOrder": 1.00000000000000002'),
+              ('          "selector": {\n'
+               '            "metadata": "Ledger.Status"\n'
+               '          },\n'
+               '          "properties": {\n'
+               '            "wordWrap": {',
+               '          "properties": {\n'
+               '            "columnAdjustment": {\n'
+               '              "expr": {\n'
+               '                "Literal": {\n'
+               '                  "Value": "\'growToFit\'"\n'
+               '                }\n'
+               '              }\n'
+               '            },\n'
+               '            "wordWrap": {'),
+              ('"Value": "false"', '"Value": "true"')],
+             None, None)
+
+    label = "scoped internal guard error"
+    with ledger_workspace({"k_tbl": visual_text(table())}) as (root, ws, project):
+        mirror.pull(ws, project)
+        doc = json.loads(published_visual(ws))
+        doc["position"]["height"] = 301.5
+        write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+        tree = read_tree(project.report_dir)
+        with patch.object(mirror, "_scoped_py", side_effect=RuntimeError("forced"), create=True):
+            pre = preflight_visual(ws, project, only=only)
+            result = push_visual(ws, project)
+        for step, outcome in (("preflight", pre), ("push", result)):
+            check(outcome.get("result") == "UNSUPPORTED"
+                  and outcome.get("reason") == "scoped_guard_internal"
+                  and outcome.get("paths") == ["visual"]
+                  and "could not verify" in outcome.get("hint", ""),
+                  f"{label}: {step} refuses internal: {outcome}")
+        check(read_tree(project.report_dir) == tree, f"{label}: real report unchanged")
+
+
+def test_scoped_edit_guard_scenarios():
+    """Pytest entry point for the same scenarios the offline script runs."""
+    failures = []
+
+    def check(condition, message):
+        if not condition:
+            failures.append(message)
+
+    scoped_edit_guard_scenarios(check)
+    assert not failures, "\n".join(failures)
 
 
 def test_grow_to_fit_scenarios():
