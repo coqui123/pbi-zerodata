@@ -158,6 +158,30 @@ def main() -> int:
     real = os.path.join(project.report_dir, os.path.relpath(os.path.dirname(path(ch)), project.mirror_report), "mobile.json")
     check(os.path.exists(real), "mobile.json not pushed to the real report")
 
+    # A-a11y-1: reading_order() must be total (a permutation of its input).
+    def vis(vid, group, y, x=0):
+        return {"id": vid, "group": group, "pos": {"x": x, "y": y}}
+
+    got = a11y.reading_order([vis("R", None, 0), vis("A", "B", 100), vis("B", "A", 200)])
+    check(got == ["R", "A", "B"], f"reading order omits a parent cycle: {got}")
+    got = a11y.reading_order([vis("X", "X", 0)])
+    check(got == ["X"], f"reading order omits a self-grouped visual: {got}")
+    chain = [vis(f"G{i}", f"G{i - 1}" if i > 1 else None, (i - 1) * 100) for i in range(1, 11)]
+    chain.append(vis("L", "G10", 1000))
+    got = a11y.reading_order(chain)
+    check(got == [f"G{i}" for i in range(1, 11)] + ["L"], f"reading order stops at a depth cap: {got}")
+    grouped = [vis("root", None, 0), vis("grp", None, 100), vis("m1", "grp", 200), vis("m2", "grp", 300)]
+    got = a11y.reading_order(grouped)
+    check(got == ["root", "grp", "m1", "m2"], f"reading order changed for a complete grouping: {got}")
+    got = a11y.reading_order([vis("orphan", "ghost", 0), vis("plain", None, 100)])
+    check(got == ["orphan", "plain"], f"a visual naming a nonexistent parent is not a root: {got}")
+    flat = [vis("b", None, 0, x=50), vis("a", None, 10, x=10), vis("c", None, 100, x=0)]
+    got = a11y.reading_order(flat)
+    check(got == ["a", "b", "c"], f"row tolerance or left-to-right order changed: {got}")
+    pinned = [vis("R", None, 0), vis("A", "B", 100), vis("X", "X", 200), vis("C", "A", 300), vis("B", "A", 400)]
+    got = a11y.reading_order(pinned)
+    check(got == ["R", "A", "C", "B", "X"], f"leftover pass order is not start-then-pre-order: {got}")
+
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1

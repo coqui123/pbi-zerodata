@@ -296,14 +296,31 @@ def reading_order(vis: list[dict]) -> list[str]:
         return out + sorted(row, key=lambda w: _num(w["pos"].get("x")))
 
     order = []
+    seen: set[str] = set()
 
-    def emit(items, depth=0):
-        for v in rows(items):
-            order.append(v["id"])
-            if v["id"] in kids and depth < 8:
-                emit(kids[v["id"]], depth + 1)
+    def emit_from(starts):
+        # Iterative pre-order: an explicit stack of rows()-ordered iterators.
+        stack = [iter(rows(starts))]
+        while stack:
+            advanced = False
+            for v in stack[-1]:
+                advanced = True
+                if v["id"] in seen:
+                    break
+                seen.add(v["id"])
+                order.append(v["id"])
+                if v["id"] in kids:
+                    stack.append(iter(rows(kids[v["id"]])))
+                break
+            if not advanced:
+                stack.pop()
 
-    emit(tops)
+    emit_from(tops)
+    # Leftover pass: visuals unreachable from the roots (parent cycles,
+    # self-grouped visuals) start new traversals in rows() order.
+    while len(seen) < len(by_id):
+        nxt = next(v for v in rows(vis) if v["id"] not in seen)
+        emit_from([nxt])
     return order
 
 
