@@ -845,6 +845,209 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertNotIn("## Incomplete evidence", self.packets[-1])
         self.assertEqual(self.packets[-1], self.COMPLETE_PACKET)
 
+    # A-evidence-10: one anchor reader. _anchor must agree with _prune_index
+    # (the reader verify_chain uses) on size cap, validation, and encoding.
+    ANCHOR = "a" * 64
+
+    def _index_file(self) -> str:
+        return os.path.join(self.ws.pbz_dir, "evidence.chain.json")
+
+    def _write_index(self, data) -> str:
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        if isinstance(data, (dict, list)):
+            data = (json.dumps(data) + "\n").encode("utf-8")
+        path = self._index_file()
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def _large_index(self) -> dict:
+        # 300 pending names: 4316 bytes as written, over the old 4096-byte
+        # _anchor read cap and under the shared 256 KiB cap.
+        return {"anchor": self.ANCHOR,
+                "pending": [f"{i:04d}.jsonl" for i in range(300)],
+                "cutoff": "2021-01-01"}
+
+    def _chained_record(self, prev: str, ts: str = TS) -> dict:
+        from pbz import dpapi
+        key = dpapi.load_key(self.ws.private)
+        obj = {"ts": ts, "project": "Canary", "verb": "validate", "mirror_rev": M,
+               "real_rev": R, "stage": "PARSED", "scope": "validate",
+               "summary": {"errors": 0, "warnings": 0, "outcome": "PASS"}}
+        obj["chain_prev"] = prev
+        obj["chain_mac"] = evidence._mac(key, prev, obj)
+        return obj
+
+    def _write_active_record(self, obj: dict) -> None:
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(obj) + "\n")
+
+    def _write_segment(self, name: str, obj) -> str:
+        directory = os.path.join(self.ws.pbz_dir, "evidence.d")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            if obj is not None:
+                handle.write(json.dumps(obj) + "\n")
+        return path
+
+    def test_large_valid_index_anchor_agrees(self):
+        path = self._write_index(self._large_index())
+        self.assertEqual(os.path.getsize(path), 4316)
+        self.assertEqual(evidence._anchor(self.ws), self.ANCHOR)
+        self.assertEqual(evidence._anchor(self.ws),
+                         evidence._prune_index(self.ws)["anchor"])
+
+    def test_large_valid_index_readers_agree_end_to_end(self):
+        # Pending segment 0000.jsonl present and empty: recovery returns
+        # early without collapsing the index, so the disagreement persists.
+        path = self._write_index(self._large_index())
+        self._write_segment("0000.jsonl", None)
+        record = self._chained_record(self.ANCHOR)
+        self._write_active_record(record)
+        loaded, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(skipped, 0)
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "OK")
+        self.assertEqual(checked["records"], 1)
+        self.assertEqual(evidence._accepted_macs(self.ws), {record["chain_mac"]})
+        self.assertEqual(evidence._tip(self.ws), record["chain_mac"])
+        self.assertEqual(os.path.getsize(path), 4316)
+
+    def test_invalid_pending_anchor_falls_back_to_genesis(self):
+        self._write_index({"anchor": self.ANCHOR, "pending": {}})
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_invalid_pending_genesis_fallback_loads(self):
+        # Declared fallback: beside a rejected index the fallback readers
+        # seed from GENESIS while verify_chain still reports BROKEN.
+        self._write_index({"anchor": self.ANCHOR, "pending": {}})
+        record = self._chained_record(evidence.GENESIS)
+        self._write_active_record(record)
+        loaded, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(evidence._accepted_macs(self.ws), {record["chain_mac"]})
+        with self.assertRaises(PbzError) as caught:
+            evidence._tip(self.ws)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_invalid_cutoff_anchor_falls_back_to_genesis(self):
+        self._write_index({"anchor": self.ANCHOR, "pending": [],
+                           "cutoff": "not-a-date"})
+        with self.assertRaises(ValueError):
+            evidence._prune_index(self.ws)
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_bom_index_anchor_honored(self):
+        body = (json.dumps({"anchor": self.ANCHOR}) + "\n").encode("utf-8")
+        self._write_index(b"\xef\xbb\xbf" + body)
+        self.assertEqual(evidence._anchor(self.ws), self.ANCHOR)
+
+    def test_prune_invalid_pending_genesis_segment(self):
+        self._write_index({"anchor": self.ANCHOR, "pending": {}})
+        record = self._chained_record(evidence.GENESIS, ts="2020-01-02T03:04:05")
+        self._write_segment("0000.jsonl", record)
+        out = evidence.prune(self.ws)
+        self.assertEqual(out["pruned_segments"], 1)
+        self.assertEqual(evidence._prune_index(self.ws)["anchor"],
+                         record["chain_mac"])
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_prune_large_valid_index_segment(self):
+        path = self._write_index(self._large_index())
+        self.assertEqual(os.path.getsize(path), 4316)
+        record = self._chained_record(self.ANCHOR, ts="2020-01-02T03:04:05")
+        self._write_segment("0000.jsonl", record)
+        out = evidence.prune(self.ws)
+        self.assertEqual(out["pruned_segments"], 1)
+        self.assertEqual(evidence._prune_index(self.ws)["anchor"],
+                         record["chain_mac"])
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_anchor_rooted_log_beside_invalid_pending(self):
+        self._write_index({"anchor": self.ANCHOR, "pending": {}})
+        record = self._chained_record(self.ANCHOR)
+        self._write_active_record(record)
+        loaded, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(len(loaded), 0)
+        self.assertEqual(skipped, 1)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        with self.assertRaises(PbzError) as caught:
+            evidence._tip(self.ws)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_prune_anchor_rooted_segment_beside_invalid_pending(self):
+        path = self._write_index({"anchor": self.ANCHOR, "pending": {}})
+        before = open(path, "rb").read()
+        record = self._chained_record(self.ANCHOR, ts="2020-01-02T03:04:05")
+        segment = self._write_segment("0000.jsonl", record)
+        out = evidence.prune(self.ws)
+        self.assertEqual(out["pruned_segments"], 0)
+        self.assertTrue(os.path.lexists(segment))
+        self.assertEqual(open(path, "rb").read(), before)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_anchor_catches_recursion_error_from_reader(self):
+        # Existing malformed index: not the missing-index short circuit.
+        # The patched reader must be reached exactly once and its
+        # RecursionError caught, on every interpreter.
+        self._write_index(b"{not json")
+        calls = []
+
+        def raising_reader(ws):
+            calls.append(ws)
+            raise RecursionError("nested index")
+
+        with patch("pbz.evidence._prune_index", side_effect=raising_reader):
+            self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        self.assertEqual(calls, [self.ws])
+
+    def test_anchor_controls_small_missing_malformed_shapeless(self):
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        self._write_index({"anchor": self.ANCHOR, "pending": [],
+                           "cutoff": "2021-01-01"})
+        self.assertEqual(evidence._anchor(self.ws), self.ANCHOR)
+        self._write_index(b"{not json")
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        for shape in ({}, {"pending": []}, {"anchor": None},
+                      {"anchor": "not-a-chain-anchor"}, []):
+            self._write_index(shape)
+            self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+
+    def test_anchor_control_oversize_index(self):
+        self._write_index({"anchor": self.ANCHOR, "pad": "x" * (256 * 1024)})
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_anchor_control_deeply_nested_index_readers(self):
+        path = self._write_index(b"[" * 100000 + b"]" * 100000)
+        before = open(path, "rb").read()
+        record = self._chained_record(evidence.GENESIS)
+        self._write_active_record(record)
+        self.assertEqual(evidence._anchor(self.ws), evidence.GENESIS)
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "MISMATCH")
+        self.assertEqual(checked["records"], 0)
+        loaded, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(evidence._accepted_macs(self.ws), {record["chain_mac"]})
+        with self.assertRaises(PbzError) as caught:
+            evidence._tip(self.ws)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        evidence._recover_prune(self.ws)
+        self.assertEqual(open(path, "rb").read(), before)
+        self.assertEqual(evidence.prune(self.ws)["pruned_segments"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
