@@ -16,6 +16,7 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
 from pbz import common, style  # noqa: E402
+from pbz import tmdl  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 MODEL = "model Model\n\tculture: en-US\n\n"
@@ -109,6 +110,80 @@ class StyleAtomicTests(unittest.TestCase):
         self.assertIn("formatting", out)
         self.assertEqual(out["files"], [])
         self.assertEqual(_bytes(ws.mirror), before)
+
+
+class StyleMeasureQualifierTests(unittest.TestCase):
+    """A table qualifier on a measure reference names that table (A-style-2)."""
+
+    def _model(self):
+        def table(name, *measures):
+            return tmdl.Table(name=name, measures={
+                m: tmdl.Measure(table=name, name=m) for m in measures})
+
+        tables = [table("Sales", "Total Sales"), table("Returns", "Total Sales"),
+                  table("O'Brien", "Margin"), table("Customer")]
+        return tmdl.Model(tables={t.name: t for t in tables})
+
+    def _assert_not_found(self, fn):
+        with self.assertRaises(PbzError) as caught:
+            fn()
+        self.assertEqual(caught.exception.code, "NOT_FOUND")
+
+    def _entity_property(self, expr):
+        measure = expr["expr"]["Measure"]
+        return measure["Expression"]["SourceRef"]["Entity"], measure["Property"]
+
+    def test_wrong_table_qualifier_refused(self):
+        model = self._model()
+        for ref in ("Customer[Total Sales]", "'Customer'[Total Sales]"):
+            with self.subTest(ref=ref):
+                self._assert_not_found(lambda: style._measure_expr(model, ref))
+
+    def test_nonexistent_table_qualifier_refused(self):
+        model = self._model()
+        self._assert_not_found(lambda: style._measure_expr(model, "Nope[Total Sales]"))
+
+    def test_duplicate_name_wrong_owner_refused(self):
+        model = self._model()
+        self._assert_not_found(lambda: style._measure_expr(model, "Returns[Total Sales]"))
+
+    def test_space_only_quoted_qualifier_refused(self):
+        model = self._model()
+        self._assert_not_found(lambda: style._measure_expr(model, "' '[Total Sales]"))
+
+    def test_public_paths_refuse_wrong_table(self):
+        model = self._model()
+        for code in ("color", "text"):
+            with self.subTest(code=code):
+                self._assert_not_found(
+                    lambda: style.encode(code, "measure:Customer[Total Sales]", model))
+
+    def test_correct_and_unqualified_controls_resolve(self):
+        model = self._model()
+        for ref in ("[Total Sales]", "Sales[Total Sales]", "'Sales'[Total Sales]",
+                    "sales[total sales]", "Sales [Total Sales]", " [Total Sales]"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self._entity_property(style._measure_expr(model, ref)),
+                                 ("Sales", "Total Sales"))
+        self.assertEqual(
+            self._entity_property(style._measure_expr(model, "'O''Brien'[Margin]")),
+            ("O'Brien", "Margin"))
+
+    def test_unknown_and_malformed_controls_refused(self):
+        model = self._model()
+        for ref in ("Sales[Nope]", "garbage", "''[Total Sales]", "O'Brien[Margin]"):
+            with self.subTest(ref=ref):
+                self._assert_not_found(lambda: style._measure_expr(model, ref))
+
+    def test_decode_round_trip_controls(self):
+        model = self._model()
+        node = style.encode("color", "measure:Sales[Total Sales]", model)
+        self.assertEqual(style.decode(node), "measure:[Total Sales]")
+        self.assertEqual(style.encode("color", style.decode(node), model), node)
+        node = style.encode("text", "measure:'O''Brien'[Margin]", model)
+        self.assertEqual(style.decode(node), "measure:[Margin]")
+        self.assertEqual(style.encode("text", style.decode(node), model), node)
+        self.assertEqual(self._entity_property(node), ("O'Brien", "Margin"))
 
 
 if __name__ == "__main__":
