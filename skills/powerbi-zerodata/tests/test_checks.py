@@ -240,5 +240,90 @@ class NoBlankKeysKeepfiltersTests(unittest.TestCase):
                             f"Counterexample call did not wrap in KEEPFILTERS: {calls}")
 
 
+class AuthoredRetentionTests(unittest.TestCase):
+    """A-checks-9: the authored-literal ledger retains by recency under the 5000 cap."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = SimpleNamespace(private=os.path.join(self.tmp.name, "private"), root=self.tmp.name)
+        self.state = os.path.join(self.ws.private, "state.json")
+
+    def _seed(self, authored):
+        os.makedirs(self.ws.private, exist_ok=True)
+        data = {"day": dt.date.today().isoformat(), "checks": 0, "probes": 0,
+                "snapshot_queries": 0, "smoke": 0,
+                "ledger": {"constants": {}, "authored": list(authored)}}
+        with open(self.state, "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+    def _stored(self):
+        with open(self.state, encoding="utf-8") as handle:
+            return json.load(handle)["ledger"]["authored"]
+
+    @staticmethod
+    def _text(literals):
+        return "".join(f'measure M{i} =\n\t\t"{lit}"\n' for i, lit in enumerate(literals))
+
+    def _record(self, literals, before=None):
+        return checks.record_authored(self.ws, before or {}, {"m.tmdl": self._text(literals)})
+
+    def test_new_literal_survives_full_ledger(self):
+        seed = ["z%015d" % i for i in range(5000)]
+        self._seed(seed)
+        self.assertEqual(self._record(["brand new"]), 1)
+        stored = self._stored()
+        self.assertEqual(len(stored), 5000)
+        self.assertIn(checks._h("brand new"), stored)
+        self.assertNotIn(seed[0], stored)
+
+    def test_below_cap_controls(self):
+        self._seed([])
+        self.assertEqual(self._record(["only"]), 1)
+        self.assertEqual(self._stored(), [checks._h("only")])
+        text = self._text(["only"])
+        self.assertEqual(checks.record_authored(self.ws, {"m.tmdl": text}, {"m.tmdl": text}), 0)
+        self.assertEqual(self._stored(), [checks._h("only")])
+
+    def test_seed_order_preserved(self):
+        seed = ["c" * 16, "a" * 16, "b" * 16]
+        self._seed(seed)
+        self.assertEqual(self._record(["another"]), 1)
+        self.assertEqual(self._stored(), seed + [checks._h("another")])
+
+    def test_recency_refresh_rerecording(self):
+        fillers = [checks._h(f"filler-{i}") for i in range(4999)]
+        floor = min(min(fillers), checks._h("brand-new-M"))
+        i = 0
+        while checks._h(f"literal-L-{i}") >= floor:
+            i += 1
+        lit_l, lit_m = f"literal-L-{i}", "brand-new-M"
+        seed = [checks._h(lit_l)] + fillers
+        self._seed(seed)
+        self.assertEqual(self._record([lit_l, lit_m]), 2)
+        stored = self._stored()
+        self.assertEqual(len(stored), 5000)
+        self.assertIn(checks._h(lit_l), stored)
+        self.assertIn(checks._h(lit_m), stored)
+        self.assertEqual(stored[-2:], sorted([checks._h(lit_l), checks._h(lit_m)]))
+        self.assertNotIn(fillers[0], stored)
+
+    def test_oversized_batch_pin(self):
+        literals = [f"bulk-{i}" for i in range(5001)]
+        self._seed([])
+        self.assertEqual(self._record(literals), 5001)
+        batch = sorted(checks._h(lit) for lit in literals)
+        self.assertEqual(self._stored(), batch[1:])
+
+    def test_eviction_by_age_not_value(self):
+        seed = ["f" * 16] + ["0%015d" % i for i in range(4999)]
+        self._seed(seed)
+        self.assertEqual(self._record(["fresh"]), 1)
+        stored = self._stored()
+        self.assertEqual(len(stored), 5000)
+        self.assertNotIn("f" * 16, stored)
+        self.assertEqual(stored[-1], checks._h("fresh"))
+
+
 if __name__ == "__main__":
     unittest.main()
