@@ -212,6 +212,7 @@ def run(ws, project, spec: str, params: dict | None = None, dry_run: bool = Fals
         baseline = {(f.get("code"), f.get("where")) for f in validate.run_mirror(ws, project)
                     if f.get("severity") == "error"}
         for i, (s, args) in enumerate(resolved, 1):
+            step_snap = _snapshot(ws, project)
             try:
                 rc, out = _call(ws, project, s["verb"], args)
             except Exception:
@@ -227,6 +228,7 @@ def run(ws, project, spec: str, params: dict | None = None, dry_run: bool = Fals
             if rc != 0:
                 policy = (s.get("on_error") or {}).get(out.get("error", ""), "fail")
                 if policy == "skip":
+                    _restore(ws, project, step_snap)
                     rec["skipped"] = True
                     steps.append(rec)
                     continue

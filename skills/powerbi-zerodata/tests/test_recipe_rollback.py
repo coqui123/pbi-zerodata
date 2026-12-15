@@ -335,5 +335,118 @@ class StyleBatchRefusalTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
 
 
+class RecipeSkipRestoreTests(unittest.TestCase):
+    """A-recipes-2: a skipped failed step leaves the mirror as it was before the step."""
+
+    def _project(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        ws = common.Workspace(root)
+        _write(os.path.join(root, "Mini.pbip"), "{}")
+        project = common.Project(ws, "Mini")
+        mdef = os.path.join(project.mirror_model, "definition")
+        _write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Sales\n")
+        _write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1400\n")
+        _write(os.path.join(mdef, "tables", "Sales.tmdl"),
+               "table Sales\n\tmeasure Keep = 1\n\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n")
+        _write(os.path.join(project.mirror_report, "definition.pbir"),
+               '{"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}}\n')
+        _write(os.path.join(project.mirror_report, "definition", "report.json"), "{}\n")
+        return ws, project
+
+    @staticmethod
+    def _sales(project):
+        return os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
+
+    def test_skipped_step_partial_edit_restored(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        sales = self._sales(project)
+        calls = {"n": 0}
+
+        def fake(ws_, project_, verb, args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                with open(sales, "a", encoding="utf-8", newline="\n") as handle:
+                    handle.write("\tmeasure Partial = 2\n")
+                return 1, {"error": "NAME_TAKEN"}
+            return 0, {"result": "APPLIED"}
+
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=X"], "on_error": {"NAME_TAKEN": "skip"}},
+            {"verb": "set", "args": ["[Keep]", "displayFolder=Y"]},
+        ])
+        with patch("pbz.recipes._call", fake):
+            out = recipes.run(ws, project, spec)
+        self.assertEqual(out["result"], "APPLIED")
+        self.assertTrue(out["steps"][0]["skipped"])
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(out["files_changed"], [])
+
+    def test_skip_then_real_step_applies(self):
+        ws, project = self._project()
+        real = recipes._call
+        calls = {"n": 0}
+
+        def fake(ws_, project_, verb, args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 1, {"error": "NAME_TAKEN"}
+            return real(ws_, project_, verb, args)
+
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=Nope"], "on_error": {"NAME_TAKEN": "skip"}},
+            {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
+        ])
+        with patch("pbz.recipes._call", fake):
+            out = recipes.run(ws, project, spec)
+        self.assertEqual(out["result"], "APPLIED")
+        with open(self._sales(project), encoding="utf-8") as handle:
+            self.assertIn("KPIs", handle.read())
+        self.assertTrue(any(name.endswith("Sales.tmdl") for name in out["files_changed"]))
+
+    def test_success_before_skip_keeps_changes(self):
+        ws, project = self._project()
+        real = recipes._call
+        calls = {"n": 0}
+        database = os.path.join(project.mirror_model, "definition", "database.tmdl")
+
+        def fake(ws_, project_, verb, args):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                with open(database, "a", encoding="utf-8", newline="\n") as handle:
+                    handle.write("\tname: Partial\n")
+                return 1, {"error": "NAME_TAKEN"}
+            return real(ws_, project_, verb, args)
+
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
+            {"verb": "set", "args": ["[Keep]", "displayFolder=Z"], "on_error": {"NAME_TAKEN": "skip"}},
+        ])
+        with patch("pbz.recipes._call", fake):
+            out = recipes.run(ws, project, spec)
+        self.assertEqual(out["result"], "APPLIED")
+        with open(self._sales(project), encoding="utf-8") as handle:
+            sales_now = handle.read()
+        self.assertIn("KPIs", sales_now)
+        with open(database, encoding="utf-8") as handle:
+            self.assertNotIn("Partial", handle.read())
+        self.assertTrue(any(name.endswith("Sales.tmdl") for name in out["files_changed"]))
+        self.assertFalse(any(name.endswith("database.tmdl") for name in out["files_changed"]))
+
+    def test_fail_policy_still_rolls_back(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
+            {"verb": "relationship", "args": ["add", "'No'[Such]", "'No'[Other]"]},
+        ])
+        out = recipes.run(ws, project, spec)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(out["files_changed"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
