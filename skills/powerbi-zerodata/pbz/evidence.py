@@ -254,7 +254,9 @@ def _chain_key(ws):
 
 @_locked
 def _accepted_macs(ws) -> set[str]:
-    """chain_mac values verify_chain would count before the first break."""
+    """chain_mac values the fallback reader accepts before the first break,
+    seeded from _anchor; beside an invalid index the GENESIS fallback can
+    accept values verify_chain does not count."""
     key = _chain_key(ws)
     prev = _anchor(ws)
     found = set()
@@ -287,16 +289,15 @@ def _index_path(ws) -> str:
 
 
 def _anchor(ws) -> str:
-    path = os.path.join(_workspace_root(ws), ".pbz", "evidence.chain.json")
-    if not os.path.lexists(path):
-        return GENESIS
+    # One reader for the anchor: parsing and validation delegate to
+    # _prune_index, so every reader sees the same document under the same
+    # cap. Missing or unusable index gives GENESIS; never raises.
     try:
-        raw = read_checked(_index_path(ws), root=_workspace_root(ws), max_bytes=4096)
-        doc = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeError, ValueError, PbzError):
+        if not os.path.lexists(_index_path(ws)):
+            return GENESIS
+        return _prune_index(ws)["anchor"]
+    except (ValueError, TypeError, UnicodeError, RecursionError, OSError, PbzError):
         return GENESIS
-    anchor = doc.get("anchor") if isinstance(doc, dict) else None
-    return anchor if isinstance(anchor, str) and _CHAIN_RE.fullmatch(anchor) else GENESIS
 
 
 def _verified_tip(key, prev: str, text: str) -> str | None:
