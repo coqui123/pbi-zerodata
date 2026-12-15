@@ -46,9 +46,22 @@ def _all(project) -> dict[str, dict]:
 
 
 def find(project, ref: str) -> str:
-    for bid, b in _all(project).items():
-        if ref.lower() in (bid.lower(), str(b.get("displayName", "")).lower()):
-            return bid
+    all_ = _all(project)
+    if ref in all_:
+        return ref
+    lowered = ref.lower()
+    id_matches = [bid for bid in all_ if bid.lower() == lowered]
+    if len(id_matches) == 1:
+        return id_matches[0]
+    if len(id_matches) > 1:
+        raise PbzError("BAD_REQUEST",
+                       f"bookmark {ref} matches several bookmark IDs ignoring case: {', '.join(sorted(id_matches))}")
+    name_matches = [bid for bid, b in all_.items() if str(b.get("displayName", "")).lower() == lowered]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(name_matches) > 1:
+        raise PbzError("BAD_REQUEST",
+                       f"bookmark name {ref} is shared by several bookmarks: {', '.join(sorted(name_matches))}")
     raise PbzError("NOT_FOUND", f"bookmark {ref}")
 
 
@@ -68,7 +81,8 @@ def add(ws, project, name: str, page: str, hide: list[str] | None = None, show: 
     by_ref = {}
     for t in vis:
         by_ref[t["id"]] = t
-        by_ref[t["label"]] = t
+    for t in vis:
+        by_ref.setdefault(t["label"], t)
 
     def pick(refs):
         out = []
