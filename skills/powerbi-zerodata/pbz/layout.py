@@ -3,6 +3,7 @@ lint (overlaps, off-canvas, tiny or zero-size visuals, duplicate z / tab order).
 only: positions, types, field names. No values, no rendering."""
 from __future__ import annotations
 
+import math
 import os
 
 from . import pbir, tokens
@@ -70,6 +71,12 @@ def _canvas(vis: list[dict], width: float, height: float) -> list[str]:
     for i, v in sorted(enumerate(vis), key=lambda iv: iv[1]["z"]):
         if v["type"] == "group" or v["hidden"] or v.get("opaque"):
             continue
+        if (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0
+                and v["w"] >= 0 and v["h"] >= 0
+                and all(math.isfinite(v[k]) for k in ("x", "y", "w", "h"))
+                and ((v["x"] < 0 and v["x"] + v["w"] <= 0) or v["x"] >= max(width, 1)
+                     or (v["y"] < 0 and v["y"] + v["h"] <= 0) or v["y"] >= max(height, 1))):
+            continue  # wholly off-canvas in finite geometry: no cell on any side, no overflow
         x0, y0 = int(v["x"] * sx), int(v["y"] * sy)
         x1, y1 = max(x0 + 1, int((v["x"] + v["w"]) * sx) - 1), max(y0 + 1, int((v["y"] + v["h"]) * sy) - 1)
         x0, y0, x1, y1 = max(0, x0), max(0, y0), min(COLS - 1, x1), min(ROWS - 1, y1)

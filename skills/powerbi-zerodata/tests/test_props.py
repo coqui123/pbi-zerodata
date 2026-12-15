@@ -304,6 +304,199 @@ def layout_num_checks(check) -> None:
         check(False, f"A-layout-2 checks raised {type(e).__name__}: {e}")
 
 
+def layout_canvas_checks(check) -> None:
+    """A-layout-1: a wholly off-canvas visual with finite geometry, both extents non-negative, and a
+    positive finite page draws no cells on any side and cannot crash the map. The right/bottom crash
+    was already fixed after the scan and is pinned by PKG-N-16; what remains is the phantom left/top
+    rendering (label stamps and near-edge fragments) and the finite x + w / y + h overflow skip.
+    Fixture convention: horizontal cases use y 100 height 100, vertical cases use x 100 width 100,
+    type card, not hidden, z 0, on a 1280 by 720 page unless a case states its page size. Interior
+    cells are the non-space cells inside the map border. Controls pin the exact base cell sets
+    (box(r0, c0, r1, c1) is that perimeter with the label at (r0 + 1, c0 + 1)), the non-finite
+    fail-loud behavior, negative-size and degenerate-page drawing, and _lint findings."""
+    from types import SimpleNamespace
+    from pbz import layout
+    inf, nan = float("inf"), float("nan")
+
+    def vis(x, y, w, h, **kw):
+        v = {"id": "v1", "type": "card", "x": float(x), "y": float(y), "w": float(w), "h": float(h),
+             "z": 0.0, "tab": -1.0, "hidden": False, "group": "", "fields": []}
+        v.update(kw)
+        return v
+
+    def cells(v, pw=1280.0, ph=720.0):
+        m = layout._canvas([v], pw, ph)
+        return tuple((r, c, ch) for r, row in enumerate(m[1:-1])
+                     for c, ch in enumerate(row[1:-1]) if ch != " ")
+
+    def box(r0, c0, r1, c1):
+        out = []
+        for r in range(r0, r1 + 1):
+            for c in range(c0, c1 + 1):
+                er, ec = r in (r0, r1), c in (c0, c1)
+                if er or ec:
+                    out.append((r, c, "+" if er and ec else ("-" if er else "|")))
+        out = [(r, c, "1" if (r, c) == (r0 + 1, c0 + 1) else ch) for r, c, ch in out]
+        if (r0 + 1, c0 + 1) not in [(r, c) for r, c, _ in out]:
+            out.append((r0 + 1, c0 + 1, "1"))
+            out.sort()
+        return tuple(out)
+
+    def blank(name, v, pw=1280.0, ph=720.0):
+        try:
+            got = cells(v, pw, ph)
+            check(got == (), f"A-layout-1 {name}: drew {len(got)} cells, want 0")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-layout-1 {name}: raised {type(e).__name__}, want 0 cells")
+
+    def exact(name, v, want, pw=1280.0, ph=720.0):
+        try:
+            got = cells(v, pw, ph)
+            check(got == want, f"A-layout-1 {name}: cells {got}, want {want}")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-layout-1 {name}: raised {type(e).__name__}, want {want}")
+
+    def raises(name, v, exc, pw=1280.0, ph=720.0):
+        try:
+            cells(v, pw, ph)
+            check(False, f"A-layout-1 {name}: did not raise {exc.__name__}")
+        except exc:
+            check(True, f"A-layout-1 {name}: raised {exc.__name__}")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-layout-1 {name}: raised {type(e).__name__}, want {exc.__name__}")
+
+    def lint_is(name, v, want, pw=1280.0, ph=720.0):
+        got = [f["code"] for f in layout._lint([v], pw, ph, "P")]
+        check(got == want, f"A-layout-1 {name}: _lint {got}, want {want}")
+
+    # (1) wholly left/top phantom label stamps draw nothing
+    blank("(1) wholly left x -500 width 300", vis(-500, 100, 300, 100))
+    blank("(1) wholly left x -100 width 0", vis(-100, 100, 0, 100))
+    blank("(1) wholly top y -500 height 300", vis(100, -500, 100, 300))
+    blank("(1) wholly left/top x -500 y -500", vis(-500, -500, 300, 300))
+    # (2) near-edge wholly outside phantom fragments draw nothing
+    blank("(2) near-edge x -20 width 10", vis(-20, 100, 10, 100))
+    blank("(2) near-edge y -20 height 10", vis(100, -20, 100, 10))
+    # (2b) finite overflow wholly right/bottom is skipped, not raised
+    blank("(2b) x 1e308 width 1e308", vis(1e308, 0, 1e308, 100))
+    blank("(2b) y 1e308 height 1e308", vis(0, 1e308, 100, 1e308))
+    # (2c) inclusive boundary x + w == 0 / y + h == 0 draws nothing
+    blank("(2c) x -10 width 10", vis(-10, 100, 10, 100))
+    blank("(2c) y -10 height 10", vis(100, -10, 100, 10))
+    # (2d) cross-axis finite overflow on a wholly off-canvas visual is skipped
+    blank("(2d) wholly left, y 1e308 height 1e308", vis(-500, 1e308, 300, 1e308))
+    blank("(2d) wholly top, x 1e308 width 1e308", vis(1e308, -500, 1e308, 300))
+    blank("(2d) wholly right, y 1e308 height 1e308", vis(2000, 1e308, 100, 1e308))
+    blank("(2d) wholly bottom, x 1e308 width 1e308", vis(1e308, 1000, 1e308, 100))
+    # (2e) run level: the finite-overflow visual returns a map, record box unchanged, OFF_CANVAS kept
+    def write(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+
+    tmp = tempfile.mkdtemp(prefix="pbzprops-canvas-")
+    try:
+        schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+        rd = os.path.join(tmp, "Stub.Report")
+        write(os.path.join(rd, "definition", "pages", "pages.json"),
+                     json.dumps({"$schema": f"{schema}/pagesMetadata/1.1.0/schema.json",
+                                 "pageOrder": ["p1"], "activePageName": "p1"}))
+        write(os.path.join(rd, "definition", "pages", "p1", "page.json"),
+                     json.dumps({"$schema": f"{schema}/page/2.1.0/schema.json", "name": "p1",
+                                 "displayName": "Page One", "displayOption": "FitToPage",
+                                 "height": 720, "width": 1280}))
+        doc = {"$schema": f"{schema}/visualContainer/2.4.0/schema.json", "name": "v1",
+               "position": {"x": "__X__", "y": 24, "z": 0, "height": 300, "width": "__W__"},
+               "visual": {"visualType": "card"}}
+        write(os.path.join(rd, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
+                     json.dumps(doc).replace('"__X__"', "1e308").replace('"__W__"', "1e308"))
+        try:
+            out = layout.run(None, SimpleNamespace(mirror_report=rd, name="Stub"),
+                             page="p1", show_map=True)
+            page = out["pages"][0]
+            grid = page.get("map") or []
+            interior = tuple(ch for row in grid[1:-1] for ch in row[1:-1] if ch != " ")
+            rec = page["visuals"][0] if page["visuals"] else {}
+            check(len(grid) == layout.ROWS + 2 and all(len(row) == layout.COLS + 2 for row in grid)
+                  and interior == () and rec.get("box") == [int(1e308), 24, int(1e308), 300],
+                  f"A-layout-1 (2e) run level: map {len(grid)} rows, interior {len(interior)} cells, "
+                  f"box {rec.get('box')}")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"A-layout-1 (2e) run level: raised {type(e).__name__}, want map and box")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    lint_is("(2e) _lint x 1e308 width 1e308 y 24 height 300", vis(1e308, 24, 1e308, 300), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2b) x overflow", vis(1e308, 0, 1e308, 100), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2b) y overflow", vis(0, 1e308, 100, 1e308), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2d) wholly left, y overflow", vis(-500, 1e308, 300, 1e308), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2d) wholly top, x overflow", vis(1e308, -500, 1e308, 300), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2d) wholly right, y overflow", vis(2000, 1e308, 100, 1e308), ["OFF_CANVAS"])
+    lint_is("(2e) _lint (2d) wholly bottom, x overflow", vis(1e308, 1000, 1e308, 100), ["OFF_CANVAS"])
+    # (2f) declared page-size correction; disclosure is ZERO_SIZE only, no OFF_CANVAS
+    blank("(2f) page 47 wide, x 47 width 0", vis(47, 100, 0, 100), 47, 720)
+    blank("(2f) page 11 high, y 11 height 0", vis(100, 11, 100, 0), 1280, 11)
+    lint_is("(2f) _lint page 47 wide", vis(47, 100, 0, 100), ["ZERO_SIZE"], 47, 720)
+    lint_is("(2f) _lint page 11 high", vis(100, 11, 100, 0), ["ZERO_SIZE"], 1280, 11)
+    # (2g) lint disclosure for the newly blank fixtures, identical on base and after
+    lint_is("(2g) _lint x -100 width 0", vis(-100, 100, 0, 100), ["ZERO_SIZE", "OFF_CANVAS"])
+    lint_is("(2g) _lint x -20 width 10", vis(-20, 100, 10, 100), ["TINY", "OFF_CANVAS"])
+    lint_is("(2g) _lint y -20 height 10", vis(100, -20, 100, 10), ["TINY", "OFF_CANVAS"])
+    lint_is("(2g) _lint x -10 width 10", vis(-10, 100, 10, 100), ["TINY", "OFF_CANVAS"])
+    lint_is("(2g) _lint y -10 height 10", vis(100, -10, 100, 10), ["TINY", "OFF_CANVAS"])
+    lint_is("(2g) _lint corner x -500 y -500", vis(-500, -500, 300, 300), ["OFF_CANVAS"])
+    lint_is("(2g) _lint x -500 width 300", vis(-500, 100, 300, 100), ["OFF_CANVAS"])
+    lint_is("(2g) _lint y -500 height 300", vis(100, -500, 100, 300), ["OFF_CANVAS"])
+    # (2h) sub-1 page left/top correction; OFF_CANVAS kept
+    blank("(2h) page 0.5 wide, wholly left", vis(-500, 0, 300, 300), 0.5, 720)
+    blank("(2h) page 0.5 high, wholly top", vis(0, -500, 300, 300), 1280, 0.5)
+    lint_is("(2h) _lint page 0.5 wide", vis(-500, 0, 300, 300), ["OFF_CANVAS"], 0.5, 720)
+    lint_is("(2h) _lint page 0.5 high", vis(0, -500, 300, 300), ["OFF_CANVAS"], 1280, 0.5)
+    # (3) controls: exact base cell sets, unchanged
+    blank("(3) control wholly right x 1280 width 0", vis(1280, 100, 0, 100))
+    blank("(3) control wholly right x 2000", vis(2000, 100, 100, 100))
+    blank("(3) control wholly bottom y 720 height 0", vis(100, 720, 100, 0))
+    blank("(3) control wholly bottom y 1000", vis(100, 1000, 100, 100))
+    blank("(3) control bounded x 1e308 width 1e305 height -1e305", vis(1e308, 24, 1e305, -1e305))
+    exact("(3) control normal", vis(100, 100, 100, 100), box(4, 7, 7, 14))
+    exact("(3) control partial-left x -100 width 300", vis(-100, 100, 300, 100), box(4, 0, 7, 14))
+    exact("(3) control partial-right x 1100 width 300", vis(1100, 100, 300, 100), box(4, 82, 7, 95))
+    exact("(3) control zero-size x 100 y 100", vis(100, 100, 0, 0), box(4, 7, 5, 8))
+    exact("(3) control negative width", vis(100, 100, -50, 100), box(4, 7, 7, 8))
+    exact("(3) control negative height", vis(100, 100, 100, -50), box(4, 7, 5, 14))
+    exact("(3) control zero-size origin", vis(0, 0, 0, 0), box(0, 0, 1, 1))
+    exact("(3) control x 0 width 0 at y 100", vis(0, 100, 0, 100), box(4, 0, 7, 1))
+    blank("(3) control hidden", vis(100, 100, 100, 100, hidden=True))
+    blank("(3) control group", vis(100, 100, 100, 100, type="group"))
+    blank("(3) control opaque", vis(100, 100, 100, 100, opaque=True))
+    exact("(3) control negative-size wholly left x -500 width -100",
+          vis(-500, 100, -100, 100), ((4, 0, "1"),))
+    exact("(3) control mixed-sign wholly left height -10", vis(-500, 100, 300, -10), ((4, 0, "1"),))
+    exact("(3) control mixed-sign wholly top width -10", vis(100, -500, -10, 300), ((0, 7, "1"),))
+    exact("(3) control page 0.5 wide x 0.6 width 0.2", vis(0.6, 100, 0.2, 100), box(4, 57, 7, 75), 0.5, 720)
+    exact("(3) control degenerate page width 0", vis(-500, 100, 300, 100), ((4, 0, "1"),), 0, 720)
+    exact("(3) control degenerate page width -5", vis(-500, 100, 300, 100), ((4, 0, "1"),), -5, 720)
+    exact("(3) control degenerate page height 0", vis(100, -500, 100, 300), ((0, 7, "1"),), 1280, 0)
+    # (4) controls: unchanged failure and reporting
+    raises("(4) control x NaN", vis(nan, 100, 100, 100), ValueError)
+    raises("(4) control infinite width", vis(100, 100, inf, 100), OverflowError)
+    raises("(4) control x infinity", vis(inf, 100, 100, 100), OverflowError)
+    raises("(4) control x -infinity", vis(-inf, 100, 100, 100), OverflowError)
+    raises("(4) control y infinity", vis(100, inf, 100, 100), OverflowError)
+    raises("(4) control y -infinity", vis(100, -inf, 100, 100), OverflowError)
+    exact("(4) control page width infinity", vis(100, 100, 100, 100), box(4, 0, 7, 1), inf, 720)
+    exact("(4) control page height infinity", vis(100, 100, 100, 100), box(0, 7, 1, 14), 1280, inf)
+    blank("(4) control page width -infinity", vis(100, 100, 100, 100), -inf, 720)
+    raises("(4) control page width NaN", vis(100, 100, 100, 100), ValueError, nan, 720)
+    raises("(4) control page height NaN", vis(100, 100, 100, 100), ValueError, 1280, nan)
+    raises("(4) control x 1e308 width 1e308 height -10", vis(1e308, 100, 1e308, -10), OverflowError)
+    lint_is("(4) control _lint wholly left", vis(-500, 100, 300, 100), ["OFF_CANVAS"])
+    lint_is("(4) control _lint wholly right x 2000", vis(2000, 100, 100, 100), ["OFF_CANVAS"])
+    lint_is("(4) control _lint wholly top", vis(100, -500, 100, 300), ["OFF_CANVAS"])
+    lint_is("(4) control _lint wholly bottom y 1000", vis(100, 1000, 100, 100), ["OFF_CANVAS"])
+    lint_is("(4) control _lint edge x 1280 width 0", vis(1280, 100, 0, 100), ["ZERO_SIZE"])
+    lint_is("(4) control _lint edge x 0 width 0", vis(0, 100, 0, 100), ["ZERO_SIZE"])
+
+
 _CLASS_SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
 
 
@@ -476,6 +669,7 @@ def main() -> int:
     props_contract_checks(check)
     consent_list_persistence_checks(check)
     layout_num_checks(check)
+    layout_canvas_checks(check)
     class_level_fail_closed(check)
 
     cli.main = counting_cli_main
