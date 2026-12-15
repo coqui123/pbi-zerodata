@@ -249,6 +249,49 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertIn("snapshot:save", scopes)
         self.assertIn("check:None", scopes)
 
+    def test_explicit_health_failure_with_ok_false_summarizes(self):
+        for status in ("ERROR", "FAIL"):
+            self.assertEqual(
+                evidence.summarize("health", None, {"ok": False, "status": status}),
+                ("EXECUTED", {"outcome": "FAIL", "status": status, "executed": False}))
+
+    def test_explicit_health_failure_record_round_trips_through_review(self):
+        summary = {"outcome": "FAIL", "status": "ERROR", "executed": False}
+        with patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R):
+            evidence.record(self.ws, self.project, "health", None,
+                            {"ok": False, "status": "ERROR"})
+        path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(len(open(path, encoding="utf-8").read().splitlines()), 1)
+        out = self._review()
+        self.assertNotIn("skipped", out)
+        health = [item for stage in out["evidence"] for item in stage.get("items", [])
+                  if item["scope"] == "health"]
+        self.assertEqual(len(health), 1)
+        self.assertEqual(health[0]["summary"], summary)
+
+    def test_health_summary_controls_unchanged(self):
+        self.assertEqual(
+            evidence.summarize("health", None, {"status": "ERROR"}),
+            ("EXECUTED", {"outcome": "FAIL", "status": "ERROR", "executed": False}))
+        self.assertEqual(
+            evidence.summarize("health", None, {"ok": False, "status": "BUDGET"}),
+            ("EXECUTED", {"outcome": "BLOCKED", "status": "BUDGET", "executed": False}))
+        self.assertIsNone(evidence.summarize("health", None, {"ok": False}))
+        self.assertIsNone(evidence.summarize(
+            "health", None, {"ok": False, "errors": [{"object": "Sales"}]}))
+        self.assertEqual(
+            evidence.summarize("health", None, {"ok": True, "errors": [{"object": "Sales"}],
+                                                "unprocessed_tables": []}),
+            ("EXECUTED", {"health_errors": 1, "unprocessed_tables": 0,
+                          "outcome": "FAIL", "executed": True}))
+        self.assertIsNone(evidence.summarize(
+            "check", None, {"ok": False, "results": [{"id": "a", "status": "PASS"}]}))
+        self.assertIsNone(evidence.summarize(
+            "smoke", None, {"ok": False, "summary": {"PASS": 1},
+                            "visuals": [{"page": "P", "status": "PASS"}]}))
+
     def test_malformed_scope_revision_stage_sentinels_are_skipped(self):
         good = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
         bad = [
