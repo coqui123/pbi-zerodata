@@ -145,6 +145,13 @@ APPROVED_WINDOWS = {
              'filesystem is case-insensitive: the mixed-case paths name the same directory'),
         ]
     ],
+    'bookmarks_atomic': [
+        'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
+        for test, reason in [
+            ('__main__.BookmarkResolutionTests.test_find_case_variant_ids',
+             'filesystem cannot represent case-variant bookmark files'),
+        ]
+    ],
 }
 
 
