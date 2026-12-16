@@ -47,6 +47,8 @@ def calls(expr: str) -> list[tuple[str, int]]:
             while j < len(sig):
                 text = sig[j].text
                 if text in ("(", "{"):
+                    if depth >= 1:
+                        seen = True
                     depth += 1
                 elif text == "}":
                     depth -= 1

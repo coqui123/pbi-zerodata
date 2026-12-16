@@ -44,6 +44,16 @@ class BindingTests(unittest.TestCase):
         self.model = tmdl.load_model("", texts=texts())
         self.res = deps.Resolver(self.model)
 
+    def assert_applied(self, expr, edits, expected_edits, expected_expr):
+        # T13-1: pin exact occurrence spans and replacement strings
+        # (order-independent) and the complete resulting expression,
+        # including every unchanged reference, not just the edit count.
+        self.assertEqual(sorted(edits), sorted(expected_edits))
+        applied = expr
+        for start, end, replacement in sorted(edits, reverse=True):
+            applied = applied[:start] + replacement + applied[end:]
+        self.assertEqual(applied, expected_expr)
+
     def price(self, expr, home="Sales", row_home=False):
         return [b for b in deps.dax_bindings(expr, home, self.res, row_home).bindings
                 if expr[b.start:b.end] == "[Price]" and b.qualifier is None][-1]
@@ -135,12 +145,13 @@ class BindingTests(unittest.TestCase):
         # 4. Renaming Product[Price] updates both the projection and the usage
         edits_prod = rename.dax_ref_edits(expr, 0, len(expr), "column", "Product", "Price", "NewPrice",
                                           cur="Sales", res=self.res)
-        self.assertEqual(len(edits_prod), 2)
-        self.assertEqual([expr[s:e] for s, e, _ in edits_prod], ["[Price]", "[Price]"])
+        self.assert_applied(expr, edits_prod,
+                            [(49, 56, "[NewPrice]"), (60, 67, "[NewPrice]")],
+                            "SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[NewPrice])), [NewPrice])")
         # 5. Renaming Sales[Price] leaves Product's Price untouched
         edits_sales = rename.dax_ref_edits(expr, 0, len(expr), "column", "Sales", "Price", "NewPrice",
                                            cur="Sales", res=self.res)
-        self.assertEqual(edits_sales, [])
+        self.assert_applied(expr, edits_sales, [], expr)
 
         # 6. Usage sites for both [Qty] and [Price] in iterator body
         expr_both = "SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Qty] + [Price])"
@@ -357,7 +368,9 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(b_operand_pred.uncertain)
         edits_pred = rename.dax_ref_edits(expr_operand_pred, 0, len(expr_operand_pred), "column", "Sales", "Qty", "NewQty",
                                           cur="Sales", res=self.res)
-        self.assertEqual(len(edits_pred), 2)
+        self.assert_applied(expr_operand_pred, edits_pred,
+                            [(34, 39, "[NewQty]"), (68, 73, "[NewQty]")],
+                            "SUMX(CROSSJOIN(FILTER(Sales, Sales[NewQty] > 0), VALUES(Dates[Date])), [NewQty])")
 
         # 17b. Measure collision with CROSSJOIN column forces uncertainty/refusal
         m_coll = tmdl.load_model("", texts=texts(measures={"Price": "1", "Control": CONTROL}))
@@ -385,7 +398,9 @@ class BindingTests(unittest.TestCase):
         # Renaming Product[Price] edits only the projection in VALUES, not the inner extension usage
         edits_ext = rename.dax_ref_edits(expr_ext_inner, 0, len(expr_ext_inner), "column", "Product", "Price", "NewPrice",
                                          cur="Sales", res=self.res)
-        self.assertEqual(len(edits_ext), 1)
+        self.assert_applied(expr_ext_inner, edits_ext,
+                            [(49, 56, "[NewPrice]")],
+                            'SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[NewPrice])), SUMX(ADDCOLUMNS(Dates, "Amt", 1), [Amt]))')
 
         # 18a. Competing outer extension with same name forces uncertainty regardless of home table
         expr_ext_outer = 'SUMX(ADDCOLUMNS(Dates, "Price", 1), SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price]))'
@@ -459,11 +474,13 @@ class BindingTests(unittest.TestCase):
         # Renaming Product[Price] updates both the outer projection and the inner usage
         edits_astra_prod = rename.dax_ref_edits(expr_astra, 0, len(expr_astra), "column", "Product", "Price", "NewPrice",
                                                 cur="Sales", res=self.res)
-        self.assertEqual(len(edits_astra_prod), 2)
+        self.assert_applied(expr_astra, edits_astra_prod,
+                            [(29, 36, "[NewPrice]"), (86, 93, "[NewPrice]")],
+                            "SUMX(CROSSJOIN(VALUES(Product[NewPrice]), VALUES(Dates[Date])), SUMX(VALUES(Sales[Qty]), [NewPrice]))")
         # Renaming Sales[Price] produces 0 edits because Sales[Qty] does not project Price
         edits_astra_sales = rename.dax_ref_edits(expr_astra, 0, len(expr_astra), "column", "Sales", "Price", "NewPrice",
                                                  cur="Sales", res=self.res)
-        self.assertEqual(len(edits_astra_sales), 0)
+        self.assert_applied(expr_astra, edits_astra_sales, [], expr_astra)
 
         # Paired control: whole-table Sales DOES supply Price, competing with outer CROSSJOIN
         expr_astra_ctrl = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), SUMX(Sales, [Price]))"
@@ -498,7 +515,9 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(b_same.uncertain)
         edits_same = rename.dax_ref_edits(expr_calc_col_same, 0, len(expr_calc_col_same), "column", "Product", "Price", "NewPrice",
                                           cur="Product", res=self.res, row_home=True)
-        self.assertEqual(len(edits_same), 2)
+        self.assert_applied(expr_calc_col_same, edits_same,
+                            [(29, 36, "[NewPrice]"), (61, 68, "[NewPrice]")],
+                            "SUMX(CROSSJOIN(VALUES(Product[NewPrice]), VALUES(Dates[Date])), [NewPrice])")
 
         # 18g. Outer whole-table supplier correctly replaces stale single-column inner binding
         expr_outer_whole = "SUMX(Product, SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), SUMX(VALUES(Sales[Qty]), [Price])))"
@@ -509,12 +528,13 @@ class BindingTests(unittest.TestCase):
         # Renaming Product[Price] produces exactly 1 edit, at the final bare [Price]
         edits_whole_prod = rename.dax_ref_edits(expr_outer_whole, 0, len(expr_outer_whole), "column", "Product", "Price", "NewPrice",
                                                 cur="Sales", res=self.res)
-        self.assertEqual(len(edits_whole_prod), 1)
-        self.assertEqual([expr_outer_whole[s:e] for s, e, _ in edits_whole_prod], ["[Price]"])
+        self.assert_applied(expr_outer_whole, edits_whole_prod,
+                            [(96, 103, "[NewPrice]")],
+                            "SUMX(Product, SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), SUMX(VALUES(Sales[Qty]), [NewPrice])))")
         # Renaming Sales[Price] produces 0 edits
         edits_whole_sales = rename.dax_ref_edits(expr_outer_whole, 0, len(expr_outer_whole), "column", "Sales", "Price", "NewPrice",
                                                  cur="Sales", res=self.res)
-        self.assertEqual(len(edits_whole_sales), 0)
+        self.assert_applied(expr_outer_whole, edits_whole_sales, [], expr_outer_whole)
 
         # Operand-order reversed CROSSJOIN produces identical proven ownership
         expr_outer_whole_rev = "SUMX(Product, SUMX(CROSSJOIN(VALUES(Dates[Date]), VALUES(Sales[Qty])), SUMX(VALUES(Sales[Qty]), [Price])))"
@@ -564,10 +584,12 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(b_astra_disc.uncertain)
         edits_disc_prod = rename.dax_ref_edits(expr_astra_discount, 0, len(expr_astra_discount), "column", "Product", "Price", "NewPrice",
                                                cur="Sales", res=self.res)
-        self.assertEqual(len(edits_disc_prod), 2)
+        self.assert_applied(expr_astra_discount, edits_disc_prod,
+                            [(29, 36, "[NewPrice]"), (100, 107, "[NewPrice]")],
+                            "SUMX(CROSSJOIN(VALUES(Product[NewPrice]), VALUES(Dates[Date])), SUMX(ALL(Sales[Qty], Sales[Discount]), [NewPrice]))")
         edits_disc_sales = rename.dax_ref_edits(expr_astra_discount, 0, len(expr_astra_discount), "column", "Sales", "Price", "NewPrice",
                                                 cur="Sales", res=self.res)
-        self.assertEqual(len(edits_disc_sales), 0)
+        self.assert_applied(expr_astra_discount, edits_disc_sales, [], expr_astra_discount)
 
         # Astra negative control: neither scope supplies Price, cannot select Sales without taint
         expr_astra_other = "SUMX(CROSSJOIN(VALUES(Product[Other]), VALUES(Dates[Date])), SUMX(ALL(Sales[Qty], Sales[Discount]), [Price]))"
@@ -618,7 +640,9 @@ class BindingTests(unittest.TestCase):
         self.assertFalse(b_multi_var.uncertain)
         edits_multi = rename.dax_ref_edits(expr_multi_var, 0, len(expr_multi_var), "column", "Product", "Price", "NewPrice",
                                            cur="Sales", res=self.res)
-        self.assertEqual(len(edits_multi), 2)
+        self.assert_applied(expr_multi_var, edits_multi,
+                            [(97, 104, "[NewPrice]"), (108, 115, "[NewPrice]")],
+                            "SUMX(Dates, VAR A = 1 VAR B = 2 RETURN A + B) + SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[NewPrice])), [NewPrice])")
 
     def test_parentheses_preserve_source_argument_role(self):
         b = self.price("SUMX(TOPN((Sales[Qty]), (Product)), [Price])")

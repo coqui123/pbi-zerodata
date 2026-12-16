@@ -1061,17 +1061,59 @@ class StateAtomicTests(unittest.TestCase):
         with open(secret, "wb") as handle:
             handle.write(CANARY)
         os.makedirs(self.ws.pbz_dir)
+        alias = os.path.join(self.ws.pbz_dir, "memory.json")
         try:
-            os.link(secret, os.path.join(self.ws.pbz_dir, "memory.json"))
+            os.link(secret, alias)
         except OSError:
             self.skipTest("hard links are unavailable")
+        # T15-1: guard BOTH pathnames (external secret and workspace hardlink
+        # alias) and count content reads, not opens: the open-then-fstat
+        # refusal may open either name, but must never read the canary bytes
+        # through either one.
         reads = {"n": 0}
         real_open = open
+        guarded = {os.path.normcase(secret), os.path.normcase(alias)}
+
+        class Guard:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def _counted(self, name):
+                def call(*args, **kwargs):
+                    reads["n"] += 1
+                    return getattr(self.raw, name)(*args, **kwargs)
+                return call
+
+            def read(self, *args, **kwargs):
+                return self._counted("read")(*args, **kwargs)
+
+            def read1(self, *args, **kwargs):
+                return self._counted("read1")(*args, **kwargs)
+
+            def readline(self, *args, **kwargs):
+                return self._counted("readline")(*args, **kwargs)
+
+            def readlines(self, *args, **kwargs):
+                return self._counted("readlines")(*args, **kwargs)
+
+            def __iter__(self):
+                reads["n"] += 1
+                return iter(self.raw)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self.raw.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.raw, name)
 
         def counting(path, *args, **kwargs):
-            if os.path.normcase(str(path)) == os.path.normcase(secret):
-                reads["n"] += 1
-            return real_open(path, *args, **kwargs)
+            handle = real_open(path, *args, **kwargs)
+            if os.path.normcase(str(path)) in guarded:
+                return Guard(handle)
+            return handle
 
         with patch("builtins.open", counting):
             self.assertIs(audit._memory(self.ws, self.project), audit._MEMORY_INCOMPLETE)

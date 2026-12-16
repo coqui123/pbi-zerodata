@@ -506,6 +506,17 @@ class PlanPureTests(unittest.TestCase):
         self.assertNotIn("RELATED()", hits[0]["object"])
         self.assertFalse(any(item["object"] == "[Mystery]" or "NOPEFUNC" in item["message"].upper() for item in found))
 
+    def test_dax_arity_empty_table_constructor_argument(self):
+        # A-daxcatalog-1: SUM({}) has one (table-constructor) argument, so it
+        # is not an arity finding; ALL() keeps its zero arguments.
+        self._insert_measure("Empty Table Sum", "SUM({})", "10000000-0000-0000-0000-000000000098")
+        self._insert_measure("Empty All", "ALL()", "10000000-0000-0000-0000-000000000099")
+        found = daxcatalog.findings(self._model())
+        self.assertFalse(any(item.get("object") == "[Empty Table Sum]" for item in found),
+                         "A-daxcatalog-1: SUM({}) was flagged as an arity error")
+        self.assertFalse(any(item.get("object") == "[Empty All]" for item in found),
+                         "A-daxcatalog-1: ALL() was flagged as an arity error")
+
     def test_ci_gate_and_annotations_omit_expressions(self):
         finding = {
             "rule": "PLAN_RULE",
@@ -662,6 +673,46 @@ class PlanPureTests(unittest.TestCase):
                 self.assertIs(truncated, True, f"{name} must flag truncation")
         self.assertEqual(str(props.get("pbz.emitted_findings")), "500")
         self.assertEqual(str(props.get("pbz.omitted_findings")), "20")
+
+
+class DaxCatalogArgcTests(unittest.TestCase):
+    """A-daxcatalog-1: a nested empty group is argument content.
+
+    daxcatalog.calls() is the entry point that exposes the argument count
+    (findings() only reports known functions outside their arity bounds).
+    An opening delimiter nested inside the call counts as content; the
+    call's own parentheses do not, so F() and ALL() stay at zero.
+    """
+
+    def test_nested_empty_groups_count_as_arguments(self):
+        cases = [
+            ("F({})", [("F", 1)]),
+            ("SUM({})", [("SUM", 1)]),
+            ("F(1,{})", [("F", 2)]),
+            ("F({},{})", [("F", 2)]),
+            ("CALCULATE([M],{})", [("CALCULATE", 2)]),
+            ("F(())", [("F", 1)]),
+            ("F()", [("F", 0)]),
+            ("ALL()", [("ALL", 0)]),
+        ]
+        for expr, expected in cases:
+            with self.subTest(expr=expr):
+                self.assertEqual(daxcatalog.calls(expr), expected)
+
+    def test_generated_call_argument_counts(self):
+        # Class-level sweep: every sequence of k top-level arguments drawn
+        # from the atom set, for k in 0..4, counts exactly k arguments.
+        from itertools import product
+        atoms = ("1", "[A]", "{}", "()", "{1}", "(1+2)")
+        mismatches = []
+        for k in range(5):
+            for args in product(atoms, repeat=k):
+                expr = "F(" + ",".join(args) + ")"
+                got = daxcatalog.calls(expr)
+                if got != [("F", k)]:
+                    mismatches.append((expr, k, got))
+        self.assertEqual(mismatches[:10], [],
+                         f"A-daxcatalog-1 sweep: {len(mismatches)} mismatch(es) in total")
 
 
 class PerfVerdictTests(unittest.TestCase):

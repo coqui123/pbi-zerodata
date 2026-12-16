@@ -9,6 +9,7 @@ Run: python tests/test_synthtest.py
 """
 from __future__ import annotations
 
+from collections import Counter
 import datetime as dt
 import json
 import os
@@ -137,7 +138,16 @@ def offline(fails: list) -> None:
     stub.grouped = [["Corporate", 10.0], ["Retail", 20.0]]
     stub.fail = {"ROW(\"t\"": "SYNTAX"}
     r = synthtest.run(ws, project, "sales")
-    check(r["result"] == "ERROR" and any(x["result"] == "ERROR:SYNTAX" for x in r["queries"]), f"error: {r}")
+    # T29-4: mixed case pins both outcomes and exact accounting: the total
+    # query errors, the unaffected grouped query stays SAME.
+    check(r["result"] == "ERROR" and r["summary"] == {"SAME": 1, "ERROR": 1}, f"error: {r}")
+    check(Counter(x["id"] for x in r["queries"])
+          == Counter({"total": 1, "[Total Sales] by 'Customer'[Segment]": 1}),
+          f"mixed-case query ids: {[x['id'] for x in r['queries']]}")
+    by_query = {x["id"]: x["result"] for x in r["queries"]}
+    check(by_query == {"total": "ERROR:SYNTAX",
+                       "[Total Sales] by 'Customer'[Segment]": "SAME"},
+          f"mixed-case outcomes: {by_query}")
     stub.fail = {"ROW(\"t\"": "ENGINE_UNAVAILABLE"}
     refused(synthtest.run, ws, project, "sales", code="ENGINE_UNAVAILABLE")
     stub.fail = {}
