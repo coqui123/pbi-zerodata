@@ -1,4 +1,4 @@
-# pbz-engine contract (v1)
+# pbz-engine contract (v1 plus v1.1-v1.5 additions)
 
 `pbz-engine.exe` is the only component that talks to a live Analysis Services model (the local
 instance Power BI Desktop starts). It is a **declassification broker**: it may read real data
@@ -16,9 +16,23 @@ pbz-engine.exe <verb>        request JSON on stdin, one response JSON object on 
 - stderr: never used. All diagnostics go to the private raw log.
 - No durations, timings, row counts or values in stdout unless a field below explicitly allows a
   bucket.
-- Every request carries `private_dir` (absolute path, e.g. `%USERPROFILE%\.pbz-private\<ws-id>`; kept out
-  of AppData because packaged hosts virtualize it). The
-  engine creates `private_dir` and its subfolders if missing.
+- `private_dir` is required, absolute, and created with its subfolders for every verb except ping.
+  It is optional or null for ping; when present on ping it is validated and created the same way.
+  The path is absolute, for example under `%USERPROFILE%\.pbz-private\<ws-id>`, kept out of
+  AppData because packaged hosts virtualize it.
+- Ping `version` remains the fixed protocol string `"1"`; additions do not change it. Capability
+  discovery remains out of scope.
+- Request `timeout_s` is optional on any verb, integer 1-3600, default 60. It is primarily a
+  per-ADOMD-command engine budget, not a whole-verb deadline, so multi-command verbs can run
+  longer. Guarded operations use `(operation_seconds ?? timeout_s) + 10` seconds, where an
+  operation-specific budget may override the request value; connect and change-database
+  operations that pass `min(timeout_s, 60)` therefore guard at that capped value plus 10;
+  refresh server connect and metadata revalidation use the same capped override, but refresh
+  execution itself uses the uncapped request budget plus 10. Verb-specific budgets remain
+  explicit, including memory optional-section caps and tmdl-validate using `timeout_s` as a
+  whole-run budget. The Python wrapper `timeout` is a separate whole-subprocess wall-clock
+  limit, default 120 seconds; neither limit implies or raises the other. A caller that raises
+  `timeout_s` must also give the wrapper enough whole-process time for the verb's total runtime.
 
 ## Common response envelope
 
@@ -42,18 +56,34 @@ The raw exception text is appended to `private_dir\logs\engine.log` as
 ### `message` fields (only where listed)
 
 Some verbs may return a `message` for metadata-level errors (DAX bind errors, measure state
-errors, TMDL parse errors). Before output it is scrubbed:
-1. Keep text inside `'...'` or `[...]` only if it equals a model object name (table, column,
-   measure, hierarchy) known from TMSCHEMA or the TMDL being validated; else replace with `«q»`.
-2. Replace text inside `"..."` with `«q»` always.
-3. Replace every remaining digit run that is not part of a kept identifier with `«n»`. The scrubber classifies whole tokens: a kept token (a known object name or an allowlisted word) is kept whole, digit runs inside it included; a token that is only digits becomes `«n»`; any other token becomes `«w»`.
-4. Truncate to 300 chars.
+errors, TMDL parse errors). Before output it is scrubbed as follows:
+
+1. Echo removal only for supplied echoes, currently compiles query or expression exact
+   substrings of length at least 4 replaced by `«q»`.
+2. The allowlist is fixed engine, DAX, and TMDL prose plus words from known object names.
+   Terminated single-quoted or bracket spans survive only for known names; double-quoted
+   spans always become `«q»`.
+3. A kept token (a known object name or an allowlisted word) is kept whole, digit runs
+   inside it included; digit-only tokens become `«n»`, and other non-allowlisted tokens
+   become `«w»`.
+4. Whitespace runs normalize to one space. Collapse is asymmetric: a leading `«w»` followed
+   by one or more `«w»` or `«n»` markers with optional single separators from `-_.@/:`
+   collapses to `«w»`, and `«n»` markers joined by `[.,:]` collapse to `«n»`;
+   space-separated runs do not collapse. Output truncates to 300 chars and drops a trailing
+   incomplete marker.
+
+Health measure errors always include message, possibly empty after scrubbing, and other health
+kinds omit it. Compiles omits message for BadRequest, local EngineException, and timeout,
+otherwise includes the scrubbed message. Class-only wording must not omit log id where present.
 
 ## Buckets (shape tier only; omitted when request has `"disclosure": "strict"`)
 
 `count_bucket`: `"0"`, `"1-9"`, `"10-99"`, `"100-999"`, `"1k-9k"`, `"10k+"`
 `share_bucket` (blank share): `"none"`, `"<1%"`, `"1-10%"`, `"10-50%"`, `">50%"`
-`mismatch` (groups): `"NONE"` (0), `"ONE"` (1), `"FEW"` (2-5), `"MANY"` (>5) — allowed in both tiers.
+`mismatch` (groups): `"NONE"` (0), `"ONE"` (1), `"FEW"` (2-5), `"MANY"` (>5) for shape-tier
+grouped equal; strict-tier grouped equal does not carry `mismatch` (see Implementation
+clarifications item 4). Snapshot-compare `mismatch` on `DIFF` is the exception and appears
+in both disclosure tiers.
 
 ## Secrets and HMAC
 
@@ -170,9 +200,11 @@ Bind-check without returning values, e.g.
 Request `{"private_dir", "port", "category_max": 50, "value_cap": 50000, "disclosure": "shape"}`
 For every column: type; for text columns distinct count (internal) -> `category` when
 `<= category_max`, else `high`; `empty` when no non-blank rows. Writes:
-- `private_dir\index.json`: `{"version": 1, "columns": {"T[C]": {"type": "string", "class": "high", "hmacs": ["..."]}}}`
+- `private_dir\index.json`: `{"version": 2, "database_id": "...", "port": 52341,
+  "model_stamp": "...", "columns": {"T[C]": {"type": "string", "class": "high", "hmacs": ["..."]}}}`
   (HMACs for every distinct non-blank value of `high` text columns, capped at `value_cap`; numeric
-  and date columns: no hmacs).
+  and date columns: no hmacs). Persisted entries and response fields are distinguished in
+  Implementation clarifications item 13; persisted-only fields are not exposed in the response.
 - `private_dir\categories.bin`: DPAPI-protected UTF-8 JSON `{"T[C]": ["Active", "Closed"]}` for
   `category` columns.
 Response (no values):
@@ -209,7 +241,8 @@ Response per check:
 ```
 - `status`: `PASS`, `FAIL`, `EMPTY` (no rows/groups to compare), `UNSUPPORTED`, `ERROR` (+ `class`, `log_id`).
 - `groups`: at most 10 failing groups. A key is revealed only if its column is in `reveal`;
-  otherwise `hmac` (Python turns it into a token). Strict tier: no `groups`, still `mismatch`.
+  otherwise `hmac` (Python turns it into a token). Strict tier: no `groups` and no `mismatch`
+  for grouped equal (see Implementation clarifications items 2 and 4).
 - `sign` adds `"sign": "NEG|ZERO|POS|BLANK"`. Status is `PASS` when `expect` is omitted or contains that sign, and `FAIL` otherwise. `unique`/`no_orphans`/`no_blank_keys` add
   `"offenders_bucket"` in shape tier.
 - `rls` request fields: `expect` (`EMPTY`, `NON_EMPTY`, `LESS`, `EQUAL` or `OLS_INACCESSIBLE`),
@@ -232,7 +265,9 @@ There is no calendar year field.
 ### `snapshot-save` / `snapshot-compare`
 Request `{"private_dir", "port", "name": "before-refactor", "project_id": "<uuid>", "queries": [{"id": "q1",
 "dax": "EVALUATE SUMMARIZECOLUMNS(DimDate[Year], \"m\", [Total Hours])", "keys": ["DimDate[Year]"]}]}`
-`queries` must be a non-empty array of query objects; an empty `queries` array produces `BAD_REQUEST`.
+`snapshot-save` rejects an empty `queries` array; `snapshot-compare` accepts an empty array
+and can return only `MISSING` entries for saved queries (see Implementation clarifications
+item 15).
 `project_id` is required on both verbs and must be a canonical lowercase UUID; a missing or malformed `project_id` produces `BAD_REQUEST`.
 Save stores in `private_dir\snapshots\projects\<project_id>\results\<name>.json` and stamps the stored document with `project_id`.
 Compare reads exactly that path (there is no legacy fallback inside a project namespace) and refuses with `BAD_REQUEST` when the stored document's `project_id` is missing or differs from the request's.
@@ -242,13 +277,17 @@ Both responses echo `project_id` and carry `"snapshot_layout": "project-v1"`.
   store `refreshed`: max `RefreshedTime` over TMSCHEMA_PARTITIONS (stored only, never printed).
 - Compare: rerun, read from `private_dir\snapshots\projects\<project_id>\results\<name>.json`, respond per query `{"id": "q1", "result": "SAME"}` or
   `{"id": "q1", "result": "DIFF", "columns": ["m"], "mismatch": "ONE"}`; `NEW` (no saved query),
-  `MISSING` (saved query not in request), `STALE_DATA` (model refreshed since save); compare items carry
-  `class` and `log_id` only on `ERROR`, and `columns`/`mismatch` only on `DIFF`.
+  `MISSING` (saved query not in request), `STALE_DATA` (stale-stamp and refresh-movement rules in Implementation clarifications
+  item 15); compare items carry
+  `class` and `log_id` only on `ERROR`, and `columns`/`mismatch` only on `DIFF`, in both
+  disclosure tiers.
 
 ### `smoke`
 Request `{"private_dir", "port", "visuals": [{"id": "page/visual", "dax": "EVALUATE TOPN(1, ...)"}]}`
 Response `{"visuals": [{"id": "page/visual", "status": "OK|EMPTY|UNSUPPORTED|ERROR"}]}`.
-`class` is present only when `status` is `ERROR`. A visual with no `dax` is `UNSUPPORTED`.
+`class` is present only when `status` is `ERROR`. A visual with missing, null, empty, or
+whitespace `dax` is `UNSUPPORTED`; non-string `dax` fails the whole verb `BAD_REQUEST`
+(see Implementation clarifications item 11).
 
 ## Safety rules for the implementation
 
@@ -258,7 +297,8 @@ Response `{"visuals": [{"id": "page/visual", "status": "OK|EMPTY|UNSUPPORTED|ERR
   `COLUMN_ENCODING` read of `DISCOVER_STORAGE_TABLE_COLUMNS` that is not on the `StorageDmv` allowlist;
   if that query fails, `encoding` is omitted. `memory` keeps every size and count inside the process
   and prints fixed bands only.
-- Default per-command timeout 60 s -> `TIMEOUT`.
+- Timeout behavior is the canonical Invocation timeout rule above; a command that exceeds
+  its budget returns `TIMEOUT`.
 - Before any data query on `port`, `connect` logic must succeed; callers pass the same port.
 - Tests use only the synthetic fixture model. Canary strings/numbers planted there must never
   appear in stdout, stderr, or any file outside `private_dir` (where they may appear only inside
@@ -279,7 +319,7 @@ Agreed after v1 (coordinator addendum and the Desktop refresh finding). Implemen
    wrote them (`"'Project Info'[Status]"` or `"DimDate[Year]"`). Each failing group's dict is keyed by
    the exact `by` string, and a key is revealed only when that exact string appears in `reveal`.
 3. **`pbz/engine.py`** keeps the signature `call(verb, request, timeout=120) -> dict`; the Python side
-   passes `private_dir` (and `port` for live verbs) itself in every request.
+   passes `private_dir` (and `port` for live verbs) itself in every non-ping request.
 4. **`refresh` never refreshes data.** Power BI Desktop refuses external TOM/TMSL refreshes of M
    partitions (its Power Query session is not available to external clients and it shows a modal
    error). Data refresh is the user's job via Desktop's Refresh button.
@@ -374,10 +414,14 @@ VertiPaq reserves about 1 MiB of dictionary per text column, so even tiny text c
 (every partition in Import mode, directly or through the model default; never DirectQuery, Dual or DirectLake):
 `time_part` (dateTime: some non-blank value `<> TRUNC(value)`), `fractional` (double / decimal: the same test),
 `long_text` (string: some value with `LEN(value) > 100`). Every eligible column when the model is under 100 MiB, else only
-columns of at least 1 MiB; at most 500 columns (largest first) and at most 5 x `timeout_s` (30-900 s) in total. One `ROW`
+columns of at least 1 MiB; at most 500 columns (largest first). One `ROW`
 query per table; after an error, one query per column. A predicate that errors or times out is omitted (the error goes
 to the DPAPI log, never to stdout). Response `predicates`: `OFF` (request `"predicates": false`), `DONE`, or `PARTIAL`
 (some eligible column has no answer).
+
+Optional-section budgets: predicates `clamp(5 * timeout_s, 30, 900)` seconds and integrity
+`clamp(2 * timeout_s, 15, 300)` seconds; the total is their sum, and each query is also capped by
+remaining budget and `timeout_s`.
 
 Optional column fields, all closed strings, omitted when unknown. Existing responses without them stay valid.
 `encoding` is `Hash` or `Value` from a separate `COLUMN_ENCODING` query (not added to `StorageColumns`); the field is
@@ -404,7 +448,7 @@ no key samples.
 `other` appears only when something was not attributed; `auto_datetime` only when the model has private tables.
 Strict tier: not refused; every band (`model`, `size_band`, `share_band`, `segment_band`, `ri_count`, `other`,
 `auto_datetime`) is omitted, while names, `dictionary_heavy`, `encoding`, `ri`, the predicate booleans, `coverage`
-and `predicates` stay (booleans are allowed in both tiers, as in `probe`). Engine failures use the error envelope.
+and `predicates` stay (booleans appear in both tiers, as in `probe`). Engine failures use the error envelope.
 
 ## v1.5 addition: `perf`
 
@@ -471,13 +515,97 @@ run is complete and banded. `baseline` is present only as `SAVED`
 after `action: save`, or `MISSING` when a compare has no saved baseline. A trace that did not start is
 `{"ok": true, "verb": "perf", "timing": "UNAVAILABLE", "trace": "UNAVAILABLE"}`.
 
-Implementation clarifications that callers must know (response container names, the blank group
-key, optional `timeout_s`, stricter message scrubbing, query guards) are listed in
-`engine/README.md` under "Contract deviations and clarifications".
-
 Private index readers use the `index-current.json` manifest to select one completed,
 hash-checked `index-<uuid>` generation. Python publishes hardened artifacts and prunes
 older generations after the manifest write. New engine indexes record a SHA256 model
 stamp over sorted table names, column names and data types, partition source kinds,
 and the latest refresh time. The reader compares it with the live connection before
 allowing category reveals. Older indexes without a stamp retain identity-only checks.
+
+## Implementation clarifications
+
+This section is binding. It preserves the former sixteen-item numbering for traceability, with
+each item rewritten to verified implemented behavior. Where an earlier section states a rule
+more generally, this section and the canonical Invocation and message sections govern the
+specific cases below.
+
+1. Envelope and containers: every response has `ok` and `verb`. Containers are
+   `compiles.items`, `check.checks`, snapshot `name`, `project_id`, `snapshot_layout`, and
+   `queries`, `smoke.visuals`, and probe `table`/`columns` plus shape-only `rows_bucket`.
+   Snapshot-save results are `SAVED` or `ERROR`, with error class and usually log id.
+2. Group keys and reveal: blank values participate in comparisons in either tier, but a
+   serialized blank group key (`{"blank": true}`) occurs only in shape tier where group keys
+   are emitted; strict tier emits no group keys. Shape-tier grouped equal returns at most ten
+   failing groups, smallest by ordinal JSON text. Revealed keys are strings with control
+   characters removed and text or fallback values capped at 256 chars; numbers pass through
+   double, integral below `1e15` without decimals and otherwise `R`; dates and booleans are
+   `yyyy-MM-dd` (with `THH:mm:ss` when there is a time) and `true`/`false`. Reveal permission
+   requires an exact reveal entry plus a date column, policy-allowed column, or indexed
+   category value.
+3. Sign and expect: `sign` is returned in both tiers. `expect` may be one value or a list;
+   an empty expect list fails, and invalid expect is per-check `ERROR/BAD_REQUEST`. `sign` is
+   absent after an error.
+4. Tolerance and mismatch: `tol` default `1e-9` relative and `abs_tol` default `0`; blank
+   equality is blank equals only blank. Additive ignores blank group values and treats a
+   blank total as zero only when a non-blank group value exists. Shape-tier grouped equal
+   carries `mismatch`, including PASS and EMPTY, groups only on FAIL; strict-tier grouped
+   equal does not carry `mismatch`.
+5. EMPTY cases: grouped equal with zero consumed groups is EMPTY in both tiers, shape tier
+   additionally carrying `mismatch:"NONE"` and strict tier carrying neither `mismatch` nor
+   `groups`; additive blank total with no non-blank group values; `unique` or
+   `no_blank_keys` with zero counted rows after `where`; `no_orphans` or `subset` with zero
+   distinct non-blank, non-empty from-values after `where`. `offenders_bucket` omitted on
+   EMPTY.
+6. Offenders: `subset` is a check kind and its offender meaning is enumerated here. `unique`
+   counts distinct duplicated values including BLANK; `no_orphans` and `subset` count
+   distinct offending from-values ignoring BLANK and empty text; `no_blank_keys` counts
+   offending rows, including empty text. `offenders_bucket` is shape-tier only and omitted on
+   EMPTY.
+7. Check kind and error classes: missing or unknown string kind, including unrewritten
+   `differs`, `filter_independent`, `compiles`, or `between`, is per-check `UNSUPPORTED`.
+   Request-shape errors inside a check, unparsable column references, missing required
+   fields, and guard hits are per-check `ERROR/BAD_REQUEST`; a well-formed absent column is
+   `ERROR/UNKNOWN_OBJECT`. Malformed envelope or check-id shape fails the whole verb. Server
+   syntax, type, and unknown-object errors classify normally.
+8. Timeout and private_dir: cross-reference the canonical Invocation timeout and
+   `private_dir` rules; no second statement is made here.
+9. Message scrubbing: the canonical statement is in the `message` fields section above and
+   is not repeated here.
+10. Guarded fields: expression guards cover check `expr`, `left`, `right`, and `where`,
+    compiles `expression`, and rls table-expression `query`; in those fields `EVALUATE` and
+    `DEFINE` outside strings, quoted names, and comments are refused. Full-query guards cover
+    snapshot, smoke, synth-query, perf, and full-query rls. The full-query guard means the
+    first bare word is `DEFINE` or `EVALUATE`, where the bare-word scan skips strings, quoted
+    names, bracketed names, and comments; separately, after skipping only leading whitespace
+    and a byte-order mark, a leading `{`, `<`, or `$` is refused. `INFO.*` is a bare word
+    beginning `INFO.`; `EVALUATEANDLOG` is an exact bare word; both are refused everywhere
+    they are recognized, with `BAD_REQUEST`. Unclosed strings, quoted
+    names, brackets, or block comments are `BAD_REQUEST`. This is presented as the guard
+    enforcing the caller-DAX DMV restriction, not as an independently proven guarantee.
+11. Smoke: a smoke visual with missing, null, empty, or whitespace `dax` is `UNSUPPORTED`;
+    non-string `dax` fails the whole verb `BAD_REQUEST`.
+12. Private tables and catalog: private tables are defined once as tables with ordinal
+    case-sensitive `LocalDateTable_` and `DateTableTemplate_` prefixes, `IsPrivate`, or
+    `ShowAsVariationsOnly`. Connect, health, and index omit them. Health relationships are
+    included only when both endpoints are user tables or an endpoint is unresolved. Every
+    live verb requires exactly one non-empty catalog, else `ENGINE_UNAVAILABLE`.
+13. Index fields: `index` `class` is text-only and appears in both the persisted column
+    entry and the response. `card_bucket` and `blank_bucket` are shape-tier response fields
+    only. `"capped":true`, `"word_capped":true`, `hmacs`, and `word_hmacs` belong to
+    persisted entries only and are not exposed in the response, with capped flags present
+    only when their cap is exceeded and otherwise absent. The implemented index document is
+    the version 2 document, which always assigns `database_id`, `port`, and `model_stamp`.
+14. tmdl-validate: `tmdl-validate` `file` may be empty when no document is known; non-empty
+    paths are relative with forward slashes. `valid` is exactly no errors and no missing
+    refs; orphans do not affect validity. `line` is omitted when unknown.
+15. Snapshots: `snapshot-save` rejects an empty `queries` array, while `snapshot-compare`
+    accepts an empty array and can return only `MISSING` entries for saved queries. Initial
+    stale stamp turns DIFF into `STALE_DATA` and leaves SAME as SAME; refresh movement during
+    compare turns SAME or DIFF into `STALE_DATA`. `MISSING` entries follow requested entries,
+    ordinal-sorted by saved id and only for safe ids. Save publishes a whole replacement
+    document only when at least one query succeeds and refresh stamp is stable. All-fail save
+    leaves any existing baseline untouched and creates no new file. Refresh movement during
+    save publishes nothing and would-be `SAVED` entries become `ERROR/OTHER`.
+16. Refresh: `refresh` `PASS` and M-partition `UNSUPPORTED` are `ok:true`; other failures
+    use the error envelope, including unknown table and empty `tables`. Optional `objects`
+    appears only on PASS with captured trace.

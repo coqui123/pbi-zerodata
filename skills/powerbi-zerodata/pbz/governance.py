@@ -3,12 +3,14 @@ the mirror by object name (then diff / validate / push). Role members and transl
 like personal names are tokenized again on the next pull. Output: names and counts only."""
 from __future__ import annotations
 
+from collections import Counter
+import copy
 import json
 import os
 import re
 
-from . import deps, lexers, tmdl, tokens
-from .common import PbzError, definition_root, commit_bytes, preflight_regular, read_checked, read_text, write_text, list_names
+from . import deps, lexers, mirror_txn, tmdl, tokens
+from .common import PbzError, definition_root, commit_bytes, preflight_regular, read_checked, read_text, sha, write_text, list_names
 from .tokens import TOKEN_RE, TokenMap, apply_edits
 
 CODE_RE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
@@ -1045,23 +1047,393 @@ def _member_token(ws, member: str) -> str:
     return token
 
 
-def role_member(ws, project, name: str, action: str, member: str) -> dict:
-    mdef, model = _model(project)
-    rel, doc, node = _role(mdef, model, name)
-    text = doc.text
-    eol = _eol(text)
-    mem = [c for c in node.children if c.kind == "member"]
+_PII_TOKEN_RE = re.compile(r"^«pii#([0-9]+)»$")
+
+
+def _role_member_error(code: str, detail: str) -> PbzError:
+    """A sanitized error with no chained cause or context attached."""
+    error = PbzError(code, detail)
+    error.__cause__ = None
+    error.__context__ = None
+    error.__suppress_context__ = True
+    return error
+
+
+def _direct_members(node) -> list:
+    return [child for child in node.children if child.kind == "member"]
+
+
+def _member_counter(node) -> Counter:
+    return Counter(child.name for child in _direct_members(node))
+
+
+def _all_roles(model) -> list:
+    return [(rel, node) for rel, doc in model.docs.items()
+            for node in doc.nodes if node.kind == "role"]
+
+
+def _structural_role_check(doc, node) -> None:
+    """Refuse text that would make member insertion ownership ambiguous.
+
+    The scan runs from the role declaration to the next top-level
+    declaration, because a zero-tab property or a stray description can
+    sit outside the parser block span while still belonging to the role
+    in any reading that matters. Fenced and unfenced expression regions
+    and sibling descriptions owned by the next declaration are preserved.
+    """
+    span = tmdl.block_span(doc, node)
+    descendant_ids = {id(node)}
+    stack = list(node.children)
+    while stack:
+        child = stack.pop()
+        descendant_ids.add(id(child))
+        stack.extend(child.children)
+    following = [other.line for other in doc.nodes
+                 if other.indent == 0 and other.line > node.line]
+    end_line = min(following) if following else len(doc.lines)
+    for index in range(node.line + 1, end_line):
+        offset, content = doc.lines[index]
+        stripped = content.strip()
+        if not stripped:
+            continue
+        if any(region.prop != "description" and region.start <= offset < region.end
+               for region in doc.regions):
+            continue
+        if stripped.startswith("///"):
+            owners = [region.node for region in doc.regions
+                      if region.prop == "description"
+                      and offset <= region.start < offset + len(content)]
+            if not owners:
+                raise PbzError("REFUSED", "unowned TMDL description in role block")
+            if any(id(owner) in descendant_ids for owner in owners) \
+                    and not span[0] <= offset < span[1]:
+                raise PbzError("REFUSED", "ambiguous TMDL description in role block")
+            continue
+        if not content.startswith("\t") and (
+                re.match(r"[A-Za-z]+\s*[:=]", stripped)
+                or re.fullmatch(r"[A-Za-z]+", stripped)):
+            raise PbzError("REFUSED", "zero-tab property or flag in role block")
+
+
+def _select_role(model, name: str):
+    roles = _all_roles(model)
+    hits = [(index, rel, node) for index, (rel, node) in enumerate(roles)
+            if node.name.lower() == name.lower()]
+    if not hits:
+        raise PbzError("NOT_FOUND", "role not found")
+    if len(hits) != 1:
+        raise PbzError("REFUSED", "duplicate role declaration")
+    index, rel, node = hits[0]
+    doc = model.docs[rel]
+    if doc.unclosed_fence:
+        raise PbzError("REFUSED", "unclosed TMDL expression fence")
+    if node.parent is not None or node.indent != 0:
+        raise PbzError("REFUSED", "nested or indented role declaration")
+    _structural_role_check(doc, node)
+    return index, rel, doc, node, roles
+
+
+def _verify_role_candidate(model, rel, doc, node, target_index, original_roles,
+                           candidate, action, token, span_check) -> None:
+    """Reparse-verify a candidate before any persistence.
+
+    Text outside the insertion or removal span must be byte-identical,
+    exactly one target role must remain, the target member multiset must
+    move by exactly the one token, and every other role member multiset
+    must be unchanged.
+    """
+    refused = PbzError("REFUSED", "role member edit could not be verified")
+    if candidate == doc.text:
+        raise refused
     if action == "add":
-        token = _member_token(ws, member)
-        if any(c.name.lower() == token.lower() for c in mem):
+        insert_at, inserted = span_check
+        if candidate[:insert_at] != doc.text[:insert_at] \
+                or candidate[insert_at:insert_at + len(inserted)] != inserted \
+                or candidate[insert_at + len(inserted):] != doc.text[insert_at:]:
+            raise refused
+    else:
+        start, end = span_check
+        if candidate != doc.text[:start] + doc.text[end:]:
+            raise refused
+    texts = {other_rel: other_doc.text for other_rel, other_doc in model.docs.items()}
+    texts[rel] = candidate
+    candidate_model = None
+    error = None
+    try:
+        candidate_model = tmdl.load_model("", texts=texts)
+    except Exception:
+        error = refused
+    if error is not None:
+        raise error
+    candidate_doc = candidate_model.docs.get(rel)
+    if candidate_doc is None or candidate_doc.unclosed_fence:
+        raise refused
+    candidate_roles = _all_roles(candidate_model)
+    if len(candidate_roles) != len(original_roles) or \
+            [(other_rel, other.name.lower()) for other_rel, other in candidate_roles] != \
+            [(other_rel, other.name.lower()) for other_rel, other in original_roles]:
+        raise refused
+    if sum(other.name.lower() == node.name.lower()
+           for _other_rel, other in candidate_roles) != 1:
+        raise refused
+    for index, ((_rel, original), (_crel, changed)) in enumerate(
+            zip(original_roles, candidate_roles)):
+        if index != target_index and _member_counter(changed) != _member_counter(original):
+            raise refused
+    original_counter = _member_counter(original_roles[target_index][1])
+    candidate_target = candidate_roles[target_index][1]
+    candidate_counter = _member_counter(candidate_target)
+    if action == "add":
+        expected = original_counter + Counter({token: 1})
+    else:
+        expected = original_counter - Counter({token: 1})
+    if candidate_counter != expected:
+        raise refused
+    original_total = sum(sum(_member_counter(other).values())
+                         for _rel, other in original_roles)
+    candidate_total = sum(sum(_member_counter(other).values())
+                          for _rel, other in candidate_roles)
+    if candidate_total != original_total + (1 if action == "add" else -1):
+        raise refused
+    if action == "add":
+        hits = [child for child in _direct_members(candidate_target)
+                if child.name == token]
+        if len(hits) != 1 or hits[0].indent != 1 \
+                or hits[0].parent is not candidate_target:
+            raise refused
+    elif token in candidate_counter:
+        raise refused
+
+
+def _validate_pii_token(tm, token: str, expected_value: str | None = None) -> str:
+    """Exact consistency for a supplied or derived pii token.
+
+    The token must be the canonical pii representation, the forward
+    record must be a raw pii mapping whose tmdl representation matches
+    the stored value, the canonical reverse key must resolve to exactly
+    this token, and the allocator counter must cover the ordinal. Any
+    inconsistency refuses sanitized with no repair attempted.
+    """
+    refused = PbzError("REFUSED", "member token is not a compatible pii token")
+    match = _PII_TOKEN_RE.fullmatch(token or "")
+    if match is None:
+        raise refused
+    ordinal = int(match.group(1))
+    if ordinal < 1 or token != f"«pii#{ordinal}»":
+        raise refused
+    data = getattr(tm, "data", None)
+    if not isinstance(data, dict):
+        raise refused
+    forward = data.get("tokens")
+    reverse = data.get("keys")
+    counters = data.get("next")
+    if not isinstance(forward, dict) or not isinstance(reverse, dict) \
+            or not isinstance(counters, dict):
+        raise refused
+    record = forward.get(token)
+    if not isinstance(record, dict):
+        raise refused
+    value = record.get("value")
+    raws = record.get("raws")
+    if record.get("label") != "pii" or record.get("kind") != "raw" \
+            or not isinstance(value, str) or not value \
+            or "\n" in value or "\r" in value or TOKEN_RE.fullmatch(value) \
+            or (expected_value is not None and value != expected_value) \
+            or not isinstance(raws, dict) or raws.get("tmdl") != value:
+        raise refused
+    if reverse.get(f"raw\0pii\0{sha(value)}\0tmdl") != token:
+        raise refused
+    counter = counters.get("pii")
+    existing_ordinals = [int(found.group(1)) for found in
+                         (_PII_TOKEN_RE.fullmatch(other) for other in forward)
+                         if found is not None]
+    if isinstance(counter, bool) or not isinstance(counter, int) \
+            or counter < ordinal or counter < max(existing_ordinals, default=0):
+        raise refused
+    return value
+
+
+def _load_token_map(ws):
+    tm = None
+    error = None
+    try:
+        tm = TokenMap(ws.private)
+    except Exception:
+        error = _role_member_error("FAILED", "token map could not be loaded")
+    if error is not None:
+        raise error
+    return tm
+
+
+def _persist_token_map(ws, tm, token: str, expected_value: str) -> None:
+    """Make the exact mapping durable before any mirror publication.
+
+    A clean confirmed map needs no save. Otherwise save, and if that
+    save raises, reload, verify the exact mapping, and complete the
+    durability protocol by saving the reloaded map again. Readback
+    alone never authorizes publication. After a successful save the
+    mapping is reloaded and verified confirmed before returning.
+    """
+    if not getattr(tm, "dirty", True) and not getattr(tm, "_unconfirmed", True):
+        return
+    error = None
+    try:
+        tm.save()
+    except Exception:
+        try:
+            reloaded = TokenMap(ws.private)
+            _validate_pii_token(reloaded, token, expected_value)
+            reloaded.save()
+            _validate_pii_token(reloaded, token, expected_value)
+            if getattr(reloaded, "_unconfirmed", True):
+                raise PbzError("FAILED", "token map durability is unconfirmed")
+        except Exception:
+            error = _role_member_error(
+                "FAILED", "token map durability could not be established")
+    if error is not None:
+        raise error
+    try:
+        reloaded = TokenMap(ws.private)
+        _validate_pii_token(reloaded, token, expected_value)
+        if getattr(reloaded, "_unconfirmed", True):
+            raise PbzError("FAILED", "token map durability is unconfirmed")
+    except Exception:
+        error = _role_member_error(
+            "FAILED", "token map durability could not be established")
+    if error is not None:
+        raise error
+
+
+def _role_member_locked(ws, project, name: str, action: str, member: str) -> dict:
+    """Role member edit with both locks held and the model re-read."""
+    mdef, model = _model(project)
+    target_index, rel, doc, node, roles = _select_role(model, name)
+    mem = _direct_members(node)
+    if action == "remove":
+        hits = [child for child in mem if child.name.lower() == member.lower()]
+        if not hits:
+            raise PbzError("NOT_FOUND", "member not found")
+        if len(hits) != 1:
+            raise PbzError("REFUSED", "duplicate member token in role")
+        hit = hits[0]
+        start, end = tmdl.block_span(doc, hit)
+        for offset, content in doc.lines:
+            if start <= offset < end and content.strip().startswith("///") \
+                    and not any(region.prop != "description"
+                                and region.start <= offset < region.end
+                                for region in doc.regions):
+                raise PbzError("REFUSED", "member block carries a description")
+        tmdl.refuse_out_of_span_description(doc, hit)
+        candidate = apply_edits(doc.text, [(start, end, "")])
+        _verify_role_candidate(model, rel, doc, node, target_index, roles,
+                               candidate, action, hit.name, (start, end))
+        _commit_texts(mdef, {rel: candidate})
+        return {"verb": "role", "action": "member-removed", "role": node.name,
+                "members": len(mem) - 1}
+    supplied = TOKEN_RE.fullmatch(member) is not None
+    tm = None
+    token = member
+    expected_value = None
+    if supplied:
+        if any(child.name.lower() == token.lower() for child in mem):
             return {"verb": "role", "action": "unchanged", "role": node.name}
-        text = text.rstrip("\r\n") + eol + eol + f"\tmember {_q(token)}" + eol
-        _write(mdef, rel, text)
-        return {"verb": "role", "action": "member-added", "role": node.name, "members": len(mem) + 1,
-                "note": "the member is stored as a token"}
-    hit = next((c for c in mem if c.name == member or c.name.lower() == member.lower()), None)
-    if hit is None:
-        raise PbzError("NOT_FOUND", "member (pass the token shown in the mirror)")
-    text = apply_edits(text, [tmdl.block_span(doc, hit) + ("",)])
-    _write(mdef, rel, text)
-    return {"verb": "role", "action": "member-removed", "role": node.name, "members": len(mem) - 1}
+    else:
+        tm = _load_token_map(ws)
+        pre_existing = {}
+        pre_data = copy.deepcopy(getattr(tm, "data", None))
+        if isinstance(pre_data, dict) and isinstance(pre_data.get("tokens"), dict):
+            pre_existing = pre_data["tokens"]
+        error = None
+        try:
+            token = tm.raw("pii", member, "tmdl")
+        except Exception:
+            error = _role_member_error("FAILED", "member token could not be derived")
+        if error is not None:
+            raise error
+        if not isinstance(token, str) or _PII_TOKEN_RE.fullmatch(token) is None:
+            raise PbzError("REFUSED", "member token is not a compatible pii token")
+        if token in pre_existing:
+            # Derivation must never reissue a token that already named a
+            # different identity, even if an inconsistent counter made
+            # the allocator hand it out again in memory.
+            prior = pre_existing[token]
+            prior_raws = prior.get("raws") if isinstance(prior, dict) else None
+            if not isinstance(prior, dict) or prior.get("label") != "pii" \
+                    or prior.get("kind") != "raw" or prior.get("value") != member \
+                    or (isinstance(prior_raws, dict)
+                        and prior_raws.get("tmdl") not in (None, member)):
+                raise PbzError("REFUSED", "member token is not a compatible pii token")
+        if token in pre_existing:
+            snapshot = type("Snapshot", (), {"data": pre_data})()
+            _validate_pii_token(snapshot, token, member)
+        if any(child.name.lower() == token.lower() for child in mem):
+            if token not in pre_existing:
+                raise PbzError("REFUSED", "member token is not a compatible pii token")
+            return {"verb": "role", "action": "unchanged", "role": node.name}
+        if token not in pre_existing and any(
+                token in other_doc.text for other_doc in model.docs.values()):
+            raise PbzError("REFUSED", "member token is not a compatible pii token")
+        expected_value = member
+    line = f"\tmember {_q(token)}"
+    eol = _eol(doc.text)
+    candidate = _append_child(doc.text, doc, node, line)
+    if doc.text and not doc.text.endswith("\n") and candidate.endswith(eol):
+        candidate = candidate[:-len(eol)]
+    span = tmdl.block_span(doc, node)
+    insert_at = span[0] + len(doc.text[span[0]:span[1]].rstrip("\r\n"))
+    _verify_role_candidate(model, rel, doc, node, target_index, roles,
+                           candidate, action, token, (insert_at, eol + line))
+    if supplied:
+        tm = _load_token_map(ws)
+        expected_value = _validate_pii_token(tm, token)
+    else:
+        _validate_pii_token(tm, token, expected_value)
+    _persist_token_map(ws, tm, token, expected_value)
+    _commit_texts(mdef, {rel: candidate})
+    return {"verb": "role", "action": "member-added", "role": node.name,
+            "members": len(mem) + 1, "note": "the member is stored as a token"}
+
+
+def role_member(ws, project, name: str, action: str, member: str) -> dict:
+    """Add or remove a role member as an owned, verified edit.
+
+    The mirror transaction takes the project commit lock first, then
+    the workspace allocator lock is held inside it while the model is
+    re-read, the candidate is reparse-verified, any token mapping is
+    made durable, and the mirror write is enlisted in the transaction
+    journal. Errors are sanitized: no raw member identity, reverse
+    key, or token-map contents ever reach a diagnostic.
+    """
+    if action not in ("add", "remove"):
+        raise PbzError("BAD_REQUEST", "action is add or remove")
+    if not isinstance(name, str) or not name.strip():
+        raise PbzError("BAD_REQUEST", "role name is required")
+    if not isinstance(member, str) or not member:
+        raise PbzError("BAD_REQUEST", "member is required")
+
+    def operation():
+        with tokens.WorkspaceLock(ws.private):
+            return _role_member_locked(ws, project, name, action, member)
+
+    result = None
+    error = None
+    try:
+        result = mirror_txn.transaction(ws.mirror, operation, ws=ws, project=project)
+    except PbzError as exc:
+        generic = {
+            "FAILED": "role member edit failed",
+            "RECOVERY_REQUIRED": "role member edit requires recovery",
+            "COMMIT_BUSY": "role member edit is busy",
+            "UNSAFE_PATH": "refusing to write through a link",
+        }
+        if exc.code in ("BAD_REQUEST", "NOT_FOUND", "REFUSED", "NO_MIRROR") \
+                and exc.detail and member not in exc.detail and len(exc.detail) <= 160:
+            detail = exc.detail
+        else:
+            detail = generic.get(exc.code, "role member edit failed")
+        error = _role_member_error(exc.code, detail)
+    except Exception:
+        error = _role_member_error("FAILED", "role member edit failed")
+    if error is not None:
+        raise error
+    return result
