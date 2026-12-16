@@ -14,6 +14,9 @@ from .tokens import ESC_TOKEN_RE, TOKEN_RE
 
 REPORT_AUTHOR = os.path.join(TOOLS_BIN, "powerbi-report-author.cmd")
 
+# Tuple, not a set: membership must stay safe for unhashable JSON result values.
+_RECOGNIZED_SUCCESS = ("succeeded", "succeededWithWarnings")
+
 
 def retokenizer(tm, extra_prefixes=()):
     pairs = []
@@ -45,19 +48,27 @@ def retokenizer(tm, extra_prefixes=()):
     return scrub
 
 
-def _diagnostics(data) -> list[dict]:
+def _diagnostics(data, inherit=False) -> list[dict]:
     out = []
 
-    def visit(node):
+    def visit(node, inherited=None):
         if isinstance(node, dict):
             if "message" in node and isinstance(node["message"], str):
-                out.append(node)
+                if not inherit:
+                    out.append(node)
+                    return
+                item = dict(node)
+                if inherited and not item.get("severity") and not item.get("level"):
+                    item["severity"] = inherited
+                out.append(item)
                 return
-            for v in node.values():
-                visit(v)
+            sev = node.get("severity")
+            sev = sev if isinstance(sev, str) and sev else inherited
+            for value in node.values():
+                visit(value, sev)
         elif isinstance(node, list):
-            for v in node:
-                visit(v)
+            for value in node:
+                visit(value, inherited)
 
     visit(data)
     return out
@@ -117,19 +128,31 @@ def report_author(stage: str, project, scrub, *, schema_only=False) -> list[dict
         summary = data.get("data", {}) if isinstance(data, dict) else {}
         if not isinstance(summary, dict):
             summary = {}
-        for d in _diagnostics(data):
+        raw_diagnostics = _diagnostics(data)
+        # Inherit nested severity only on a recognized-success summary with no
+        # explicit error diagnostic: an unlabeled child of a warning parent can
+        # be a genuine error (hosted vendor control), and the fail-closed error
+        # default must be preserved whenever the response is not a clean
+        # success. Explicit means severity, then level, truthy and
+        # error-prefixed; the unlabeled default never counts.
+        explicit_error = any(
+            (value := d.get("severity") or d.get("level"))
+            and str(value).lower().startswith("err")
+            for d in raw_diagnostics)
+        inherit = summary.get("result") in _RECOGNIZED_SUCCESS and not explicit_error
+        for d in (_diagnostics(data, inherit=True) if inherit else raw_diagnostics):
             sev = str(d.get("severity") or d.get("level") or "error").lower()
             sev = "error" if sev.startswith("err") else ("warning" if sev.startswith("warn") else "info")
             where = d.get("path") or d.get("file") or d.get("location") or "report"
             res.append({"severity": sev, "code": scrub(str(d.get("code") or d.get("rule") or "PBIR")),
                         "where": scrub(str(where)), "message": scrub(d["message"])})
-        if summary.get("result") and summary.get("result") != "succeeded" and not res:
+        if summary.get("result") and summary.get("result") not in _RECOGNIZED_SUCCESS and not res:
             res.append({"severity": "error", "code": "PBIR_INVALID", "where": "report",
                         "message": f"{summary.get('errorCount', '?')} error(s)"})
         if p.returncode != 0 and not any(f["severity"] == "error" for f in res):
             res.append({"severity": "error", "code": "REPORT_VALIDATOR_FAILED", "where": "report",
                         "message": "validator returned an unsuccessful exit status"})
-        if not any(f["severity"] == "error" for f in res) and summary.get("result") != "succeeded":
+        if not any(f["severity"] == "error" for f in res) and summary.get("result") not in _RECOGNIZED_SUCCESS:
             res.append({"severity": "error", "code": "REPORT_VALIDATOR_RESPONSE", "where": "report",
                         "message": "validator did not provide a recognized successful response"})
         if not any(f["severity"] == "error" for f in res):

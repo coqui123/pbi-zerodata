@@ -172,6 +172,131 @@ class ValidatorTests(unittest.TestCase):
         findings = self.run_validator(SimpleNamespace(returncode=0, stdout=b'{"data":{"result":"succeeded"}}'))
         self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
 
+    def test_nested_warnings_inherit_parent_severity(self):
+        payload = {'data': {'result': 'succeededWithWarnings', 'diagnostics': [
+            {'severity': 'warning', 'items': [{'message': 'nested one'}, {'message': 'nested two'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['nested one']['severity'], 'warning')
+        self.assertEqual(by_message['nested two']['severity'], 'warning')
+        self.assertFalse(any(f['severity'] == 'error' for f in findings))
+        self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_explicit_child_severity_and_level_are_preserved(self):
+        payload = {'data': {'result': 'succeededWithWarnings', 'diagnostics': [
+            {'severity': 'warning', 'items': [
+                {'message': 'explicit error', 'severity': 'error'},
+                {'message': 'explicit level', 'level': 'warning'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['explicit error']['severity'], 'error')
+        self.assertEqual(by_message['explicit level']['severity'], 'warning')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+        payload = {'data': {'result': 'succeeded', 'diagnostics': [
+            {'severity': 'error', 'items': [{'message': 'level wins', 'level': 'warning'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['level wins']['severity'], 'warning')
+
+    def test_warning_success_without_items_is_recognized(self):
+        findings = self.run_validator(SimpleNamespace(
+            returncode=0, stdout=b'{"data":{"result":"succeededWithWarnings"}}'))
+        self.assertFalse(any(f['code'] == 'PBIR_INVALID' for f in findings))
+        self.assertFalse(any(f['code'] == 'REPORT_VALIDATOR_RESPONSE' for f in findings))
+        self.assertFalse(any(f['severity'] == 'error' for f in findings))
+        self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_failed_and_unrecognized_results_still_error(self):
+        for result in ('failed', 'unrecognizedExample'):
+            with self.subTest(result=result):
+                payload = {'data': {'result': result}}
+                findings = self.run_validator(SimpleNamespace(
+                    returncode=0, stdout=json.dumps(payload).encode()))
+                self.assertTrue(any(f['code'] == 'PBIR_INVALID' and f['severity'] == 'error'
+                                    for f in findings))
+                self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_nonzero_exit_warning_success_still_fails(self):
+        findings = self.run_validator(SimpleNamespace(
+            returncode=1, stdout=b'{"data":{"result":"succeededWithWarnings"}}'))
+        self.assertTrue(any(f['code'] == 'REPORT_VALIDATOR_FAILED' for f in findings))
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_non_string_results_still_error_without_raising(self):
+        for result, code in ((['unexpected'], 'PBIR_INVALID'),
+                             ({'unexpected': True}, 'PBIR_INVALID'),
+                             ([], 'REPORT_VALIDATOR_RESPONSE'),
+                             ({}, 'REPORT_VALIDATOR_RESPONSE')):
+            with self.subTest(result=result):
+                payload = {'data': {'result': result}}
+                findings = self.run_validator(SimpleNamespace(
+                    returncode=0, stdout=json.dumps(payload).encode()))
+                self.assertTrue(any(f['code'] == code and f['severity'] == 'error'
+                                    for f in findings))
+                self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_empty_string_ancestor_does_not_erase_inheritance(self):
+        payload = {'data': {'result': 'succeededWithWarnings', 'diagnostics': [
+            {'severity': 'warning', 'items': [
+                {'severity': '', 'items': [
+                    {'message': 'plain child'},
+                    {'message': 'falsy child', 'severity': ''}]}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['plain child']['severity'], 'warning')
+        self.assertEqual(by_message['falsy child']['severity'], 'warning')
+        self.assertFalse(any(f['severity'] == 'error' for f in findings))
+        self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_nonzero_exit_success_still_fails(self):
+        findings = self.run_validator(SimpleNamespace(
+            returncode=1, stdout=b'{"data":{"result":"succeeded"}}'))
+        self.assertTrue(any(f['code'] == 'REPORT_VALIDATOR_FAILED' for f in findings))
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_warning_parent_child_stays_error_on_failed_summary(self):
+        payload = {'data': {'result': 'failed', 'diagnostics': [
+            {'severity': 'warning', 'items': [
+                {'message': 'page.json missing displayName',
+                 'path': 'definition/pages/control/page.json'}]},
+            {'severity': 'error',
+             'message': "Schema validation: / must have required property 'displayName'"}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['page.json missing displayName']['severity'], 'error')
+        self.assertEqual(
+            by_message["Schema validation: / must have required property 'displayName'"]['severity'],
+            'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_nested_warnings_inherit_on_plain_success(self):
+        payload = {'data': {'result': 'succeeded', 'diagnostics': [
+            {'severity': 'warning', 'items': [{'message': 'plain success child'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['plain success child']['severity'], 'warning')
+        self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_explicit_error_blocks_inheritance_on_warning_success(self):
+        payload = {'data': {'result': 'succeededWithWarnings', 'diagnostics': [
+            {'severity': 'warning', 'items': [{'message': 'unlabeled child A'}]},
+            {'severity': 'error', 'message': 'explicit error B'}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['unlabeled child A']['severity'], 'error')
+        self.assertEqual(by_message['explicit error B']['severity'], 'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_level_error_blocks_inheritance_regardless_of_order(self):
+        payload = {'data': {'result': 'succeeded', 'diagnostics': [
+            {'level': 'error', 'message': 'level error B'},
+            {'severity': 'warning', 'items': [{'message': 'unlabeled child A'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['unlabeled child A']['severity'], 'error')
+        self.assertEqual(by_message['level error B']['severity'], 'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
 
 class TransactionTests(unittest.TestCase):
     def setUp(self):
