@@ -1522,18 +1522,24 @@ def main() -> int:
     style._objects_for = lambda ws, project, vt: (
         {"values": {"fontColor": "text", "fontSize": "numeric"}}, "contract")
     try:
+        def unscoped4(vid):
+            doc = json.load(open(mpath4(vid), encoding="utf-8"))
+            for e in doc["visual"]["objects"]["values"]:
+                if not e.get("selector"):
+                    return e["properties"]
+            return {}
         do4("v_light", sets=["values.fontColor=match:backColor:foo:bar", "values.fontSize=14"])
-        check(props4("v_light").get("fontColor") ==
+        check(unscoped4("v_light").get("fontColor") ==
               {"expr": {"Literal": {"Value": "'match:backColor:foo:bar'"}}},
-              f"N-06 non-color fontColor text: {props4('v_light').get('fontColor')}")
-        check(props4("v_light").get("fontSize") ==
+              f"N-06 non-color fontColor text: {unscoped4('v_light').get('fontColor')}")
+        check(unscoped4("v_light").get("fontSize") ==
               {"expr": {"Literal": {"Value": "14D"}}},
-              f"N-06 non-color combined fontSize: {props4('v_light').get('fontSize')}")
+              f"N-06 non-color combined fontSize: {unscoped4('v_light').get('fontSize')}")
         do4("v_light", sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
-        check(props4("v_light").get("fontColor") ==
+        check(unscoped4("v_light").get("fontColor") ==
               {"expr": {"Literal": {"Value":
                "'rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A'"}}},
-              f"N-06 non-color fontColor rules text: {props4('v_light').get('fontColor')}")
+              f"N-06 non-color fontColor rules text: {unscoped4('v_light').get('fontColor')}")
     finally:
         style._objects_for = real_objects_for
 
