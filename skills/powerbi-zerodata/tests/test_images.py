@@ -27,7 +27,7 @@ import zlib
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import author, common, images, mirror, pbircheck, style, validate  # noqa: E402
+from pbz import author, common, images, mirror, pbircheck, repair, style, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -479,6 +479,338 @@ def main() -> int:
     check(validate_problems([{"severity": "error", "code": "X"}]),
           "T51-2 witness: validation errors must be flagged")
     check(final_push_problems("PUSHED"), "T51-2 witness: a final PUSHED result must be flagged")
+
+    # ---------------------------------------------------------------- PKG-N-08 registration classes
+    # Registered / genuine-missing / opaque fixture classes, unreadable
+    # registration structure, and repair span preservation + idempotence.
+    # Synthetic report dirs only; exact finding-code sets per case.
+    import types as _types
+
+    def n08_report(root, report, page_objects=None, rr_files=(), raw_report=None):
+        rep = os.path.join(root, "R.Report")
+        os.makedirs(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1"), exist_ok=True)
+        if raw_report is not None:
+            with open(os.path.join(rep, "definition", "report.json"), "w", encoding="utf-8") as f:
+                f.write(raw_report)
+        elif report is not None:
+            save(os.path.join(rep, "definition", "report.json"), report)
+        save(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+             {"name": "p1", "displayName": "Page 1", "objects": page_objects or {}})
+        save(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
+             {"name": "v1", "visual": {"visualType": "image", "objects": {}}})
+        for name in rr_files:
+            p = os.path.join(rep, "StaticResources", "RegisteredResources", name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(png(2, 2))
+        return rep
+
+    def n08_codes(rep):
+        out = []
+        try:
+            images.check(lambda sev, code, where, msg: out.append((sev, code)), rep,
+                         lambda n: os.path.isfile(os.path.join(rep, "StaticResources", "RegisteredResources", n)))
+        except Exception as e:  # a crash is a named failure, not a suite abort
+            return {f"RAISED:{type(e).__name__}"}
+        return {c for sev, c in out if sev == "error"}
+
+    def n08_bg(rpi, flat=False):
+        url = {"expr": {"ResourcePackageItem": rpi}}
+        inner = {"url": url} if flat else {"image": {"name": {"expr": {"Literal": {"Value": "'x'"}}}, "url": url}}
+        return {"background": [{"properties": {"image": inner}}]}
+
+    def n08_rpi(item="logo123456.png", pkg="RegisteredResources", ptype=1):
+        return {"PackageName": pkg, "PackageType": ptype, "ItemName": item}
+
+    def n08_reg(items, name="RegisteredResources", ptype="RegisteredResources"):
+        return {"resourcePackages": [{"name": name, "type": ptype, "items": items}]}
+
+    n08_item = {"name": "logo123456.png", "path": "logo123456.png", "type": "Image"}
+    n08_tmp = tempfile.mkdtemp(prefix="pbz-n08-")
+    n08_n = [0]
+
+    def n08_case(label, report, objs=None, rr=(), raw=None, expect=frozenset()):
+        n08_n[0] += 1
+        rep = n08_report(os.path.join(n08_tmp, f"c{n08_n[0]}"), report, objs, rr, raw_report=raw)
+        got = n08_codes(rep)
+        check(got == set(expect), f"N08 {label}: expected {sorted(expect)}, got {sorted(got)}")
+
+    # control: registered class stays clean
+    n08_case("registered+file+ref", n08_reg([n08_item]), n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("registered unused", n08_reg([n08_item]), None, rr=["logo123456.png"])
+    n08_case("package matched by type", n08_reg([n08_item], name="SomethingElse"),
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("duplicate identical", n08_reg([n08_item, dict(n08_item)]),
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("duplicate conflicting last wins ok",
+             n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}, n08_item]),
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("duplicate conflicting last wins path",
+             n08_reg([n08_item, {"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
+    n08_case("cross-package duplicate last wins ok",
+             {"resourcePackages": [
+                 {"name": "RegisteredResources", "type": "RegisteredResources",
+                  "items": [{"name": "logo123456.png", "path": "other.png", "type": "Image"}]},
+                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("non-object sibling package entry",
+             {"resourcePackages": ["junk", {"name": "RegisteredResources", "type": "RegisteredResources",
+                                            "items": [n08_item]}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    n08_case("other package type not 1 ignored", n08_reg([n08_item]),
+             n08_bg(n08_rpi(pkg="CustomVisualPkg", ptype=0)), rr=["logo123456.png"])
+    n08_case("second package registration", {"resourcePackages": [
+                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": []},
+                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"])
+    # genuine missing: codes unchanged
+    n08_case("registered file missing", n08_reg([n08_item]), n08_bg(n08_rpi()),
+             expect={"PBIR_IMAGE_MISSING"})
+    n08_case("ref unregistered absent packages", {}, n08_bg(n08_rpi()), rr=["logo123456.png"],
+             expect={"PBIR_IMAGE_NOT_REGISTERED"})
+    n08_case("path differs", n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
+    n08_case("bad item name", n08_reg([{"name": "..\\..\\evil.png", "path": "..\\..\\evil.png", "type": "Image"}]),
+             None, expect={"PBIR_IMAGE_NAME"})
+    n08_case("flat property", n08_reg([n08_item]), n08_bg(n08_rpi(), flat=True),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_FLAT"})
+    n08_case("package type 0", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=0)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+    n08_case("package type missing", n08_reg([n08_item]),
+             n08_bg({"PackageName": "RegisteredResources", "ItemName": "logo123456.png"}),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+    # opaque references: distinguishable, never a crash
+    n08_case("opaque ItemName missing", n08_reg([n08_item]),
+             n08_bg({"PackageName": "RegisteredResources", "PackageType": 1}),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque ItemName int", n08_reg([n08_item]), n08_bg(n08_rpi(item=42)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque ItemName object", n08_reg([n08_item]), n08_bg(n08_rpi(item={"x": 1})),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque ItemName empty", n08_reg([n08_item]), n08_bg(n08_rpi(item="")),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque ItemName whitespace", n08_reg([n08_item]), n08_bg(n08_rpi(item="   ")),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque PackageName missing type 1", n08_reg([n08_item]),
+             n08_bg({"PackageType": 1, "ItemName": "logo123456.png"}),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque PackageName int type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg=7)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque PackageName other type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg="OtherPkg")),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+    n08_case("opaque plus bad type", n08_reg([n08_item]), n08_bg(n08_rpi(item=42, ptype=0)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_PACKAGE_TYPE"})
+    n08_case("opaque plus flat", n08_reg([n08_item]), n08_bg(n08_rpi(item=42), flat=True),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
+    # unreadable registration structure: one distinct error, no false absence
+    n08_case("unreadable report missing", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+             expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable report malformed", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+             raw="{not json", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable root not object", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+             raw="[]", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable resourcePackages null", {"resourcePackages": None}, n08_bg(n08_rpi()),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable resourcePackages object", {"resourcePackages": {"name": "RegisteredResources"}},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable items null",
+             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": None}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable items non-iterable",
+             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable items object",
+             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                    "items": {"name": "logo123456.png"}}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable item entry non-object",
+             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                    "items": ["logo123456.png"]}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable Image entry name missing",
+             n08_reg([{"path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable Image entry name int",
+             n08_reg([{"name": 42, "path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable beside readable package",
+             {"resourcePackages": [
+                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]},
+                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
+             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+    n08_case("unreadable plus opaque ref", {"resourcePackages": None}, n08_bg(n08_rpi(item=42)),
+             rr=["logo123456.png"],
+             expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE", "PBIR_IMAGE_OPAQUE"})
+
+    # repair: span preservation, idempotence, refusal atomicity
+    def n08_tree(root):
+        out = {}
+        for cur, _dirs, files in os.walk(root):
+            for fn in files:
+                p = os.path.join(cur, fn)
+                out[os.path.relpath(p, root)] = sha(p)
+        return out
+
+    def n08_mirror(label):
+        root = os.path.join(n08_tmp, label)
+        mirror = os.path.join(root, "mirror")
+        rep = os.path.join(mirror, "Canary.Report")
+        model = os.path.join(mirror, "Canary.SemanticModel")
+        os.makedirs(os.path.join(model, "definition", "tables"))
+        with open(os.path.join(model, "definition", "database.tmdl"), "w", encoding="utf-8") as f:
+            f.write("database\n\tcompatibilityLevel: 1600\n")
+        with open(os.path.join(model, "definition", "model.tmdl"), "w", encoding="utf-8") as f:
+            f.write("model Model\n\tculture: en-US\n\nref table T\n")
+        with open(os.path.join(model, "definition", "tables", "T.tmdl"), "w", encoding="utf-8") as f:
+            f.write("table T\n\tmeasure M = 1\n")
+        ws_ = _types.SimpleNamespace(mirror=mirror, private=os.path.join(root, "private"))
+        project_ = _types.SimpleNamespace(name="Canary", mirror_report=rep, mirror_model=model,
+                                          report_dir=os.path.join(root, "real", "Canary.Report"))
+        return root, mirror, rep, ws_, project_
+
+    def n08_write(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+    # helper-level preservation contract
+    preserve = getattr(images, "preserve_reference_spans", None)
+    check(preserve is not None, "N08 preserve_reference_spans exists")
+    if preserve is not None:
+        old = ('{"a": {"ResourcePackageItem": { "PackageType":1, "ItemName":42 }},'
+               ' "b": {"ResourcePackageItem": {"ItemName": 42,"PackageType": 1}}}')
+        rendered = ('{\n  "b": {\n    "ResourcePackageItem": {\n      "ItemName": 42,\n'
+                    '      "PackageType": 1\n    }\n  },\n  "a": {\n    "ResourcePackageItem": {\n'
+                    '      "ItemName": 42,\n      "PackageType": 1\n    }\n  }\n}')
+        try:
+            spliced = preserve(old, rendered)
+            seg_b = spliced[spliced.index('"b"'):spliced.index('"a"')]
+            seg_a = spliced[spliced.index('"a"'):]
+            check('{"ItemName": 42,"PackageType": 1}' in seg_b
+                  and '{ "PackageType":1, "ItemName":42 }' in seg_a,
+                  f"N08 reordered properties keep own bytes: {spliced}")
+        except Exception as e:
+            check(False, f"N08 reordered properties raised {type(e).__name__}: {e}")
+        for label, o, n in (
+                ("count mismatch", old, '{"a": {"ResourcePackageItem": {"ItemName": 42}}}'),
+                ("semantic mismatch", old, old.replace('"ItemName":42', '"ItemName":43')),
+                ("unscannable original", "{not json", rendered),
+                ("unscannable rendered", old, "{not json"),
+                ("sibling ambiguity",
+                 '{"x": [{"ResourcePackageItem": { "ItemName":42 }}, {"ResourcePackageItem": {"ItemName": 42}}]}',
+                 '{"x": [{"ResourcePackageItem": {"ItemName": 42}}, {"ResourcePackageItem": {"ItemName": 42}}]}')):
+            try:
+                preserve(o, n)
+                check(False, f"N08 helper {label} must refuse")
+            except PbzError as e:
+                check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
+            except Exception as e:
+                check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
+
+    # repair sequence: dry run on fresh broken mirror, real repair, second run
+    _root, n08_mirror_dir, n08_rep, n08_ws, n08_project = n08_mirror("repair-seq")
+    n08_write(os.path.join(n08_rep, "definition", "report.json"),
+              json.dumps(n08_reg([n08_item]), indent=2) + "\n")
+    n08_write(os.path.join(n08_rep, "definition", "pages", "pages.json"),
+              json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
+    span_opaque = '{ "PackageType":1,   "ItemName":42,"PackageName":"RegisteredResources" }'
+    span_nested = ('{"PackageName":"RegisteredResources","PackageType":1,"ItemName":'
+                   '{"ResourcePackageItem":  { "ItemName" : "inner999.png" }}}')
+    span_reg = '{"ItemName":"logo123456.png", "PackageType" : 1,"PackageName" :"RegisteredResources"}'
+    span_missing = '{ "ItemName" :"ghost123456.png","PackageName":"RegisteredResources","PackageType":1 }'
+    rr_path = os.path.join(n08_rep, "StaticResources", "RegisteredResources", "logo123456.png")
+    os.makedirs(os.path.dirname(rr_path), exist_ok=True)
+    with open(rr_path, "wb") as f:
+        f.write(png(2, 2))
+
+    def n08_splice(doc, spans):
+        text = json.dumps(doc, indent=4)
+        for token, span in spans:
+            text = text.replace(json.dumps(token), span)
+        json.loads(text)  # fixture must be valid JSON
+        return text + "\n"
+
+    def n08_img_obj(token):
+        return [{"properties": {"image": {"image": {"url": {"expr": {"ResourcePackageItem": token}}}}}}]
+
+    p1_text = n08_splice({"name": "WRONGNAME", "displayName": "Page 1",
+                          "objects": {"background": n08_img_obj("@@OPAQUE@@"),
+                                      "outspace": n08_img_obj("@@REG@@"),
+                                      "general": [{"properties": {"imageUrl": {"expr": {
+                                          "ResourcePackageItem": "@@NESTED@@"}}}}],
+                                      "header": n08_img_obj("@@MISSING@@")}},
+                         [("@@OPAQUE@@", span_opaque), ("@@REG@@", span_reg),
+                          ("@@NESTED@@", span_nested), ("@@MISSING@@", span_missing)])
+    p1_path = os.path.join(n08_rep, "definition", "pages", "p1", "page.json")
+    n08_write(p1_path, p1_text)
+    v1_text = n08_splice({"name": "v1", "visual": {"visualType": "image", "objects": {"general": [
+        {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@NESTED@@"}}}}]}}},
+        [("@@NESTED@@", span_nested)])
+    v1_path = os.path.join(n08_rep, "definition", "pages", "p1", "visuals", "v1", "visual.json")
+    n08_write(v1_path, v1_text)
+    p2_text = n08_splice({"name": "p2", "displayName": "Page 2",
+                          "objects": {"background": n08_img_obj("@@OPAQUE@@")}},
+                         [("@@OPAQUE@@", span_opaque)])
+    p2_path = os.path.join(n08_rep, "definition", "pages", "p2", "page.json")
+    n08_write(p2_path, p2_text)
+    h0 = n08_tree(n08_mirror_dir)
+    dry = repair.run(n08_ws, n08_project, dry_run=True)
+    check(dry["result"] == "DRY_RUN" and "PAGE_NAME_MISMATCH" in {f["code"] for f in dry["fixes"]},
+          f"N08 dry run reports pending fix: {dry}")
+    check(n08_tree(n08_mirror_dir) == h0, "N08 dry run changed bytes")
+    r1 = repair.run(n08_ws, n08_project)
+    check(r1["result"] == "REPAIRED" and load(p1_path)["name"] == "p1", f"N08 repair1: {r1}")
+    p1_after = text_of(p1_path)
+    seg = {}
+    keys = ['"background"', '"outspace"', '"general"', '"header"']
+    for i, k in enumerate(keys):
+        seg[k] = p1_after[p1_after.index(k):p1_after.index(keys[i + 1]) if i + 1 < len(keys) else len(p1_after)]
+    check(span_opaque in seg['"background"'] and span_reg in seg['"outspace"']
+          and span_nested in seg['"general"'] and span_missing in seg['"header"'],
+          "N08 staged page reference spans byte-identical at original properties")
+    check(load(p1_path)["objects"] == json.loads(p1_text)["objects"],
+          "N08 staged page references semantically unchanged, none added or dropped")
+    check(text_of(os.path.join(n08_rep, "definition", "report.json"))
+          == json.dumps(n08_reg([n08_item]), indent=2) + "\n",
+          "N08 registration byte-identical after repair")
+    check(span_nested in text_of(v1_path), "N08 nested reference span byte-identical")
+    check(text_of(p2_path) == p2_text, "N08 unstaged page wholly byte-identical")
+    h1 = n08_tree(n08_mirror_dir)
+    r2 = repair.run(n08_ws, n08_project)
+    check(r2["result"] == "NOTHING_TO_REPAIR" and n08_tree(n08_mirror_dir) == h1,
+          f"N08 repair2 idempotent: {r2}")
+
+    # repair refusal atomicity: earlier file stages, later file refuses
+    for label, fields in (("count mismatch", True), ("sibling ambiguity", False)):
+        _root, mdir, rep, ws_, project_ = n08_mirror("refuse-" + label.replace(" ", "-"))
+        n08_write(os.path.join(rep, "definition", "report.json"), "{}\n")
+        n08_write(os.path.join(rep, "definition", "pages", "pages.json"),
+                  json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
+        n08_write(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+                  json.dumps({"name": "WRONGNAME", "displayName": "Page 1", "objects": {}}, indent=2) + "\n")
+        n08_write(os.path.join(rep, "definition", "pages", "p2", "page.json"),
+                  json.dumps({"name": "p2", "displayName": "Page 2", "objects": {}}, indent=2) + "\n")
+        if fields:
+            proj = {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}},
+                                          "Property": "Missing"}},
+                    "queryRef": "T.Missing",
+                    "ResourcePackageItem": {"PackageName": "RegisteredResources",
+                                            "PackageType": 1, "ItemName": 42}}
+            visual = {"name": "v1", "visual": {"visualType": "card",
+                      "query": {"queryState": {"Values": {"projections": [proj]}}}, "objects": {}}}
+            n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
+                      json.dumps(visual, indent=2) + "\n")
+        else:
+            v_text = n08_splice({"name": "WRONGNAME", "visual": {"visualType": "image", "objects": {"general": [
+                {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@A@@"}}}},
+                {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@B@@"}}}}]}}},
+                [("@@A@@", '{ "ItemName":42 }'), ("@@B@@", '{"ItemName": 42}')])
+            n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"), v_text)
+        before = n08_tree(mdir)
+        refused(repair.run, ws_, project_, code="REFUSED", fields=fields)
+        check(n08_tree(mdir) == before, f"N08 repair refusal atomicity ({label})")
+    shutil.rmtree(n08_tmp, ignore_errors=True)
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))
