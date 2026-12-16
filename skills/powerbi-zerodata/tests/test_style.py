@@ -337,6 +337,957 @@ def main() -> int:
     check(any("fontSize" in (e.get("properties") or {}) for e in json.loads(text)["visual"]["objects"].get("values", [])),
           "N-17 case 15: values.fontSize did not land on the escaped-schema visual")
 
+    # ---------------------------------------------------------------- PKG-N-06: conditional font colors
+    # Design revision 5, unanimous council gate. Synthetic 2.13.0 tableEx fixtures modeled on
+    # tests/test_mirror.py ledger_visual, on the parity model (Sales.Total Sales). Canaries are planted
+    # inside the conditional expression, in a string comparison literal, in an unknown expr key, and in
+    # unrelated members; none may appear in show output, diagnostics, mirror output, or inventories.
+    import math as _math
+    from pbz import changes as _changes, layout as _layout, pathedit as _pathedit
+
+    CANARY = "CANARY-N06-7f3a"
+    tmp4 = tempfile.mkdtemp(prefix="pbzstyle-n06-")
+    root4 = os.path.join(tmp4, "ws")
+    test_parity.build(root4)
+    vdir4 = os.path.join(root4, "Parity.Report", "definition", "pages", "p1", "visuals")
+    MEAS = {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total Sales"}}
+    MEAS2 = {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Sales Copy"}}
+
+    def solid(hexv):
+        return {"solid": {"color": lit(f"'{hexv}'")}}
+
+    def nlit(v):
+        return {"Literal": {"Value": v}}
+
+    def cond(cases, default="#FFFFFF", field=None):
+        body = {"Cases": [{"Condition": {"Comparison": {"ComparisonKind": k, "Left": field or MEAS,
+                                                         "Right": nlit(f"{v}D")}},
+                           "Value": nlit(f"'{c}'")} for k, v, c in cases]}
+        if default is not None:
+            body["DefaultValue"] = nlit(f"'{default}'")
+        return {"solid": {"color": {"expr": {"Conditional": body}}}}
+
+    def grad(stops, field=None, extra=None):
+        names = ["min", "mid", "max"] if len(stops) == 3 else ["min", "max"]
+        rule = {("linearGradient3" if len(stops) == 3 else "linearGradient2"):
+                {n: {"color": nlit(f"'{c}'"), "value": nlit(v if isinstance(v, str) else f"{v}D")}
+                 for n, (v, c) in zip(names, stops)}}
+        fill = {"Input": field or MEAS, "FillRule": rule}
+        if extra:
+            fill.update(extra)
+        return {"solid": {"color": {"expr": {"FillRule": fill}}}}
+
+    def n06_doc(name, entries, schema_ver="2.13.0"):
+        return {"$schema": f"{schema}/visualContainer/{schema_ver}/schema.json", "name": name,
+                "position": {"x": 10, "y": 20, "z": 0, "width": 300, "height": 200},
+                "visual": {"visualType": "tableEx",
+                           "query": {"queryState": {"Values": {"projections": [
+                               {"field": MEAS, "queryRef": "Sales.Total Sales"},
+                               {"field": MEAS2, "queryRef": "Sales.Sales Copy"}]}},
+                                     "sortDefinition": {"sort": [{"field": MEAS, "direction": "Descending"}]}},
+                           "objects": {"values": entries},
+                           "visualContainerObjects": {"title": [{"properties":
+                               {"text": lit("'Ledger'")}}]},
+                           "expansionStates": [f"{CANARY}-expansion"]},
+                "filterConfig": {"filters": [{"name": "f1", "field": MEAS, "type": "Advanced",
+                                              "filter": {"Version": 2, "From": [{"Name": "s", "Entity": "Sales",
+                                                                                 "Type": 0}]}}]}}
+
+    def entry(props, meta="Sales.Total Sales"):
+        e = {"properties": props}
+        if meta:
+            e["selector"] = {"metadata": meta}
+        return e
+
+    def cond_raw(case_value, default):
+        body = {"Cases": [{"Condition": {"Comparison": {"ComparisonKind": 3, "Left": MEAS,
+                                                         "Right": nlit("0D")}},
+                           "Value": case_value}]}
+        if default is not None:
+            body["DefaultValue"] = default
+        return {"solid": {"color": {"expr": {"Conditional": body}}}}
+
+    def grad_raw(stops):
+        return {"solid": {"color": {"expr": {"FillRule": {
+            "Input": MEAS, "FillRule": {"linearGradient2": stops}}}}}}
+
+    THEME_VAL = {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": 0}}}
+    DARK_BG = cond([(3, 0, "#8B0000")])                     # [Total Sales] < 0 -> dark red, default white
+    fixtures = {
+        "v_rules": [entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")})],
+        "v_light": [entry({"backColor": cond([(3, 0, "#FFF2CC")], default="#8B0000"),
+                           "fontColor": solid("#FFFFFF")})],
+        "v_nodefault": [entry({"backColor": cond([(3, 0, "#8B0000")], default=None),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_solidbg": [entry({"backColor": solid("#8B0000"), "fontColor": solid("#FFFFFF")})],
+        "v_nobg": [entry({"fontColor": solid("#FFFFFF")})],
+        "v_otherentry": [entry({"fontColor": solid("#FFFFFF")}),
+                         entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}, meta="Sales.Sales Copy")],
+        "v_grad": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")]),
+                          "fontColor": solid("#FFFFFF")})],
+        "v_grad_rev": [entry({"backColor": grad([(-50, "#FFFFFF"), (150, "#8B0000")]),
+                              "fontColor": solid("#FFFFFF")})],
+        "v_grad3": [entry({"backColor": grad([(-50, "#8B0000"), (50, "#FFFFFF"), (150, "#FFFFFF")]),
+                           "fontColor": solid("#FFFFFF")})],
+        "v_grad_dld": [entry({"backColor": grad([(-50, "#8B0000"), (50, "#FFFFFF"), (150, "#8B0000")]),
+                              "fontColor": solid("#FFFFFF")})],
+        "v_grad_same": [entry({"backColor": grad([(-50, "#FFFFFF"), (150, "#FFF2CC")]),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_grad_null": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")],
+                                                 extra={"nullColoringStrategy":
+                                                        {"strategy": nlit("'noColor'")}}),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_grad_eq": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")]),
+                             "fontColor": solid("#FFFFFF")})],
+        "v_measbg": [entry({"backColor": {"solid": {"color": {"expr": MEAS}}},
+                            "fontColor": solid("#FFFFFF")})],
+        "v_colbg": [entry({"backColor": {"solid": {"color": {"expr":
+                           {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}},
+                                       "Property": "Amount"}}}}},
+                           "fontColor": solid("#FFFFFF")})],
+        "v_aggbg": [entry({"backColor": {"solid": {"color": {"expr":
+                           {"Aggregation": {"Expression": {"Column": {}}, "Function": 0}}}}},
+                           "fontColor": solid("#FFFFFF")})],
+        "v_unknownkey": [entry({"backColor": {"solid": {"color": {"expr": {f"{CANARY}Key": {}}}}},
+                                "fontColor": solid("#FFFFFF")})],
+        "v_strcase": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 0, "Left": MEAS,
+                                          "Right": nlit(f"'{CANARY}'")}},
+             "Value": nlit("'#8B0000'")}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                             "fontColor": solid("#FFFFFF")})],
+        "v_themecase": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 3, "Left": MEAS, "Right": nlit("0D")}},
+             "Value": {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": 0}}}}],
+            "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                               "fontColor": solid("#FFFFFF")})],
+        "v_condfont": [entry({"backColor": DARK_BG, "fontColor": cond([(3, 0, "#EEEEEE")], default="#222222")})],
+        "v_unknownfont": [entry({"backColor": DARK_BG,
+                                 "fontColor": {"solid": {"color": {"expr": {"Mystery": {}}}}}})],
+        "v_nofont": [entry({"backColor": DARK_BG})],
+        "v_grad_b": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")]),
+                            "fontColor": solid("#FFFFFF")})],
+        "v_grad_rev_b": [entry({"backColor": grad([(-50, "#FFFFFF"), (150, "#8B0000")]),
+                                "fontColor": solid("#FFFFFF")})],
+        "v_grad_double": [entry({"backColor": grad([(-50, "#FF0000"), (150, "#00FF00")]),
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_grad_close": [entry({"backColor": grad([("-0.001D", "#8B0000"), (0, "#FFFFFF"),
+                                                  ("0.001D", "#8B0000")]),
+                                "fontColor": solid("#FFFFFF")})],
+        "v_grad_tangent": [entry({"backColor": grad([(-50, "#FFFFFF"), (50, "#5AABA2"), (150, "#FFFFFF")]),
+                                  "fontColor": solid("#FFFFFF")})],
+        "v_grad_break": [entry({"backColor": grad([(-50, "#000000"), (150, "#FFFFFF")]),
+                                "fontColor": solid("#FFFFFF")})],
+        "v_grad_narrow": [entry({"backColor": grad([("0D", "#8B0000"), ("0.000000000001D", "#FFFFFF")]),
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_grad_tiny": [entry({"backColor": grad([("-0.000000000001D", "#8B0000"),
+                                                  ("0.000000000001D", "#FFFFFF")]),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_grad_huge": [entry({"backColor": grad([("0D", "#8B0000"),
+                                                  ("1000000000000000D", "#FFFFFF")]),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_grad_badorder": [entry({"backColor": grad([(150, "#8B0000"), (-50, "#FFFFFF")]),
+                                   "fontColor": solid("#FFFFFF")})],
+        "v_grad_exp": [entry({"backColor": grad([("-50D", "#8B0000"), ("1.5E2D", "#FFFFFF")]),
+                              "fontColor": solid("#FFFFFF")})],
+        "v_grad_suffix": [entry({"backColor": grad([("-50D", "#8B0000"), ("150F", "#FFFFFF")]),
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_ow_cond": [entry({"backColor": DARK_BG, "fontColor": cond([(3, 0, "#FFFFFF")], default="#1A1A1A")})],
+        "v_ow_grad": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")]),
+                             "fontColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")])})],
+        "v_ow_unknown": [entry({"backColor": {"solid": {"color": {"expr": {"Mystery": {}}}}},
+                                "fontColor": {"solid": {"color": {"expr": {"Mystery": {}}}}}})],
+        "v_badfont_extra": [entry({"backColor": DARK_BG,
+                                   "fontColor": {"solid": {"color": {"expr": {"Conditional":
+                                       {"Cases": [], "DefaultValue": nlit("'#FFFFFF'"), "Extra": 1}}}}}})],
+        "v_nonobjfont": [entry({"backColor": DARK_BG, "fontColor": "red"})],
+        "v_badbg_kind": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 9, "Left": MEAS, "Right": nlit("0D")}},
+             "Value": nlit("'#8B0000'")}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                                "fontColor": solid("#FFFFFF")})],
+        "v_badbg_leftlit": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 3, "Left": nlit("0D"), "Right": nlit("1D")}},
+             "Value": nlit("'#8B0000'")}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                                   "fontColor": solid("#FFFFFF")})],
+        "v_badbg_extra": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 3, "Left": MEAS, "Right": nlit("0D")}},
+             "Value": nlit("'#8B0000'"), "Extra": 1}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_dupsel": [entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}),
+                     entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")})],
+        "v_noncolor": [entry({"fontFamily": {"expr": {"Mystery": {}}}, "fontColor": solid("#FFFFFF")})],
+        "v_badfont_themecase": [entry({"backColor": DARK_BG,
+                                       "fontColor": cond_raw(THEME_VAL, nlit("'#1A1A1A'"))})],
+        "v_badfont_themedefault": [entry({"backColor": DARK_BG,
+                                          "fontColor": cond_raw(nlit("'#FFFFFF'"), THEME_VAL)})],
+        "v_badfont_extradefault": [entry({"backColor": DARK_BG,
+                                          "fontColor": cond_raw(nlit("'#FFFFFF'"),
+                                                                {"Literal": {"Value": "'#1A1A1A'"},
+                                                                 "Extra": 1})})],
+        "v_badfont_binding": [entry({"backColor": DARK_BG, "fontColor": {"solid": {"color": {"expr":
+            {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"}}}}}})],
+        "v_badbg_measurecase": [entry({"backColor": cond_raw({"expr": MEAS}, nlit("'#FFFFFF'")),
+                                       "fontColor": solid("#FFFFFF")})],
+        "v_badbg_nested": [entry({"backColor": cond_raw(
+            {"expr": {"Conditional": {"Cases": [], "DefaultValue": nlit("'#000000'")}}},
+            nlit("'#FFFFFF'")), "fontColor": solid("#FFFFFF")})],
+        "v_badbg_shorthex": [entry({"backColor": cond_raw(nlit("'#FFF'"), nlit("'#FFFFFF'")),
+                                    "fontColor": solid("#FFFFFF")})],
+        "v_badbg_baddefault": [entry({"backColor": cond_raw(nlit("'#8B0000'"), THEME_VAL),
+                                      "fontColor": solid("#FFFFFF")})],
+        "v_grad_auto": [entry({"backColor": grad([("'auto'", "#8B0000"), (150, "#FFFFFF")]),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_grad_equal": [entry({"backColor": grad([(50, "#8B0000"), (50, "#FFFFFF")]),
+                                "fontColor": solid("#FFFFFF")})],
+        "v_ctrl": [entry({"backColor": solid("#8B0000"),
+                          "fontColor": {"solid": {"color": {"expr":
+                              {"ThemeDataColor": {"ColorId": 1, "Percent": 0}}}}}})],
+        "v_darkboth": [entry({"backColor": cond([(3, 0, "#8B0000")], default="#1A1A1A"),
+                              "fontColor": solid("#FFFFFF")})],
+        "v_badfont_measurecase": [entry({"backColor": DARK_BG,
+                                         "fontColor": cond_raw({"expr": MEAS}, nlit("'#1A1A1A'"))})],
+        "v_badfont_nested": [entry({"backColor": DARK_BG, "fontColor": cond_raw(
+            {"expr": {"Conditional": {"Cases": [], "DefaultValue": nlit("'#000000'")}}},
+            nlit("'#1A1A1A'"))})],
+        "v_badfont_shorthex": [entry({"backColor": DARK_BG,
+                                       "fontColor": cond_raw(nlit("'#FFF'"), nlit("'#1A1A1A'"))})],
+        "v_badbg_nocond": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {
+            "Cases": [{"Value": nlit("'#8B0000'")}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                                  "fontColor": solid("#FFFFFF")})],
+        "v_grad_omitted": [entry({"backColor": grad_raw({
+            "min": {"color": nlit("'#8B0000'")},
+            "max": {"color": nlit("'#FFFFFF'"), "value": nlit("150D")}}),
+                                  "fontColor": solid("#FFFFFF")})],
+        "v_grad_themestop": [entry({"backColor": grad_raw({
+            "min": {"color": THEME_VAL, "value": nlit("-50D")},
+            "max": {"color": nlit("'#FFFFFF'"), "value": nlit("150D")}}),
+                                    "fontColor": solid("#FFFFFF")})],
+        "v_colcond": [entry({"backColor": cond([(3, 0, "#8B0000")], field={
+            "Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"}}),
+                             "fontColor": solid("#FFFFFF")})],
+        "v_colgrad": [entry({"backColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")], field={
+            "Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"}}),
+                             "fontColor": solid("#FFFFFF")})],
+        "v_gradfont": [entry({"backColor": DARK_BG,
+                              "fontColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")])})],
+        "v_gradfont2": [entry({"backColor": DARK_BG,
+                               "fontColor": grad([(-50, "#8B0000"), (150, "#FFFFFF")])})],
+        "v_tiebg": [entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")})],
+        "v_canarycond": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {
+            "Cases": [{"Condition": {"Comparison": {"ComparisonKind": 3, "Left": MEAS,
+                                                    "Right": nlit("0D")}},
+                       "Value": nlit("'#8B0000'")}],
+            "DefaultValue": nlit("'#FFFFFF'"), f"{CANARY}-member": 1}}}}},
+                               "fontColor": solid("#FFFFFF")})],
+        "v_badfont_wrap": [entry({"backColor": DARK_BG,
+                                  "fontColor": dict(solid("#FFFFFF"), Extra=1)})],
+        "v_badbg_operandextra": [entry({"backColor": cond_raw(nlit("'#8B0000'"), nlit("'#FFFFFF'")),
+                                        "fontColor": solid("#FFFFFF")})],
+        "v_badbg_expop": [entry({"backColor": {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 3, "Left": MEAS, "Right": nlit("1E2D")}},
+             "Value": nlit("'#8B0000'")}], "DefaultValue": nlit("'#FFFFFF'")}}}}},
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_unknownprop": [entry({"wobbleProp": {"expr": {"Mystery": {}}},
+                                 "fontColor": solid("#FFFFFF")})],
+        "v_isolation": [entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}),
+                        entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}, meta="Sales.Sales Copy")],
+    }
+    fixtures["v_badbg_operandextra"][0]["properties"]["backColor"]["solid"]["color"]["expr"][
+        "Conditional"]["Cases"][0]["Condition"]["Comparison"]["Left"] = dict(MEAS, Extra=1)
+    for vid, entries in fixtures.items():
+        os.makedirs(os.path.join(vdir4, vid), exist_ok=True)
+        with open(os.path.join(vdir4, vid, "visual.json"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(n06_doc(vid, entries), indent=2))
+    ws4 = common.Workspace(root4)
+    ws4.private = os.path.join(tmp4, "private")
+    project4 = ws4.project()
+    mirror.pull(ws4, project4)
+
+    def mpath4(vid):
+        return os.path.join(project4.mirror_report, "definition", "pages", "p1", "visuals", vid, "visual.json")
+
+    def bytes4(vid):
+        return open(mpath4(vid), "rb").read()
+
+    def props4(vid, meta="Sales.Total Sales"):
+        doc = json.load(open(mpath4(vid), encoding="utf-8"))
+        for e in doc["visual"]["objects"]["values"]:
+            if (e.get("selector") or {}).get("metadata") == meta:
+                return e["properties"]
+        return {}
+
+    def show4(vid):
+        return style.run(ws4, project4, "p1", vid, show=True)["formatting"][0]["properties"]
+
+    def refused4(vid, code, **kw):
+        before = bytes4(vid)
+        try:
+            style.run(ws4, project4, "p1", vid, **kw)
+            check(False, f"N-06 {vid} {kw} should fail with {code}")
+            return ""
+        except PbzError as e:
+            check(e.code == code, f"N-06 {vid} {kw}: {e.code} {e.detail} (want {code})")
+            check(CANARY not in (e.detail or ""), f"N-06 {vid}: canary in diagnostic {e.detail}")
+            check(bytes4(vid) == before, f"N-06 {vid} {kw}: refused edit changed file bytes")
+            return e.detail or ""
+
+
+    def do4(vid, **kw):
+        try:
+            return style.run(ws4, project4, "p1", vid, **kw)
+        except PbzError as e:
+            check(False, f"N-06 {vid} {kw} raised {e.code} {e.detail}")
+            return {}
+
+    MATCH = ["values.fontColor=match:backColor:#FFFFFF:#1A1A1A"]
+
+    def check_preserved(vid, before_bytes, entry_index=0):
+        from pbz import pbir as _pbir
+        before_text = before_bytes.decode("utf-8")
+        root = _pbir.parse_json(before_text)
+        entries = root.get("visual").get("objects").get("values").items
+        node = entries[entry_index].get("properties").get("fontColor")
+        after_bytes = bytes4(vid)
+        prefix = before_text[:node.start].encode("utf-8")
+        suffix = before_text[node.end:].encode("utf-8")
+        check(after_bytes.startswith(prefix) and after_bytes.endswith(suffix)
+              and len(after_bytes) >= len(prefix) + len(suffix),
+              f"N-06 {vid} bytes outside fontColor span changed")
+
+    # --- inspection
+    rows = show4("v_rules")
+    check(any("values.backColor" in r and "conditional: [Total Sales] < 0 -> #8B0000; default #FFFFFF" in r
+               for r in rows), f"N-06 show conditional: {rows}")
+    check(all(CANARY not in r for r in rows), f"N-06 show canary: {rows}")
+    rows = show4("v_grad")
+    check(any("gradient: [Total Sales] -50 #8B0000 .. 150 #FFFFFF" in r for r in rows),
+          f"N-06 show gradient: {rows}")
+    rows = show4("v_colbg")
+    check(any("(unsupported binding: Column)" in r for r in rows), f"N-06 show column binding: {rows}")
+    rows = show4("v_unknownkey")
+    check(any("(unsupported binding)" in r for r in rows) and all(CANARY not in r for r in rows),
+          f"N-06 show unknown binding key: {rows}")
+    rows = show4("v_strcase")
+    check(any("(unsupported case 1:" in r for r in rows) and all(CANARY not in r for r in rows),
+          f"N-06 show string-literal case: {rows}")
+    rows = show4("v_nodefault")
+    check(any("default (blank)" in r for r in rows), f"N-06 show blank default: {rows}")
+
+    # --- rules match: contrast-chosen font, byte preservation outside the span
+    raw = bytes4("v_rules").decode("utf-8")
+    doc = json.loads(raw)
+    compact = json.dumps(doc, separators=(",", ":"))  # deliberately noncanonical serialization
+    with open(mpath4("v_rules"), "w", encoding="utf-8") as fh:
+        fh.write(compact)
+    before_doc = json.loads(compact)
+    r = do4("v_rules", sets=MATCH, series="[Total Sales]")
+    after_text = open(mpath4("v_rules"), encoding="utf-8").read()
+    after_doc = json.loads(after_text)
+    want_font = cond([(3, 0, "#FFFFFF")], default="#1A1A1A")
+    check(props4("v_rules").get("fontColor") == want_font,
+          f"N-06 match rules font: {props4('v_rules').get('fontColor')}")
+    check(props4("v_rules").get("backColor") == DARK_BG, "N-06 match rules background changed")
+    check(after_doc["visual"]["query"] == before_doc["visual"]["query"]
+          and after_doc["filterConfig"] == before_doc["filterConfig"],
+          "N-06 match rules bindings/filters/sort changed")
+    check_preserved("v_rules", compact.encode("utf-8"))
+    check(CANARY not in json.dumps(r), "N-06 match rules canary in mirror output")
+
+    # light fill: light case gets dark font, dark default gets white
+    crlf = open(mpath4("v_light"), "rb").read().replace(b"\n", b"\r\n")
+    with open(mpath4("v_light"), "wb") as fh:
+        fh.write(crlf)
+    before_light = crlf
+    do4("v_light", sets=MATCH, series="[Total Sales]")
+    check_preserved("v_light", before_light)
+    check(props4("v_light").get("fontColor") == cond([(3, 0, "#1A1A1A")], default="#FFFFFF"),
+          f"N-06 match light: {props4('v_light').get('fontColor')}")
+    # blank/default: no DefaultValue on either side
+    before_nd = bytes4("v_nodefault")
+    do4("v_nodefault", sets=MATCH, series="[Total Sales]")
+    check_preserved("v_nodefault", before_nd)
+    check(props4("v_nodefault").get("fontColor") == cond([(3, 0, "#FFFFFF")], default=None),
+          f"N-06 match no-default: {props4('v_nodefault').get('fontColor')}")
+    # re-derive over an existing conditional fontColor
+    check(props4("v_condfont").get("fontColor") != want_font,
+          "N-06 re-derive precondition: seeded font differs from derived")
+    do4("v_condfont", sets=MATCH, series="[Total Sales]")
+    check(props4("v_condfont").get("fontColor") == want_font, "N-06 match re-derive over conditional font")
+
+    # --- precise refusals, byte-identical after
+    detail = refused4("v_solidbg", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("solid" in detail, f"N-06 solid bg diagnostic: {detail}")
+    detail = refused4("v_nobg", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("backColor" in detail, f"N-06 absent bg diagnostic: {detail}")
+    refused4("v_otherentry", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    detail = refused4("v_rules", "UNSUPPORTED", sets=MATCH)  # --series omitted
+    check("--series" in detail, f"N-06 omitted series diagnostic: {detail}")
+    for vid, form in (("v_measbg", "Measure"), ("v_colbg", "Column"), ("v_aggbg", "Aggregation")):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check(form in detail and "pbz edit" in detail, f"N-06 binding bg diagnostic {vid}: {detail}")
+    refused4("v_strcase", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    refused4("v_themecase", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    refused4("v_unknownfont", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    refused4("v_nofont", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    refused4("v_rules", "UNSUPPORTED", sets=["values.backColor=match:backColor:#FFFFFF:#1A1A1A"],
+             series="[Total Sales]")
+    refused4("v_rules", "UNSUPPORTED", sets=["values.fontColor=match:backColor:theme:1:#1A1A1A"],
+             series="[Total Sales]")
+    refused4("v_rules", "BAD_REQUEST", sets=[*MATCH, "values.fontSize=12"], series="[Total Sales]")
+    refused4("v_rules", "BAD_REQUEST", sets=["values.fontColor=match:backColor:#FFFFFF:#FFFFFF"],
+             series="[Total Sales]")
+    refused4("v_grad", "BAD_REQUEST", sets=["values.fontColor=match:backColor:#FFFFFF:#FFFFFF"],
+             series="[Total Sales]")
+
+    # --- direct rules: authoring
+    before_rules = bytes4("v_solidbg")
+    do4("v_solidbg",
+        sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    check_preserved("v_solidbg", before_rules)
+    check(props4("v_solidbg").get("fontColor") == want_font,
+          f"N-06 rules authoring: {props4('v_solidbg').get('fontColor')}")
+    rows = show4("v_solidbg")
+    check(any("conditional: [Total Sales] < 0 -> #FFFFFF; default #1A1A1A" in r for r in rows),
+          f"N-06 rules round-trip show: {rows}")
+    refused4("v_solidbg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<>0:#FFFFFF,default:#1A1A1A"])
+    refused4("v_solidbg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Nope]<0:#FFFFFF,default:#1A1A1A"])
+    refused4("v_solidbg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF"])
+    refused4("v_solidbg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<1e3:#FFFFFF,default:#1A1A1A"])
+
+    # --- gradient derivation
+    def lum(hexv):
+        def lin(c):
+            c = c / 255.0
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        r_, g_, b_ = (int(hexv[i:i + 2], 16) for i in (1, 3, 5))
+        return 0.2126 * lin(r_) + 0.7152 * lin(g_) + 0.0722 * lin(b_)
+
+    def flip(stops, cand_a="#FFFFFF", cand_b="#1A1A1A"):
+        lstar = _math.sqrt((lum(cand_a) + 0.05) * (lum(cand_b) + 0.05)) - 0.05
+        (v0, c0), (v1, c1) = stops[0], stops[-1]
+        def bg(v):
+            t = min(1.0, max(0.0, (v - v0) / (v1 - v0)))
+            ch = [int(c0[i:i + 2], 16) + t * (int(c1[i:i + 2], 16) - int(c0[i:i + 2], 16))
+                  for i in (1, 3, 5)]
+            def linf(c):
+                c = c / 255.0
+                return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+            return 0.2126 * linf(ch[0]) + 0.7152 * linf(ch[1]) + 0.0722 * linf(ch[2])
+        lo, hi = v0, v1
+        for _ in range(200):
+            mid = (lo + hi) / 2
+            if (bg(mid) - lstar) * (bg(lo) - lstar) <= 0:
+                hi = mid
+            else:
+                lo = mid
+        return (lo + hi) / 2
+
+    def cutoff_of(vid):
+        font = props4(vid).get("fontColor") or {}
+        cases = (((font.get("solid") or {}).get("color") or {}).get("expr") or {}).get("Conditional", {}).get("Cases", [])
+        out = []
+        for case in cases:
+            cmp_ = case["Condition"]["Comparison"]
+            raw_lit = cmp_["Right"]["Literal"]["Value"]
+            out.append((cmp_["ComparisonKind"], float(raw_lit[:-1]),
+                        case["Value"]["Literal"]["Value"], raw_lit))
+        return out
+
+    do4("v_grad", sets=MATCH, series="[Total Sales]")
+    cases = cutoff_of("v_grad")
+    want_flip = flip([(-50, "#8B0000"), (150, "#FFFFFF")])
+    check(len(cases) == 2 and cases[0][0] == 4 and cases[1][0] == 1
+          and abs(cases[0][1] - want_flip) < 1e-6 and cases[0][1] == cases[1][1]
+          and cases[0][2] == "'#FFFFFF'" and cases[1][2] == "'#1A1A1A'",
+          f"N-06 gradient cutoff {cases} want flip {want_flip}")
+    check("DefaultValue" not in json.dumps(props4("v_grad").get("fontColor")),
+          "N-06 gradient font must omit DefaultValue (blank contract)")
+    do4("v_grad_rev", sets=MATCH, series="[Total Sales]")
+    cases = cutoff_of("v_grad_rev")
+    want_flip_rev = flip([(-50, "#FFFFFF"), (150, "#8B0000")])
+    check(len(cases) == 2 and cases[0][0] == 3 and cases[1][0] == 2
+          and abs(cases[0][1] - want_flip_rev) < 1e-6 and cases[0][1] == cases[1][1]
+          and cases[0][2] == "'#1A1A1A'" and cases[1][2] == "'#FFFFFF'"
+          and "DefaultValue" not in json.dumps(props4("v_grad_rev").get("fontColor")),
+          f"N-06 gradient reversed: {cases} want flip {want_flip_rev}")
+    do4("v_grad3", sets=MATCH, series="[Total Sales]")
+    cases = cutoff_of("v_grad3")
+    want_flip3 = flip([(-50, "#8B0000"), (50, "#FFFFFF")])
+    check(len(cases) == 2 and cases[0][0] == 4 and cases[1][0] == 1
+          and abs(cases[0][1] - want_flip3) < 1e-6 and cases[0][1] == cases[1][1]
+          and cases[0][2] == "'#FFFFFF'" and cases[1][2] == "'#1A1A1A'"
+          and "DefaultValue" not in json.dumps(props4("v_grad3").get("fontColor")),
+          f"N-06 gradient3 single flip: {cases} want flip {want_flip3}")
+    detail = refused4("v_grad_dld", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("multiple" in detail, f"N-06 multiple transitions diagnostic: {detail}")
+    detail = refused4("v_grad_same", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("no preference transition" in detail, f"N-06 no transition diagnostic: {detail}")
+    detail = refused4("v_grad_null", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("nullColoringStrategy" in detail, f"N-06 null strategy diagnostic: {detail}")
+    refused4("v_grad", "UNSUPPORTED",
+             sets=["values.fontColor=match:backColor:#632AE1:#5F592A"], series="[Total Sales]")
+    do4("v_grad_eq", sets=["values.fontColor=match:backColor:#FF0000:#008C9F"], series="[Total Sales]")
+    check(len(cutoff_of("v_grad_eq")) == 2,
+          f"N-06 near-equal outside tolerance derives: {cutoff_of('v_grad_eq')}")
+
+    # --- overwrite guard: all color properties, stored conditional/gradient/unknown
+    refused4("v_condfont", "UNSUPPORTED", sets=["values.fontColor=#000000"], series="[Total Sales]")
+    refused4("v_condfont", "UNSUPPORTED", sets=["values.fontColor=theme:1"], series="[Total Sales]")
+    refused4("v_condfont", "UNSUPPORTED", sets=["values.fontColor=measure:[Total Sales]"],
+             series="[Total Sales]")
+    refused4("v_rules", "UNSUPPORTED", sets=["values.backColor=#000000"], series="[Total Sales]")
+    refused4("v_unknownfont", "UNSUPPORTED", sets=["values.fontColor=#000000"], series="[Total Sales]")
+    do4("v_condfont", unsets=["values.fontColor"], series="[Total Sales]")
+    check("fontColor" not in props4("v_condfont"), "N-06 unset conditional font still works (control)")
+
+    # --- selector isolation
+    before_iso = bytes4("v_isolation")
+    do4("v_isolation", sets=MATCH, series="[Total Sales]")
+    check_preserved("v_isolation", before_iso)
+    check(props4("v_isolation").get("fontColor") == want_font
+          and props4("v_isolation", "Sales.Sales Copy").get("fontColor") == solid("#FFFFFF"),
+          "N-06 selector isolation")
+
+    # --- pathedit guard regression (PKG-N-16): solid-to-Conditional still refused there
+    check(props4("v_nobg").get("fontColor") == solid("#FFFFFF"),
+          "N-06 pathedit precondition: v_nobg fontColor is solid")
+    before_pe = bytes4("v_nobg")
+    try:
+        _pathedit.run(ws4, project4, page="p1", visual="v_nobg",
+                      path="visual.objects.values.0.properties.fontColor",
+                      value=json.dumps(want_font))
+        check(False, "N-06 pathedit solid-to-Conditional should refuse")
+    except PbzError as e:
+        check(e.code == "BAD_REQUEST", f"N-06 pathedit guard: {e.code} {e.detail}")
+        check(bytes4("v_nobg") == before_pe, "N-06 pathedit refusal changed bytes")
+
+
+    # --- directed rounding: exactly 12 decimal places, first-candidate side, both orders/orientations
+    import re as _re
+    def bg_lum(stops, v):
+        (v0, c0), (v1, c1) = stops[0], stops[-1]
+        t = min(1.0, max(0.0, (v - v0) / (v1 - v0)))
+        ch = [int(c0[i:i + 2], 16) + t * (int(c1[i:i + 2], 16) - int(c0[i:i + 2], 16))
+              for i in (1, 3, 5)]
+        def linf(c):
+            c = c / 255.0
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        return 0.2126 * linf(ch[0]) + 0.7152 * linf(ch[1]) + 0.0722 * linf(ch[2])
+
+    def check_directed(vid, stops, cand_a, cand_b, want_kinds):
+        cases = cutoff_of(vid)
+        check(len(cases) == 2, f"N-06 directed {vid}: {cases}")
+        if len(cases) != 2:
+            return
+        check(cases[0][3] == cases[1][3] and _re.fullmatch(r"-?\d+\.\d{12}D", cases[0][3]),
+              f"N-06 directed {vid} literal spelling: {cases}")
+        cut = cases[0][1]
+        true_flip = flip(stops, cand_a, cand_b)
+        first_below = bg_lum(stops, stops[0][0]) < bg_lum(stops, stops[-1][0])
+        # first candidate wins on the dark side; directed rounding moves cutoff toward that side
+        err = (cut - true_flip) if first_below == (lum(cand_a) > lum(cand_b)) else (true_flip - cut)
+        check(-1e-12 < err <= 0, f"N-06 directed {vid} cutoff {cut} flip {true_flip} err {err}")
+        check([c[0] for c in cases] == want_kinds
+              and cases[0][2] in (f"'{cand_a}'", f"'{cand_b}'")
+              and cases[1][2] in (f"'{cand_a}'", f"'{cand_b}'")
+              and cases[0][2] != cases[1][2],
+              f"N-06 directed {vid} kinds/colors: {cases}")
+        def holds(kind, v, cut):
+            return {0: v == cut, 1: v > cut, 2: v >= cut, 3: v < cut, 4: v <= cut}[kind]
+        owners = [c[2] for c in cases if holds(c[0], cut, cut)]
+        check(owners == [f"'{cand_a}'"], f"N-06 directed {vid} equality owner: {owners}")
+        at = bg_lum(stops, cut)
+        def ratio(cand):
+            lo, hi = sorted((lum(cand), at))
+            return (hi + 0.05) / (lo + 0.05)
+        check(ratio(cand_a) >= ratio(cand_b),
+              f"N-06 directed {vid} first candidate contrast at cutoff")
+        check(stops[0][0] < cut < stops[-1][0], f"N-06 directed {vid} cutoff strictly inside scale")
+        for probe, want in ((cut - 1e-12, None), (cut + 1e-12, None)):
+            owners = [c[2] for c in cases if holds(c[0], probe, cut)]
+            check(len(owners) == 1, f"N-06 directed {vid} probe {probe} owners {owners}")
+        below = [c[2] for c in cases if holds(c[0], cut - 1e-12, cut)]
+        above = [c[2] for c in cases if holds(c[0], cut + 1e-12, cut)]
+        check(below != above and f"'{cand_a}'" in below + above,
+              f"N-06 directed {vid} branch selection across cutoff {below} {above}")
+        opp = cut + 1e-12 if below == [f"'{cand_a}'"] else cut - 1e-12
+        check(stops[0][0] < opp < stops[-1][0],
+              f"N-06 directed {vid} opposite probe inside scale")
+        at_opp = bg_lum(stops, opp)
+        def ratio_opp(cand):
+            lo, hi = sorted((lum(cand), at_opp))
+            return (hi + 0.05) / (lo + 0.05)
+        check(ratio_opp(cand_b) > ratio_opp(cand_a),
+              f"N-06 directed {vid} second candidate wins one unit opposite")
+
+    check_directed("v_grad", [(-50, "#8B0000"), (150, "#FFFFFF")], "#FFFFFF", "#1A1A1A", [4, 1])
+    check_directed("v_grad_rev", [(-50, "#FFFFFF"), (150, "#8B0000")], "#FFFFFF", "#1A1A1A", [3, 2])
+    do4("v_grad_b", sets=["values.fontColor=match:backColor:#1A1A1A:#FFFFFF"], series="[Total Sales]")
+    check_directed("v_grad_b", [(-50, "#8B0000"), (150, "#FFFFFF")], "#1A1A1A", "#FFFFFF", [3, 2])
+    do4("v_grad_rev_b", sets=["values.fontColor=match:backColor:#1A1A1A:#FFFFFF"], series="[Total Sales]")
+    check_directed("v_grad_rev_b", [(-50, "#FFFFFF"), (150, "#8B0000")], "#1A1A1A", "#FFFFFF", [4, 1])
+    # breakpoint-adjacent flip (channel linearization discontinuity near the crossing)
+    do4("v_grad_break", sets=["values.fontColor=match:backColor:#000000:#121212"], series="[Total Sales]")
+    check_directed("v_grad_break", [(-50, "#000000"), (150, "#FFFFFF")], "#000000", "#121212", [3, 2])
+
+    for vid, reason in (("v_badbg_kind", "unknown comparison kind"),
+                        ("v_badbg_leftlit", "unsupported operand"),
+                        ("v_badbg_extra", "extra members"),
+                        ("v_badbg_nocond", "missing condition"),
+                        ("v_themecase", "nonliteral case color")):
+        rows = show4(vid)
+        check(any(f"(unsupported case 1: {reason})" in r for r in rows)
+              and all(CANARY not in r for r in rows),
+              f"N-06 show reason {vid}: {rows}")
+    check(CANARY not in json.dumps(_layout.run(ws4, project4, page="p1")),
+          "N-06 canary in inventory before cleanup")
+    for vid in ("v_badfont_measurecase", "v_badfont_nested", "v_badfont_shorthex"):
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        refused4(vid, "UNSUPPORTED",
+                 sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    for vid, frag in (("v_grad_omitted", "scale"), ("v_grad_themestop", "stop")):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check(frag in detail, f"N-06 {vid} diagnostic: {detail}")
+    detail = refused4("v_badbg_nocond", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("case 1" in detail and "missing condition" in detail,
+          f"N-06 nocond edit diagnostic: {detail}")
+
+    COLREF = {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"}}
+    before_colcond = bytes4("v_colcond")
+    do4("v_colcond", sets=MATCH, series="[Total Sales]")
+    check(props4("v_colcond").get("fontColor")
+          == cond([(3, 0, "#FFFFFF")], default="#1A1A1A", field=COLREF),
+          f"N-06 column conditional derivation complete: {props4('v_colcond').get('fontColor')}")
+    check(props4("v_colcond").get("backColor")
+          == cond([(3, 0, "#8B0000")], field=COLREF),
+          "N-06 column conditional background changed")
+    check_preserved("v_colcond", before_colcond)
+    before_colgrad = bytes4("v_colgrad")
+    do4("v_colgrad", sets=MATCH, series="[Total Sales]")
+    check_directed("v_colgrad", [(-50, "#8B0000"), (150, "#FFFFFF")], "#FFFFFF", "#1A1A1A", [4, 1])
+    colgrad_cases = cutoff_of("v_colgrad")
+    check(len(colgrad_cases) == 2, f"N-06 column gradient derivation cases: {colgrad_cases}")
+    if len(colgrad_cases) == 2:
+        raw_cutoff = colgrad_cases[0][3]
+        want_colgrad = {"solid": {"color": {"expr": {"Conditional": {"Cases": [
+            {"Condition": {"Comparison": {"ComparisonKind": 4, "Left": COLREF,
+                                          "Right": nlit(raw_cutoff)}},
+             "Value": nlit("'#FFFFFF'")},
+            {"Condition": {"Comparison": {"ComparisonKind": 1, "Left": COLREF,
+                                          "Right": nlit(raw_cutoff)}},
+             "Value": nlit("'#1A1A1A'")}]}}}}}
+        check(props4("v_colgrad").get("fontColor") == want_colgrad,
+              f"N-06 column gradient derivation complete: {props4('v_colgrad').get('fontColor')}")
+    check(props4("v_colgrad").get("backColor")
+          == grad([(-50, "#8B0000"), (150, "#FFFFFF")], field=COLREF),
+          "N-06 column gradient background changed")
+    check_preserved("v_colgrad", before_colgrad)
+    before_gf = bytes4("v_gradfont")
+    do4("v_gradfont", sets=MATCH, series="[Total Sales]")
+    check(props4("v_gradfont").get("fontColor") == want_font, "N-06 match over gradient font target")
+    check_preserved("v_gradfont", before_gf)
+    before_gf2 = bytes4("v_gradfont2")
+    do4("v_gradfont2", sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    check(props4("v_gradfont2").get("fontColor") == want_font, "N-06 rules over gradient font target")
+    check_preserved("v_gradfont2", before_gf2)
+    check(0 < abs(lum("#632AE1") - lum("#5F592A")) <= 1e-12,
+          "N-06 equal-luminance tie precondition: "
+          f"{lum('#632AE1')} {lum('#5F592A')}")
+    do4("v_tiebg", sets=["values.fontColor=match:backColor:#632AE1:#5F592A"], series="[Total Sales]")
+    check(props4("v_tiebg").get("fontColor") == cond([(3, 0, "#632AE1")], default="#632AE1"),
+          "N-06 equal-luminance tie goes to first candidate")
+    do4("v_tiebg", sets=["values.fontColor=match:backColor:#5F592A:#632AE1"], series="[Total Sales]")
+    check(props4("v_tiebg").get("fontColor") == cond([(3, 0, "#5F592A")], default="#5F592A"),
+          "N-06 equal-luminance tie reversed order")
+    rows = show4("v_canarycond")
+    check(all(CANARY not in r for r in rows), f"N-06 conditional canary show: {rows}")
+    refused4("v_canarycond", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    for vid in ("v_badfont_wrap",):
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        refused4(vid, "UNSUPPORTED",
+                 sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    for vid in ("v_badbg_operandextra", "v_badbg_expop"):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check("case 1" in detail, f"N-06 {vid} diagnostic: {detail}")
+    rows = show4("v_unknownprop")
+    check(any("wobbleProp" in r and "(complex)" in r for r in rows),
+          f"N-06 unknown property legacy decode: {rows}")
+    rows = show4("v_grad_null")
+    check(any("(unsupported gradient:" in r for r in rows),
+          f"N-06 unsupported gradient show: {rows}")
+    detail = refused4("v_nofont", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("solid" in detail, f"N-06 absent fontColor guidance: {detail}")
+    detail = refused4("v_ow_cond", "UNSUPPORTED", sets=["values.fontColor=#000000"],
+                      series="[Total Sales]")
+    check("match:" in detail, f"N-06 overwrite font guidance: {detail}")
+    detail = refused4("v_ow_cond", "UNSUPPORTED", sets=["values.backColor=#000000"],
+                      series="[Total Sales]")
+    check("pbz edit" in detail, f"N-06 overwrite back guidance: {detail}")
+
+    # --- adversarial gradients refuse UNSUPPORTED, byte-identical
+    flip_a = flip([(-0.001, "#8B0000"), (0, "#FFFFFF")])
+    flip_b = flip([(0, "#FFFFFF"), (0.001, "#8B0000")])
+    check(0 < flip_b - flip_a < 0.01,
+          f"N-06 close transitions precondition: {flip_a} {flip_b}")
+    for vid, frag in (("v_grad_double", "multiple"), ("v_grad_close", "multiple"),
+                      ("v_grad_narrow", "cutoff"), ("v_grad_tiny", "cutoff"),
+                      ("v_grad_huge", "cutoff"), ("v_grad_badorder", "min"),
+                      ("v_grad_exp", "literal"), ("v_grad_suffix", "literal")):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check(frag in detail, f"N-06 {vid} diagnostic: {detail}")
+    detail = refused4("v_grad_tangent", "UNSUPPORTED",
+                      sets=["values.fontColor=match:backColor:#FFFFFF:#275C77"],
+                      series="[Total Sales]")
+    check("tangent" in detail, f"N-06 tangent diagnostic: {detail}")
+
+    # --- overwrite matrix: stored Conditional/FillRule/unknown x font/non-font x solid/theme/measure
+    for vid in ("v_ow_cond", "v_ow_grad", "v_ow_unknown"):
+        pristine = bytes4(vid)
+        for prop in ("values.fontColor", "values.backColor"):
+            for repl in ("#000000", "theme:1", "measure:[Total Sales]"):
+                with open(mpath4(vid), "wb") as fh:
+                    fh.write(pristine)
+                refused4(vid, "UNSUPPORTED", sets=[f"{prop}={repl}"], series="[Total Sales]")
+
+    # --- fail-closed structural validation, both authoring forms
+    for vid in ("v_badfont_extra", "v_nonobjfont"):
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        refused4(vid, "UNSUPPORTED",
+                 sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    for vid in ("v_badfont_themecase", "v_badfont_themedefault", "v_badfont_extradefault",
+                "v_badfont_binding", "v_unknownfont"):
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        refused4(vid, "UNSUPPORTED",
+                 sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    for vid in ("v_badbg_measurecase", "v_badbg_nested", "v_badbg_shorthex"):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check("case 1" in detail, f"N-06 {vid} diagnostic names case: {detail}")
+    detail = refused4("v_badbg_baddefault", "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    check("default" in detail.lower(), f"N-06 bad default diagnostic: {detail}")
+    for vid in ("v_grad_auto", "v_grad_equal"):
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    for vid in ("v_badbg_kind", "v_badbg_leftlit", "v_badbg_extra"):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check("case 1" in detail, f"N-06 {vid} diagnostic names case: {detail}")
+    rows = show4("v_noncolor")
+    check(any("values.fontFamily" in r and "(complex)" in r for r in rows),
+          f"N-06 non-color unknown stays complex: {rows}")
+    rows = show4("v_aggbg")
+    check(any("(unsupported binding: Aggregation)" in r for r in rows),
+          f"N-06 show aggregation binding: {rows}")
+
+    # --- grammar completeness
+    do4("v_nobg", sets=["values.fontColor=rules:[Total Sales]>=1.5:#FFFFFF,"
+                        "[Total Sales]=0:#EEEEEE,default:#1A1A1A"])
+    font = props4("v_nobg").get("fontColor") or {}
+    cases = (((font.get("solid") or {}).get("color") or {}).get("expr") or {}).get("Conditional", {}).get("Cases", [])
+    kinds = [c["Condition"]["Comparison"]["ComparisonKind"] for c in cases]
+    lits = [c["Condition"]["Comparison"]["Right"]["Literal"]["Value"] for c in cases]
+    check(kinds == [2, 0] and lits == ["1.5D", "0D"], f"N-06 rules operators/decimal: {kinds} {lits}")
+    refused4("v_nobg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A,default:#000000"])
+    refused4("v_nobg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:default:#1A1A1A,[Total Sales]<0:#FFFFFF"])
+    detail = refused4("v_nobg", "UNSUPPORTED",
+                      sets=["values.fontColor=rules:[A:B]<0:#FFFFFF,default:#1A1A1A"])
+    check("pbz edit" in detail, f"N-06 special field guidance: {detail}")
+    refused4("v_nobg", "UNSUPPORTED",
+             sets=["values.backColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    refused4("v_nobg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<0:theme:1,default:#1A1A1A"])
+    refused4("v_rules", "BAD_REQUEST", sets=MATCH, series="[Total Sales]",
+             unsets=["values.bold"])
+    refused4("v_dupsel", "REFUSED", sets=MATCH, series="[Total Sales]")
+
+    do4("v_nobg", sets=["values.fontColor=rules:[Total Sales]>-2.5:#FFFFFF,"
+                        "[Total Sales]<=10:#EEEEEE,default:#1A1A1A"])
+    font = props4("v_nobg").get("fontColor") or {}
+    cases = (((font.get("solid") or {}).get("color") or {}).get("expr") or {}).get("Conditional", {}).get("Cases", [])
+    kinds = [c["Condition"]["Comparison"]["ComparisonKind"] for c in cases]
+    lits = [c["Condition"]["Comparison"]["Right"]["Literal"]["Value"] for c in cases]
+    check(kinds == [1, 4] and lits == ["-2.5D", "10D"], f"N-06 rules > <= negative decimal: {kinds} {lits}")
+    refused4("v_nobg", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Amount]<0:#FFFFFF,default:#1A1A1A"])
+    do4("v_darkboth", sets=["values.fontColor=match:backColor:#FFFFFF:#EEEEEE"], series="[Total Sales]")
+    check(props4("v_darkboth").get("fontColor") == cond([(3, 0, "#FFFFFF")], default="#FFFFFF"),
+          "N-06 same candidate every case still writes Conditional")
+    do4("v_ctrl", sets=["values.fontColor=#000000"], series="[Total Sales]")
+    check(props4("v_ctrl").get("fontColor") == solid("#000000"),
+          "N-06 stored theme replaceable (control)")
+    do4("v_ctrl", sets=["values.fontColor=measure:[Total Sales]"], series="[Total Sales]")
+    do4("v_ctrl", sets=["values.fontColor=theme:2"], series="[Total Sales]")
+    check("ThemeDataColor" in json.dumps(props4("v_ctrl").get("fontColor")),
+          "N-06 stored measure replaceable (control)")
+
+    # --- tokenizer placeholder inside the fontColor span refuses, byte-identical
+    raw_tok = open(mpath4("v_otherentry"), encoding="utf-8").read()
+    head_tok, _, tail_tok = raw_tok.rpartition("'#FFFFFF'")
+    with open(mpath4("v_otherentry"), "w", encoding="utf-8") as fh:
+        fh.write(head_tok + "'«tok-1»'" + tail_tok)
+    check("«tok-1»" in json.dumps(props4("v_otherentry", "Sales.Sales Copy").get("fontColor"),
+                                  ensure_ascii=False),
+          "N-06 tokenizer precondition: placeholder in selected fontColor")
+    detail = refused4("v_otherentry", "UNSUPPORTED", sets=MATCH, series="[Sales Copy]")
+    check("tokenizer" in detail, f"N-06 tokenizer diagnostic: {detail}")
+    detail = refused4("v_otherentry", "UNSUPPORTED",
+                      sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"],
+                      series="[Sales Copy]")
+    check("tokenizer" in detail, f"N-06 rules tokenizer diagnostic: {detail}")
+    refused4("v_nofont", "UNSUPPORTED",
+             sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    refused4("v_rules", "BAD_REQUEST",
+             sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A",
+                   "values.fontSize=12"], series="[Total Sales]")
+    refused4("v_rules", "BAD_REQUEST",
+             sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"],
+             series="[Total Sales]", unsets=["values.bold"])
+
+    # --- sanitized diff, validate, preflight; unrelated error still fails; canaries absent
+    diff = _changes.run(ws4, project4)
+    check(CANARY not in json.dumps(diff), "N-06 canary in sanitized diff")
+    check("backColor" not in json.dumps(diff), "N-06 sanitized diff shows no backColor change")
+    check(all("/visuals/" in f for f in diff.get("files", {}).get("changed", [])),
+          f"N-06 sanitized diff only visual files: {diff.get('files')}")
+    check(diff.get("result") == "CHANGED"
+          and any("v_rules" in f for f in diff.get("files", {}).get("changed", [])),
+          f"N-06 sanitized diff scope: {diff.get('result')} {diff.get('files')}")
+
+    # Isolated sanitized diff: the complete structural change set is the selected
+    # fontColor only, and the sanitized report identifies only that visual's format.
+    tmp5 = tempfile.mkdtemp(prefix="pbzstyle-n06-diff-")
+    root5 = os.path.join(tmp5, "ws")
+    test_parity.build(root5)
+    vdir5 = os.path.join(root5, "Parity.Report", "definition", "pages", "p1", "visuals", "v_isodiff")
+    os.makedirs(vdir5, exist_ok=True)
+    with open(os.path.join(vdir5, "visual.json"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(n06_doc("v_isodiff",
+                                    [entry({"backColor": DARK_BG,
+                                            "fontColor": solid("#FFFFFF")})]), indent=2))
+    ws5 = common.Workspace(root5)
+    ws5.private = os.path.join(tmp5, "private")
+    project5 = ws5.project()
+    mirror.pull(ws5, project5)
+    mpath5 = os.path.join(project5.mirror_report, "definition", "pages", "p1",
+                          "visuals", "v_isodiff", "visual.json")
+    before_iso_bytes = open(mpath5, "rb").read()
+    before_iso_doc = json.loads(before_iso_bytes.decode("utf-8"))
+    try:
+        iso_result = style.run(ws5, project5, "p1", "v_isodiff", sets=MATCH,
+                               series="[Total Sales]")
+    except PbzError as e:
+        check(False, f"N-06 isolated diff edit raised {e.code} {e.detail}")
+        iso_result = {}
+    check(CANARY not in json.dumps(iso_result), "N-06 isolated diff canary in mirror output")
+    after_iso_bytes = open(mpath5, "rb").read()
+    after_iso_doc = json.loads(after_iso_bytes.decode("utf-8"))
+
+    def structural_changes(a, b, path=""):
+        # The selected fontColor property is the atomic change boundary; every
+        # other part of the document is compared recursively.
+        if path == "visual.objects.values[0].properties.fontColor":
+            return [path] if a != b else []
+        if type(a) is not type(b):
+            return [path]
+        if isinstance(a, dict):
+            out = []
+            for key in sorted(set(a) | set(b)):
+                child = f"{path}.{key}" if path else key
+                if key not in a or key not in b:
+                    out.append(child)
+                else:
+                    out.extend(structural_changes(a[key], b[key], child))
+            return out
+        if isinstance(a, list):
+            if len(a) != len(b):
+                return [path]
+            out = []
+            for i, (x, y) in enumerate(zip(a, b)):
+                out.extend(structural_changes(x, y, f"{path}[{i}]"))
+            return out
+        return [path] if a != b else []
+
+    check(structural_changes(before_iso_doc, after_iso_doc)
+          == ["visual.objects.values[0].properties.fontColor"],
+          "N-06 isolated structural change set: "
+          f"{structural_changes(before_iso_doc, after_iso_doc)}")
+    from pbz import pbir as _pbir5
+    before_iso_text = before_iso_bytes.decode("utf-8")
+    iso_node = (_pbir5.parse_json(before_iso_text).get("visual").get("objects")
+                .get("values").items[0].get("properties").get("fontColor"))
+    iso_prefix = before_iso_text[:iso_node.start].encode("utf-8")
+    iso_suffix = before_iso_text[iso_node.end:].encode("utf-8")
+    check(after_iso_bytes.startswith(iso_prefix) and after_iso_bytes.endswith(iso_suffix)
+          and len(after_iso_bytes) >= len(iso_prefix) + len(iso_suffix),
+          "N-06 isolated diff bytes outside fontColor span changed")
+    iso_diff = _changes.run(ws5, project5)
+    iso_files = iso_diff.get("files", {})
+    check(iso_diff.get("result") == "CHANGED"
+          and len(iso_files.get("changed", [])) == 1
+          and iso_files["changed"][0].endswith("/visuals/v_isodiff/visual.json")
+          and not iso_files.get("added") and not iso_files.get("removed"),
+          f"N-06 isolated sanitized diff files: {iso_diff}")
+    iso_report = iso_diff.get("report", [])
+    check(not iso_diff.get("model") and len(iso_report) == 1
+          and iso_report[0].get("kind") == "visual"
+          and iso_report[0].get("id") == "v_isodiff"
+          and iso_report[0].get("status") == "modified"
+          and iso_report[0].get("aspects") == ["format"],
+          f"N-06 isolated sanitized diff report: {iso_diff}")
+    check(CANARY not in json.dumps(iso_diff), "N-06 isolated sanitized diff canary")
+
+    # Privacy diagnostics run while the conditional-expression, string-literal, and
+    # unknown-expression-key canary fixtures are still present. Structural errors are
+    # allowed; canary disclosure is not.
+    for vid in ("v_canarycond", "v_strcase", "v_unknownkey"):
+        check(os.path.isfile(mpath4(vid)), f"N-06 privacy fixture missing before diagnostics: {vid}")
+
+    def diagnostic_surface(label, fn):
+        try:
+            rendered = json.dumps(fn(), default=str)
+        except PbzError as e:
+            rendered = f"{e.code} {e.detail or ''}"
+        check(CANARY not in rendered,
+              f"N-06 canary in {label} diagnostics before cleanup: {rendered[:500]}")
+
+    diagnostic_surface("validation", lambda: validate.run_mirror(ws4, project4))
+    diagnostic_surface("checker", lambda: pbircheck.run(project4.mirror_report))
+    diagnostic_surface("preflight", lambda: mirror.preflight(ws4, project4))
+    diagnostic_surface("inventory", lambda: _layout.run(ws4, project4, page="p1"))
+    import shutil as _shutil
+    for vid in ("v_nonobjfont", "v_badfont_extra", "v_badbg_kind", "v_badbg_leftlit", "v_badbg_extra",
+                "v_ow_unknown", "v_unknownkey", "v_strcase", "v_themecase", "v_grad_null",
+                "v_grad_exp", "v_grad_suffix", "v_grad_badorder", "v_noncolor", "v_dupsel",
+                "v_otherentry", "v_unknownfont", "v_aggbg", "v_colbg", "v_badfont_themecase",
+                "v_badfont_themedefault", "v_badfont_extradefault", "v_badfont_binding",
+                "v_badbg_measurecase", "v_badbg_nested", "v_badbg_shorthex", "v_badbg_baddefault",
+                "v_grad_auto", "v_grad_equal", "v_badfont_measurecase", "v_badfont_nested",
+                "v_badfont_shorthex", "v_badbg_nocond", "v_grad_omitted", "v_grad_themestop",
+                "v_canarycond", "v_badfont_wrap", "v_badbg_operandextra", "v_badbg_expop",
+                "v_unknownprop"):
+        _shutil.rmtree(os.path.dirname(mpath4(vid)), ignore_errors=True)
+    check(not [f for f in validate.run_mirror(ws4, project4) if f["severity"] == "error"],
+          f"N-06 edited fixture fails mirror validation: {validate.run_mirror(ws4, project4)}")
+    check(not pbircheck.run(project4.mirror_report),
+          f"N-06 edited fixture fails checks: {pbircheck.run(project4.mirror_report)}")
+    pre = mirror.preflight(ws4, project4)
+    check(pre.get("result") == "PREFLIGHT_OK", f"N-06 preflight: {pre.get('result')}")
+    check(CANARY not in json.dumps(pre), "N-06 canary in preflight diagnostics")
+    check(CANARY not in json.dumps(validate.run_mirror(ws4, project4)),
+          "N-06 canary in validation diagnostics")
+    check(CANARY not in json.dumps(pbircheck.run(project4.mirror_report)),
+          "N-06 canary in checker diagnostics")
+    check(CANARY not in json.dumps(_layout.run(ws4, project4, page="p1")), "N-06 canary in inventory")
+    doc = json.load(open(mpath4("v_rules"), encoding="utf-8"))
+    doc["visual"]["objects"]["wobble"] = [{"properties": {"x": lit("true")}}]
+    with open(mpath4("v_rules"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(doc, indent=2))
+    check("PBIR_OBJECT_UNKNOWN" in {f["code"] for f in pbircheck.run(project4.mirror_report)},
+          "N-06 unrelated validation error no longer fails")
+
+
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1
