@@ -656,7 +656,9 @@ def _append_flags(max_bytes: int | None, *, create: bool = False) -> int:
     flags = os.O_APPEND | os.O_WRONLY
     if create:
         flags |= os.O_CREAT | os.O_EXCL
-    if max_bytes is not None:
+    if create or max_bytes is not None:
+        # Creation is always binary so a new file stores raw bytes on
+        # Windows; the existing uncapped append flags are preserved exactly.
         flags |= getattr(os, "O_BINARY", 0)
     return flags
 
@@ -713,18 +715,23 @@ def _append_existing(path: str, payload: bytes, *, root: str | None, max_bytes: 
 def append_checked(path: str, text: str, *, root: str | None, max_bytes: int | None = None) -> None:
     """Append text. An existing file must still be the regular single-link file that was checked, before any write.
 
-    `max_bytes` is optional. When it is omitted, a new file still goes through write_text and an existing
-    file is opened with O_APPEND|O_WRONLY only. When it is set, the cap is checked before any byte is
-    written, new files are created with O_CREAT|O_EXCL|O_APPEND|O_WRONLY|O_BINARY, and a FileExistsError
-    re-enters the existing-file path.
+    `max_bytes` is optional. An absent target is created exclusively with
+    O_CREAT|O_EXCL|O_APPEND|O_WRONLY|O_BINARY either way, and a
+    FileExistsError re-enters the identity-checked existing-file path, so a
+    file created between the absence check and the write is appended to,
+    never replaced. When the cap is set it is checked before any byte is
+    written. An existing uncapped file is opened with O_APPEND|O_WRONLY
+    only, preserving its byte behavior on every platform. The uncapped
+    exclusive create passes mode 0o600, preserving the permissions the old
+    write_text path produced via mkstemp; capped creation passes no
+    explicit mode, as before. A write failure after exclusive creation
+    leaves the empty or partially written destination, matching the capped
+    branch: unlinking could delete a concurrent appender's bytes.
     """
     preflight_regular(path, root=root)
     payload = text.encode("utf-8")
     if not os.path.lexists(path):
-        if max_bytes is None:
-            write_text(path, text, root=root)
-            return
-        if len(payload) > max_bytes:
+        if max_bytes is not None and len(payload) > max_bytes:
             raise PbzError("REFUSED", SIZE_CAP)
         parent = os.path.dirname(os.path.abspath(path)) or "."
         os.makedirs(parent, exist_ok=True)
@@ -732,7 +739,10 @@ def append_checked(path: str, text: str, *, root: str | None, max_bytes: int | N
             raise PbzError("UNSAFE_PATH", "refusing to write through a link")
         _contained(path, root)
         try:
-            fd = os.open(path, _append_flags(max_bytes, create=True))
+            if max_bytes is None:
+                fd = os.open(path, _append_flags(max_bytes, create=True), 0o600)
+            else:
+                fd = os.open(path, _append_flags(max_bytes, create=True))
         except FileExistsError:
             _append_existing(path, payload, root=root, max_bytes=max_bytes)
             return

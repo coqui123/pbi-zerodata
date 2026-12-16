@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import base64
 from contextvars import ContextVar
+import copy
+import errno
 import json
 import os
 import shutil
+import sys
 import uuid
 
 from .common import (PbzError, _contained, _path_inside, read_checked, remove_file, replace_bytes, sha)
@@ -96,35 +99,584 @@ def mark_applied(path, after):
     _save(directory, journal)
 
 
-def restore(ws, project, directory, journal):
-    """Undo only owned versions. A newer version is preserved and requires recovery."""
-    if journal.get("state") not in ("APPLYING", "RECOVERY_REQUIRED"):
-        return {"result": "RECOVERY_REQUIRED"}
-    failed = False
-    for entry in reversed(journal["entries"]):
+class _RestoreFail(Exception):
+    """One entry failed at a named stage; its marker carries the obligation."""
+
+    def __init__(self, stage):
+        super().__init__(stage)
+        self.stage = stage
+
+
+_MARKER_STATES = ("in_progress", "failed", "completed")
+_HEX = set("0123456789abcdef")
+
+
+def _marker_state(entry):
+    """None for an unmarked entry, a marker state, or "malformed".
+
+    A malformed marker is unresolved evidence: it is never overwritten or
+    downgraded, and the entry stays ineligible for automatic restoration.
+    """
+    if not isinstance(entry, dict):
+        return "malformed"
+    if "recovery" not in entry:
+        return None
+    marker = entry["recovery"]
+    if (isinstance(marker, dict) and marker.get("state") in _MARKER_STATES
+            and isinstance(marker.get("stage", ""), str)):
+        return marker["state"]
+    return "malformed"
+
+
+def _set_marker(entry, state, stage):
+    entry["recovery"] = {"state": state, "stage": stage}
+
+
+def _load_journal(directory):
+    with open(os.path.join(directory, "journal.json"), encoding="utf-8") as handle:
+        journal = json.load(handle)
+    if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
+        raise ValueError("journal is not authoritative")
+    return journal
+
+
+def _transition(directory, authoritative, mutate):
+    """Apply one journal transition failure-atomically.
+
+    The mutation is applied to a candidate copy and saved; only on save
+    success does the candidate become authoritative. If the save raises, the
+    journal is reloaded from disk: a disk copy equal to the candidate means
+    the save published before raising (adopt it), a disk copy equal to the
+    prior authoritative journal means it did not (retain the prior state),
+    and anything else, including a failed reload, is unknown and fails
+    closed. Returns (status, authoritative) with status one of "adopted",
+    "retained", or "unknown".
+    """
+    candidate = copy.deepcopy(authoritative)
+    mutate(candidate)
+    try:
+        _save(directory, candidate)
+    except Exception:
         try:
-            rel = entry["path"]
-            if (entry.get("scope") != "mirror" or ".." in rel.replace("\\", "/").split("/")
-                    or not rel.startswith((project.name + ".SemanticModel/", project.name + ".Report/"))):
-                raise ValueError()
-            path = os.path.abspath(os.path.join(ws.mirror, *rel.split("/")))
-            current = _hash(_raw(path, ws.mirror))
-            if current == entry["before"]:
+            disk = _load_journal(directory)
+        except Exception:
+            return "unknown", authoritative
+        if disk == candidate:
+            return "adopted", candidate
+        if disk == authoritative:
+            return "retained", authoritative
+        return "unknown", authoritative
+    return "adopted", candidate
+
+
+def _sync_caller(journal, authoritative):
+    try:
+        journal.clear()
+        journal.update(copy.deepcopy(authoritative))
+    except Exception:
+        pass
+
+
+def _entry_target(ws, project, entry):
+    if not isinstance(entry, dict) or entry.get("scope") != "mirror":
+        raise ValueError("entry scope")
+    rel = entry.get("path")
+    if not isinstance(rel, str) or not rel:
+        raise ValueError("entry path")
+    parts = rel.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("entry path")
+    if not rel.startswith((project.name + ".SemanticModel/",
+                             project.name + ".Report/")):
+        raise ValueError("entry path")
+    return rel, os.path.abspath(os.path.join(ws.mirror, *rel.split("/")))
+
+
+def _entry_data(entry):
+    """Validate hashes and the inline before-image; return before bytes."""
+    before = entry["before"]
+    after = entry["after"]
+    data = entry["data"]
+    for value in (before, after, entry.get("applied")):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("entry hash")
+    if before is None:
+        if data is not None:
+            raise ValueError("entry data")
+        return None
+    if not isinstance(data, str):
+        raise ValueError("entry data")
+    decoded = base64.b64decode(data, validate=True)
+    if _hash(decoded) != before:
+        raise ValueError("entry data")
+    return decoded
+
+
+def _is_artifact_name(name, basename):
+    # The basename portion compares with filesystem case semantics
+    # (normcase is identity on POSIX); the literal delimiter and the
+    # 32 lowercase hexadecimal suffix are exact grammar, never folded.
+    delimiter = ".pbz-restore-"
+    if len(name) != len(basename) + len(delimiter) + 32:
+        return False
+    if os.path.normcase(name[:len(basename)]) != os.path.normcase(basename):
+        return False
+    if name[len(basename):len(basename) + len(delimiter)] != delimiter:
+        return False
+    suffix = name[len(basename) + len(delimiter):]
+    return all(char in _HEX for char in suffix)
+
+
+def _discover(directory):
+    """Names in a target directory. Enumeration failure, including an
+    absent directory, propagates and is never read as absence of
+    artifacts; the pre-pass blocks every potentially affected entry."""
+    return os.listdir(directory)
+
+
+def _install_no_clobber(path, data, root=None):
+    """Install bytes with O_EXCL. A partial write is left as written."""
+    _contained(path, root)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    _contained(path, root)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            wrote = os.write(fd, view)
+            if wrote <= 0:
+                raise OSError("write made no progress")
+            view = view[wrote:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _rename_no_replace(source, destination):
+    """Atomic rename that never replaces the destination.
+
+    Windows os.rename fails when the destination exists. Linux renameat2
+    with RENAME_NOREPLACE gives the same guarantee. Other POSIX systems
+    have no renameat2, so the move fails closed without removing the
+    target; there is no replacing-rename or hardlink-then-unlink fallback.
+    """
+    if os.name == "nt":
+        os.rename(source, destination)
+        return
+    if sys.platform.startswith("linux"):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise OSError(errno.ENOSYS, "renameat2 unavailable", source, destination)
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                              ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        result = renameat2(-100, os.fsencode(source), -100,
+                           os.fsencode(destination), 1)  # RENAME_NOREPLACE
+        if result != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), source, destination)
+        return
+    raise OSError(errno.ENOTSUP, "atomic no-replace rename unavailable",
+                  source, destination)
+
+
+def _install_and_verify(path, data, root, expected_hash):
+    try:
+        _install_no_clobber(path, data, root=root)
+    except FileExistsError:
+        raise _RestoreFail("competing-creation") from None
+    except Exception:
+        raise _RestoreFail("install") from None
+    try:
+        installed = _hash(_raw(path, root))
+    except Exception:
+        raise _RestoreFail("verify") from None
+    if installed != expected_hash:
+        raise _RestoreFail("verify")
+
+
+def _confirmed_absent(path):
+    """True only on confirmed nonexistence. lexists also returns False
+    when lstat fails inconclusively, which must never publish completed
+    restoration evidence."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        raise _RestoreFail("absence-verification") from None
+    return False
+
+
+def _remove_quarantine(quarantine, root, expected_hash):
+    """Universal quarantine-cleanup invariant: every quarantine deletion
+    requires a final rehash immediately before unlink, compared against
+    the initially inspected quarantine bytes. A differing rehash retains
+    the quarantine. The disclosed residual is only the interval between
+    that final rehash and unlink."""
+    try:
+        final = _hash(_raw(quarantine, root))
+    except Exception:
+        raise _RestoreFail("quarantine-changed") from None
+    if final != expected_hash:
+        raise _RestoreFail("quarantine-changed")
+    try:
+        remove_file(quarantine, root=root)
+    except Exception:
+        raise _RestoreFail("cleanup") from None
+
+
+def _target_hash(path, root):
+    return _hash(_raw(path, root))
+
+
+def _prepass(ws, project, entries):
+    """Journal-wide precedence before any entry mutation.
+
+    Returns (infos, blocked): infos[i] is (rel, path) or None when the
+    entry target cannot be established; blocked maps an entry index to a
+    failure stage for retained artifacts, artifact-versus-target
+    collisions (derived from the journal inventory and grammar alone, so
+    protection does not depend on successful discovery), duplicate
+    targets, and directories whose enumeration failed.
+    """
+    infos = []
+    for entry in entries:
+        try:
+            infos.append(_entry_target(ws, project, entry))
+        except Exception:
+            infos.append(None)
+    blocked = {}
+    inventory = {}
+    for index, info in enumerate(infos):
+        if info is None:
+            continue
+        key = os.path.normcase(info[1])
+        if key in inventory:
+            blocked.setdefault(inventory[key], "collision")
+            blocked.setdefault(index, "collision")
+        else:
+            inventory[key] = index
+    for index, info in enumerate(infos):
+        if info is None:
+            continue
+        for other, other_info in enumerate(infos):
+            if other == index or other_info is None:
                 continue
-            if current not in (entry.get("applied", entry["after"]), entry["after"]):
-                raise ValueError()
-            data = None if entry["data"] is None else base64.b64decode(entry["data"], validate=True)
-            if _hash(data) != entry["before"]:
-                raise ValueError()
-            if data is None:
-                remove_file(path, root=ws.mirror)
-            else:
-                replace_bytes(path, data, root=ws.mirror)
-        except (OSError, PbzError, ValueError, KeyError, TypeError):
+            if (os.path.normcase(os.path.dirname(info[1]))
+                    == os.path.normcase(os.path.dirname(other_info[1]))
+                    and _is_artifact_name(os.path.basename(other_info[1]),
+                                          os.path.basename(info[1]))):
+                blocked.setdefault(index, "collision")
+                blocked.setdefault(other, "collision")
+    # Directory identity is filesystem-aware: case aliases of one
+    # directory share enumeration results and failures, so incomplete
+    # discovery through one spelling blocks entries using another.
+    names_by_dir = {}
+    failed_dirs = set()
+    for info in infos:
+        if info is None:
+            continue
+        directory = os.path.dirname(info[1])
+        key = os.path.normcase(directory)
+        if key in names_by_dir or key in failed_dirs:
+            continue
+        try:
+            names_by_dir[key] = _discover(directory)
+        except OSError:
+            failed_dirs.add(key)
+    for index, info in enumerate(infos):
+        if info is None:
+            continue
+        directory = os.path.dirname(info[1])
+        key = os.path.normcase(directory)
+        if key in failed_dirs:
+            blocked.setdefault(index, "enumeration")
+            continue
+        for name in names_by_dir.get(key, []):
+            if _is_artifact_name(name, os.path.basename(info[1])):
+                blocked.setdefault(index, "artifact")
+                artifact_key = os.path.normcase(os.path.join(directory, name))
+                if artifact_key in inventory:
+                    blocked.setdefault(inventory[artifact_key], "collision")
+    return infos, blocked, inventory
+
+
+def _completed_verifies(ws, entry, info):
+    if info is None:
+        return False
+    try:
+        _entry_data(entry)
+        return _target_hash(info[1], ws.mirror) == entry["before"]
+    except Exception:
+        return False
+
+
+def _process_entry(ws, entry, info, inventory):
+    """Restore one newly initialized entry. Returns (success, stage).
+
+    No journal saves happen here; the caller records the outcome as a
+    candidate-copy marker transition.
+    """
+    if info is None:
+        return False, "invalid"
+    _rel, path = info
+    try:
+        data = _entry_data(entry)
+    except Exception:
+        return False, "invalid"
+    before = entry["before"]
+    try:
+        current_data = _raw(path, ws.mirror)
+    except Exception:
+        return False, "inspect"
+    current = _hash(current_data)
+    if current == before:
+        return True, "verified"
+    if current_data is None:
+        # Absence ownership is strict: recreate only when `applied` itself
+        # records the absent hash. An intended-but-unapplied deletion
+        # followed by an external deletion is never undone.
+        if not ("applied" in entry and entry["applied"] is None):
+            return False, "unowned-absence"
+        try:
+            _install_and_verify(path, data, ws.mirror, before)
+        except _RestoreFail as fail:
+            return False, fail.stage
+        return True, "verified"
+    owned = {entry["after"]}
+    if "applied" in entry:
+        owned.add(entry["applied"])
+    if current not in owned:
+        return False, "unowned"
+    quarantine = path + ".pbz-restore-" + uuid.uuid4().hex
+    if os.path.normcase(quarantine) in inventory or os.path.lexists(quarantine):
+        # A grammar-matching sibling at the selected destination is a
+        # retained artifact: fail immediately, never pick a fresh suffix
+        # and disregard it.
+        return False, "destination-collision"
+    try:
+        _contained(quarantine, ws.mirror)
+    except Exception:
+        return False, "quarantine-path"
+    try:
+        _rename_no_replace(path, quarantine)
+    except FileNotFoundError:
+        # Disappearance after a present-file inspection. When before is
+        # absent the desired state is established; when before is present
+        # the absence is preserved and recovery is required, irrespective
+        # of any older absent applied hash.
+        try:
+            if before is None and _confirmed_absent(path):
+                return True, "verified"
+        except _RestoreFail as fail:
+            return False, fail.stage
+        return False, "disappeared"
+    except FileExistsError:
+        return False, "destination-collision"
+    except Exception:
+        # Includes Windows refusing to rename an open file and filesystem
+        # refusal of the no-replace move: fail closed, names preserved.
+        return False, "rename"
+    try:
+        captured_data = _raw(quarantine, ws.mirror)
+    except Exception:
+        return False, "quarantine-inspect"
+    if captured_data is None:
+        return False, "quarantine-inspect"
+    captured = _hash(captured_data)
+    try:
+        if captured == before:
+            # An intervening save already established the desired state:
+            # reinstall the captured bytes no-clobber, verify, final-rehash
+            # the quarantine, and only then remove it.
+            _install_and_verify(path, captured_data, ws.mirror, before)
+            _remove_quarantine(quarantine, ws.mirror, captured)
+            if _target_hash(path, ws.mirror) != before:
+                return False, "verify"
+            return True, "verified"
+        if captured != current:
+            # Detectable change between inspection and capture is an
+            # intervening modification, even when the captured hash is the
+            # other historical ownership hash. Preserve the captured bytes
+            # at the target no-clobber; the quarantine is always kept.
+            try:
+                _install_no_clobber(path, captured_data, root=ws.mirror)
+            except FileExistsError:
+                return False, "preservation-collision"
+            except Exception:
+                return False, "preservation-install"
+            return False, "intervening-save"
+        # Captured bytes match the initially inspected owned hash.
+        if before is None:
+            _remove_quarantine(quarantine, ws.mirror, captured)
+            if not _confirmed_absent(path):
+                return False, "competing-creation"
+            return True, "verified"
+        _install_and_verify(path, data, ws.mirror, before)
+        _remove_quarantine(quarantine, ws.mirror, captured)
+        if _target_hash(path, ws.mirror) != before:
+            return False, "verify"
+        return True, "verified"
+    except _RestoreFail as fail:
+        return False, fail.stage
+    except Exception:
+        return False, "verify"
+
+
+def _reconcile_retained(ws, project, directory, journal):
+    """A retained journal whose terminal ROLLED_BACK publication already
+    reached disk is reconciled without rerunning destructive restoration:
+    confirm it only when every entry is completed, still verifies against
+    before, and no quarantine artifacts exist. Otherwise it is retained at
+    RECOVERY_REQUIRED for manual reconciliation and nothing else changes.
+    """
+    try:
+        disk = _load_journal(directory)
+    except Exception:
+        return {"result": "RECOVERY_REQUIRED"}
+    if disk.get("state") != "ROLLED_BACK":
+        return {"result": "RECOVERY_REQUIRED"}
+    entries = disk["entries"]
+    infos, blocked, _inventory = _prepass(ws, project, entries)
+    verified = not blocked and all(
+        _marker_state(entry) == "completed"
+        and _completed_verifies(ws, entry, infos[index])
+        for index, entry in enumerate(entries))
+    if verified:
+        _sync_caller(journal, disk)
+        return {"result": "ROLLED_BACK"}
+    def retain(candidate):
+        candidate["state"] = "RECOVERY_REQUIRED"
+        # Make the manual-reconciliation obligation durable: unmarked
+        # entries of a terminal journal must never reacquire automatic
+        # restoration eligibility on a later retry through historical
+        # hashes. Existing markers are preserved, never downgraded.
+        for entry in candidate["entries"]:
+            if _marker_state(entry) is None:
+                _set_marker(entry, "failed", "retained_terminal_unverified")
+    status, authoritative = _transition(directory, disk, retain)
+    _sync_caller(journal, authoritative)
+    return {"result": "RECOVERY_REQUIRED"}
+
+
+def restore(ws, project, directory, journal, _live=False):
+    """Undo only owned versions. A newer version is preserved and requires recovery.
+
+    Restoration is marker-guarded: unmarked entries receive a durable
+    restoration-in-progress marker before any discovery or mutation,
+    inherited unresolved markers fail untouched until an operator removes
+    them, and completed entries never reacquire ownership through
+    historical hashes. Every marker and terminal-state transition is a
+    candidate-copy save with authoritative reload on failure.
+    """
+    if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
+        return {"result": "RECOVERY_REQUIRED"}
+    # Disk is the authority on recovery and retry: a caller object can be
+    # stale when an earlier save published before raising and its reload
+    # failed, so persisted markers and terminal state must govern
+    # eligibility, and unestablishable disk authority fails closed
+    # without saves or target mutations. The one exception is the live
+    # transaction journal (_live), which this process just wrote and
+    # which must roll back from memory when journal reads fail.
+    try:
+        disk = _load_journal(directory)
+    except Exception:
+        if not _live:
+            return {"result": "RECOVERY_REQUIRED"}
+        disk = copy.deepcopy(journal)
+    if disk.get("state") == "ROLLED_BACK":
+        return _reconcile_retained(ws, project, directory, journal)
+    if disk.get("state") not in ("APPLYING", "RECOVERY_REQUIRED"):
+        return {"result": "RECOVERY_REQUIRED"}
+    authoritative = disk
+    _sync_caller(journal, authoritative)
+    entries = authoritative["entries"]
+    kinds = []
+    for entry in entries:
+        marker = _marker_state(entry)
+        if marker is None:
+            kinds.append("new")
+        elif marker == "completed":
+            kinds.append("completed")
+        else:
+            kinds.append("unresolved")
+    if "new" in kinds:
+        def initialize(candidate):
+            for index, kind in enumerate(kinds):
+                if kind == "new":
+                    _set_marker(candidate["entries"][index],
+                                "in_progress", "initialized")
+        status, authoritative = _transition(directory, authoritative, initialize)
+        if status != "adopted":
+            # Pre-publication failure: no discovery or mutation happened.
+            # Unknown authoritative state: fail closed, no further saves.
+            _sync_caller(journal, authoritative)
+            return {"result": "RECOVERY_REQUIRED"}
+        entries = authoritative["entries"]
+    infos, blocked, inventory = _prepass(ws, project, entries)
+    failed = False
+    stop = False
+    for index in reversed(range(len(entries))):
+        if stop:
+            break
+        entry = authoritative["entries"][index]
+        if kinds[index] == "unresolved":
             failed = True
-    journal["state"] = "RECOVERY_REQUIRED" if failed else "ROLLED_BACK"
-    _save(directory, journal)
-    return {"result": journal["state"]}
+            continue
+        if kinds[index] == "completed":
+            if index in blocked or not _completed_verifies(
+                    ws, entry, infos[index]):
+                failed = True
+            continue
+        if index in blocked:
+            success, stage = False, blocked[index]
+        else:
+            success, stage = _process_entry(ws, entry, infos[index], inventory)
+        if success:
+            def complete(candidate, index=index):
+                _set_marker(candidate["entries"][index], "completed", "verified")
+            status, authoritative = _transition(directory, authoritative, complete)
+            if status == "retained":
+                # Completion did not publish; the in-progress marker stands.
+                failed = True
+            elif status == "unknown":
+                failed = True
+                stop = True
+        else:
+            failed = True
+            def fail(candidate, index=index, stage=stage):
+                _set_marker(candidate["entries"][index], "failed", stage)
+            status, authoritative = _transition(directory, authoritative, fail)
+            if status == "unknown":
+                stop = True
+    if stop:
+        _sync_caller(journal, authoritative)
+        return {"result": "RECOVERY_REQUIRED"}
+    if not failed:
+        # ROLLED_BACK only when no unresolved marker remains, no quarantine
+        # artifacts exist, and every entry independently verifies.
+        infos, blocked, _inventory = _prepass(
+            ws, project, authoritative["entries"])
+        if blocked or any(
+                _marker_state(entry) != "completed"
+                or not _completed_verifies(ws, entry, infos[index])
+                for index, entry in enumerate(authoritative["entries"])):
+            failed = True
+    desired = "RECOVERY_REQUIRED" if failed else "ROLLED_BACK"
+    status, authoritative = _transition(
+        directory, authoritative,
+        lambda candidate: candidate.__setitem__("state", desired))
+    _sync_caller(journal, authoritative)
+    if status == "adopted":
+        return {"result": desired}
+    # Terminal save did not publish, or authoritative state is unknown:
+    # recovery is required and the journal directory is retained.
+    return {"result": "RECOVERY_REQUIRED"}
 
 
 def transaction(root, fn, *, ws=None, project=None):
@@ -175,7 +727,7 @@ def transaction(root, fn, *, ws=None, project=None):
             try:
                 if journal.get("state") == "COMMITTED" and not committed:
                     journal["state"] = "APPLYING"
-                restored = restore(ws, project, directory, journal)
+                restored = restore(ws, project, directory, journal, _live=True)
             except (OSError, PbzError):
                 raise PbzError("RECOVERY_REQUIRED", project.name) from None
             if restored["result"] != "ROLLED_BACK":

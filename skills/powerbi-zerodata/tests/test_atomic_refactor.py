@@ -433,6 +433,45 @@ class MoveBindingTests(unittest.TestCase):
         self.assertIn("SUM('Sales'[Amount]) + 'Metrics'[Total] * 0 + [Total] * 0", block)
         self.assertEqual(self._normalized(fresh, "Total"), self._normalized(pre, "Total"))
 
+    def test_moved_block_edit_list_has_no_nested_qualifier_edit(self):
+        # A-move-1: the edit list handed to apply_edits for the source file
+        # contains no edit strictly inside another edit's span. The moved
+        # block copy already carries the rewritten self-reference qualifier
+        # and the original span is deleted whole, so correctness must not
+        # rely on apply_edits overlap skipping.
+        ws, project, mdef = self._project({
+            "Sales.tmdl": (
+                "table Sales\n\n"
+                "\tcolumn Amount\n\n"
+                "\tmeasure Total = SUM([Amount]) + 'Sales'[Total] * 0 + [Total] * 0\n"
+            ),
+            "Metrics.tmdl": "table Metrics\n\n\tcolumn Amount\n\n\tmeasure Other = 1\n",
+        }, "Sales", "Total")
+        recorded = []
+        real_apply_edits = move.apply_edits
+
+        def recording_apply_edits(text, edits):
+            recorded.append(list(edits))
+            return real_apply_edits(text, edits)
+
+        with patch.object(move, "apply_edits", recording_apply_edits):
+            move.move_measure(ws, project, "Total", "Metrics")
+        self.assertTrue(recorded, "apply_edits must have been exercised")
+        for edits in recorded:
+            for outer in edits:
+                for inner in edits:
+                    if outer is inner or (outer[0], outer[1]) == (inner[0], inner[1]):
+                        continue
+                    strictly_inside = (outer[0] <= inner[0] and inner[1] <= outer[1]
+                                       and inner[0] < inner[1] and outer[0] < outer[1])
+                    self.assertFalse(
+                        strictly_inside,
+                        f"edit {inner!r} strictly inside edit {outer!r} in {edits!r}")
+        fresh, block = self._block_bindings(mdef, "Total")
+        self.assertIn("'Metrics'[Total]", block)
+        self.assertNotIn("'Sales'[Total]", block)
+        self.assertIn("SUM('Sales'[Amount]) + 'Metrics'[Total] * 0 + [Total] * 0", block)
+
     def test_clean_move_inserts_no_qualifier(self):
         ws, project, mdef = self._project({
             "Sales.tmdl": (

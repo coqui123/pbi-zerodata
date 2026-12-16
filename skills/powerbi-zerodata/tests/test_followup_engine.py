@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -217,6 +218,67 @@ class CalendarTests(unittest.TestCase):
         group = next(node for node in calendar.children if node.kind == "calendarColumnGroup")
         self.assertEqual(group.props.get("column", "").strip(), "Date")
         self.assertEqual(group.props.get("unit", "").strip(), "Day")
+
+    def _assert_crlf_block(self, project, filename, bom=b"", original=b""):
+        data = self._bytes(project, filename)
+        if bom:
+            self.assertTrue(data.startswith(bom), data)
+        self.assertIsNone(re.search(rb"(?<!\r)\n", data),
+                          f"bare LF in {filename}: {data!r}")
+        self.assertNotIn(b"\r\r\n", data)
+        # Stray-blank-line check scoped to the inserted block including
+        # the boundary with the original document, so fixture blank lines
+        # cannot mask or fake the result and a boundary blank line counts.
+        self.assertTrue(data.startswith(original),
+                        f"original document not preserved as prefix in {filename}: {data!r}")
+        boundary = max(0, len(original) - 2)
+        self.assertNotIn(b"\r\n\r\n", data[boundary:],
+                         f"stray blank line in inserted block of {filename}: {data!r}")
+        return data
+
+    def _crlf_calendar_and_kpi(self, bom=b""):
+        # A-calendars-1: inserted blocks adopt the document line endings.
+        date = bom + DATE.replace("\n", "\r\n").encode("utf-8")
+        sales = bom + SALES.replace("\n", "\r\n").encode("utf-8")
+        ws, project = self._project({"Date.tmdl": date, "Sales.tmdl": sales})
+        added = calendars.add_calendar(ws, project, "Date", "Order", "Date", unit="Day")
+        self.assertEqual(added["name"], "Order")
+        self._assert_crlf_block(project, "Date.tmdl", bom, date)
+        first = calendars.set_kpi(ws, project, "[Total Sales]", "1", "2", None)
+        self.assertEqual(first["set"], ["target", "status"])
+        self._assert_crlf_block(project, "Sales.tmdl", bom, sales)
+        model = tmdl.load_model(os.path.join(project.mirror_model, "definition"))
+        self.assertEqual(
+            [node.name for node in model.tables["Date"].node.children if node.kind == "calendar"],
+            ["Order"],
+        )
+        measure = model.measure("Total Sales")
+        self.assertEqual([node.kind for node in measure.node.children], ["kpi"])
+
+    def test_calendar_and_kpi_blocks_adopt_crlf(self):
+        self._crlf_calendar_and_kpi()
+
+    def test_calendar_and_kpi_blocks_adopt_bom_crlf(self):
+        self._crlf_calendar_and_kpi(bom=b"\xef\xbb\xbf")
+
+    def test_calendar_and_kpi_blocks_lf_unchanged(self):
+        # A-calendars-1 control: LF documents are byte-identical to base.
+        ws, project = self._project({"Date.tmdl": DATE, "Sales.tmdl": SALES})
+        calendars.add_calendar(ws, project, "Date", "Order", "Date", unit="Day")
+        self.assertEqual(self._bytes(project, "Date.tmdl"), (
+            DATE
+            + "\tcalendar Order\n"
+            + "\t\tcalendarColumnGroup\n"
+            + "\t\t\tcolumn: Date\n"
+            + "\t\t\tunit: Day\n"
+        ).encode("utf-8"))
+        calendars.set_kpi(ws, project, "[Total Sales]", "1", "2", None)
+        self.assertEqual(self._bytes(project, "Sales.tmdl"), (
+            SALES
+            + "\t\tkpi\n"
+            + "\t\t\ttargetExpression = 1\n"
+            + "\t\t\tstatusExpression = 2\n"
+        ).encode("utf-8"))
 
     def test_second_kpi_is_still_refused(self):
         ws, project = self._project({"Sales.tmdl": SALES})
