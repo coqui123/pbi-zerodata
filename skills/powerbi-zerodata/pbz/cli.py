@@ -653,7 +653,7 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     p.add_argument("visual", nargs="?", help="visual id or its `pbz layout` label")
     p.add_argument("--set", dest="sets", action="append", default=[],
                    help="[container.]object.property=value (repeatable); colors #RRGGBB, theme:<n>[:<shade %%>], "
-                        "measure:[Measure]")
+                        "measure:[Measure]; fontColor match:backColor:#RRGGBB:#RRGGBB (first candidate, second candidate; --series required; fixture-defined linearGradient2/3 with explicit min/(mid)/max stops and unrounded linear sRGB), or rules:[Measure]<0:#RRGGBB,default:#RRGGBB")
     p.add_argument("--unset", dest="unsets", action="append", default=[], help="[container.]object.property (repeatable)")
     p.add_argument("--type", dest="vtype", help="every visual of this type (on the page, or in the whole report)")
     p.add_argument("--all", action="store_true", help="every visual on the page")
