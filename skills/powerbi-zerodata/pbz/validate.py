@@ -7,7 +7,7 @@ import re
 import subprocess
 from collections import Counter
 
-from . import daxcatalog, deps, lint, pbir, pbircheck, tmdl
+from . import daxcatalog, deps, lint, pbir, pbircheck, schemaversions, tmdl, tokens
 from .classify import PII_IN_TEXT
 from .common import TOOLS_BIN, definition_root, engine_call, open_mirror_file_readonly, walk_tree
 from .tokens import ESC_TOKEN_RE, TOKEN_RE
@@ -104,12 +104,63 @@ def invalid_control_rejected(findings, page_id):
         and "displayName" in f.get("message", "") for f in findings)
 
 
+def _declared_unpublished_report_schema(rdir: str) -> str | None:
+    """Declared report schema version whose inventory row is unpublished.
+
+    Reads definition/report.json with pbir.parse_json, the same parser
+    field_refs uses for BAD_JSON, so a malformed document cannot qualify.
+    Returns None on any read, decode, parse, shape, or lookup failure.
+    """
+    try:
+        with open(os.path.join(rdir, "definition", "report.json"), "rb") as fh:
+            root = pbir.parse_json(fh.read().decode("utf-8-sig"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(root, pbir.JObj):
+        return None
+    declared = root.get("$schema")
+    if not isinstance(declared, pbir.JStr):
+        return None
+    match = tokens.PBIR_SCHEMA_RE.fullmatch(declared.value)
+    if match is None or match.group(1) != "report":
+        return None
+    row = schemaversions.row("report", match.group(2))
+    if row is None or row.published:
+        return None
+    return match.group(2)
+
+
+def _schema_unavailable_finding(rdir: str, error, scrub) -> dict | None:
+    """Availability warning for a failed schema attempt, or None.
+
+    Emitted only when the schema attempt reported a structured top-level
+    error and the declared report schema version is recorded unpublished
+    in the compatibility inventory. This records those two facts; it does
+    not diagnose why the attempt failed.
+    """
+    version = _declared_unpublished_report_schema(rdir)
+    if version is None:
+        return None
+    detail = error if isinstance(error, str) else json.dumps(
+        error, sort_keys=True, default=str)
+    detail = scrub(detail)
+    if len(detail) > 200:
+        detail = detail[:200] + "..."
+    return {"severity": "warning", "code": "REPORT_SCHEMA_UNAVAILABLE",
+            "where": "report",
+            "message": f"report schema {version} is recorded as unpublished "
+                       f"in the compatibility inventory; the schema validation "
+                       f"attempt reported an error and did not establish a "
+                       f"schema pass (validator error: {detail})"}
+
+
 def report_author(stage: str, project, scrub, *, schema_only=False) -> list[dict]:
     rdir = os.path.join(stage, project.name + ".Report")
     if not os.path.isdir(rdir):
         return []
     if not os.path.exists(REPORT_AUTHOR) and not schema_only:
         return [{"severity": "info", "code": "REPORT_VALIDATOR_MISSING", "where": "report", "message": "skipped"}]
+    schema_error = None
     attempts = [[REPORT_AUTHOR, "validate", rdir, "--format", "json"]]
     if not schema_only:
         attempts.append([REPORT_AUTHOR, "validate", rdir, "--no-schema", "--format", "json"])
@@ -123,6 +174,7 @@ def report_author(stage: str, project, scrub, *, schema_only=False) -> list[dict
         except ValueError:
             continue
         if isinstance(data, dict) and data.get("error") and "--no-schema" not in args:
+            schema_error = data["error"]
             continue  # e.g. schema download failed: retry offline
         res = []
         summary = data.get("data", {}) if isinstance(data, dict) else {}
@@ -158,8 +210,18 @@ def report_author(stage: str, project, scrub, *, schema_only=False) -> list[dict
         if not any(f["severity"] == "error" for f in res):
             res.append({"severity": "info", "code": "REPORT_SCHEMA_NOT_RUN" if "--no-schema" in args else "REPORT_SCHEMA_PASSED",
                         "where": "report", "message": "offline validation only" if "--no-schema" in args else "schema checked"})
+        if schema_error is not None:
+            warning = _schema_unavailable_finding(rdir, schema_error, scrub)
+            if warning is not None:
+                return [warning] + res
         return res
-    return [{"severity": "error", "code": "REPORT_VALIDATOR_FAILED", "where": "report", "message": "could not run"}]
+    terminal = [{"severity": "error", "code": "REPORT_VALIDATOR_FAILED",
+                 "where": "report", "message": "could not run"}]
+    if schema_error is not None:
+        warning = _schema_unavailable_finding(rdir, schema_error, scrub)
+        if warning is not None:
+            return [warning] + terminal
+    return terminal
 
 
 def field_refs(stage: str, project, model, scrub) -> list[dict]:
