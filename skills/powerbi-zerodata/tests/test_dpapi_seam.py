@@ -4,12 +4,92 @@ import sys
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
-sys.path.insert(0, os.path.join(SKILL, 'tests'))
 
+import ast
 import subprocess
 import tempfile
 import textwrap
 import unittest
+
+# Shared child-script snippets. Each is defined once here and prepended to the
+# child bodies that need it, instead of being inlined per test.
+_BOOM = textwrap.dedent("""\
+    class _Boom:
+        def __init__(self):
+            self.accesses = []
+        def __getattr__(self, name):
+            self.accesses.append(name)
+            raise AttributeError("windll sabotaged")
+    """)
+
+_WIN32_DPAPI = textwrap.dedent("""\
+    import ctypes
+    import ctypes.wintypes as wt
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char))]
+    _crypt32 = ctypes.WinDLL("crypt32")
+    _kernel32 = ctypes.WinDLL("kernel32")
+    protect = _crypt32.CryptProtectData
+    unprotect = _crypt32.CryptUnprotectData
+    for _fn in (protect, unprotect):
+        _fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        wt.DWORD, ctypes.POINTER(DATA_BLOB)]
+        _fn.restype = wt.BOOL
+    _free = _kernel32.LocalFree
+    _free.argtypes = [ctypes.c_void_p]
+    _free.restype = ctypes.c_void_p
+    def raw(fn, data):
+        buf = ctypes.create_string_buffer(data, len(data))
+        src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out = DATA_BLOB()
+        if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+            return None
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            _free(ctypes.cast(out.pbData, ctypes.c_void_p))
+    """)
+
+
+def _child_code_strings():
+    """Every string constant in this module except those inside the count/detector
+    cases themselves, so a case cannot match its own literals."""
+    with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+        tree = ast.parse(handle.read())
+    out = []
+
+    def visit(node, excluded=False):
+        if isinstance(node, ast.FunctionDef) and node.name.startswith(
+                ('test_no_duplicated', 'test_duplicate_detector', 'test_native_snippet')):
+            excluded = True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and not excluded:
+            out.append(node.value)
+        for child in ast.iter_child_nodes(node):
+            visit(child, excluded)
+
+    visit(tree)
+    return out
+
+
+def _top_level_definitions(code):
+    """Top-level definition names with multiplicity: a name defined twice in
+    one string appears twice."""
+    try:
+        sub = ast.parse(textwrap.dedent(code))
+    except SyntaxError:
+        return []
+    return [node.name for node in sub.body
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef))]
+
+
+def _duplicate_definitions(code_strings):
+    counts = {}
+    for code in code_strings:
+        for name in _top_level_definitions(code):
+            counts[name] = counts.get(name, 0) + 1
+    return {name: count for name, count in counts.items() if count > 1}
 
 
 class DpapiSeamTests(unittest.TestCase):
@@ -24,20 +104,14 @@ class DpapiSeamTests(unittest.TestCase):
             cwd=SKILL, env=env, capture_output=True, text=True, timeout=120)
 
     def test_import_does_not_bind_windll(self):
-        child = self._child('''
+        child = self._child(_BOOM + textwrap.dedent('''
             import ctypes
-            class _Boom:
-                def __init__(self):
-                    self.accesses = []
-                def __getattr__(self, name):
-                    self.accesses.append(name)
-                    raise AttributeError("windll sabotaged")
             boom = _Boom()
             ctypes.windll = boom
             import pbz.dpapi
             assert not boom.accesses, boom.accesses
             print("import ok")
-        ''', {})
+        '''), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('import ok', child.stdout)
 
@@ -72,77 +146,31 @@ class DpapiSeamTests(unittest.TestCase):
             ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, path)
             self.assertEqual(fake.returncode, 0, fake.stderr)
             self.assertIn('fake ok', fake.stdout)
-            native = self._child('''
-                import ctypes
-                import ctypes.wintypes as wt
+            native = self._child(_WIN32_DPAPI + textwrap.dedent('''
                 import sys
-                class DATA_BLOB(ctypes.Structure):
-                    _fields_ = [("cbData", wt.DWORD),
-                                ("pbData", ctypes.POINTER(ctypes.c_char))]
-                fn = ctypes.windll.crypt32.CryptUnprotectData
-                fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
-                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                               wt.DWORD, ctypes.POINTER(DATA_BLOB)]
-                fn.restype = wt.BOOL
-                free = ctypes.windll.kernel32.LocalFree
-                free.argtypes = [ctypes.c_void_p]
-                free.restype = ctypes.c_void_p
                 with open(sys.argv[1], "rb") as handle:
                     data = handle.read()
-                buf = ctypes.create_string_buffer(data, len(data))
-                src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-                out = DATA_BLOB()
-                if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+                if raw(unprotect, data) is None:
                     sys.exit(3)
-                free(ctypes.cast(out.pbData, ctypes.c_void_p))
                 print("native read")
-            ''', {}, path)
+            '''), {}, path)
             self.assertEqual(native.returncode, 3, native.stdout + native.stderr)
 
     @unittest.skipUnless(os.name == 'nt', 'real DPAPI requires Windows')
     def test_real_dpapi_interop_fresh_process(self):
-        child = self._child('''
-            import ctypes
-            import ctypes.wintypes as wt
+        child = self._child(_WIN32_DPAPI + textwrap.dedent("""
             from pbz import dpapi
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [("cbData", wt.DWORD),
-                            ("pbData", ctypes.POINTER(ctypes.c_char))]
-            crypt32 = ctypes.WinDLL("crypt32")
-            kernel32 = ctypes.WinDLL("kernel32")
-            protect = crypt32.CryptProtectData
-            unprotect = crypt32.CryptUnprotectData
-            for fn in (protect, unprotect):
-                fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
-                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                               wt.DWORD, ctypes.POINTER(DATA_BLOB)]
-                fn.restype = wt.BOOL
-            free = kernel32.LocalFree
-            free.argtypes = [ctypes.c_void_p]
-            free.restype = ctypes.c_void_p
-            def raw(fn, data):
-                buf = ctypes.create_string_buffer(data, len(data))
-                src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-                out = DATA_BLOB()
-                assert fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out))
-                try:
-                    return ctypes.string_at(out.pbData, out.cbData)
-                finally:
-                    free(ctypes.cast(out.pbData, ctypes.c_void_p))
             assert raw(unprotect, dpapi.protect(b"seam-probe")) == b"seam-probe"
             assert dpapi.unprotect(raw(protect, b"seam-probe")) == b"seam-probe"
             print("interop ok")
-        ''', {})
+        """), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('interop ok', child.stdout)
 
     def test_fake_provider_covers_key_and_file_call_sites(self):
         with tempfile.TemporaryDirectory() as tmp:
-            child = self._child('''
+            child = self._child(_BOOM + textwrap.dedent('''
                 import ctypes
-                class _Boom:
-                    def __getattr__(self, name):
-                        raise AttributeError("windll sabotaged")
                 ctypes.windll = _Boom()
                 import os, sys
                 from pbz import dpapi
@@ -154,7 +182,7 @@ class DpapiSeamTests(unittest.TestCase):
                 dpapi.write_protected(path, b"payload")
                 assert dpapi.read_protected(path) == b"payload"
                 print("callsites ok")
-            ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+            '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('callsites ok', child.stdout)
 
@@ -203,11 +231,8 @@ class DpapiSeamTests(unittest.TestCase):
 
     def test_enabled_seam_is_the_fake_prefix_transform(self):
         with tempfile.TemporaryDirectory() as tmp:
-            child = self._child('''
+            child = self._child(_BOOM + textwrap.dedent('''
                 import ctypes
-                class _Boom:
-                    def __getattr__(self, name):
-                        raise AttributeError("windll sabotaged")
                 ctypes.windll = _Boom()
                 import os, sys
                 from pbz import dpapi
@@ -238,9 +263,73 @@ class DpapiSeamTests(unittest.TestCase):
                 else:
                     raise SystemExit("read_protected accepted an unprefixed file")
                 print("seam ok")
-            ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+            '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
         self.assertIn('seam ok', child.stdout)
+
+    def test_native_snippet_counts(self):
+        # T56-8: one shared DATA_BLOB definition, no tests directory on sys.path,
+        # and no ctypes.windll native binding in any child script. Ast counts, so
+        # this case cannot match its own literals.
+        strings = _child_code_strings()
+        blob = sum(_top_level_definitions(code).count('DATA_BLOB') for code in strings)
+        with self.subTest(check='one DATA_BLOB definition'):
+            self.assertEqual(blob, 1, f'DATA_BLOB defined {blob} times across child scripts')
+        with self.subTest(check='no unparsable code-like child string'):
+            unparsable = []
+            for code in strings:
+                if 'class ' in code or 'def ' in code:
+                    try:
+                        ast.parse(textwrap.dedent(code))
+                    except SyntaxError:
+                        unparsable.append(code[:60])
+            self.assertEqual(unparsable, [])
+        with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+            tree = ast.parse(handle.read())
+        tests_inserts = 0
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'insert'
+                    and isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == 'path'):
+                if any(isinstance(n, ast.Constant) and n.value == 'tests'
+                       for n in ast.walk(node)):
+                    tests_inserts += 1
+        with self.subTest(check='no tests directory on sys.path'):
+            self.assertEqual(tests_inserts, 0, 'tests directory inserted into sys.path')
+        windll_bindings = 0
+        for code in strings:
+            try:
+                sub = ast.parse(textwrap.dedent(code))
+            except SyntaxError:
+                continue
+            for node in ast.walk(sub):
+                if (isinstance(node, ast.Attribute)
+                        and node.attr in ('crypt32', 'kernel32')
+                        and isinstance(node.value, ast.Attribute)
+                        and node.value.attr == 'windll'):
+                    windll_bindings += 1
+        with self.subTest(check='no ctypes.windll native binding'):
+            self.assertEqual(windll_bindings, 0, 'ctypes.windll native binding in a child script')
+
+    def test_duplicate_detector_synthetic_control(self):
+        # Class-level control: the detector flags duplicated definitions other
+        # than DATA_BLOB.
+        dup = _duplicate_definitions([
+            'class Foo:\n    pass\n\ndef bar():\n    pass\n',
+            'class Foo:\n    pass\n\ndef bar():\n    pass\n',
+            'class Only:\n    pass\n',
+        ])
+        self.assertEqual(dup, {'Foo': 2, 'bar': 2})
+        # Multiplicity within one string is also duplication.
+        self.assertEqual(
+            _duplicate_definitions(['class Foo:\n    pass\n\nclass Foo:\n    pass\n']),
+            {'Foo': 2})
+
+    def test_no_duplicated_child_definitions(self):
+        # Class-level assertion: no top-level definition is duplicated across this
+        # module's child scripts and snippet constants.
+        self.assertEqual(_duplicate_definitions(_child_code_strings()), {})
 
     def test_import_pbz_cli_succeeds(self):
         child = self._child('''
