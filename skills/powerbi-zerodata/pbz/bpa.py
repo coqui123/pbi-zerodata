@@ -534,7 +534,7 @@ def _excessive(cx, rule):
     n = len(cx.rels)
     if not n:
         return 0, []
-    bad = sum(1 for r in cx.rels if r.both) + sum(1 for r in cx.rels if _card(r, "to") == "many" and _card(r, "from") != "one")
+    bad = sum(1 for r in cx.rels if r.both or (_card(r, "to") == "many" and _card(r, "from") != "one"))
     return 1, [Hit("model", "model", node=cx.model.model_node, detail=f"{bad} of {n}")] if bad / n > limit else []
 
 
@@ -1344,6 +1344,8 @@ def run(ws, project, scope: str = "all", rules_path: str | None = None, opinion:
         raise PbzError("BAD_REQUEST", "scope must be model, report or all")
     if labels not in LABELS:
         raise PbzError("BAD_REQUEST", "labels must be letters or measure-killer")
+    if scope == "report" and import_rules:
+        raise PbzError("BAD_REQUEST", "--import-rules evaluates model rules; use --scope model or all")
     overlay = _overlay(rules_path)
     sev_over = overlay.get("severity", {})
     enable, disable = set(overlay.get("enable", [])), set(overlay.get("disable", []))

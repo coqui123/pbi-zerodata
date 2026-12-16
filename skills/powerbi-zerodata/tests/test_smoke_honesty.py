@@ -294,6 +294,74 @@ class SmokeFidelityTests(unittest.TestCase):
         self.assertIsNotNone(dax)
 
 
+class EvidenceSmokeCountsTests(unittest.TestCase):
+    """A-evidence-1: zero/negative smoke counts prove nothing and cancel nothing.
+
+    Non-positive counts are dropped in both summary shapes (the legacy
+    status->count map and the executed/not_executed buckets) before any
+    aggregation. The not_executed flattening disposition is a separate
+    follow-up; no case here pins that flattening as correct.
+    """
+
+    def _summary(self, summary):
+        from pbz import evidence
+        stage, out = evidence.summarize(
+            "smoke", None, {"verb": "smoke", "summary": summary, "visuals": []})
+        self.assertEqual(stage, "EXECUTED")
+        return out
+
+    def _both_shapes(self, counts):
+        yield counts
+        yield {"executed": counts, "not_executed": {}}
+
+    def test_nonpositive_only_counts_are_incomplete_and_not_executed(self):
+        for counts in ({"PASS": 0}, {"PASS": -1}):
+            for summary in self._both_shapes(counts):
+                with self.subTest(summary=summary):
+                    out = self._summary(summary)
+                    self.assertEqual(out["outcome"], "INCOMPLETE")
+                    self.assertIs(out["executed"], False)
+                    self.assertEqual(out["smoke"], {})
+
+    def test_nonpositive_fail_does_not_override_a_positive_pass(self):
+        for counts in ({"FAIL": 0, "PASS": 1}, {"FAIL": -1, "PASS": 1}):
+            for summary in self._both_shapes(counts):
+                with self.subTest(summary=summary):
+                    out = self._summary(summary)
+                    self.assertEqual(out["outcome"], "PASS")
+                    self.assertIs(out["executed"], True)
+                    self.assertEqual(out["smoke"], {"PASS": 1})
+
+    def test_positive_plus_negative_same_status_preserves_the_positive(self):
+        # The negative entry is dropped before aggregation, not summed
+        # against the positive entry for the same status.
+        out = self._summary({"executed": {"PASS": 2}, "not_executed": {"PASS": -1}})
+        self.assertEqual(out["outcome"], "PASS")
+        self.assertIs(out["executed"], True)
+        self.assertEqual(out["smoke"], {"PASS": 2})
+        out = self._summary({"executed": {"FAIL": 2}, "not_executed": {"FAIL": -1}})
+        self.assertEqual(out["outcome"], "FAIL")
+        self.assertIs(out["executed"], True)
+        self.assertEqual(out["smoke"], {"FAIL": 2})
+
+    def test_empty_and_positive_only_counts_are_unchanged(self):
+        # Control: passes on the base by design.
+        for summary in ({}, {"executed": {}, "not_executed": {}}):
+            with self.subTest(summary=summary):
+                out = self._summary(summary)
+                self.assertEqual(out["outcome"], "INCOMPLETE")
+                self.assertIs(out["executed"], False)
+                self.assertEqual(out["smoke"], {})
+        for counts, outcome in (({"PASS": 2}, "PASS"), ({"OK": 1}, "PASS"),
+                                ({"PASS": 2, "FAIL": 1}, "FAIL")):
+            for summary in self._both_shapes(counts):
+                with self.subTest(summary=summary):
+                    out = self._summary(summary)
+                    self.assertEqual(out["outcome"], outcome)
+                    self.assertIs(out["executed"], True)
+                    self.assertEqual(out["smoke"], counts)
+
+
 class CultureMoveTests(unittest.TestCase):
     def test_moves_every_measure_hit(self):
         tmp = tempfile.TemporaryDirectory()

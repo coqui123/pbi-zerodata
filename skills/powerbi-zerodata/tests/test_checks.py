@@ -240,6 +240,300 @@ class NoBlankKeysKeepfiltersTests(unittest.TestCase):
                             f"Counterexample call did not wrap in KEEPFILTERS: {calls}")
 
 
+class _ChecksHarness:
+    """Synthetic real/mirror models plus a seeded state file for run_checks.
+
+    The engine, desktop port, policy, and DPAPI key are patched seams; the
+    accounting under test (direct, reached, known, authored, ledger) is the
+    production code. The fixture table has no partition, so no partition
+    source literals enter model_literals.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.private = os.path.join(self.tmp.name, "private")
+        os.makedirs(self.private)
+        self.ws = SimpleNamespace(private=self.private, root=self.tmp.name)
+        self.real_dir = os.path.join(self.tmp.name, "real")
+        self.mirror_dir = os.path.join(self.tmp.name, "mirror")
+        self.project = SimpleNamespace(name="Synth", model_dir=self.real_dir,
+                                       mirror_model=self.mirror_dir)
+        self._reset()
+
+    @staticmethod
+    def _write_model(base, known=None, helper=None):
+        tables = os.path.join(base, "definition", "tables")
+        os.makedirs(tables, exist_ok=True)
+        with open(os.path.join(base, "definition", "model.tmdl"), "w", encoding="utf-8") as handle:
+            handle.write("model Model\n\tculture: en-US\n")
+        measures = ["\tmeasure Total = SUM(Sales[Amount])\n",
+                    f"\tmeasure Helper = {helper or '[Total]'}\n"]
+        if known is not None:
+            measures.append(f"\tmeasure Known = {known}\n")
+        columns = "".join(
+            f"\tcolumn {name}\n\t\tdataType: {dtype}\n\t\tsourceColumn: {name}\n"
+            for name, dtype in (("Amount", "double"), ("Segment", "string"), ("Year", "int64")))
+        with open(os.path.join(tables, "Sales.tmdl"), "w", encoding="utf-8") as handle:
+            handle.write("table Sales\n" + "".join(measures) + columns)
+
+    def _seed_state(self, authored=(), constants=None):
+        data = {"day": dt.date.today().isoformat(), "checks": 0, "probes": 0,
+                "snapshot_queries": 0, "smoke": 0, "per_target": {},
+                "ledger": {"constants": constants or {}, "authored": list(authored)}}
+        with open(os.path.join(self.private, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump(data, handle)
+
+    def _reset(self, budget=3, known=None, helper=None, authored=(), constants=None):
+        self.budget = budget
+        self.engine_calls = []
+        self._write_model(self.real_dir, known=known)
+        self._write_model(self.mirror_dir, helper=helper)
+        self._seed_state(authored=authored, constants=constants)
+
+    def _run(self, spec_checks):
+        def engine(verb, req, timeout=None):
+            self.engine_calls.append(req)
+            return {"ok": True,
+                    "checks": [{"id": c["id"], "status": "PASS"} for c in req["checks"]]}
+
+        with patch.object(checks.policy_mod, "load",
+                          return_value={"budgets": {"constants_per_target": self.budget}}), \
+                patch.object(checks.desktop, "require_port", return_value=1), \
+                patch.object(checks, "engine_call", side_effect=engine), \
+                patch.object(checks.dpapi, "load_key", return_value=b"k" * 32):
+            return checks.run_checks(self.ws, self.project, {"checks": spec_checks})
+
+    @staticmethod
+    def _additive(by, expr="[Total]"):
+        return {"id": "a", "kind": "additive", "expr": expr, "by": by}
+
+    @staticmethod
+    def _nonblank(expr):
+        return {"id": "a", "kind": "nonblank", "expr": expr}
+
+    def _status(self, out):
+        return out["results"][0]["status"]
+
+    def _ledger(self):
+        with open(os.path.join(self.private, "state.json"), encoding="utf-8") as handle:
+            constants = json.load(handle)["ledger"]["constants"]
+        return {th: [entry["h"] for entry in entries] for th, entries in constants.items()}
+
+    def _ledger_hashes(self):
+        return {h for hashes in self._ledger().values() for h in hashes}
+
+    @staticmethod
+    def _target(expr):
+        return checks._h(checks._norm_expr(expr))
+
+
+class ByAccountingTests(_ChecksHarness, unittest.TestCase):
+    """A-checks-3: grouping (by) expressions are constant-accounted.
+
+    Direct literals come from EXPR_FIELDS + where + by; reached literals
+    come from EXPR_FIELDS + by. Target identity does not include by.
+    """
+
+    def test_by_direct_literals_charge_and_record(self):
+        self._reset(budget=2)
+        out = self._run([self._additive(['Sales[Segment] & "by-one"', "Sales[Amount] + 777001"])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger_hashes(), {checks._h("by-one"), checks._h("777001")})
+        # The recorded by literals count against constants_per_target: a
+        # third distinct by literal against the same target is refused.
+        out = self._run([self._additive(['Sales[Segment] & "by-two"'])])
+        self.assertEqual(self._status(out), "BUDGET")
+        self.assertEqual(self._ledger_hashes(), {checks._h("by-one"), checks._h("777001")})
+
+    def test_by_reached_literals_charge(self):
+        # The literal lives only in the mirror Helper definition and in the
+        # pre-existing authored ledger; it is reached through the by entry.
+        self._reset(budget=1,
+                    helper='IF(Sales[Segment] = "reached-by-guess", 1, 0)',
+                    authored=[checks._h("reached-by-guess")])
+        out = self._run([self._additive(["[Helper]"])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger_hashes(), {checks._h("reached-by-guess")})
+
+    def test_by_distinct_repeat_threshold_and_rejection_atomicity(self):
+        self._reset(budget=3)
+        out = self._run([self._additive(['Sales[Segment] & "by-one"',
+                                         'Sales[Segment] & "by-one"',
+                                         'Sales[Segment] & "by-two"'])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger_hashes(), {checks._h("by-one"), checks._h("by-two")},
+                         "a repeated by literal must be counted once")
+        out = self._run([self._additive(['Sales[Segment] & "by-three"'])])
+        self.assertEqual(self._status(out), "PASS")
+        before = self._ledger()
+        engine_before = len(self.engine_calls)
+        out = self._run([self._additive(['Sales[Segment] & "by-four"',
+                                         'Sales[Segment] & "by-five"'])])
+        self.assertEqual(self._status(out), "BUDGET")
+        self.assertEqual(self._ledger(), before,
+                         "a BUDGET rejection must commit no new ledger entries")
+        self.assertEqual(len(self.engine_calls), engine_before,
+                         "a BUDGET rejection must not reach the engine")
+        out = self._run([self._additive(['Sales[Segment] & "by-one"'])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger(), before,
+                         "repeating a recorded by literal must dedup, not re-charge")
+
+    def test_varying_by_does_not_reset_per_target_budget(self):
+        self._reset(budget=2)
+        out = self._run([self._additive(["Sales[Segment]", 'Sales[Segment] & "by-one"'])])
+        self.assertEqual(self._status(out), "PASS")
+        out = self._run([self._additive(["Sales[Year]", 'Sales[Segment] & "by-two"'])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual({th for th, hashes in self._ledger().items() if hashes},
+                         {self._target("[Total]")},
+                         "varying by must keep the same per-target ledger bucket")
+        before = self._ledger()
+        out = self._run([self._additive(["'Sales 2024'[Year]", 'Sales[Segment] & "by-three"'])])
+        self.assertEqual(self._status(out), "BUDGET")
+        self.assertEqual(self._ledger(), before)
+
+    def test_legitimate_by_entries_charge_nothing(self):
+        # Control: passes on the base by design. Bracketed and quoted names
+        # with digits are not literals, and a reached literal that was never
+        # authored charges nothing. A zero budget proves nothing was charged.
+        self._reset(budget=0, helper='IF(Sales[Segment] = "reached-by-guess", 1, 0)')
+        out = self._run([self._additive(["'Sales 2024'[Year]", "Sales[Segment]",
+                                         "'Date'[Year]", "Sales[Year2024]", "[Helper]"])])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger_hashes(), set())
+        self.assertEqual(len(self.engine_calls), 1)
+
+
+class LiteralParityTests(_ChecksHarness, unittest.TestCase):
+    """A-checks-11: one canonical extraction semantics on all four paths.
+
+    Fullmatch token rule (a pure token is excluded; a string containing a
+    token substring is charged whole), "" chargeable, numeric 0 and 1 free,
+    0.0 and 00 charged by exact text, quoted "0" and "1" charged.
+    """
+
+    CASES = [
+        ("pure token", '"«token#1»"', set()),
+        ("embedded token", '"pre«token#1»post"', {"pre«token#1»post"}),
+        ("empty string", '""', {""}),
+        ("numeric zero", "0", set()),
+        ("numeric one", "1", set()),
+        ("numeric 0.0", "0.0", {"0.0"}),
+        ("numeric 00", "00", {"00"}),
+        ("quoted zero", '"0"', {"0"}),
+        ("quoted one", '"1"', {"1"}),
+    ]
+
+    def test_constants_parity(self):
+        for label, expr, expected in self.CASES:
+            with self.subTest(case=label):
+                self.assertEqual(checks._constants(expr), expected)
+
+    def test_model_literals_parity(self):
+        for label, expr, expected in self.CASES:
+            with self.subTest(case=label):
+                self._reset(known=expr)
+                self.assertEqual(checks.model_literals(self.project), expected)
+
+    def test_record_authored_parity(self):
+        for label, expr, expected in self.CASES:
+            with self.subTest(case=label):
+                self._reset()
+                text = f"table Sales\n\tmeasure M = {expr}\n"
+                self.assertEqual(checks.record_authored(self.ws, {}, {"tables/Sales.tmdl": text}),
+                                 len(expected))
+                with open(os.path.join(self.private, "state.json"), encoding="utf-8") as handle:
+                    authored = json.load(handle)["ledger"]["authored"]
+                self.assertEqual(authored, sorted(checks._h(x) for x in expected))
+
+    def test_reached_literals_parity(self):
+        from pbz import deps, tmdl
+        for label, expr, expected in self.CASES:
+            with self.subTest(case=label):
+                self._reset(helper=expr)
+                model = tmdl.load_model(os.path.join(self.mirror_dir, "definition"))
+                reached = checks._reached_literals(model, deps.Resolver(model), "[Helper]", "Sales")
+                self.assertEqual(reached, expected)
+
+
+class LiteralCompatibilityTests(_ChecksHarness, unittest.TestCase):
+    """A-checks-11 compatibility with pre-existing ledger and model state."""
+
+    def test_embedded_token_literal_newly_known_is_not_recharged(self):
+        # The embedded-token string in the pushed model enters the known set
+        # under fullmatch semantics, so submitting it charges nothing. The
+        # detokenize seam is patched because token resolution is not the
+        # accounting behavior under test.
+        self._reset(budget=0, known='"pre«token#1»post"')
+        with patch.object(checks.tokens, "detokenize_dax",
+                          side_effect=lambda expr, tm: (expr, [])):
+            out = self._run([self._nonblank('[Total] & "pre«token#1»post"')])
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger_hashes(), set())
+
+    def test_empty_string_charges_once_and_dedups(self):
+        # Direct "" and a reached "" (authored hash already in the ledger)
+        # each charge once against their target and dedup on repeat.
+        self._reset(budget=2, helper='""', authored=[checks._h("")])
+        for _ in range(2):
+            out = self._run([self._nonblank('[Total] & ""')])
+            self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger()[self._target('[Total] & ""')], [checks._h("")])
+        for _ in range(2):
+            out = self._run([self._nonblank("[Helper]")])
+            self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger()[self._target("[Helper]")], [checks._h("")])
+
+    def test_type_blind_hash_collision_is_pinned(self):
+        # Pin of current behavior, not an endorsement: the authored string
+        # "5" and a reached numeric 5 hash identically, so the reached 5 is
+        # charged as the authored literal. Passes on the base by design.
+        self._reset(budget=1, helper="Sales[Amount] + 5")
+        self.assertEqual(
+            checks.record_authored(self.ws, {},
+                                   {"tables/Sales.tmdl": 'table Sales\n\tmeasure M = "5"\n'}), 1)
+        for _ in range(2):
+            out = self._run([self._nonblank("[Helper]")])
+            self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(self._ledger()[self._target("[Helper]")], [checks._h("5")])
+
+    def test_zero_one_compatibility_contract(self):
+        # Numeric 0/1 are free in extraction and no longer enter the known
+        # set from the model, so a submitted quoted "0"/"1" is charged even
+        # when the model holds the numeric value. A quoted model literal
+        # exempts the quoted submission, a numeric submission is free
+        # regardless, and a pre-existing ledger hash dedups the quoted
+        # submission with no hash migration. A zero budget separates
+        # charged (BUDGET) from exempt or free (PASS, nothing recorded).
+        for value in (0, 1):
+            quoted = f'[Total] & "{value}"'
+            numeric = f"[Total] + {value}"
+            with self.subTest(value=value, case="model numeric, submitted quoted"):
+                self._reset(budget=0, known=str(value))
+                out = self._run([self._nonblank(quoted)])
+                self.assertEqual(self._status(out), "BUDGET")
+                self.assertEqual(self._ledger_hashes(), set())
+            with self.subTest(value=value, case="model quoted, submitted quoted"):
+                self._reset(budget=0, known=f'"{value}"')
+                out = self._run([self._nonblank(quoted)])
+                self.assertEqual(self._status(out), "PASS")
+                self.assertEqual(self._ledger_hashes(), set())
+            with self.subTest(value=value, case="model quoted, submitted numeric"):
+                self._reset(budget=0, known=f'"{value}"')
+                out = self._run([self._nonblank(numeric)])
+                self.assertEqual(self._status(out), "PASS")
+                self.assertEqual(self._ledger_hashes(), set())
+            with self.subTest(value=value, case="pre-existing hash dedups submitted quoted"):
+                seed = {self._target(quoted): [{"h": checks._h(str(value)),
+                                                 "day": dt.date.today().isoformat()}]}
+                self._reset(budget=1, constants=seed)
+                out = self._run([self._nonblank(quoted)])
+                self.assertEqual(self._status(out), "PASS")
+                self.assertEqual(self._ledger()[self._target(quoted)], [checks._h(str(value))])
+
+
 class AuthoredRetentionTests(unittest.TestCase):
     """A-checks-9: the authored-literal ledger retains by recency under the 5000 cap."""
 

@@ -819,7 +819,8 @@ def _report(g: Graph, model, res, rname: str, rdir: str) -> None:
             pages[pid] = {"kind": "page", "report": rname, "id": pid, "name": disp,
                           "hidden": _s(root.get("visibility")) == "HiddenInViewMode",
                           "type": (ptype or _s(root.get("type")) or "").lower(), "visuals": 0, "file": rel}
-    ext_measures = {}
+    ext_measures = {}   # (entity, name), lowercased -> report measure key
+    ext_by_name = {}    # name, lowercased -> [report measure keys]
     targets = set()
     nav_all_bookmarks, nav_groups = False, set()
     custom_declared, visual_types = set(), {}
@@ -834,29 +835,50 @@ def _report(g: Graph, model, res, rname: str, rdir: str) -> None:
                         continue
                     o = g.add(Obj("report_measure", ename, mname, f"{rname}.Report/definition/{rel}",
                                   extra={"report": rname}))
-                    ext_measures[mname.lower()] = o.key
+                    ext_measures[(ename.lower(), mname.lower())] = o.key
+                    same_name = ext_by_name.setdefault(mname.lower(), [])
+                    if o.key not in same_name:
+                        same_name.append(o.key)
                     d = deps.dax(_s(mm.get("expression")), ename, res)
                     for ref in d.refs:
                         k = _ref_key(ref)
                         if k is not None:
                             g.edge(o.key, k, "dax")
-                    o.issues += [f"[{u.name}]" for u in d.unresolved if u.name.lower() not in ext_measures]
         elif kind == "report":
             pcv = root.get("publicCustomVisuals")
             custom_declared |= {_s(x) for x in (pcv.items if isinstance(pcv, pbir.JArr) else []) if _s(x)}
-    # report measures may reference each other: second pass now that all are known
+    def ext_field(entity, name):
+        """Report measure a visual field names: its entity's; a unique name only when the entity is blank."""
+        k = ext_measures.get(((entity or "").lower(), name.lower()))
+        if k is None and not (entity or "").strip():
+            same_name = ext_by_name.get(name.lower(), [])
+            k = same_name[0] if len(same_name) == 1 else None
+        return k
+
+    # report measures may reference each other: second pass now that all are known. Only references
+    # the model did not resolve are linked: a qualified ref to its (entity, name); a bare ref to the same
+    # entity's measure, else to every measure of that name (over-linking never wrongly marks one unused).
     for rel, root in files:
         if _file_kind(rel) != "extensions":
             continue
         for ent in (root.get("entities").items if isinstance(root.get("entities"), pbir.JArr) else []):
+            ename = _s(ent.get("name")) if isinstance(ent, pbir.JObj) else ""
             for mm in (ent.get("measures").items if isinstance(ent, pbir.JObj) and isinstance(ent.get("measures"), pbir.JArr) else []):
-                src = ext_measures.get(_s(mm.get("name")).lower()) if isinstance(mm, pbir.JObj) else None
+                mname = _s(mm.get("name")) if isinstance(mm, pbir.JObj) else ""
+                src = ext_measures.get((ename.lower(), mname.lower())) if mname else None
                 if src is None:
                     continue
-                for other, ok in ext_measures.items():
-                    if ok != src and f"[{other}]" in _s(mm.get("expression")).lower():
-                        g.edge(src, ok, "dax")
-                g.objects[src].issues = [i for i in g.objects[src].issues if i[1:-1].lower() not in ext_measures]
+                for u in deps.dax(_s(mm.get("expression")), ename, res).unresolved:
+                    own = ext_measures.get(((u.table or ename).lower(), u.name.lower()))
+                    if own is not None:
+                        hits = [own]
+                    else:
+                        hits = [] if u.table else ext_by_name.get(u.name.lower(), [])
+                    for ok in hits:
+                        if ok != src:
+                            g.edge(src, ok, "dax")
+                    if not hits:
+                        g.objects[src].issues.append(f"[{u.name}]")
     for rel, root in files:
         kind = _file_kind(rel)
         parts = rel.split("/")
@@ -891,8 +913,8 @@ def _report(g: Graph, model, res, rname: str, rdir: str) -> None:
                 hit = res.measure(f.name)
                 if hit:
                     g.use(key("measure", hit[0], hit[1]), u)
-                elif f.name.lower() in ext_measures:
-                    g.use(ext_measures[f.name.lower()], u)
+                elif (ext := ext_field(f.table, f.name)) is not None:
+                    g.use(ext, u)
                 else:
                     g.warnings.append({"code": "UNKNOWN_FIELD", "report": rname, "where": rel,
                                        "field": f"[{f.name}]"})
@@ -912,8 +934,8 @@ def _report(g: Graph, model, res, rname: str, rdir: str) -> None:
                 elif res.measure(f.name):
                     mt, mn = res.measure(f.name)
                     g.use(key("measure", mt, mn), u)
-                elif f.name.lower() in ext_measures:
-                    g.use(ext_measures[f.name.lower()], u)
+                elif (ext := ext_field(f.table, f.name)) is not None:
+                    g.use(ext, u)
                 else:
                     g.warnings.append({"code": "UNKNOWN_FIELD", "report": rname, "where": rel,
                                        "field": f"{f.table}[{f.name}]"})

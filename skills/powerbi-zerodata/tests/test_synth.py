@@ -43,6 +43,21 @@ def offline(fails: list) -> None:
         if not cond:
             fails.append(msg)
 
+    # PKG-T2-03 (E10-1) source pin: Provenance.Run must account explicitly
+    # for zero-partition tables and delegate the verdict to the
+    # ProvenanceVerdict seam. Scoped to the Provenance class: the
+    # SyntheticProvenance class later in the same file already contains an
+    # unrelated Partitions.Count == 0 check, which must not satisfy this pin.
+    # The behavioral witness is the baseline extraction harness receipt plus
+    # the hosted boundary cases.
+    prov_src = open(os.path.join(SKILL, "engine", "Provenance.cs"), encoding="utf-8").read()
+    prov_run = prov_src.split("public static class SyntheticProvenance", 1)[0]
+    check("Partitions.Count == 0" in prov_run,
+          "engine (E10-1): Provenance.Run does not account for zero-partition tables "
+          "(no Partitions.Count == 0 in the Provenance class)")
+    check("ProvenanceVerdict.Verdict" in prov_run,
+          "engine (E10-1): Provenance.Run does not delegate to ProvenanceVerdict.Verdict")
+
     tmp = tempfile.mkdtemp(prefix="pbzsynth-")
     os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
     root = os.path.join(tmp, "ws")

@@ -32,6 +32,8 @@ INSTRUCTIONS = ("pbz edits Power BI PBIP projects without exposing company rows:
 RAW_LIMIT = 4 * 1024 * 1024
 DECODED_LIMIT = 4 * 1024 * 1024
 WIRE_LIMIT = 8 * 1024 * 1024
+# Incoming: one JSON-RPC line holds at most 8 MiB of payload bytes, terminator (LF or CRLF) excluded.
+INPUT_LIMIT = 8 * 1024 * 1024
 
 
 def _kill_tree(p):
@@ -876,19 +878,36 @@ def serve(workspace: str | None = None, project: str | None = None) -> int:
     ws = os.path.abspath(workspace) if workspace else None
     sys.stderr.write("pbz mcp: ready\n")
     sys.stderr.flush()
-    for raw in sys.stdin.buffer:
+    stdin = sys.stdin.buffer
+    while True:
+        limit = INPUT_LIMIT
+        raw = stdin.readline(limit + 2)
+        if not raw:
+            break
+        if raw.endswith(b"\n"):
+            size = len(raw) - (2 if raw.endswith(b"\r\n") else 1)
+        else:
+            size = len(raw)
+            if size == limit + 2:  # no newline within the budget: discard the rest of the line in bounded chunks
+                while True:
+                    chunk = stdin.readline(64 * 1024)
+                    if not chunk or chunk.endswith(b"\n"):
+                        break
         line = raw.strip()
-        if not line:
+        if size > limit:
+            resp = _error(None, -32600, "message too large")  # never parsed, so the id is unknowable
+        elif not line:
             continue
-        try:
-            msg = json.loads(line.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            resp = _error(None, -32700, "parse error")
         else:
             try:
-                resp = handle(msg, ws, project)
-            except Exception:  # never let one bad message kill the server or leak a traceback
-                resp = _error(msg.get("id") if isinstance(msg, dict) else None, -32603, "internal error")
+                msg = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                resp = _error(None, -32700, "parse error")
+            else:
+                try:
+                    resp = handle(msg, ws, project)
+                except Exception:  # never let one bad message kill the server or leak a traceback
+                    resp = _error(msg.get("id") if isinstance(msg, dict) else None, -32603, "internal error")
         if resp is not None:
             out.write(_encode(_wire_response(resp)))
             out.flush()

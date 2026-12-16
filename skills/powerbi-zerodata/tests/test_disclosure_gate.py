@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -306,6 +307,21 @@ class IndexLinkTests(unittest.TestCase):
         self.assertIsNone(heuristic.index)
 
 
+class _EmptyScandir:
+    """Empty os.scandir result supporting iteration and context manager."""
+
+    def __iter__(self):
+        return iter(())
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
 class IndexGenerationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -486,20 +502,76 @@ class IndexGenerationTests(unittest.TestCase):
                          stored["index.json"])
 
     def test_prune_reparse_point_is_unlinked_and_unlink_failure_is_harmless(self):
+        # T05-9: path-filtered wrappers instead of process-wide call counts.
+        # Protected scope for unlink/rmtree: the generation tree root (the
+        # private dir holding every generation), everything inside it, and
+        # every ancestor of the root, paths normalized (absolute, realpath of
+        # the existing prefix) before matching. For scandir the protected
+        # scope is the old generation tree itself (root and inside): the
+        # prune legitimately enumerates the private dir, but must never
+        # traverse the reparse point. Unrelated paths delegate uncounted.
         self.run_index(self.a)
         path = Path(self.ws.private) / "index-current.json"
         first = json.loads(path.read_bytes())["generation"]
         old = Path(self.ws.private) / first
         real_reparse = index_store._reparse_link
+        real_unlink, real_rmtree, real_scandir = os.unlink, shutil.rmtree, os.scandir
+
+        def normalized(target):
+            absolute = Path(os.path.abspath(str(target)))
+            prefix, rest = absolute, []
+            while not prefix.exists() and prefix.parent != prefix:
+                rest.append(prefix.name)
+                prefix = prefix.parent
+            resolved = Path(os.path.realpath(prefix))
+            for part in reversed(rest):
+                resolved = resolved / part
+            return Path(os.path.normcase(str(resolved)))
+
+        root = normalized(self.ws.private)
+        old_norm = normalized(old)
+
+        def in_scope(target):
+            norm = normalized(target)
+            return norm == root or root in norm.parents or norm in root.parents
+
+        def in_old_tree(target):
+            norm = normalized(target)
+            return norm == old_norm or old_norm in norm.parents
+
+        unlinks, rmtrees, scandirs = [], [], []
+
+        def unlink(target, *args, **kwargs):
+            if not in_scope(target):
+                return real_unlink(target, *args, **kwargs)
+            unlinks.append(normalized(target))
+            if normalized(target) == old_norm:
+                raise OSError("open junction")
+            return None  # recorded; do not actually delete a wrong target
+
+        def rmtree(target, *args, **kwargs):
+            if not in_scope(target):
+                return real_rmtree(target, *args, **kwargs)
+            rmtrees.append(normalized(target))
+            return None  # recorded; must not traverse the junction
+
+        def scandir(target=None, *args, **kwargs):
+            if target is None or not in_old_tree(target):
+                return real_scandir(target, *args, **kwargs) if target is not None else real_scandir()
+            scandirs.append(normalized(target))
+            return _EmptyScandir()
 
         def reparse(filename):
             return Path(filename) == old or real_reparse(filename)
 
         with patch("pbz.index_store._reparse_link", reparse), \
-                patch("pbz.index_store.os.unlink", side_effect=OSError("open junction")) as unlink, \
-                patch("pbz.index_store.shutil.rmtree", side_effect=AssertionError("must not traverse junction")):
+                patch("pbz.index_store.os.unlink", unlink), \
+                patch("pbz.index_store.os.scandir", scandir), \
+                patch("pbz.index_store.shutil.rmtree", rmtree):
             self.run_index(self.a)
-        unlink.assert_called_once_with(str(old))
+        self.assertEqual(unlinks, [old_norm])
+        self.assertEqual(rmtrees, [])
+        self.assertEqual(scandirs, [])
         self.assertNotEqual(json.loads(path.read_bytes())["generation"], first)
         self.assertIsNotNone(index_store.load(self.ws.private, "A"))
 
@@ -2477,6 +2549,27 @@ class SchemaVersionInventoryTests(unittest.TestCase):
                       for r in schemaversions.SCHEMA_VERSIONS]
         self.assertEqual(list(schemaversions.matrix_rows()), projection)
         self.assertEqual(rows, projection)
+
+
+class StrictNumericOverflowTests(unittest.TestCase):
+    """A-tokens-7: non-finite and too-large numeric literals on a numeric column are hidden under the
+    column label in strict mode (like nan), never an escaping OverflowError."""
+
+    def setUp(self):
+        model = tmdl.load_model("", texts={"tables/T.tmdl": "table T\n\tcolumn Amount\n\t\tdataType: double\n"})
+        self.clf = Classifier(model, None, {"literals": "strict"})
+        self.assertEqual(self.clf.column_class("T", "Amount"), "numeric")
+
+    def test_overflowing_values_get_the_column_label(self):
+        for value in (float("inf"), float("-inf"), 10 ** 400):
+            with self.subTest(value=str(value)[:12]):
+                self.assertEqual(self.clf.literal(value, "number", ("T", "Amount")), "T[Amount]")
+
+    def test_pins(self):
+        self.assertIsNone(self.clf.literal(5, "number", ("T", "Amount")))
+        self.assertEqual(self.clf.literal(32, "number", ("T", "Amount")), "T[Amount]")
+        self.assertEqual(self.clf.literal(float("nan"), "number", ("T", "Amount")), "T[Amount]")
+
 
 if __name__ == "__main__":
     unittest.main()

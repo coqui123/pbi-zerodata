@@ -90,12 +90,22 @@ class WritersAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_format_apply_writes_both(self):
+        # T17-3: exact formatted count, partition block preserved verbatim,
+        # and the changed-file set is exactly the two table files.
         ws, project = self._project()
+        before = _bytes(ws.mirror)
         out = daxfmt.run(ws, project, apply=True)
-        self.assertGreaterEqual(out["formatted"], 2)
+        self.assertEqual(out["formatted"], 2)
         for name in ("Sales", "Other"):
             text = Path(os.path.join(project.mirror_model, "definition", "tables", f"{name}.tmdl")).read_text(encoding="utf-8")
-            self.assertIn("1 + 2", text)
+            self.assertEqual(text, f"table {name}\n\tmeasure Keep = 1 + 2\n"
+                                   f"\tpartition {name} = m\n\t\tmode: import\n"
+                                   "\t\tsource = let x = 1 in x\n")
+        after = _bytes(ws.mirror)
+        changed = {k.replace(os.sep, "/") for k in set(before) | set(after)
+                   if before.get(k) != after.get(k)}
+        self.assertEqual(changed, {"Mini.SemanticModel/definition/tables/Other.tmdl",
+                                   "Mini.SemanticModel/definition/tables/Sales.tmdl"})
 
     def _refresh_project(self):
         ws, project = self._project()

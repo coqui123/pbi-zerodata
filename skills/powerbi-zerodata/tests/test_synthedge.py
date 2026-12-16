@@ -11,6 +11,7 @@ Run: python tests/test_synthedge.py
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import datetime as dt
 import json
 import os
@@ -201,6 +202,18 @@ def offline(fails: list) -> None:
     check(not stub.calls, "a query ran before the synthetic folder was verified")
     os.rename(refused_root, sp.ws.root)
     res = synthtest.check(ws, project, json.dumps(spec))
+    # T29-4: complete accounting. Expected counts derived from the spec and
+    # the per-id statuses pinned below: FAIL eq/nb/uq/fk/sg/ad/bk/fi/ne (9),
+    # PASS df/ex/tk (3), ERROR cp/xx/nc (3), UNSUPPORTED bt (1); 16 total.
+    check(Counter(r["id"] for r in res["results"]) == Counter(c["id"] for c in spec["checks"]),
+          f"result ids not exactly the requested ids once each: {[r['id'] for r in res['results']]}")
+    check(Counter(r["status"] for r in res["results"])
+          == Counter({"FAIL": 9, "PASS": 3, "ERROR": 3, "UNSUPPORTED": 1}),
+          f"status counts: {Counter(r['status'] for r in res['results'])}")
+    check(res["summary"] == {"FAIL": 9, "PASS": 3, "ERROR": 3, "UNSUPPORTED": 1},
+          f"summary not exact: {res['summary']}")
+    check(res["summary"] == dict(Counter(r["status"] for r in res["results"])),
+          f"summary disagrees with result statuses: {res['summary']}")
     by_id = {r["id"]: r for r in res["results"]}
     eq = by_id["eq"]
     check(eq["status"] == "FAIL" and eq["mismatch"] == "ONE" and eq["counterexample"] == [
@@ -221,7 +234,7 @@ def offline(fails: list) -> None:
           and any(str(synth.fake_int(tok)) in d for d in stub.calls), "a bare mirror token reached the query")
     check(by_id["bt"]["status"] == "UNSUPPORTED" and by_id["xx"]["status"] == "ERROR"
           and by_id["nc"]["status"] == "ERROR" and by_id["nc"]["class"] == "BAD_REQUEST", "refusals inside a spec")
-    check(res["data"] == "synthetic" and res["profile"] == "edge" and res["summary"].get("FAIL", 0) >= 8, f"summary: {res['summary']}")
+    check(res["data"] == "synthetic" and res["profile"] == "edge", f"summary: {res['summary']}")
     check(stub.bound_to(ws, project, synthtest.MAX_ROWS), "a check query got another workspace, project or row cap")
     refused(synthtest.check, ws, project, '{"checks": []}', code="BAD_REQUEST")
     stub = Stub([("ROW(\"v\", [Ship Sales])", "ENGINE_UNAVAILABLE")])

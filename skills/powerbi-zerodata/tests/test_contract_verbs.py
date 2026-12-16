@@ -1181,5 +1181,382 @@ class FailureVocabularySweepTests(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
 
 
+class E18_5ContractConsolidationTests(unittest.TestCase):
+    """E18-5: CONTRACT is the binding, corrected statement of implemented behavior.
+
+    Red on base: stale v1/v1.1 titles, the universal private_dir bullet, no
+    canonical timeout paragraph, stale memory/strict-mismatch/index claims,
+    the README deviations list, and the CONTRACT tail pointer to it. The
+    phrase checks pin the corrected sentinel rules, not mere headings.
+    Controls (ping version const, 19 oneOf branches) must stay green.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8") as fh:
+            cls.contract = fh.read()
+        with open(os.path.join(ENGINE, "README.md"), encoding="utf-8") as fh:
+            cls.readme = fh.read()
+        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as fh:
+            cls.schema = json.load(fh)
+        cls.c = cls._norm(cls.contract)
+        cls.r = cls._norm(cls.readme)
+        invocation = cls.contract.split("## Invocation", 1)[-1]
+        cls.invocation = cls._norm(invocation.split("\n## ", 1)[0])
+        clarifications = ""
+        match = re.search(r"(?im)^#{1,3}\s+.*implementation clarifications.*$",
+                          cls.contract)
+        if match:
+            rest = cls.contract[match.end():]
+            nxt = re.search(r"(?m)^##\s", rest)
+            clarifications = rest[:nxt.start()] if nxt else rest
+        cls.clarifications = cls._norm(clarifications)
+
+    @staticmethod
+    def _norm(text):
+        text = text.lower().replace("`", "").replace("*", "")
+        return re.sub(r"\s+", " ", text)
+
+    def _phrases(self, text, phrases, label):
+        for phrase in phrases:
+            with self.subTest(label=label, phrase=phrase):
+                self.assertIn(self._norm(phrase), text)
+
+    def _patterns(self, text, patterns, label):
+        for pattern in patterns:
+            with self.subTest(label=label, pattern=pattern):
+                self.assertRegex(text, pattern)
+
+    def _absent(self, text, phrases, label):
+        for phrase in phrases:
+            with self.subTest(label=label, absent=phrase):
+                self.assertNotIn(self._norm(phrase), text)
+
+    # -- controls: must not change -------------------------------------
+    def test_controls_ping_version_and_schema_branches(self):
+        ping = self.schema["$defs"]["ping"]["properties"]
+        self.assertEqual(ping["version"], {"const": "1"})
+        self.assertEqual(len(self.schema["oneOf"]), 19)
+
+    # -- item: retitle v1 plus v1.1-v1.5 everywhere --------------------
+    def test_titles_state_v1_plus_v11_to_v15(self):
+        title_re = r"v1 (?:plus|\+) v1\.1\s*-\s*v1\.5"
+        first_line = self._norm(self.contract.splitlines()[0])
+        readme_head = self._norm("\n".join(self.readme.splitlines()[:12]))
+        self._patterns(first_line, [title_re], "contract title")
+        self._patterns(readme_head, [title_re], "readme title")
+        self._patterns(self._norm(self.schema["title"]), [title_re], "schema title")
+        self._absent(first_line, ["contract (v1)"], "contract title")
+        self._absent(readme_head, ["(v1 + v1.1 additions)"], "readme title")
+        self._absent(self._norm(self.schema["title"]),
+                     ["contract v1 + v1.1 additions"], "schema title")
+
+    # -- canonical Invocation: private_dir ping exception --------------
+    def test_invocation_private_dir_ping_exception(self):
+        self._patterns(self.invocation, [
+            r"private_dir[^.]*required[^.]*absolute[^.]*every verb except ping",
+            r"created with its subfolders",
+            r"optional or null for ping",
+            r"when present on ping[^.]*validated and created the same way",
+            r"ping version[^.]*fixed protocol string \"1\"",
+            r"additions do not change it",
+            r"capability discovery[^.]*out of scope",
+        ], "invocation private_dir")
+        self._absent(self.c, ["every request carries private_dir",
+                               "in every request"], "contract private_dir")
+        self._absent(self.r, ["in every request"], "readme private_dir")
+        self._phrases(self.c, ["every non-ping request"], "contract private_dir")
+        self._phrases(self.r, ["every non-ping request"], "readme private_dir")
+
+    # -- canonical Invocation: timeout paragraph -----------------------
+    def test_invocation_timeout_paragraph(self):
+        self._patterns(self.invocation, [
+            r"timeout_s[^.]*optional on any verb",
+            r"timeout_s[^.]*integer 1-3600[^.]*default 60",
+            r"per-(?:adomd-)?command[^.]*budget[^.]*not a whole-verb deadline",
+            r"multi-command verbs can run longer",
+            r"\(operation_seconds \?\? timeout_s\) \+ 10",
+            r"operation-specific budget may override the request value",
+            r"connect and change-database[^.]*min\(timeout_s, 60\)",
+            r"capped value plus 10",
+            r"refresh server connect and metadata revalidation[^.]*capped override",
+            r"refresh execution[^.]*uncapped request budget plus 10",
+            r"memory optional-section caps",
+            r"tmdl-validate[^.]*timeout_s as a whole-run budget",
+            r"python wrapper timeout[^.]*separate whole-subprocess wall-clock"
+            r"[^.]*default 120",
+            r"neither limit implies or raises the other",
+            r"raises timeout_s[^.]*wrapper enough whole-process time",
+        ], "invocation timeout")
+        # The safety-rule timeout sentence aligns with the canonical text.
+        self._absent(self.c, ["default per-command timeout 60 s"],
+                     "safety timeout")
+
+    # -- memory optional-section clamps --------------------------------
+    def test_memory_optional_section_clamps(self):
+        self._patterns(self.c, [
+            r"predicates[^.]*clamp\(5 \*? ?timeout_s, 30, 900\)",
+            r"integrity[^.]*clamp\(2 \*? ?timeout_s, 15, 300\)",
+            r"total is (?:their|the) sum",
+            r"each query[^.]*capped by remaining budget and timeout_s",
+        ], "memory clamps")
+        self._absent(self.c, ["at most 5 x timeout_s (30-900 s) in total"],
+                     "memory clamps")
+
+    # -- clarifications section exists with 16 numbered items ----------
+    def test_clarifications_section_has_16_items(self):
+        self.assertTrue(self.clarifications,
+                        "CONTRACT has no Implementation clarifications section")
+        for number in range(1, 17):
+            with self.subTest(item=number):
+                self.assertRegex(
+                    self.clarifications,
+                    r"(?:^| )%d[.)] " % number)
+
+    # -- clarifications 1-4 --------------------------------------------
+    def test_clarifications_1_to_4(self):
+        text = self.clarifications
+        # 1: envelope and containers.
+        self._patterns(text, [
+            r"every response has ok and verb",
+            r"compiles\.items", r"check\.checks",
+            r"snapshot[^.]*name[^.]*project_id[^.]*snapshot_layout[^.]*queries",
+            r"smoke\.visuals",
+            r"probe[^.]*table[^.]*columns[^.]*rows_bucket",
+            r"(?:rows_bucket[^.]*shape|shape-only rows_bucket)",
+            r"snapshot-save[^.]*saved or error",
+            r"error class and usually (?:a )?log[ _]?id",
+        ], "item 1")
+        # 2: blank group keys, reveal shape and authorization.
+        self._patterns(text, [
+            r"blank values participate in comparisons in either tier",
+            r"serialized blank group key[^.]*only in (?:the )?shape tier",
+            r"strict tier emits no group keys",
+            r"at most (?:ten|10) failing groups[^.]*smallest by ordinal json text",
+            r"revealed keys are strings",
+            r"control characters removed",
+            r"capped at 256 chars",
+            r"integral below 1e15 without decimals",
+            r"otherwise[^.]*\br\b",
+            r"dates and booleans",
+            r"reveal[^.]*exact reveal entry plus",
+            r"date column", r"policy-allowed column",
+            r"indexed category value",
+        ], "item 2")
+        # 3: sign and expect.
+        self._patterns(text, [
+            r"sign[^.]*both tiers",
+            r"expect may be one value or a list",
+            r"empty expect list fails",
+            r"invalid expect[^.]*per-check error/bad_request",
+            r"sign is absent after an error",
+        ], "item 3")
+        # 4: tol defaults, additive blanks, strict/shape mismatch split.
+        self._patterns(text, [
+            r"tol default 1e-9 relative",
+            r"abs_tol default 0",
+            r"blank equality|blank equals only blank",
+            r"additive ignores blank group values",
+            r"blank total as zero only when a non-blank group value exists",
+            r"shape-tier grouped equal carries mismatch[^.]*including pass and empty",
+            r"groups only on fail",
+            r"strict-tier grouped equal[^.]*does not carry mismatch",
+        ], "item 4")
+        self._absent(self.c, ["allowed in both tiers",
+                               "strict tier: no groups, still mismatch"],
+                     "stale strict mismatch")
+
+    # -- clarifications 5-8 --------------------------------------------
+    def test_clarifications_5_to_8(self):
+        text = self.clarifications
+        # 5: EMPTY cases exactly.
+        self._patterns(text, [
+            r"grouped equal with zero consumed groups is empty in both tiers",
+            r"shape tier[^.]*mismatch: ?\"?none",
+            r"strict tier[^.]*neither mismatch nor groups",
+            r"additive blank total with no non-blank group values",
+            r"unique or no_blank_keys with zero counted rows after where",
+            r"no_orphans or subset with zero distinct non-blank, non-empty"
+            r" from-values after where",
+            r"offenders_bucket omitted on empty",
+        ], "item 5")
+        # 6: offender meanings, subset included.
+        self._patterns(text, [
+            r"subset[^.]*offender",
+            r"unique counts distinct duplicated values including blank",
+            r"no_orphans and subset count distinct offending from-values"
+            r" ignoring blank and empty text",
+            r"no_blank_keys counts offending rows, including empty text",
+            r"(?:offenders_bucket|bucket) is shape-tier only and omitted on empty",
+        ], "item 6")
+        # 7: per-check UNSUPPORTED vs ERROR classes.
+        self._patterns(text, [
+            r"missing or unknown string kind",
+            r"unrewritten differs, filter_independent, compiles, or between"
+            r"[^.]*per-check unsupported",
+            r"request-shape errors inside a check[^.]*error/bad_request",
+            r"unparsable column references",
+            r"missing required fields",
+            r"guard hits",
+            r"well-formed absent column is error/unknown_object",
+            r"malformed envelope or check-id shape fails the whole verb",
+            r"server syntax, type, and unknown-object errors classify normally",
+        ], "item 7")
+        # 8: cross-reference only, no second timeout/private_dir statement.
+        item8 = ""
+        match = re.search(r"(?:^| )(?:item )?8[.):] (.*?)(?: (?:item )?9[.):] |$)", text)
+        if match:
+            item8 = match.group(1)
+        self._patterns(item8, [r"invocation", r"timeout", r"private_dir"],
+                       "item 8")
+
+    # -- clarification 9: scrubbing, asymmetric collapse ---------------
+    def test_clarification_9_scrubbing(self):
+        text = self.c
+        self._patterns(text, [
+            r"echo removal only for supplied echoes",
+            r"compiles query or expression exact substrings of length at least 4"
+            r"[^.]*«q»",
+            r"allowlist is fixed engine, dax, and tmdl prose plus words from"
+            r" known object names",
+            r"digit-only tokens become «n»",
+            r"other non-allowlisted tokens become «w»",
+            r"terminated single-quoted or bracket spans survive only for"
+            r" known names",
+            r"double-quoted spans always become «q»",
+            r"whitespace runs normalize to one space",
+            r"collapse is asymmetric",
+            r"leading «w» followed by one or more «w» or «n» markers"
+            r"[^.]*optional single separators from -_\.@/:"
+            r"[^.]*collapses to «w»",
+            r"«n» markers joined by \[\.,:\] collapse to «n»",
+            r"space-separated runs do not collapse",
+            r"truncates to 300 chars and drops a trailing incomplete marker",
+            r"health measure errors always include message, possibly empty"
+            r" after scrubbing",
+            r"other health kinds omit it",
+            r"compiles omits message for badrequest, local engineexception,"
+            r" and timeout",
+            r"otherwise includes the scrubbed message",
+            r"log[ _]?id[^.]*where present|where present[^.]*log[ _]?id",
+        ], "item 9 scrub")
+
+    # -- clarifications 10-12 ------------------------------------------
+    def test_clarifications_10_to_12(self):
+        text = self.clarifications
+        # 10: guarded fields and the full-query guard.
+        self._patterns(text, [
+            r"check expr, left, right, and where",
+            r"compiles expression",
+            r"rls table-expression query",
+            r"snapshot, smoke, synth-query, perf, and full-query rls",
+            r"first bare word is define or evaluate",
+            r"bare-word scan skips strings, quoted names, bracketed names,"
+            r" and comments",
+            r"after skipping only leading whitespace and a byte-order mark,"
+            r" a leading \{, <, or \$ is refused",
+            r"info\.\*? is a bare word beginning info\.",
+            r"evaluateandlog is an exact bare word",
+            r"unclosed strings, quoted names, brackets, or block comments are"
+            r" bad_request",
+            r"guard enforcing the caller-dax dmv restriction",
+            r"not as an independently proven guarantee",
+        ], "item 10")
+        # 11: smoke dax field-type classes.
+        self._patterns(text, [
+            r"smoke visual with missing, null, empty, or whitespace dax is"
+            r" unsupported",
+            r"non-string dax fails the whole verb bad_request",
+        ], "item 11")
+        # 12: private tables, catalog rule.
+        self._patterns(text, [
+            r"ordinal case-sensitive localdatetable_ and datetabletemplate_"
+            r" prefixes, isprivate, or showasvariationsonly",
+            r"connect, health, and index omit them",
+            r"health relationships are included only when both endpoints are"
+            r" user tables or an endpoint is unresolved",
+            r"every live verb requires exactly one non-empty catalog, else"
+            r" engine_unavailable",
+        ], "item 12")
+
+    # -- clarification 13: index persisted vs response fields ----------
+    def test_clarification_13_index_fields(self):
+        text = self.clarifications
+        self._patterns(text, [
+            r"index class is text-only and appears in both the persisted"
+            r" column entry and the response",
+            r"card_bucket and blank_bucket are shape-tier response fields only",
+            r"\"capped\": ?true, \"word_capped\": ?true, hmacs, and word_hmacs"
+            r" belong to persisted entries only",
+            r"not exposed in the response",
+            r"capped flags present only when their cap is exceeded and"
+            r" otherwise absent",
+            r"version 2 document, which always assigns database_id, port,"
+            r" and model_stamp",
+        ], "item 13")
+        # Persisted-only fields must not be described as response fields.
+        self._patterns(text, [
+            r"(?:capped|word_capped|hmacs|word_hmacs)[^.]*"
+            r"(?:not exposed in|not in|never in|absent from) the response",
+        ], "item 13 negative")
+        self._absent(self.c, ['"version": 1'], "stale index version")
+        self._patterns(self.c, [r"index\.json: \{ ?\"version\": 2"],
+                       "index version 2 example")
+
+    # -- clarifications 14-16 ------------------------------------------
+    def test_clarifications_14_to_16(self):
+        text = self.clarifications
+        # 14: tmdl-validate file and validity.
+        self._patterns(text, [
+            r"tmdl-validate file may be empty when no document is known",
+            r"non-empty paths are relative with forward slashes",
+            r"valid is exactly no errors and no missing refs",
+            r"orphans do not affect validity",
+        ], "item 14")
+        # 15: snapshot empty compare vs save, stale and publish rules.
+        self._patterns(text, [
+            r"snapshot-save rejects an empty queries array",
+            r"snapshot-compare accepts an empty array and can return only"
+            r" missing entries for saved queries",
+            r"initial stale stamp turns diff into stale_data and leaves same"
+            r" as same",
+            r"refresh movement during compare turns same or diff into"
+            r" stale_data",
+            r"missing entries follow requested entries, ordinal-sorted by"
+            r" saved id and only for safe ids",
+            r"save publishes a whole replacement document only when at least"
+            r" one query succeeds and refresh stamp is stable",
+            r"all-fail save leaves any existing baseline untouched and"
+            r" creates no new file",
+            r"refresh movement during save publishes nothing and would-be"
+            r" saved entries become error/other",
+        ], "item 15")
+        self._absent(self.c, ["queries must be a non-empty array",
+                               "an empty queries array produces bad_request"],
+                     "stale snapshot empty rule")
+        # 16: refresh outcomes.
+        self._patterns(text, [
+            r"refresh pass and m-partition unsupported are ok: ?true",
+            r"other failures use the error envelope, including unknown table"
+            r" and empty tables",
+            r"optional objects appears only on pass with captured trace",
+        ], "item 16")
+
+    # -- README deviations replaced by pointer; CONTRACT tail removed --
+    def test_readme_pointer_and_contract_tail(self):
+        self._absent(self.r, ["contract deviations and clarifications",
+                               "kept minimal; everything else follows"],
+                     "readme deviations")
+        self._patterns(self.r, [
+            r"implementation clarifications[^.]*contract\.md"
+            r"|contract\.md[^.]*implementation clarifications",
+        ], "readme pointer")
+        self._absent(self.c, [
+            'are listed in engine/readme.md under "contract deviations'
+            ' and clarifications"',
+            "implementation clarifications that callers must know",
+        ], "contract tail pointer")
+
+
 if __name__ == "__main__":
     unittest.main()

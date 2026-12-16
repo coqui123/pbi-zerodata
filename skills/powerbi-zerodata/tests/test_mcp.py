@@ -830,6 +830,101 @@ assert peak < 2000000, peak
         self.assertEqual(bounded.call_args.args[-1], mid)
 
 
+class InputBudgetTests(unittest.TestCase):
+    """A-mcp-3: one incoming line is bounded by INPUT_LIMIT payload bytes (terminator excluded); an
+    oversized line is answered with one -32600 (id null), its remainder discarded in bounded memory, and
+    the next line is served. Deeply nested JSON is a -32700 parse error, not a server crash."""
+
+    LIMIT = 1024
+
+    @staticmethod
+    def ping(mid, size=None) -> bytes:
+        """A valid ping, padded to exactly `size` payload bytes when given."""
+        msg = rpc(mid, "ping")
+        if size is None:
+            return json.dumps(msg).encode("ascii")
+        base = len(json.dumps({**msg, "pad": ""}))
+        text = json.dumps({**msg, "pad": "x" * (size - base)}).encode("ascii")
+        assert len(text) == size, (len(text), size)
+        return text
+
+    def serve(self, data: bytes, limit=LIMIT):
+        out = io.BytesIO()
+        patches = [patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data))),
+                   patch.object(sys, "stdout", types.SimpleNamespace(buffer=out)),
+                   patch.object(sys, "stderr", io.StringIO())]
+        if limit is not None:
+            patches.append(patch.object(mcp, "INPUT_LIMIT", limit, create=True))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            try:
+                code = mcp.serve()
+            except BaseException as e:  # noqa: BLE001 - a crash is the defect under test
+                code = f"raised {type(e).__name__}"
+        return code, [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+
+    def assert_rejected_then_answered(self, data, mid=2):
+        code, resp = self.serve(data)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resp), 2, resp)
+        self.assertIsNone(resp[0]["id"], resp[0])
+        self.assertEqual(resp[0].get("error", {}).get("code"), -32600, resp[0])
+        self.assertEqual(resp[1], {"jsonrpc": "2.0", "id": mid, "result": {}})
+
+    def test_far_oversized_ping_rejected_then_next_answered(self):
+        self.assert_rejected_then_answered(self.ping(1, 10 * self.LIMIT) + b"\n" + self.ping(2) + b"\n")
+
+    def test_at_limit_accepted(self):
+        code, resp = self.serve(self.ping(1, self.LIMIT) + b"\n" + self.ping(2) + b"\n")
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get("id") for r in resp], [1, 2])
+        self.assertTrue(all(r.get("result") == {} for r in resp), resp)
+
+    def test_limit_plus_one_lf_rejected_without_discard(self):
+        self.assert_rejected_then_answered(self.ping(1, self.LIMIT + 1) + b"\n" + self.ping(2) + b"\n")
+
+    def test_at_limit_crlf_accepted(self):
+        code, resp = self.serve(self.ping(1, self.LIMIT) + b"\r\n" + self.ping(2) + b"\r\n")
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get("id") for r in resp], [1, 2])
+        self.assertTrue(all(r.get("result") == {} for r in resp), resp)
+
+    def test_limit_plus_one_crlf_rejected(self):
+        self.assert_rejected_then_answered(self.ping(1, self.LIMIT + 1) + b"\r\n" + self.ping(2) + b"\r\n")
+
+    def test_oversized_final_line_without_newline(self):
+        code, resp = self.serve(self.ping(2) + b"\n" + self.ping(3, 5 * self.LIMIT))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resp), 2, resp)
+        self.assertEqual(resp[0], {"jsonrpc": "2.0", "id": 2, "result": {}})
+        self.assertIsNone(resp[1]["id"], resp[1])
+        self.assertEqual(resp[1].get("error", {}).get("code"), -32600, resp[1])
+
+    def test_deeply_nested_line_is_parse_error(self):
+        # Real INPUT_LIMIT (8 MiB): the 200 KB line is within budget, so only the parser guards it.
+        code, resp = self.serve(b"[" * 200000 + b"\n" + self.ping(2) + b"\n", limit=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resp), 2, resp)
+        self.assertIsNone(resp[0]["id"], resp[0])
+        self.assertEqual(resp[0].get("error", {}).get("code"), -32700, resp[0])
+        self.assertEqual(resp[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+    def test_oversized_discard_is_bounded(self):
+        data = b"x" * 10000000 + b"\n" + self.ping(2) + b"\n"
+        tracemalloc.start()
+        try:
+            code, resp = self.serve(data)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resp), 2, resp)
+        self.assertEqual((resp[0]["id"], resp[0].get("error", {}).get("code")), (None, -32600), resp[0])
+        self.assertEqual(resp[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+        self.assertLess(peak, 1024 * 1024)
+
+
 class GitHookTests(unittest.TestCase):
     def setUp(self):
         path = Path(SKILL).parents[1] / "scripts" / "install_git_hooks.py"
@@ -2337,7 +2432,7 @@ def main() -> int:
             fails.append(msg)
 
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                                for cls in (OutputBudgetTests, GitHookTests, InstallerTransactionTests,
+                                for cls in (OutputBudgetTests, InputBudgetTests, GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
                                             RewriteStrictForwardingTests, LifecycleReportTests,
                                             ProtectedWriteLifecycleTests)])

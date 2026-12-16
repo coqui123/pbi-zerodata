@@ -34,7 +34,6 @@ NODE_AREA = {"measure": "measures", "column": "calculated_columns", "calculation
              "calculationGroup": "calculation_items", "partition": "calculated_tables",
              "formatStringDefinition": "format_strings", "detailRowsDefinition": "detail_rows", "kpi": "kpis",
              "tablePermission": "rls_filters", "function": "functions"}
-FIELD_STRING_KEYS = ("queryRef", "nativeQueryRef", "metadata")
 TRIVIAL = ["SELECTEDMEASURE", "(", ")"]
 REF_RES = (re.compile(r"^\s*'((?:[^']|'')+)'\s*\[(.+)\]\s*$"), re.compile(r"^\s*([^\[\]']+?)\s*\[(.+)\]\s*$"))
 NEXT = "pbz diff, pbz validate, then pbz push"
@@ -191,6 +190,20 @@ def _measure_closure(model, res, start) -> set[str]:
 
 def _area(reg) -> str:
     return NODE_AREA.get(reg.node.kind, "other_model")
+
+
+def _projection_strings(node, path: tuple = ()):
+    """Yield strings at the allowlisted activeProjections.<role>[index] path."""
+    if isinstance(node, pbir.JObj):
+        for key, value in node.pairs:
+            yield from _projection_strings(value, path + (key.value,))
+    elif isinstance(node, pbir.JArr):
+        for index, value in enumerate(node.items):
+            yield from _projection_strings(value, path + (index,))
+    elif isinstance(node, pbir.JStr) and len(path) >= 3:
+        parent, role, index = path[-3:]
+        if parent == "activeProjections" and isinstance(role, str) and isinstance(index, int):
+            yield node
 
 
 def _report_area(file_kind: str, path: tuple) -> str:
@@ -473,7 +486,7 @@ def merge(ws, project, dup: str, into: str, keep_alias: bool | None = None, forc
                     text = apply_edits(text, sorted(set(b)))
                     root = pbir.parse_json(text)
                 c = [(n.start, n.end, json.dumps(f"{t.table}.{t.name}", ensure_ascii=False))
-                     for key, n in pbir.string_nodes(root) if key not in FIELD_STRING_KEYS and n.value.lower() in olds]
+                     for n in _projection_strings(root) if n.value.lower() in olds]
                 if fkind == "extensions":
                     c += _report_measure_edits(root, d, t, counts, res)
                 if c:

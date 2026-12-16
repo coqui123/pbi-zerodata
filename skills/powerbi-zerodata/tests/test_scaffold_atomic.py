@@ -5,6 +5,7 @@ Run: python tests/test_scaffold_atomic.py
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -120,12 +121,27 @@ class ScaffoldAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_two_facts_one_relationships_file(self):
+        # T17-3: exactly two relationships with the requested endpoint pairs
+        # and distinct ids, plus the Calendar table and its model ref once.
         ws, project = self._project()
         out = scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]", "'Orders'[When]"])
         self.assertTrue(any(f.endswith("relationships.tmdl") for f in out["files"]))
-        text = Path(os.path.join(project.mirror_model, "definition", "relationships.tmdl")).read_text(encoding="utf-8")
+        mdef = os.path.join(project.mirror_model, "definition")
+        text = Path(os.path.join(mdef, "relationships.tmdl")).read_text(encoding="utf-8")
+        blocks = re.findall(r"^relationship (\S+)\n\tfromColumn: (\S+)\n\ttoColumn: (\S+)$",
+                            text, flags=re.MULTILINE)
         self.assertEqual(text.count("relationship "), 2)
-        self.assertEqual(len(out["relationships"]), 2)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(len({rel_id for rel_id, _from, _to in blocks}), 2)
+        self.assertEqual({(frm, to) for _rel_id, frm, to in blocks},
+                         {("Sales.When", "Calendar.Date"), ("Orders.When", "Calendar.Date")})
+        self.assertEqual(out["relationships"],
+                         ["Sales[When] -> Calendar[Date]", "Orders[When] -> Calendar[Date]"])
+        calendar = Path(os.path.join(mdef, "tables", "Calendar.tmdl")).read_text(encoding="utf-8")
+        self.assertEqual(calendar.count("table Calendar\n"), 1)
+        self.assertIn("\tcolumn Date\n", calendar)
+        model = Path(os.path.join(mdef, "model.tmdl")).read_text(encoding="utf-8")
+        self.assertEqual(model.count("ref table Calendar\n"), 1)
 
     def test_missing_model_refused(self):
         ws, project = self._project(model=False)

@@ -302,6 +302,34 @@ def test_offline(tmp: Path) -> None:
            and "if (clock.Elapsed.TotalSeconds >= deadline) agg.Break();" not in ri_body,
            ri_body.count("visited"))
 
+    # PKG-T2-03 (E03-5/E03-6) source pins: attribution and byte accumulation
+    # move behind the MemoryCounting seam. The behavioral witness is the
+    # baseline extraction harness receipt plus the hosted boundary cases;
+    # these pins prove the prefix branch and the unchecked sites are gone
+    # from Memory.cs and that Memory.cs delegates to the seam.
+    expect("engine (E03-5): no RowNumber name-prefix branch remains in Memory.cs",
+           'StartsWith("RowNumber"' not in mem_src,
+           mem_src.count('StartsWith("RowNumber"'))
+    expect("engine (E03-5): Memory.cs delegates attribution to MemoryCounting.Classify",
+           "MemoryCounting.Classify(" in mem_src)
+    expect("engine (E03-6): Memory.cs delegates accumulation to MemoryCounting.AddCap",
+           "MemoryCounting.AddCap(" in mem_src)
+    expect("engine (E03-6): Memory.cs delegates dictionary_heavy to MemoryCounting.DictionaryHeavy",
+           "MemoryCounting.DictionaryHeavy(" in mem_src)
+    expect("engine (E03-6): no unchecked += bytes accumulation remains in Memory.cs",
+           "+= bytes" not in mem_src, mem_src.count("+= bytes"))
+    expect("engine (E03-6): no unchecked map GetValueOrDefault(...) + bytes accumulation remains in Memory.cs",
+           not re.search(r"GetValueOrDefault\([^)]*\) \+ bytes", mem_src),
+           len(re.findall(r"GetValueOrDefault\([^)]*\) \+ bytes", mem_src)))
+    expect("engine (E03-6): no dictionary_heavy * 2 >= comparison remains in Memory.cs",
+           "* 2 >=" not in mem_src, mem_src.count("* 2 >="))
+    # The Saturated flag is internal only (coverage degrades to PARTIAL); it
+    # is never serialized. Scoped to Build plus AddCoverage, the two places
+    # that construct the memory response.
+    build_body = mem_src.split("static JsonObject Build", 1)[1].split("static TableMeta? Home", 1)[0]
+    expect('engine (E03-6): Build output constructs no "saturated" response key',
+           '"saturated"' not in build_body)
+
     # PKG-T1-12 (E07-1): both scrub passages must state the per-token rule.
     # Meaning-based markers, checked per passage so one correct passage cannot
     # mask the other.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pbz.invalid/engine/contract.schema.json",
-  "title": "pbz-engine response (contract v1 + v1.1 additions)",
+  "title": "pbz-engine response (contract v1 plus v1.1-v1.5 additions)",
   "description": "Closed vocabulary: every string is an enum, a model object name, a caller id, a bucket, an HMAC, a log id or a scrubbed message. additionalProperties is false everywhere.",
   "oneOf": [
     { "$ref": "#/$defs/failure" },

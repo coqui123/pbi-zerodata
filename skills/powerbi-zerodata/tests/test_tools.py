@@ -13,7 +13,7 @@ import tempfile
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import changes, common, docs, mirror, rename, similar, validate  # noqa: E402
+from pbz import changes, common, docs, mirror, pa, rename, similar, validate  # noqa: E402
 
 SECRETS = ["Zed Quill", "jane.doe@example.invalid", "CANARY-TOOLS-SECRET", "918273"]
 
@@ -162,6 +162,44 @@ EXPR_TMDL = """expression 'Base Query' =
 \tlineageTag: 50000000-0000-0000-0000-000000000001
 """
 
+WRAP_TMDL = """table Calc
+\tlineageTag: 60000000-0000-0000-0000-000000000001
+
+\tmeasure Base = SUM(Calc[Amount])
+\t\tlineageTag: 60000000-0000-0000-0000-000000000002
+
+\tmeasure 'Plain Alias' = [Base]
+\t\tlineageTag: 60000000-0000-0000-0000-000000000003
+
+\tmeasure CalcWrap = CALCULATE([Base])
+\t\tlineageTag: 60000000-0000-0000-0000-000000000004
+
+\tmeasure 'Double Wrap' = CALCULATE(CALCULATE([Base]))
+\t\tlineageTag: 60000000-0000-0000-0000-000000000005
+
+\tmeasure 'Filtered Wrap' = CALCULATE([Base], Calc[Kind] = "A")
+\t\tlineageTag: 60000000-0000-0000-0000-000000000006
+
+\tcolumn Amount
+\t\tdataType: double
+\t\tlineageTag: 60000000-0000-0000-0000-000000000007
+\t\tsourceColumn: Amount
+
+\tcolumn Kind
+\t\tdataType: string
+\t\tlineageTag: 60000000-0000-0000-0000-000000000008
+\t\tsummarizeBy: none
+\t\tsourceColumn: Kind
+
+\tpartition Calc = m
+\t\tmode: import
+\t\tsource =
+\t\t\t\tlet
+\t\t\t\t    Source = #table(type table [Amount = number, Kind = text], {})
+\t\t\t\tin
+\t\t\t\t    Source
+"""
+
 SCHEMA = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
 
 
@@ -227,6 +265,57 @@ def build(root):
     write(os.path.join(r, "pages", "p1", "visuals", "tb1", "visual.json"), json.dumps(TEXTBOX, indent=2))
 
 
+def build_wrap(root):
+    write(os.path.join(root, "Wrap.pbip"), json.dumps({"version": "1.0", "artifacts": []}))
+    d = os.path.join(root, "Wrap.SemanticModel", "definition")
+    write(os.path.join(d, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Calc\n")
+    write(os.path.join(d, "tables", "Calc.tmdl"), WRAP_TMDL)
+    write(os.path.join(root, "Wrap.SemanticModel", "definition.pbism"), json.dumps({"version": "4.2", "settings": {}}))
+
+
+def check_calculate_wrap_alias(tmp, check):
+    """A-similar-2: a filterless CALCULATE([Base]) performs context transition, so it is not a strict
+    alias of [Base]; only the plain [Base] body is."""
+    root = os.path.join(tmp, "wrap")
+    build_wrap(root)
+    ws = common.Workspace(root)
+    ws.private = os.path.join(tmp, "wrap-private")
+    project = ws.project()
+    res = mirror.pull(ws, project)
+    check(not res["lossy_files"], f"wrap fixture: lossy files {res['lossy_files']}")
+    sim = similar.run(ws, project)
+    check(sim["aliases"] == [{"measure": "[Plain Alias]", "table": "Calc", "alias_of": "[Base]"}],
+          f"A-similar-2: aliases must be exactly the plain alias: {sim['aliases']}")
+    check(not any({p["a"], p["b"]} == {"[CalcWrap]", "[Base]"} for p in sim["pairs"]),
+          f"A-similar-2 pin: CalcWrap/Base listed as a fuzzy pair: {sim['pairs']}")
+
+
+def check_pa_band_overflow(ws, project, tmp, check):
+    """A-pa-4: an integer too large for float is UNAVAILABLE, not an escaping OverflowError."""
+
+    def band(value):
+        try:
+            return pa._band(value)
+        except Exception as e:  # noqa: BLE001
+            return f"raised {type(e).__name__}"
+
+    for value, want in ((10 ** 400, "UNAVAILABLE"), (-(10 ** 400), "UNAVAILABLE"),
+                        (250, "100_500MS"), ("1e400", "UNAVAILABLE"), (True, "UNAVAILABLE"), (None, "UNAVAILABLE")):
+        got = band(value)
+        check(got == want, f"A-pa-4: _band({str(value)[:12]}) = {got}, want {want}")
+    path = os.path.join(tmp, "pa-huge.json")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{"events": [{"visualId": "card1", "metrics": {"queryDuration": ' + "1" + "0" * 400
+                + ', "renderDuration": 5}}]}')
+    try:
+        out = pa.load(ws, project, path)
+    except Exception as e:  # noqa: BLE001
+        check(False, f"A-pa-4: pa.load raised {type(e).__name__} on a 401-digit queryDuration")
+        return
+    check(out["visuals"] and out["visuals"][0]["query"] == "UNAVAILABLE",
+          f"A-pa-4: 401-digit queryDuration band {out['visuals']}")
+
+
 def edit(path, old, new):
     text = open(path, encoding="utf-8", newline="").read()
     assert old in text, f"edit anchor missing in {path}: {old!r}"
@@ -279,6 +368,10 @@ def main() -> int:
           "identical measures also listed as a fuzzy pair")
     check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
           "dependent pair listed")
+    check_calculate_wrap_alias(tmp, check)
+
+    # ---- pa: latency bands
+    check_pa_band_overflow(ws, project, tmp, check)
 
     # ---- changes: nothing pending right after pull
     ch = keep(changes.run(ws, project))

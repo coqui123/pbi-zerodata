@@ -202,14 +202,23 @@ def _qualify(expr: str, measure, model) -> str:
 
 
 def _divide(expr: str) -> str | None:
-    sig = lexers.significant(lexers.lex_dax(expr))
+    toks = lexers.lex_dax(expr)
+    sig = lexers.significant(toks)
     # The whole expression must be one slash between two standalone operands.
     if len(sig) != 3 or sig[1].text != "/":
         return None
-    left, right = sig[0], sig[2]
+    left, slash, right = sig
     if left.kind not in ("bracket", "ident", "num") or right.kind not in ("bracket", "ident", "num"):
         return None
-    return expr[:left.start] + f"DIVIDE({left.text}, {right.text})" + expr[right.end:]
+    if not any(tok.kind == "comment" and left.end <= tok.start and tok.end <= right.start
+               for tok in toks):
+        return expr[:left.start] + f"DIVIDE({left.text}, {right.text})" + expr[right.end:]
+    # Preserve the original trivia on each side of the slash verbatim, so
+    # comments and line-comment continuation indentation survive exactly.
+    return (expr[:left.start]
+            + f"DIVIDE({left.text}{expr[left.end:slash.start]},"
+              f"{expr[slash.end:right.start]}{right.text})"
+            + expr[right.end:])
 
 
 def run(ws, project, action: str, target: str, *, accept_semantic: bool = False,

@@ -617,6 +617,79 @@ def check_threshold_bounds(check):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_excessive_union(check):
+    """A-bpa-1: the excessive-relationships bad count is a union count.
+
+    A relationship that is both bidirectional and many-to-many counts once,
+    not once per flag. The bad count is only observable through the finding
+    detail when the rule fires, so a zero threshold is used to force the
+    detail out where the default (or a higher) threshold suppresses it;
+    the firing decision at the suppressing threshold is asserted separately.
+    """
+    from itertools import product
+
+    class Node:
+        def __init__(self, props):
+            self.props = props
+
+    class Rel:
+        def __init__(self, both, m2m):
+            self.both = both
+            self.node = Node({"fromCardinality": "many",
+                              "toCardinality": "many" if m2m else "one"})
+
+    class Cx:
+        def __init__(self, rels, limit):
+            self.rels = rels
+            self._limit = limit
+            self.model = type("M", (), {"model_node": None})()
+
+        def threshold(self, rule):
+            return self._limit
+
+    def run(flags, limit):
+        rels = [Rel(both, m2m) for both, m2m in flags]
+        _examined, hits = bpa._excessive(Cx(rels, limit), {})
+        return hits
+
+    def detail(flags, limit):
+        hits = run(flags, limit)
+        return hits[0].detail if hits else None
+
+    # Overlap: one relationship with both flags is "1 of 1", never "2 of 1".
+    check(detail([(True, True)], None) == "1 of 1",
+          f"A-bpa-1 overlap: detail {detail([(True, True)], None)!r}, expected '1 of 1'")
+    # Threshold: 1 bad of 4 is a 0.25 share, under the 0.3 default, so the
+    # rule does not fire; the zero threshold exposes the underlying count.
+    flags = [(True, True), (False, False), (False, False), (False, False)]
+    check(run(flags, None) == [],
+          f"A-bpa-1 threshold: 1 bad of 4 fired at the default limit, detail {detail(flags, None)!r}")
+    check(detail(flags, 0) == "1 of 4",
+          f"A-bpa-1 threshold: zero-limit detail {detail(flags, 0)!r}, expected '1 of 4'")
+
+    # Class-level sweep: every flag combination of two relationships. The
+    # expected bad count is the union cardinality from fixture membership.
+    for combo in product([(False, False), (True, False), (False, True), (True, True)], repeat=2):
+        n = len(combo)
+        bad = sum(1 for both, m2m in combo if both or m2m)
+        label = f"A-bpa-1 sweep {combo}"
+        # Diagnostic decision where a threshold suppresses the finding:
+        # at limit 0.6 a single bad relationship (share 0.5) is suppressed,
+        # two bad (share 1.0) fire; the default 0.3 fires from one bad.
+        check(bool(run(list(combo), 0.6)) == (bad / n > 0.6),
+              f"{label}: wrong firing decision at limit 0.6 for bad={bad}")
+        check(bool(run(list(combo), None)) == (bad / n > 0.3),
+              f"{label}: wrong firing decision at the default limit for bad={bad}")
+        # Bad count itself, forced out with a zero threshold (no hit at a
+        # zero threshold means bad is exactly 0).
+        forced = detail(list(combo), 0)
+        observed = int(forced.split(" of ")[0]) if forced is not None else 0
+        check(observed == bad, f"{label}: bad count {observed}, expected union {bad}")
+        check(0 <= observed <= n, f"{label}: bad count {observed} outside 0..{n}")
+        if forced is not None:
+            check(forced == f"{bad} of {n}", f"{label}: detail {forced!r}, expected '{bad} of {n}'")
+
+
 def check_explicit_is_hidden(check):
     """A-tmdl-1: an explicit `isHidden: false` on a table or a column loads as not
     hidden; the bare flag and `isHidden: true` load as hidden, and no property at
@@ -680,6 +753,7 @@ def main() -> int:
     check_regex_compile_refusal(check)
     check_nonascii_literals(check)
     check_threshold_bounds(check)
+    check_excessive_union(check)
     check_explicit_is_hidden(check)
 
     main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
@@ -942,6 +1016,24 @@ def main() -> int:
           and bpa.grade(5000, "model", "measure-killer") == "Power BI Criminal", "measure-killer labels")
     mk = run(main_p, labels="measure-killer", scope="report")
     check(mk["report"]["grade"] in bpa.LABELS["measure-killer"] and "model" not in mk, "labels / scope output")
+
+    # --- A-bpa-6: imported (Tabular Editor) rules evaluate model views only, so a report-only scope
+    # refuses them instead of emitting scoped-out model findings
+    te_path = os.path.join(tmp, "te_rules.json")
+    with open(te_path, "w", encoding="utf-8") as f:
+        json.dump({"Rules": [{"ID": "CUSTOM1", "Name": "custom one", "Scope": "Measure", "Severity": 2,
+                              "Expression": 'Name = "Total Amount"'}]}, f)
+    try:
+        rep = bpa.run(ws, main_p, scope="report", import_rules=te_path)
+    except common.PbzError as e:
+        check(e.code == "BAD_REQUEST", f"A-bpa-6: report scope with imported rules raised {e.code}, not BAD_REQUEST")
+    else:
+        check(False, "A-bpa-6: report scope with imported rules was not refused; findings "
+              f"{[(f['rule'], f['scope']) for f in rep['findings'] if f['category'] == 'custom']}")
+    imp = run(main_p, scope="model", import_rules=te_path)
+    check(any(f["rule"] == "CUSTOM1" and f["object"] == "Total Amount" and f["scope"] == "model"
+              for f in imp["findings"]), "A-bpa-6 control: model scope lost the custom finding")
+    check(imp["model"]["by_rule"].get("CUSTOM1") == 1, f"A-bpa-6 control: model.by_rule {imp['model']['by_rule']}")
 
     # --- name matching, catalog shape, no values anywhere
     check(bpa.words("DimDate") == ["dim", "date"] and bpa.words("Updates") == ["updates"]

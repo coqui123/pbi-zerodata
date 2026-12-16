@@ -220,6 +220,14 @@ class AtomicRefactorTests(unittest.TestCase):
         self.assertIn("perspectiveTable Metrics", persp)
         self.assertIn("perspectiveMeasure Amount", persp)
         self.assertNotIn("perspectiveMeasure Amount\n", persp.split("perspectiveTable Metrics", 1)[0])
+        # T17-3: the fixture visual after the move, exact dict: Entity is the
+        # destination table Metrics and Property stays Amount.
+        visual_path = os.path.join(project.mirror_report, "definition", "pages", "p1",
+                                   "visuals", "v_ok", "visual.json")
+        self.assertEqual(json.loads(Path(visual_path).read_text(encoding="utf-8")), {
+            "visual": {"query": {"queryState": {"Y": {"projections": [
+                {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Metrics"}},
+                                       "Property": "Amount"}}}]}}}}})
 
     def test_unmirrored_cultures_say_pull(self):
         ws, project = self._project(real_culture=True)

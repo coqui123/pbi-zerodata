@@ -3,7 +3,7 @@
 C# (.NET 10) declassification broker for the `powerbi-zerodata` toolkit. It is the only component
 that talks to a live Analysis Services model (the local instance Power BI Desktop starts). It may
 read real data internally; its stdout is a closed vocabulary (enums, booleans, buckets, object names,
-caller ids, HMACs, log ids, scrubbed messages). Binding contract: `CONTRACT.md` (v1 + v1.1
+caller ids, HMACs, log ids, scrubbed messages). Binding contract: `CONTRACT.md` (v1 plus v1.1-v1.5
 additions). Response schema: `contract.schema.json` (JSON Schema 2020-12, one `oneOf` branch per verb
 plus the error envelope, `additionalProperties: false` everywhere).
 
@@ -81,7 +81,7 @@ CONTRACT.md v1.4).
 
 ## Python side: what to call and know
 
-- `pbz/engine.py`: `call(verb, request, timeout=120) -> dict`. Pass `private_dir` (absolute) in every
+- `pbz/engine.py`: `call(verb, request, timeout=120) -> dict`. Pass `private_dir` (absolute) in every non-ping
   request and `port` for live verbs. Wrapper envelopes: missing exe or unparseable stdout ->
   `ENGINE_UNAVAILABLE`; wall-clock timeout -> `TIMEOUT`; request not JSON-serializable -> `BAD_REQUEST`.
   `perf` returns duration and plan bands only. `check` kind `rls` compares counts inside the process.
@@ -110,56 +110,15 @@ CONTRACT.md v1.4).
     the same use.
 - v1.1 `word_hmacs` words: split on whitespace, strip non-letters at both ends, keep words with at
   least 3 letters, then `hmac(word)` (reference: `words` in `tests/test_engine.py`).
-- `categories.bin` = DPAPI(UTF-8 JSON `{"T[C]": [values sorted ordinally]}`); `index.json` is plain
-  JSON with HMACs only.
+- `categories.bin` = DPAPI(UTF-8 JSON `{"T[C]": [values sorted ordinally]}`); `index.json` is the version 2 document described in CONTRACT.md Implementation
+  clarifications item 13.
 
-## Contract deviations and clarifications
+## Contract clarifications
 
-Kept minimal; everything else follows CONTRACT.md.
-
-1. Envelope: every response has `ok` and `verb`. Containers: `compiles` -> `items`, `check` ->
-   `checks`, `snapshot-save` / `snapshot-compare` -> `name` + `queries`, `smoke` -> `visuals`,
-   `probe` -> `table`, `rows_bucket`, `columns`. `snapshot-save` reports `SAVED` or `ERROR` per query.
-2. Group keys: a BLANK key is `{"blank": true}` (revealed or not). Revealed values: text as is (up to
-   256 chars), integers without decimals, other numbers in `R` format, dates `yyyy-MM-dd` (with
-   `THH:mm:ss` when there is a time), booleans `true` / `false`. Groups are sorted by their JSON text.
-3. `sign`: `sign` is returned in both tiers; status is PASS unless the optional `expect` (one value
-   or a list of NEG / ZERO / POS / BLANK) is given, then PASS or FAIL.
-4. `equal` / `additive`: default `tol` 1e-9 (relative). BLANK equals only BLANK. `additive` treats a
-   BLANK total as 0 when groups have values. `mismatch` appears only on grouped `equal`.
-5. EMPTY: grouped `equal` with no groups (plus `mismatch: NONE`); `additive` with a BLANK total and
-   no groups; `unique`, `no_blank_keys` on an empty table; `no_orphans`, `subset` with no non-blank
-   from-values.
-6. Key checks: `no_orphans` / `subset` ignore BLANK (and empty text) from-values; `no_blank_keys`
-   counts BLANK and, for text, empty strings; `unique` counts duplicated values including BLANK.
-   `offenders_bucket` (shape tier) counts offending values or rows.
-7. Unknown or missing `kind` (including `differs`, `filter_independent`, `compiles`, `between`) ->
-   UNSUPPORTED. A malformed check (bad column reference, missing field, guard hit) -> ERROR
-   BAD_REQUEST; a column not in the model -> ERROR UNKNOWN_OBJECT.
-8. Optional request field `timeout_s` (1-3600, default 60) sets the per-command timeout. `ping`
-   accepts a request without `private_dir`.
-9. Messages are scrubbed more strictly than the four contract rules: echoed query text is removed
-   first, and every remaining unquoted word must be on an allowlist (engine prose, DAX and TMDL
-   keywords, known object names) or it becomes `«w»` (runs collapse). `health` returns messages only
-   for measures; other kinds (column, partition, hierarchy, relationship) carry the class only because
-   evaluation and refresh errors can quote data. `compiles` messages appear only for engine bind
-   errors; request problems carry the class only.
-10. Query guards (BAD_REQUEST): expressions and `where` items may not contain `EVALUATE` or `DEFINE`
-    outside strings, quoted names and comments; `snapshot-*` and `smoke` queries must start with
-    `DEFINE` or `EVALUATE` (never TMSL, MDX or `$SYSTEM` text); `INFO.*` functions and
-    `EVALUATEANDLOG` are refused everywhere. This keeps the DMV rule true for caller-written DAX.
-11. `smoke`: a visual without `dax` -> UNSUPPORTED.
-12. `connect`, `health`, `index` skip private tables (auto date/time `LocalDateTable_*`,
-    `DateTableTemplate_*`, `IsPrivate`, `ShowAsVariationsOnly`). `connect` requires exactly one
-    catalog (a Desktop instance), else ENGINE_UNAVAILABLE.
-13. `index`: `class` and `card_bucket` only on text columns; index.json may carry `"capped": true` for
-    high columns over `value_cap`.
-14. `tmdl-validate`: `line` omitted when unknown (reference errors); paths are relative with forward
-    slashes; orphan files do not make `valid` false, missing refs do.
-15. `snapshot-compare`: `STALE_DATA` only when the result differs and the latest partition
-    `RefreshedTime` changed (an unchanged result stays SAME); `MISSING` entries follow the requested
-    ones; `snapshot-save` replaces the whole snapshot file.
-16. `refresh`: v1.1 semantics (CONTRACT.md). A failing refresh uses the error envelope.
+The binding Implementation clarifications are in `CONTRACT.md` under "Implementation
+clarifications"; that section, not this README, states the corrected implemented behavior for
+response containers, group keys, check outcomes, scrubbing, guards, private tables, index
+fields, tmdl-validate, snapshots, and refresh.
 
 ## Tests
 
