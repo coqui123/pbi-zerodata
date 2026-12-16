@@ -2389,6 +2389,58 @@ class SchemaVersionInventoryTests(unittest.TestCase):
             else:
                 self.assertNotEqual(entry.support, "generic")
 
+    def test_report_340_availability_record(self):
+        # PKG-N-04: still-unavailable outcome recorded; no status change.
+        from pbz import schemaversions
+        row = schemaversions.row("report", "3.4.0")
+        self.assertIsNotNone(row)
+        self.assertEqual(
+            (row.kind, row.version, row.published, row.review, row.support),
+            ("report", "3.4.0", False, "unreviewed", "opaque"))
+        self.assertEqual(row.note, (
+            "Declared by Power BI Desktop report files but not published: "
+            "absent from the report changelog and the canonical schema URL "
+            "returned HTTP 404 on 2026-11-27, 2026-12-05, and 2026-12-16 "
+            "(3.3.0 control HTTP 200 on 2026-12-16). Recorded under trigger "
+            "(b): Desktop's declaration is the declaration evidence. PKG-N-04 "
+            "availability recheck outcome: still unavailable, so no schema "
+            "review was possible and the row remains unreviewed and opaque. "
+            "When a report declaring this version fails its schema validation "
+            "attempt with a structured error, validation records "
+            "REPORT_SCHEMA_UNAVAILABLE. Future review follow-up: "
+            "N-schema-report-recheck in the execution ledger, reopened when "
+            "the canonical URL first returns HTTP 200."))
+        doc = (SKILL / "reference" / "pbir-compatibility.md").read_text(
+            encoding="utf-8")
+        start = doc.index("Report 3.4.0 is the one unpublished row")
+        paragraph = " ".join(doc[start:].split("\n\n", 1)[0].split())
+        self.assertEqual(paragraph, (
+            "Report 3.4.0 is the one unpublished row. It is recorded under "
+            "trigger (b): Power BI Desktop report files declare it (owner "
+            "session record, 2026-11-27), it is absent from the report "
+            "changelog, and its canonical URL returned HTTP 404 on "
+            "2026-11-27, 2026-12-05, and 2026-12-16 (3.3.0 control HTTP 200 "
+            "on 2026-12-16). PKG-N-04 availability recheck outcome: still "
+            "unavailable, so no schema review was possible and the row "
+            "remains unreviewed and opaque. When a report declaring this "
+            "version fails its schema validation attempt with a structured "
+            "error, validation records REPORT_SCHEMA_UNAVAILABLE. Future "
+            "review follow-up: N-schema-report-recheck in the execution "
+            "ledger, reopened when the canonical URL first returns HTTP 200; "
+            "support still requires a spawned gated package per PKG-N-03."))
+        stale = "owned by PKG-" + "N-04"
+        self.assertNotIn(stale, row.note)
+        self.assertNotIn(stale, paragraph)
+        source = Path(__file__).read_text(encoding="utf-8")
+        self.assertNotIn(stale, source)
+        module_doc = " ".join((schemaversions.__doc__ or "").split())
+        self.assertIn(
+            "This module is the inventory data; validate.py reads it for "
+            "schema-availability classification, and tests check the recorded "
+            "statuses against the tokenizer (tests/test_disclosure_gate.py, "
+            "SchemaVersionInventoryTests).", module_doc)
+        self.assertNotIn("changes no behavior", module_doc)
+
     def test_registry_ordering_is_canonical(self):
         from pbz import schemaversions
 
