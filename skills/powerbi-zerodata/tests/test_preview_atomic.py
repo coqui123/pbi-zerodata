@@ -24,6 +24,14 @@ from pbz.common import PbzError  # noqa: E402
 PAGE = {"name": "p", "displayName": "Page", "width": 1280, "height": 720}
 
 
+def _path_key(path: str) -> tuple[str, str]:
+    # Resolve only the parent directory (temp path spellings differ on
+    # Windows); the final component is compared exactly, so a write
+    # through a destination alias still fails eligibility.
+    return (os.path.normcase(os.path.realpath(os.path.dirname(path))),
+            os.path.basename(path))
+
+
 def _files(root: str) -> dict[str, bytes]:
     out = {}
     if not os.path.isdir(root):
@@ -86,7 +94,8 @@ class PreviewAtomicTests(unittest.TestCase):
         first_svg = os.path.join(out, first + ".svg")
         self.assertIn(first_svg, eligible)
         completed_first = [(index, data) for index, (kind, path, data) in enumerate(events)
-                           if kind == "completed" and path == first_svg]
+                           if kind == "completed"
+                           and _path_key(path) == _path_key(first_svg)]
         self.assertTrue(completed_first,
                         "the first-page SVG was not published before the fault")
         first_index, first_bytes = completed_first[0]
@@ -96,9 +105,10 @@ class PreviewAtomicTests(unittest.TestCase):
                                    in enumerate(events) if kind == "failed")
         self.assertLess(first_index, first_failure_index,
                         "first-page SVG completed after the second-page fault")
+        eligible_keys = {_path_key(p) for p in eligible}
         for kind, path, _data in events:
             if kind == "completed":
-                self.assertIn(path, eligible,
+                self.assertIn(_path_key(path), eligible_keys,
                               "completed write is not an eligible final destination")
         self.assertEqual(_files(self.ws.mirror), before)
         self.assertEqual(open(seeded, "rb").read(), b"OLD")

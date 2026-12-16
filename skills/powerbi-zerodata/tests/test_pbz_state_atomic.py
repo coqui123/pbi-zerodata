@@ -807,7 +807,10 @@ class StateAtomicTests(unittest.TestCase):
         with patch("os.path.lexists", lexists):
             append_checked(path, "payload\n", root=self.tmp.name)
         self.assertEqual(state["fired"], 1, "competing creation must have fired")
-        self.assertEqual(Path(path).read_bytes(), sentinel + b"payload\n")
+        # Existing-file append byte behavior is preserved from base
+        # (design r17): on Windows the preserved flags translate LF.
+        appended = b"payload\r\n" if os.name == "nt" else b"payload\n"
+        self.assertEqual(Path(path).read_bytes(), sentinel + appended)
 
     def test_uncapped_append_refuses_concurrently_created_symlink(self):
         # A-core-2 control: a concurrently created symlink is refused and
