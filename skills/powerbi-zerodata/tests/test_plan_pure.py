@@ -199,6 +199,134 @@ class PlanPureTests(unittest.TestCase):
         self.assertEqual(self._model().measure("Total Sales").expression, before)
         self.assertNotIn("/", before)
 
+    # --- A-rewrite-3: divide preserves comments between the operands ---
+    def _assert_divide_exact(self, expr, expected, prefix, suffix, sig, comment=None):
+        actual = rewrite._divide(expr)
+        self.assertIsNotNone(actual, expr)
+        self.assertTrue(expr.startswith(prefix) and expr.endswith(suffix), expr)
+        self.assertTrue(actual.startswith(prefix), f"prefix changed: {actual!r}")
+        self.assertTrue(actual.endswith(suffix), f"suffix changed: {actual!r}")
+        self.assertEqual([(tok.kind, tok.text) for tok in lexers.significant(lexers.lex_dax(actual))], sig)
+        self.assertEqual(actual, expected)
+        if comment is not None:
+            self.assertIn(comment, actual)
+
+    def test_rewrite_divide_preserves_comments_between_operands(self):
+        # Red on the base: _divide rebuilds from the significant operands only and
+        # drops every comment below. The expected text keeps the trivia on each
+        # side of the slash verbatim, with the slash replaced by the comma.
+        prefix, suffix = "  ", " "
+        sig = [("ident", "DIVIDE"), ("op", "("), ("bracket", "[A]"),
+               ("op", ","), ("bracket", "[B]"), ("op", ")")]
+        cases = [
+            ("block comment left of slash",
+             "[A] /* left note */ / [B]",
+             "DIVIDE([A] /* left note */ , [B])",
+             "/* left note */"),
+            ("block comment right of slash",
+             "[A] / /* right note */ [B]",
+             "DIVIDE([A] , /* right note */ [B])",
+             "/* right note */"),
+            ("line comment left of slash, LF, tab continuation",
+             "[A] // left note\n\t/ [B]",
+             "DIVIDE([A] // left note\n\t, [B])",
+             "// left note\n\t"),
+            ("line comment right of slash, LF, tab continuation",
+             "[A] / // right note\n\t[B]",
+             "DIVIDE([A] , // right note\n\t[B])",
+             "// right note\n\t"),
+            ("dash comment left of slash, LF, tab continuation",
+             "[A] -- dash note\n\t/ [B]",
+             "DIVIDE([A] -- dash note\n\t, [B])",
+             "-- dash note\n\t"),
+            ("comments on both sides of slash",
+             "[A] /* left note */ / // right note\n\t[B]",
+             "DIVIDE([A] /* left note */ , // right note\n\t[B])",
+             "/* left note */"),
+            ("line comment left of slash, CRLF, tab continuation",
+             "[A] // crlf note\r\n\t/ [B]",
+             "DIVIDE([A] // crlf note\r\n\t, [B])",
+             "// crlf note\r\n\t"),
+            ("line comment right of slash, CRLF, tab continuation",
+             "[A] / // crlf note\r\n\t[B]",
+             "DIVIDE([A] , // crlf note\r\n\t[B])",
+             "// crlf note\r\n\t"),
+        ]
+        for label, core, expected_core, comment in cases:
+            with self.subTest(case=label):
+                self._assert_divide_exact(prefix + core + suffix,
+                                          prefix + expected_core + suffix,
+                                          prefix, suffix, sig, comment)
+
+    def test_rewrite_divide_comment_controls(self):
+        # Controls, green on the base by design: only a comment between the two
+        # operands and the slash changes the output shape.
+        prefix, suffix = "  ", " "
+        sig = [("ident", "DIVIDE"), ("op", "("), ("bracket", "[A]"),
+               ("op", ","), ("bracket", "[B]"), ("op", ")")]
+        # No comment: the canonical output is byte-for-byte unchanged.
+        self._assert_divide_exact(prefix + "[A] / [B]" + suffix,
+                                  prefix + "DIVIDE([A], [B])" + suffix,
+                                  prefix, suffix, sig)
+        # Comments outside the operand span already survive as prefix and suffix.
+        self._assert_divide_exact("/* before */ [A] / [B] /* after */",
+                                  "/* before */ DIVIDE([A], [B]) /* after */",
+                                  "/* before */ ", " /* after */", sig, "/* before */")
+        self._assert_divide_exact("[A] / [B] // tail note",
+                                  "DIVIDE([A], [B]) // tail note",
+                                  "", " // tail note", sig, "// tail note")
+        # Comment markers inside a bracket name are part of the operand, not trivia.
+        self._assert_divide_exact(
+            prefix + "[A /* not a comment */] / [B -- also not]" + suffix,
+            prefix + "DIVIDE([A /* not a comment */], [B -- also not])" + suffix,
+            prefix, suffix,
+            [("ident", "DIVIDE"), ("op", "("), ("bracket", "[A /* not a comment */]"),
+             ("op", ","), ("bracket", "[B -- also not]"), ("op", ")")])
+        self._assert_divide_exact(
+            prefix + "[A // not a comment] / [B]" + suffix,
+            prefix + "DIVIDE([A // not a comment], [B])" + suffix,
+            prefix, suffix,
+            [("ident", "DIVIDE"), ("op", "("), ("bracket", "[A // not a comment]"),
+             ("op", ","), ("bracket", "[B]"), ("op", ")")])
+        # An unterminated block comment swallows the slash and the right operand,
+        # so the expression is not eligible and nothing changes.
+        self.assertIsNone(rewrite._divide("[A] /* unterminated / [B]"))
+        # Complex expressions stay ineligible, with or without a comment.
+        for expr in ("[A] + [B] / [C]", "([A] / [B])", "[A] / [B] / [C]",
+                     "SUM([A]) / [B]", "[A] / ([B])", "[A] /* note */ + [B] / [C]"):
+            with self.subTest(expr=expr):
+                self.assertIsNone(rewrite._divide(expr))
+        # A second application to an already converted expression changes nothing.
+        for expr in ("DIVIDE([A], [B])",
+                     "DIVIDE([A] /* left note */ , [B])",
+                     "DIVIDE([A] // left note\n\t, [B])"):
+            with self.subTest(expr=expr):
+                self.assertIsNone(rewrite._divide(expr))
+
+    def test_rewrite_divide_stored_expression_retains_comment(self):
+        # Integration, red on the base: the stored expression loses the comment.
+        # The slash sits on a three-tab continuation line so it stays inside the
+        # measure expression region instead of reading as a property line.
+        self._insert_measure("Comment Slash",
+                             "[Total Sales] // keep note\n\t\t\t/ [Base Unused]",
+                             "10000000-0000-0000-0000-000000000097")
+        expected = "DIVIDE([Total Sales] // keep note\n\t\t\t, [Base Unused])"
+        with self._closed_desktop():
+            out = rewrite.run(self.ws, self.project, "divide", "[Comment Slash]",
+                              accept_semantic=True)
+            self.assertEqual(out["result"], "CHANGED")
+            expr = self._model().measure("Comment Slash").expression
+            self.assertEqual(expr, expected)
+            self.assertIn("// keep note\n\t\t\t", expr)
+            self.assertEqual(
+                [(tok.kind, tok.text) for tok in lexers.significant(lexers.lex_dax(expr))],
+                [("ident", "DIVIDE"), ("op", "("), ("bracket", "[Total Sales]"),
+                 ("op", ","), ("bracket", "[Base Unused]"), ("op", ")")])
+            second = rewrite.run(self.ws, self.project, "divide", "[Comment Slash]",
+                                 accept_semantic=True)
+        self.assertEqual(second["result"], "NOTHING_TO_CHANGE")
+        self.assertEqual(self._model().measure("Comment Slash").expression, expected)
+
     def test_expand_returns_define_without_executing(self):
         with patch("pbz.desktop.require_port", side_effect=AssertionError("expand executed")), \
              patch("pbz.common.engine_call", side_effect=AssertionError("expand executed")):
