@@ -172,6 +172,13 @@ update.
 
 Report 3.4.0 is the one unpublished row. It is recorded under trigger
 (b): Power BI Desktop report files declare it (owner session record,
-2026-11-27, held by PKG-N-04), it is absent from the report changelog,
-and its canonical URL returned HTTP 404 on 2026-11-27 and again on
-2026-12-05. Its review is owned by PKG-N-04.
+2026-11-27), it is absent from the report changelog, and its canonical
+URL returned HTTP 404 on 2026-11-27, 2026-12-05, and 2026-12-16 (3.3.0
+control HTTP 200 on 2026-12-16). PKG-N-04 availability recheck outcome:
+still unavailable, so no schema review was possible and the row remains
+unreviewed and opaque. When a report declaring this version fails its
+schema validation attempt with a structured error, validation records
+REPORT_SCHEMA_UNAVAILABLE. Future review follow-up:
+N-schema-report-recheck in the execution ledger, reopened when the
+canonical URL first returns HTTP 200; support still requires a spawned
+gated package per PKG-N-03.

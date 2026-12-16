@@ -17,9 +17,9 @@ Two independent axes are recorded per version:
   only) means a recognized version outside the known set: every
   non-$schema member is withheld as payload tokens.
 
-This module is pure data. It imports nothing from the rest of pbz, changes
-no behavior, and exists so the recorded statuses can be checked against the
-tokenizer by tests (tests/test_disclosure_gate.py,
+This module is the inventory data; validate.py reads it for
+schema-availability classification, and tests check the recorded
+statuses against the tokenizer (tests/test_disclosure_gate.py,
 SchemaVersionInventoryTests). The human-readable support matrix, the
 consequences of each class, and the add-a-version procedure live in
 reference/pbir-compatibility.md.
@@ -69,9 +69,16 @@ SCHEMA_VERSIONS: tuple[SchemaVersion, ...] = (
         "report", "3.4.0", False, "unreviewed", "opaque",
         "Declared by Power BI Desktop report files but not published: "
         "absent from the report changelog and the canonical schema URL "
-        "returns HTTP 404 (2026-11-27 owner session record in PKG-N-04; "
-        "rechecked 2026-12-05). Recorded under trigger (b): Desktop's "
-        "declaration is the declaration evidence. Review owned by PKG-N-04.",
+        "returned HTTP 404 on 2026-11-27, 2026-12-05, and 2026-12-16 "
+        "(3.3.0 control HTTP 200 on 2026-12-16). Recorded under trigger "
+        "(b): Desktop's declaration is the declaration evidence. PKG-N-04 "
+        "availability recheck outcome: still unavailable, so no schema "
+        "review was possible and the row remains unreviewed and opaque. "
+        "When a report declaring this version fails its schema validation "
+        "attempt with a structured error, validation records "
+        "REPORT_SCHEMA_UNAVAILABLE. Future review follow-up: "
+        "N-schema-report-recheck in the execution ledger, reopened when "
+        "the canonical URL first returns HTTP 200.",
     ),
     # page
     SchemaVersion("page", "1.0.0", True, "unreviewed", "opaque", _OPAQUE_NOTE),
