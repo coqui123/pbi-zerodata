@@ -6,10 +6,50 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, 'tests'))
 
+import ast
 import subprocess
 import tempfile
 import textwrap
 import unittest
+
+
+def _child_code_strings():
+    """Every string constant in this module except those inside the count/detector
+    cases themselves, so a case cannot match its own literals."""
+    with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+        tree = ast.parse(handle.read())
+    out = []
+
+    def visit(node, excluded=False):
+        if isinstance(node, ast.FunctionDef) and node.name.startswith(
+                ('test_no_duplicated', 'test_duplicate_detector', 'test_native_snippet')):
+            excluded = True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and not excluded:
+            out.append(node.value)
+        for child in ast.iter_child_nodes(node):
+            visit(child, excluded)
+
+    visit(tree)
+    return out
+
+
+def _top_level_definitions(code):
+    """Top-level definition names with multiplicity: a name defined twice in
+    one string appears twice."""
+    try:
+        sub = ast.parse(textwrap.dedent(code))
+    except SyntaxError:
+        return []
+    return [node.name for node in sub.body
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef))]
+
+
+def _duplicate_definitions(code_strings):
+    counts = {}
+    for code in code_strings:
+        for name in _top_level_definitions(code):
+            counts[name] = counts.get(name, 0) + 1
+    return {name: count for name, count in counts.items() if count > 1}
 
 
 class DpapiSeamTests(unittest.TestCase):
@@ -241,6 +281,70 @@ class DpapiSeamTests(unittest.TestCase):
             ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
         self.assertIn('seam ok', child.stdout)
+
+    def test_native_snippet_counts(self):
+        # T56-8: one shared DATA_BLOB definition, no tests directory on sys.path,
+        # and no ctypes.windll native binding in any child script. Ast counts, so
+        # this case cannot match its own literals.
+        strings = _child_code_strings()
+        blob = sum(_top_level_definitions(code).count('DATA_BLOB') for code in strings)
+        with self.subTest(check='one DATA_BLOB definition'):
+            self.assertEqual(blob, 1, f'DATA_BLOB defined {blob} times across child scripts')
+        with self.subTest(check='no unparsable code-like child string'):
+            unparsable = []
+            for code in strings:
+                if 'class ' in code or 'def ' in code:
+                    try:
+                        ast.parse(textwrap.dedent(code))
+                    except SyntaxError:
+                        unparsable.append(code[:60])
+            self.assertEqual(unparsable, [])
+        with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+            tree = ast.parse(handle.read())
+        tests_inserts = 0
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'insert'
+                    and isinstance(node.func.value, ast.Attribute)
+                    and node.func.value.attr == 'path'):
+                if any(isinstance(n, ast.Constant) and n.value == 'tests'
+                       for n in ast.walk(node)):
+                    tests_inserts += 1
+        with self.subTest(check='no tests directory on sys.path'):
+            self.assertEqual(tests_inserts, 0, 'tests directory inserted into sys.path')
+        windll_bindings = 0
+        for code in strings:
+            try:
+                sub = ast.parse(textwrap.dedent(code))
+            except SyntaxError:
+                continue
+            for node in ast.walk(sub):
+                if (isinstance(node, ast.Attribute)
+                        and node.attr in ('crypt32', 'kernel32')
+                        and isinstance(node.value, ast.Attribute)
+                        and node.value.attr == 'windll'):
+                    windll_bindings += 1
+        with self.subTest(check='no ctypes.windll native binding'):
+            self.assertEqual(windll_bindings, 0, 'ctypes.windll native binding in a child script')
+
+    def test_duplicate_detector_synthetic_control(self):
+        # Class-level control: the detector flags duplicated definitions other
+        # than DATA_BLOB.
+        dup = _duplicate_definitions([
+            'class Foo:\n    pass\n\ndef bar():\n    pass\n',
+            'class Foo:\n    pass\n\ndef bar():\n    pass\n',
+            'class Only:\n    pass\n',
+        ])
+        self.assertEqual(dup, {'Foo': 2, 'bar': 2})
+        # Multiplicity within one string is also duplication.
+        self.assertEqual(
+            _duplicate_definitions(['class Foo:\n    pass\n\nclass Foo:\n    pass\n']),
+            {'Foo': 2})
+
+    def test_no_duplicated_child_definitions(self):
+        # Class-level assertion: no top-level definition is duplicated across this
+        # module's child scripts and snippet constants.
+        self.assertEqual(_duplicate_definitions(_child_code_strings()), {})
 
     def test_import_pbz_cli_succeeds(self):
         child = self._child('''

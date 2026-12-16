@@ -4,6 +4,7 @@ Run: python tests/test_guard.py
 """
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import io
@@ -663,6 +664,142 @@ def _private_root_memo() -> tuple[int, int, int]:
     checks = 0
     _entry = len(_RECORDS)
     previous = os.environ.get("PBZ_PRIVATE_ROOT")
+    # T14-2 meta check: no warm-cache loop in this helper may discard a
+    # global_denied result, whether as a bare expression or an assignment whose
+    # name is never loaded afterward in the loop. Ast count over this file, so
+    # the check cannot match its own text. Sensitivity controls below prove an
+    # unused assignment is counted and a checked result is not.
+    def _discarded_count(tree):
+        # A global_denied result inside a warm loop is checked only if it
+        # participates in a denial check: directly in an if/while/assert test,
+        # or assigned to a name that is loaded inside such a test after the
+        # assignment. Bare expressions, unused assignments, loads that merely
+        # evaluate or log the result, and loads before the assignment all count
+        # as discarded.
+        count = 0
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.FunctionDef)
+                    and node.name == "_private_root_memo"):
+                continue
+            parents = {}
+            for parent in ast.walk(node):
+                for child in ast.iter_child_nodes(parent):
+                    parents[child] = parent
+
+            def _in_test(n):
+                while n in parents:
+                    parent = parents[n]
+                    if isinstance(parent, (ast.If, ast.While, ast.Assert)) \
+                            and n is parent.test:
+                        return True
+                    n = parent
+                return False
+
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.For):
+                    continue
+                test_loads = {}  # name -> lines loaded inside a test
+                for n in ast.walk(sub):
+                    if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                            and _in_test(n)):
+                        test_loads.setdefault(n.id, []).append(n.lineno)
+                reassignments = {}  # name -> lines assigned (any value)
+                for n in ast.walk(sub):
+                    if isinstance(n, ast.Assign):
+                        for t in n.targets:
+                            if isinstance(t, ast.Name):
+                                reassignments.setdefault(t.id, []).append(n.lineno)
+                for inner in ast.walk(sub):
+                    call = None
+                    if isinstance(inner, ast.Expr) and isinstance(inner.value, ast.Call):
+                        call = inner.value
+                    elif isinstance(inner, ast.Assign) and isinstance(inner.value, ast.Call):
+                        call = inner.value
+                    if call is None or not (isinstance(call.func, ast.Attribute)
+                                            and call.func.attr == "global_denied"):
+                        continue
+                    if isinstance(inner, ast.Expr):
+                        if not _in_test(call):
+                            count += 1
+                    else:
+                        # Checked only if a test load of the name occurs after
+                        # this assignment and before any reassignment of it.
+                        def _checked(name):
+                            later = [ln for ln in reassignments.get(name, [])
+                                     if ln > inner.lineno]
+                            horizon = min(later) if later else None
+                            return any(ln > inner.lineno
+                                       and (horizon is None or ln < horizon)
+                                       for ln in test_loads.get(name, []))
+                        names = [t.id for t in inner.targets if isinstance(t, ast.Name)]
+                        if not any(_checked(name) for name in names):
+                            count += 1
+                # Direct calls in test position are checked; calls nested in
+                # other expressions (for example print(...)) are discarded.
+                for inner in ast.walk(sub):
+                    if (isinstance(inner, ast.Call)
+                            and isinstance(inner.func, ast.Attribute)
+                            and inner.func.attr == "global_denied"
+                            and not _in_test(inner)):
+                        parent = parents.get(inner)
+                        if isinstance(parent, ast.Expr) or (
+                                isinstance(parent, ast.Assign) and parent.value is inner):
+                            continue  # already counted above
+                        count += 1
+        return count
+
+    checks += 1
+    _f = failures
+    with open(os.path.join(HERE, "test_guard.py"), encoding="utf-8") as _src:
+        _discarded = _discarded_count(ast.parse(_src.read()))
+    _synthetic_unused = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        _ignored = guard.global_denied(guard.norm(note))\n"))
+    _synthetic_checked = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        if guard.global_denied(guard.norm(note)):\n"
+        "            denied += 1\n"))
+    _synthetic_logged = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        result = guard.global_denied(guard.norm(note))\n"
+        "        print(result)\n"))
+    _synthetic_early_load = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        if result:\n"
+        "            denied += 1\n"
+        "        result = guard.global_denied(guard.norm(note))\n"))
+    _synthetic_overwritten = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        result = guard.global_denied(guard.norm(note))\n"
+        "        result = True\n"
+        "        if result:\n"
+        "            denied += 1\n"))
+    _synthetic_late_check = _discarded_count(ast.parse(
+        "def _private_root_memo():\n"
+        "    for _ in range(500):\n"
+        "        if result:\n"
+        "            denied += 1\n"
+        "        result = guard.global_denied(guard.norm(note))\n"
+        "        if result:\n"
+        "            denied += 1\n"))
+    if (_synthetic_unused != 1 or _synthetic_checked != 0
+            or _synthetic_logged != 1 or _synthetic_early_load != 1
+            or _synthetic_overwritten != 1 or _synthetic_late_check != 0):
+        print(f"FAIL discarded-result detector sensitivity: "
+              f"unused={_synthetic_unused} checked={_synthetic_checked} "
+              f"logged={_synthetic_logged} early_load={_synthetic_early_load} "
+              f"overwritten={_synthetic_overwritten} late_check={_synthetic_late_check}")
+        failures += 1
+    if _discarded:
+        print(f"FAIL discarded warm-loop global_denied results: {_discarded}")
+        failures += 1
+    _record("memo check: discarded warm-loop global_denied results",
+            "fail" if failures > _f else "pass")
     try:
         store = os.path.join(tmp, "store")
         os.makedirs(store)

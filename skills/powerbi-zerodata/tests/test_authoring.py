@@ -108,6 +108,51 @@ def _main_body() -> int:
     refused(scaffold.field_parameter, ws, project, "FP2", ["[Missing]"], code="NOT_FOUND")
     refused(scaffold.field_parameter, ws, project, "FP3", ["[Total Sales]"], ["«lit#1»"], code="BAD_REQUEST")
     refused(scaffold.measure_table, ws, project, "Sales", code="NAME_TAKEN")
+    # A-scaffold-2: empty, None, and duplicate calculation-item selections are refused
+    # before any write. Collecting wrapper: each case records its own outcome (PbzError
+    # code, or the exception type) so no case is masked by an earlier failure.
+    def refused_items(label, name, items):
+        try:
+            scaffold.calc_group(ws, project, name, "'Date'[Date]", items)
+            check(False, f"calc-group {label} selection should fail with BAD_REQUEST")
+        except PbzError as e:
+            check(e.code == "BAD_REQUEST", f"calc-group {label} selection: {e.code} (want BAD_REQUEST)")
+        except Exception as e:  # noqa: BLE001 - the type itself is the recorded outcome
+            check(False, f"calc-group {label} selection raised {type(e).__name__} (want BAD_REQUEST)")
+        check(not os.path.exists(os.path.join(mdef, "tables", name + ".tmdl")),
+              f"calc-group {label} refusal left a table file")
+    refused_items("empty", "TI Empty", [])
+    refused_items("None", "TI None", None)
+    refused_items("adjacent duplicate", "TI Dup", ["YTD", "YTD"])
+    refused_items("non-adjacent duplicate", "TI Dup2", ["YTD", "PY", "YTD"])
+    import types as _types
+    try:
+        scaffold.run(ws, project, _types.SimpleNamespace(
+            kind="calc-group", name="TI CliDup", date="'Date'[Date]",
+            items=["YTD", "YTD"], precedence=None))
+        check(False, "calc-group CLI duplicate selection should fail with BAD_REQUEST")
+    except PbzError as e:
+        check(e.code == "BAD_REQUEST", f"calc-group CLI duplicate selection: {e.code} (want BAD_REQUEST)")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"calc-group CLI duplicate selection raised {type(e).__name__} (want BAD_REQUEST)")
+    check(not os.path.exists(os.path.join(mdef, "tables", "TI CliDup.tmdl")),
+          "calc-group CLI duplicate refusal left a table file")
+    # Control: a zero-value CLI selection still receives the default item list.
+    # Non-writing: capture the items run() passes to calc_group.
+    _captured = {}
+    _real_calc_group = scaffold.calc_group
+    def _capture_calc_group(ws_, project_, name, date_col, items, precedence=None):
+        _captured["items"] = items
+        return {"items": items}
+    scaffold.calc_group = _capture_calc_group
+    try:
+        scaffold.run(ws, project, _types.SimpleNamespace(
+            kind="calc-group", name="TI Default", date="'Date'[Date]", items=[],
+            precedence=None))
+    finally:
+        scaffold.calc_group = _real_calc_group
+    check(_captured.get("items") == ["Current", "YTD", "PY", "YoY", "YoY %"],
+          f"calc-group CLI empty selection default: {_captured.get('items')}")
     pushed("scaffolds")
     # unmark the existing date table, then scaffold a new one related to a fact column
     dp = os.path.join(mdef, "tables", "Date.tmdl")
