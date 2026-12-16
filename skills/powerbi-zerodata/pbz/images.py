@@ -193,14 +193,46 @@ def _rr_package(data: dict) -> dict | None:
     return None
 
 
-def registered_in(data) -> dict[str, dict]:
-    """{item name: item} of the Image items of the RegisteredResources package (any name, valid or not)."""
+def _registration(data) -> tuple[dict[str, dict], bool]:
+    """({item name: item}, unreadable) across every RegisteredResources package in document
+    order, last eligible record winning. Unreadable when the registration structure cannot
+    prove absence: report root not an object, resourcePackages present but not a list, a
+    matching package's items present but not a list, a non-object item entry in a matching
+    package, or an Image entry with a missing or non-string name. Absent containers are
+    readable (genuinely no registrations); non-object package entries and non-Image items
+    do not affect readability."""
+    if not isinstance(data, dict):
+        return {}, True
+    if "resourcePackages" not in data:
+        return {}, False
+    pkgs = data["resourcePackages"]
+    if not isinstance(pkgs, list):
+        return {}, True
     out: dict[str, dict] = {}
-    p = _rr_package(data) if isinstance(data, dict) else None
-    for it in (p or {}).get("items") or []:
-        if isinstance(it, dict) and it.get("type") == "Image" and isinstance(it.get("name"), str):
-            out[it["name"]] = it
-    return out
+    unreadable = False
+    for p in pkgs:
+        if not isinstance(p, dict) or PACKAGE not in (p.get("name"), p.get("type")):
+            continue
+        if "items" not in p:
+            continue
+        items = p["items"]
+        if not isinstance(items, list):
+            unreadable = True
+            continue
+        for it in items:
+            if not isinstance(it, dict):
+                unreadable = True
+            elif it.get("type") == "Image":
+                if isinstance(it.get("name"), str):
+                    out[it["name"]] = it
+                else:
+                    unreadable = True
+    return out, unreadable
+
+
+def registered_in(data) -> dict[str, dict]:
+    """{item name: item} of the Image items of the RegisteredResources packages (any name, valid or not)."""
+    return _registration(data)[0]
 
 
 def registered(report_json_text: str) -> dict[str, dict]:
@@ -659,9 +691,15 @@ def clear_pending(ws, project, items) -> None:
 # ---------------------------------------------------------------- checks (pbircheck)
 
 def check(add, report_dir: str, has_image=None) -> None:
-    """Registration and references of images, as Desktop needs them."""
+    """Registration and references of images, as Desktop needs them. A reference that cannot
+    be verified (opaque) and a registration structure that cannot prove absence (unreadable)
+    are distinct errors, never a pass, a crash, or a false missing-registration claim."""
     data = _load(_report_json(report_dir))
-    reg = registered_in(data) if isinstance(data, dict) else {}
+    reg, unreadable = _registration(data)
+    if unreadable:
+        add("error", "PBIR_IMAGE_REGISTRATION_UNREADABLE", "definition/report.json",
+            "the image registration in report.json cannot be read, so registered images cannot "
+            "be verified (pbz image list)")
     for name, it in sorted(reg.items()):
         if not valid_item(name):
             add("error", "PBIR_IMAGE_NAME", "definition/report.json",
@@ -674,14 +712,156 @@ def check(add, report_dir: str, has_image=None) -> None:
             add("error", "PBIR_IMAGE_MISSING", "definition/report.json",
                 f"image {name} is registered but its file is neither in the report nor staged (pbz image add)")
     for r in scan(report_dir):
-        if r["package"] != PACKAGE:
-            continue
-        if r["item"] not in reg:
-            add("error", "PBIR_IMAGE_NOT_REGISTERED", r["file"],
-                f"{r['where']} uses image {r['item']}, which report.json does not register (pbz image list)")
-        if r["package_type"] != PACKAGE_TYPE:
-            add("error", "PBIR_IMAGE_PACKAGE_TYPE", r["file"], f"{r['where']}: ResourcePackageItem PackageType must be 1")
-        if r["flat"]:
-            add("error", "PBIR_IMAGE_FLAT", r["file"],
-                f"{r['where']}: an image property nests as image.image.{{name,url,scaling}}; the flat form shows "
-                "nothing in Desktop (use pbz style ... --set <object>.image=<item>)")
+        if r["package"] == PACKAGE:
+            if type(r["package_type"]) is not int or r["package_type"] != PACKAGE_TYPE:
+                add("error", "PBIR_IMAGE_PACKAGE_TYPE", r["file"], f"{r['where']}: ResourcePackageItem PackageType must be 1")
+            if r["flat"]:
+                add("error", "PBIR_IMAGE_FLAT", r["file"],
+                    f"{r['where']}: an image property nests as image.image.{{name,url,scaling}}; the flat form shows "
+                    "nothing in Desktop (use pbz style ... --set <object>.image=<item>)")
+            if isinstance(r["item"], str) and r["item"].strip():
+                if r["item"] not in reg and not unreadable:
+                    add("error", "PBIR_IMAGE_NOT_REGISTERED", r["file"],
+                        f"{r['where']} uses image {r['item']}, which report.json does not register (pbz image list)")
+            else:
+                add("error", "PBIR_IMAGE_OPAQUE", r["file"],
+                    f"{r['where']} uses an image reference that cannot be verified against report.json "
+                    "(ItemName is missing or not a usable name)")
+        elif type(r["package_type"]) is int and r["package_type"] == PACKAGE_TYPE:
+            if r["flat"]:
+                add("error", "PBIR_IMAGE_FLAT", r["file"],
+                    f"{r['where']}: an image property nests as image.image.{{name,url,scaling}}; the flat form shows "
+                    "nothing in Desktop (use pbz style ... --set <object>.image=<item>)")
+            add("error", "PBIR_IMAGE_OPAQUE", r["file"],
+                f"{r['where']} uses an image reference that cannot be verified against report.json "
+                "(PackageType is 1 but PackageName is not RegisteredResources)")
+        # another package with PackageType != 1 (a custom visual's resources) is not ours to verify
+
+
+# ---------------------------------------------------------------- reference span preservation (repair)
+
+def _rpi_spans(text: str) -> list[tuple[tuple, int, int]]:
+    """Outermost ResourcePackageItem value spans as (structural path, start, end). The scanner
+    is string/escape and key-context aware and does not descend into a ResourcePackageItem
+    value, so a nested ResourcePackageItem is part of the outer span. Raises ValueError on
+    text that is not exactly one JSON document."""
+    decoder = json.JSONDecoder()
+    spans: list[tuple[tuple, int, int]] = []
+    n = len(text)
+
+    def ws(i: int) -> int:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        return i
+
+    def value(i: int, path: tuple, record: bool) -> int:
+        i = ws(i)
+        if i >= n:
+            raise ValueError("unexpected end")
+        c = text[i]
+        if c == "{":
+            i = ws(i + 1)
+            if i < n and text[i] == "}":
+                return i + 1
+            while True:
+                i = ws(i)
+                key, i = decoder.raw_decode(text, i)
+                if not isinstance(key, str):
+                    raise ValueError("object key is not a string")
+                i = ws(i)
+                if i >= n or text[i] != ":":
+                    raise ValueError("expected ':'")
+                i = ws(i + 1)
+                if record and key == "ResourcePackageItem":
+                    end = value(i, path + (key,), False)
+                    spans.append((path + (key,), i, end))
+                    i = end
+                else:
+                    i = value(i, path + (key,), record)
+                i = ws(i)
+                if i < n and text[i] == ",":
+                    i += 1
+                    continue
+                if i < n and text[i] == "}":
+                    return i + 1
+                raise ValueError("expected ',' or '}'")
+        if c == "[":
+            i = ws(i + 1)
+            if i < n and text[i] == "]":
+                return i + 1
+            idx = 0
+            while True:
+                i = value(i, path + (idx,), record)
+                idx += 1
+                i = ws(i)
+                if i < n and text[i] == ",":
+                    i += 1
+                    continue
+                if i < n and text[i] == "]":
+                    return i + 1
+                raise ValueError("expected ',' or ']'")
+        _v, end = decoder.raw_decode(text, i)
+        return end
+
+    if ws(value(0, (), True)) != n:
+        raise ValueError("trailing content")
+    return spans
+
+
+def preserve_reference_spans(old_text: str, new_text: str) -> str:
+    """Splice every original outermost ResourcePackageItem span byte-identically into the
+    rendered text. Correspondence is structural path plus semantic equality, so each
+    occurrence keeps its own bytes at its own property. Refuses (PbzError REFUSED) rather
+    than rewriting a reference it cannot preserve: unscannable text, span-count mismatch,
+    duplicate structural paths, semantic mismatch, or semantically identical byte-distinct
+    references that are siblings in one list (ownership ambiguous under reordering)."""
+    try:
+        old_spans = _rpi_spans(old_text)
+        new_spans = _rpi_spans(new_text)
+    except (ValueError, RecursionError):
+        raise PbzError("REFUSED", "cannot verify image reference spans; refusing to rewrite them") from None
+    old_by_path = {path: (s, e) for path, s, e in old_spans}
+    new_by_path = {path: (s, e) for path, s, e in new_spans}
+    if len(old_spans) != len(new_spans) or len(old_by_path) != len(old_spans) \
+            or len(new_by_path) != len(new_spans) or set(old_by_path) != set(new_by_path):
+        raise PbzError("REFUSED", "image references changed shape; refusing to rewrite them")
+    def canon(v) -> str:
+        # JSON-type-aware canonical form: booleans are not numbers, 1 is not 1.0
+        if isinstance(v, dict):
+            return "{" + ",".join(json.dumps(k) + ":" + canon(v[k]) for k in sorted(v)) + "}"
+        if isinstance(v, list):
+            return "[" + ",".join(canon(x) for x in v) + "]"
+        if isinstance(v, bool) or v is None or isinstance(v, str):
+            return json.dumps(v)
+        return repr(v)
+
+    parsed = {}
+    for path, (s, e) in old_by_path.items():
+        ns, ne = new_by_path[path]
+        try:
+            old_canon = canon(json.loads(old_text[s:e]))
+            new_canon = canon(json.loads(new_text[ns:ne]))
+        except (ValueError, RecursionError):
+            raise PbzError("REFUSED", "cannot verify image reference spans; refusing to rewrite them") from None
+        if old_canon != new_canon:
+            raise PbzError("REFUSED", "an image reference changed value; refusing to rewrite it")
+        parsed[path] = old_canon
+    groups: dict[str, list[tuple]] = {}
+    for path, c in parsed.items():
+        groups.setdefault(c, []).append(path)
+    for paths in groups.values():
+        for a in range(len(paths)):
+            for b in range(a + 1, len(paths)):
+                pa, pb = paths[a], paths[b]
+                if old_text[slice(*old_by_path[pa])] == old_text[slice(*old_by_path[pb])]:
+                    continue  # identical bytes: ownership cannot be confused
+                diffs = [i for i, (x, y) in enumerate(zip(pa, pb)) if x != y]
+                if len(pa) == len(pb) and diffs and all(
+                        isinstance(pa[i], int) and isinstance(pb[i], int) for i in diffs):
+                    raise PbzError("REFUSED", "identical image references in one list cannot be "
+                                              "told apart; refusing to rewrite them")
+    out = new_text
+    for path, (ns, ne) in sorted(new_by_path.items(), key=lambda kv: kv[1][0], reverse=True):
+        s, e = old_by_path[path]
+        out = out[:ns] + old_text[s:e] + out[ne:]
+    return out
