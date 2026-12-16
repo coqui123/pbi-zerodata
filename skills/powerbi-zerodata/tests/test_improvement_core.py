@@ -254,6 +254,49 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(any(f['code'] == 'REPORT_VALIDATOR_FAILED' for f in findings))
         self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
 
+    def test_warning_parent_child_stays_error_on_failed_summary(self):
+        payload = {'data': {'result': 'failed', 'diagnostics': [
+            {'severity': 'warning', 'items': [
+                {'message': 'page.json missing displayName',
+                 'path': 'definition/pages/control/page.json'}]},
+            {'severity': 'error',
+             'message': "Schema validation: / must have required property 'displayName'"}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['page.json missing displayName']['severity'], 'error')
+        self.assertEqual(
+            by_message["Schema validation: / must have required property 'displayName'"]['severity'],
+            'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_nested_warnings_inherit_on_plain_success(self):
+        payload = {'data': {'result': 'succeeded', 'diagnostics': [
+            {'severity': 'warning', 'items': [{'message': 'plain success child'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['plain success child']['severity'], 'warning')
+        self.assertTrue(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_explicit_error_blocks_inheritance_on_warning_success(self):
+        payload = {'data': {'result': 'succeededWithWarnings', 'diagnostics': [
+            {'severity': 'warning', 'items': [{'message': 'unlabeled child A'}]},
+            {'severity': 'error', 'message': 'explicit error B'}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['unlabeled child A']['severity'], 'error')
+        self.assertEqual(by_message['explicit error B']['severity'], 'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
+    def test_level_error_blocks_inheritance_regardless_of_order(self):
+        payload = {'data': {'result': 'succeeded', 'diagnostics': [
+            {'level': 'error', 'message': 'level error B'},
+            {'severity': 'warning', 'items': [{'message': 'unlabeled child A'}]}]}}
+        findings = self.run_validator(SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode()))
+        by_message = {f['message']: f for f in findings}
+        self.assertEqual(by_message['unlabeled child A']['severity'], 'error')
+        self.assertEqual(by_message['level error B']['severity'], 'error')
+        self.assertFalse(any(f['code'] == 'REPORT_SCHEMA_PASSED' for f in findings))
+
 
 class TransactionTests(unittest.TestCase):
     def setUp(self):
