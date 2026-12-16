@@ -810,6 +810,69 @@ def main() -> int:
         before = n08_tree(mdir)
         refused(repair.run, ws_, project_, code="REFUSED", fields=fields)
         check(n08_tree(mdir) == before, f"N08 repair refusal atomicity ({label})")
+    # council-requested regressions (green gate rounds 1-2)
+    n08_case("opaque plus flat other package", n08_reg([n08_item]),
+             n08_bg(n08_rpi(pkg="OtherPkg"), flat=True), rr=["logo123456.png"],
+             expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
+    n08_case("package type true is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=True)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+    n08_case("package type 1.0 is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=1.0)),
+             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+    n08_case("package type true other package ignored", n08_reg([n08_item]),
+             n08_bg(n08_rpi(pkg="OtherPkg", ptype=True)), rr=["logo123456.png"])
+    if preserve is not None:
+        for label, o, n in (
+                ("bool number mismatch", '{"a": {"ResourcePackageItem": {"ItemName": true}}}',
+                 '{"a": {"ResourcePackageItem": {"ItemName": 1}}}'),
+                ("double reorder ambiguity",
+                 '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}}]},'
+                 ' {"M": [{"ResourcePackageItem": {"ItemName": "x"}},'
+                 ' {"ResourcePackageItem": { "ItemName": "s" }}]}]}',
+                 '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                 ' {"ResourcePackageItem": {"ItemName": "x"}}]},'
+                 ' {"M": [{"ResourcePackageItem": {"ItemName": "s"}}]}]}'),
+                ("deep nesting",
+                 '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}",
+                 '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}")):
+            try:
+                preserve(o, n)
+                check(False, f"N08 helper {label} must refuse")
+            except PbzError as e:
+                check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
+            except Exception as e:
+                check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
+        try:
+            kept = preserve(
+                '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
+                '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                ' "other": {"ResourcePackageItem": {"ItemName": "s"}}}')
+            check(kept == '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                          ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                          ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
+                  f"N08 identical siblings plus distinct elsewhere preserve exactly: {kept}")
+        except Exception as e:
+            check(False, f"N08 identical siblings raised {type(e).__name__}: {e}")
+    # escaped ResourcePackageItem key dropped by --fields: refuse, write nothing
+    _root, mdir, rep, ws_, project_ = n08_mirror("refuse-escaped-key")
+    n08_write(os.path.join(rep, "definition", "report.json"), "{}\n")
+    n08_write(os.path.join(rep, "definition", "pages", "pages.json"),
+              json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
+    n08_write(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+              json.dumps({"name": "WRONGNAME", "displayName": "Page 1", "objects": {}}, indent=2) + "\n")
+    n08_write(os.path.join(rep, "definition", "pages", "p2", "page.json"),
+              json.dumps({"name": "p2", "displayName": "Page 2", "objects": {}}, indent=2) + "\n")
+    n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
+              '{"name": "v1", "visual": {"visualType": "card", "query": {"queryState": {"Values": '
+              '{"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}}, '
+              '"Property": "Missing"}}, "queryRef": "T.Missing", '
+              '"Resource\\u0050ackageItem": {"PackageName": "RegisteredResources", '
+              '"PackageType": 1, "ItemName": 42}}]}}}, "objects": {}}}\n')
+    before = n08_tree(mdir)
+    refused(repair.run, ws_, project_, code="REFUSED", fields=True)
+    check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
     shutil.rmtree(n08_tmp, ignore_errors=True)
 
     if fails:
