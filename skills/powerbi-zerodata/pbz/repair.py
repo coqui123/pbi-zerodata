@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 
-from . import pbir, tmdl
+from . import images, pbir, tmdl
 from .common import PbzError, commit_bytes, read_definition_text, list_names
 
 
@@ -101,7 +101,12 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
         fixes.append({"code": code, "where": where, "fix": what})
 
     def stage(path, data, old_text, bom):
-        writes[path] = (_dump(data, old_text), bom)
+        text = _dump(data, old_text)
+        # never rewrite an image reference repair cannot verify: original spans survive
+        # byte-identical, or the whole repair refuses before any write. Every staged JSON
+        # file is checked structurally; a substring test would miss escaped keys.
+        text = images.preserve_reference_spans(old_text, text)
+        writes[path] = (text, bom)
 
     pdir = os.path.join(ddir, "pages")
     page_ids = sorted(d for d in list_names(pdir) if os.path.isfile(os.path.join(pdir, d, "page.json"))) \
