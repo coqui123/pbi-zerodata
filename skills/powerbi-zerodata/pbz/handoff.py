@@ -39,6 +39,16 @@ def _packet_plan(ws, alias: str, text: str, folder: str) -> tuple[str, list]:
     target = os.path.join(ws.mirror, alias)
     current = _checked_text(packet, ws.mirror, sig=False)
     old = _checked_text(target, ws.mirror, sig=True) or ""
+    starts, ends = old.count(START), old.count(END)
+    if (START in text or END in text
+            or ((starts or ends) and not (starts == 1 and ends == 1
+                                          and old.index(START) < old.index(END)))):
+        # Fail closed before any operation is returned, so nothing is
+        # written. Marker text in the generated content would manufacture
+        # duplicates inside the managed block; a stray marker in a legacy
+        # file no longer migrates under a fresh managed block.
+        raise PbzError("REFUSED", "generated-block markers are duplicated or misplaced; "
+                                  "remove the duplicate markers and retry")
     ops: list[tuple] = []
     if current is not None and current != text:
         raise PbzError("PACKET_CONFLICT", "immutable packet contents differ")
