@@ -219,6 +219,11 @@ def move_measure(ws, project, name: str, target: str) -> dict:
             if reg.kind != "dax":
                 continue
             for ed in dax_qualifier_edits(doc.text, reg.start, reg.end, m.name, src.name, dst.name):
+                if rel == src.file and ed[0] < e and ed[1] > s:
+                    # Inside the moved block: the extracted copy already
+                    # carries the rewritten qualifier and the original span
+                    # is deleted whole, so no overlapping edit is collected.
+                    continue
                 edits.setdefault(rel, []).append(ed)
     edits.setdefault(src.file, []).append((s, e, ""))
     at, sep = _insert_point(ddoc, dst.node)

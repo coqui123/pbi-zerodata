@@ -80,20 +80,43 @@ class HandoffAtomicTests(unittest.TestCase):
     def test_mid_commit_restores(self):
         self._log(json.dumps({"project": "Parity", "stamp": "2026-01-01T00:00:00", "objects": ["+ measure Total"]}))
         before = _files(self.ws.root)
+        # Eligible final destinations, enumerated before the fault is armed:
+        # the packet alias, the cursor state, and immutable packet files
+        # under handoffs/ (digest-named, so matched by prefix and suffix).
+        eligible = {"pbz-workspace/HANDOFF.md", ".pbz/handoff.json"}
+        packet_prefix = "pbz-workspace/handoffs/"
         real = common.write_text
-        seen = {"n": 0}
+        calls = {"attempted": [], "completed": [], "failed": []}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
-            seen["n"] += 1
-            if seen["n"] > 1:
+            calls["attempted"].append(path)
+            if len(calls["attempted"]) > 1:
+                calls["failed"].append(path)
                 raise OSError("mid")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            with open(path, "rb") as f:
+                calls["completed"].append((path, f.read()))
+            return result
 
         with patch("pbz.evidence.mirror_rev", return_value="m"), patch("pbz.evidence.real_rev", return_value="r"), \
                 patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual([path for path, _data in calls["completed"]],
+                         calls["attempted"][:1],
+                         "the first write did not complete first")
+        completed_path, completed_bytes = calls["completed"][0]
+        completed_rel = os.path.relpath(completed_path, self.ws.root).replace("\\", "/")
+        self.assertTrue(
+            completed_rel in eligible
+            or (completed_rel.startswith(packet_prefix)
+                and completed_rel.endswith(".md")),
+            f"completed write {completed_rel} is not an eligible packet destination")
+        self.assertNotEqual(completed_bytes, before.get(completed_rel),
+                            "completed destination content did not change")
         self.assertEqual(_files(self.ws.root), before)
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
         self.assertNotIn("share the specific numbers", open(
@@ -175,6 +198,56 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(list(Path(self.tmp.name).rglob("HANDOFF.md")), [])
         self.assertEqual(Path(outside_page).read_bytes(), payload)
+
+    def test_duplicate_generated_block_markers_refused(self):
+        # A-handoff-3: any marker layout other than exactly one START and
+        # one END in order refuses before anything is written.
+        start, end = handoff.START, handoff.END
+        cases = {
+            "duplicate pair": f"{start}\nold one\n{end}\nnotes\n{start}\nold two\n{end}\n",
+            "nested start": f"{start}\n{start}\nold\n{end}\n",
+            "double end": f"{start}\nold\n{end}\n{end}\n",
+            "end before start": f"{end}\nold\n{start}\n",
+            "single start": f"notes\n{start}\nold\n",
+            "single end": f"notes\nold\n{end}\n",
+        }
+        alias = os.path.join(self.ws.mirror, "HANDOFF.md")
+        for label, content in cases.items():
+            with self.subTest(case=label):
+                with open(alias, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                before = _files(self.ws.mirror)
+                with self.assertRaises(PbzError) as caught:
+                    handoff.write_packet(self.ws, "HANDOFF.md", "generated\n", "handoffs")
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertIn("remove", caught.exception.detail)
+                self.assertIn("duplicate", caught.exception.detail)
+                self.assertEqual(Path(alias).read_bytes(), content.encode("utf-8"))
+                self.assertEqual(_files(self.ws.mirror), before)
+
+    def test_generated_content_marker_refused(self):
+        # A-handoff-3: marker text inside the newly generated content is
+        # refused with nothing written, for a valid and a marker-free alias.
+        start, end = handoff.START, handoff.END
+        cases = {
+            "valid alias, start in generated": (
+                f"{start}\nold\n{end}\n\nnotes\n", f"generated\n{start}\n"),
+            "marker-free alias, end in generated": (
+                "handwritten notes\n", f"generated\n{end}\n"),
+        }
+        alias = os.path.join(self.ws.mirror, "HANDOFF.md")
+        for label, (content, text) in cases.items():
+            with self.subTest(case=label):
+                with open(alias, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                before = _files(self.ws.mirror)
+                with self.assertRaises(PbzError) as caught:
+                    handoff.write_packet(self.ws, "HANDOFF.md", text, "handoffs")
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertIn("remove", caught.exception.detail)
+                self.assertIn("duplicate", caught.exception.detail)
+                self.assertEqual(Path(alias).read_bytes(), content.encode("utf-8"))
+                self.assertEqual(_files(self.ws.mirror), before)
 
     def test_handoff_problems_flags_missing_handoff(self):
         with tempfile.TemporaryDirectory() as root:

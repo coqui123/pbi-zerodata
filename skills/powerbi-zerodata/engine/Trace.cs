@@ -9,6 +9,13 @@ namespace PbzEngine;
 /// </summary>
 public static class TraceBands
 {
+    /// <summary>
+    /// Duration band for <paramref name="ms"/> milliseconds. NaN, negative infinity, negatives, zero,
+    /// and values below 100 map to <c>LT_100MS</c>; [100, 500) maps to <c>100_500MS</c>;
+    /// [500, 2000) maps to <c>500MS_2S</c>; [2000, 10000) maps to <c>2_10S</c>; 10000 and above,
+    /// including exactly 10000 and positive infinity, maps to <c>GT_10S</c>. The <c>GT_10S</c>
+    /// label is historical: its boundary is greater-than-or-equal, not strictly greater.
+    /// </summary>
     public static string Duration(double ms)
     {
         if (double.IsNaN(ms) || ms < 100) return "LT_100MS";
@@ -18,7 +25,11 @@ public static class TraceBands
         return "GT_10S";
     }
 
-    /// <summary>Storage-engine and DirectQuery event counts.</summary>
+    /// <summary>
+    /// Storage-engine and DirectQuery event counts. Zero and negatives map to <c>0</c>;
+    /// 1-5 map to <c>1_5</c>; 6-20 map to <c>6_20</c>; 21-100 map to <c>21_100</c>;
+    /// above 100 maps to <c>GT_100</c>.
+    /// </summary>
     public static string Events(int n)
     {
         if (n <= 0) return "0";
@@ -28,7 +39,10 @@ public static class TraceBands
         return "GT_100";
     }
 
-    /// <summary>Query-plan operator counts.</summary>
+    /// <summary>
+    /// Query-plan operator counts. Zero and negatives map to <c>0</c>; 1 maps to <c>1</c>;
+    /// 2-5 map to <c>2_5</c>; 6-20 map to <c>6_20</c>; above 20 maps to <c>GT_20</c>.
+    /// </summary>
     public static string Plan(int n)
     {
         if (n <= 0) return "0";

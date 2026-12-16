@@ -846,7 +846,12 @@ def pending_recovery(ws, project) -> list[dict]:
         if not _journal_ok(journal):
             out.append({"id": name, "state": "INVALID"})
             continue
-        if journal["state"] not in ("COMMITTED", "ROLLED_BACK"):
+        # A retained terminal ROLLED_BACK mirror_edit journal stays
+        # reachable through recovery for non-destructive reconciliation;
+        # COMMITTED journals need no recovery.
+        if journal["state"] != "COMMITTED" and not (
+                journal["state"] == "ROLLED_BACK"
+                and journal.get("kind") != "mirror_edit"):
             out.append({"id": name, "state": journal["state"]})
     return out
 

@@ -27890,6 +27890,47 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
             self.assertEqual(step.get('if'), 'always()')
             self.assertIn('if-no-files-found: error', step.get('with', '').splitlines())
 
+    @staticmethod
+    def _shadow_text():
+        path = Path(__file__).resolve().parents[3] / '.github/workflows/offline-shadow.yml'
+        return path.read_text(encoding='utf-8')
+
+    def test_w02_3_no_concurrency_key_in_offline_shadow(self):
+        # W02-3: both concurrency groups included github.run_id, unique per run, so neither
+        # could ever serialize two runs. The remedy deletes the dead blocks and preserves the
+        # actual isolated behavior; no concurrency key may remain to imply protection.
+        lines = self._shadow_text().splitlines()
+        keys = [line for line in lines if re.match(r'\s*concurrency\s*:', line)]
+        self.assertEqual(keys, [], f'dead concurrency blocks must be deleted: {keys!r}')
+
+    def test_w02_3_no_run_id_in_any_concurrency_group(self):
+        lines = self._shadow_text().splitlines()
+        offenders = []
+        for i, line in enumerate(lines):
+            match = re.match(r'(\s*)concurrency\s*:', line)
+            if not match:
+                continue
+            indent = len(match.group(1))
+            for following in lines[i + 1:]:
+                if following.strip() and len(following) - len(following.lstrip(' ')) <= indent:
+                    break
+                if 'github.run_id' in following:
+                    offenders.append(following.strip())
+        self.assertEqual(offenders, [],
+                         f'concurrency group keyed by github.run_id can never serialize: {offenders!r}')
+
+    def test_w02_3_pbz_ci_controls_declared_exactly_once_at_workflow_env(self):
+        # W02-3: PBZ_CI_CONTROLS was declared redundantly in four step env blocks with the
+        # identical expression as the workflow env. Exactly one declaration remains, the
+        # workflow-level one (indent 2), which steps inherit.
+        declarations = [line for line in self._shadow_text().splitlines()
+                        if re.match(r'\s*PBZ_CI_CONTROLS\s*:', line)]
+        self.assertEqual(len(declarations), 1,
+                         f'PBZ_CI_CONTROLS must be declared exactly once: {declarations!r}')
+        self.assertEqual(declarations[0].strip(), 'PBZ_CI_CONTROLS: ${{ inputs.controls }}')
+        self.assertEqual(len(declarations[0]) - len(declarations[0].lstrip(' ')), 2,
+                         f'the single declaration must be workflow env: {declarations[0]!r}')
+
 
 _POSIX_WITNESS_DRIVER = r'''
 import json

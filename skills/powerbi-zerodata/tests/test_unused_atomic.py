@@ -325,12 +325,28 @@ class UnusedAtomicTests(unittest.TestCase):
     def _cascade(self, fail):
         ws, project = self._project()
         original = open(self._sales(ws, project), "rb").read()
+
+        def _tree(root):
+            out = {}
+            for cur, dirs, files in os.walk(root):
+                for name in dirs:
+                    out[os.path.relpath(os.path.join(cur, name), root).replace("\\", "/")] = None
+                for name in files:
+                    path = os.path.join(cur, name)
+                    with open(path, "rb") as f:
+                        out[os.path.relpath(path, root).replace("\\", "/")] = f.read()
+            return out
+
+        original_tree = _tree(ws.mirror)
+        pre_failure = {}
         real_build = usage.build
         calls = {"n": 0}
 
         def build(*args, **kwargs):
             graph = real_build(*args, **kwargs)
             calls["n"] += 1
+            if calls["n"] >= 2 and "tree" not in pre_failure:
+                pre_failure["tree"] = _tree(ws.mirror)
             if calls["n"] >= 2 and fail == "incomplete":
                 graph.incomplete = True
             return graph
@@ -339,6 +355,9 @@ class UnusedAtomicTests(unittest.TestCase):
 
         def commit(ops):
             if fail == "write" and calls["n"] >= 2:
+                if "tree" not in pre_failure:
+                    pre_failure["tree"] = _tree(ws.mirror)
+
                 def boom(path, text, bom=b"", *, root=None, **_kw):
                     raise OSError("round2")
                 with patch("pbz.common.write_text", boom):
@@ -351,12 +370,31 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertNotIn("nothing removed", json.dumps(out))
         self.assertNotIn("no file changed", json.dumps(out))
         self.assertTrue(out["restore_point"])
+        self.assertIn("tree", pre_failure, "round 2 was never reached")
+        self.assertEqual(_tree(ws.mirror), pre_failure["tree"])
         sales = open(self._sales(ws, project), "rb").read()
         self.assertNotIn(b"measure Mid", sales)
         self.assertIn(b"measure Leaf", sales)
         restored = unused.restore(ws, project, out["restore_point"])
         self.assertEqual(restored["result"], "RESTORED")
         self.assertEqual(open(self._sales(ws, project), "rb").read(), original)
+        after = _tree(ws.mirror)
+        payload = {k: v for k, v in after.items() if not k.startswith(".pbz-trash")}
+        original_payload = {k: v for k, v in original_tree.items()
+                            if not k.startswith(".pbz-trash")}
+        self.assertEqual(payload, original_payload)
+        trash = {k: v for k, v in after.items() if k.startswith(".pbz-trash")}
+        pre_trash = {k: v for k, v in pre_failure["tree"].items()
+                     if k.startswith(".pbz-trash")}
+        self.assertEqual(trash, pre_trash)
+        manifest_path = os.path.join(ws.mirror, ".pbz-trash", out["restore_point"],
+                                     "manifest.json")
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(set(manifest), {"stamp", "removed", "files"})
+        self.assertEqual(manifest["stamp"], out["restore_point"])
+        self.assertTrue(manifest["removed"])
+        self.assertTrue(manifest["files"])
 
     def test_cascade_incomplete_is_partial(self):
         self._cascade("incomplete")

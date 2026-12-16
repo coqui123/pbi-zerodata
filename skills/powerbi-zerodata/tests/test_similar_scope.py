@@ -492,6 +492,33 @@ class SimilarScopeTests(unittest.TestCase):
     def _key(self, name):
         return self._canon(name).words("hash")
 
+    def _assert_uncertain_pair(self, dup, into):
+        self.assertEqual(self._key(dup), self._key(into))
+        self.assertTrue(self._canon(into).uncertain, into)
+        self.assertTrue(self._canon(dup).uncertain, dup)
+        with self.assertRaises(PbzError) as caught:
+            consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
+        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+
+    def _assert_uncertain_into_pair(self, dup, into):
+        # Explicit exception form (T06-4): the into side is uncertain and the
+        # dup side is legitimately certain (qualified reference), so the
+        # actual dup-side assertion is certainty, recorded here rather than
+        # weakening _assert_uncertain_pair.
+        self.assertEqual(self._key(dup), self._key(into))
+        self.assertTrue(self._canon(into).uncertain, into)
+        self.assertFalse(self._canon(dup).uncertain, dup)
+        with self.assertRaises(PbzError) as caught:
+            consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
+        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+
+    def _assert_certain_pair(self, name, dup):
+        self.assertFalse(self._canon(name).uncertain, name)
+        self.assertFalse(self._canon(dup).uncertain, dup)
+        result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
+        self.assertEqual(result["equivalence"], "identical")
+        self.assertEqual(result["result"], "DRY_RUN")
+
     def test_nested_iterator_occurrences_get_different_keys(self):
         key_a, key_b = self._key("IterA"), self._key("IterB")
         self.assertNotEqual(key_a, key_b)
@@ -520,22 +547,13 @@ class SimilarScopeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
 
     def test_unresolved_occurrence_blocks_automatic_merge(self):
-        self.assertEqual(self._key("UnresA"), self._key("UnresB"))
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "UnresB", "UnresA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_pair("UnresB", "UnresA")
 
     def test_identical_control_still_previews_identical(self):
-        result = consolidate.merge(self.ws, self.project, "CtrlB", "CtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
-        self.assertEqual(result["result"], "DRY_RUN")
+        self._assert_certain_pair("CtrlA", "CtrlB")
 
     def test_var_table_iterator_occurrence_is_uncertain(self):
-        self.assertEqual(self._key("VarA"), self._key("VarB"))
-        self.assertTrue(self._canon("VarA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "VarB", "VarA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("VarB", "VarA")
 
     def test_uncertain_alias_is_refused(self):
         with self.assertRaises(PbzError) as caught:
@@ -548,110 +566,66 @@ class SimilarScopeTests(unittest.TestCase):
         self.assertEqual(result["result"], "DRY_RUN")
 
     def test_wrapped_var_source_stays_uncertain(self):
-        self.assertEqual(self._key("WrapA"), self._key("WrapB"))
-        self.assertTrue(self._canon("WrapA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "WrapB", "WrapA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("WrapB", "WrapA")
 
     def test_unresolved_table_token_blocks_identical_merge(self):
-        self.assertEqual(self._key("TabA"), self._key("TabB"))
-        self.assertTrue(self._canon("TabA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "TabB", "TabA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
-        result = consolidate.merge(self.ws, self.project, "TabCtrlB", "TabCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_uncertain_pair("TabB", "TabA")
+        self._assert_certain_pair("TabCtrlA", "TabCtrlB")
 
     def test_table_var_after_reference_still_poisons(self):
-        self.assertEqual(self._key("TopA"), self._key("TopB"))
-        self.assertTrue(self._canon("TopA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "TopB", "TopA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("TopB", "TopA")
 
     def test_expression_defined_table_var_still_poisons(self):
         for dup, into in (("ExprB", "ExprA"), ("ChainB", "ChainA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_column_fed_and_derived_table_vars_still_poison(self):
         for dup, into in (("ValuesB", "ValuesA"), ("DerivedB", "DerivedA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_unlisted_table_forms_still_poison(self):
         for dup, into in (("CrossB", "CrossA"), ("CtorB", "CtorA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_sibling_scope_and_inline_source_still_poison(self):
         for dup, into in (("ScopeB", "ScopeA"), ("InlineB", "InlineA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_qualified_and_generated_sources_still_poison(self):
         for dup, into in (("QualB", "QualA"), ("GenB", "GenA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_projected_and_generated_sources_still_poison(self):
         for dup, into in (("SumzB", "SumzA"), ("Gen2B", "Gen2A")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_scalar_bound_and_constructor_sources_still_poison(self):
         for dup, into in (("Gen3B", "Gen3A"), ("ConsB", "ConsA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_silent_source_and_scalar_wrapped_teachings_still_poison(self):
         for dup, into in (("CalcB", "CalcA"), ("AllCountB", "AllCountA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
+        # Explicit exception (T06-4): FiltCount keys are not equal on base
+        # (other[price] versus sales[price]), so the actual key assertion is
+        # inequality, with FiltCountA uncertain and FiltCountB certain.
+        self.assertNotEqual(self._key("FiltCountB"), self._key("FiltCountA"))
         self.assertTrue(self._canon("FiltCountA").uncertain)
+        self.assertFalse(self._canon("FiltCountB").uncertain)
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(self.ws, self.project, "FiltCountB", "FiltCountA", dry_run=True)
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
 
     def test_natural_join_second_table_still_poisons(self):
-        self.assertEqual(self._key("SumzGroupB"), self._key("SumzGroupA"))
-        self.assertTrue(self._canon("SumzGroupA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "SumzGroupB", "SumzGroupA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_pair("SumzGroupB", "SumzGroupA")
 
     def test_shared_lineage_joins_stay_certain(self):
         for name, dup in (("JoinA", "JoinB"), ("JoinInlA", "JoinInlB"),
@@ -659,9 +633,7 @@ class SimilarScopeTests(unittest.TestCase):
                           ("UnionPredCtrlA", "UnionPredCtrlB"),
                           ("UnionScalarCtrlA", "UnionScalarCtrlB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_zero_argument_countrows_keys_include_home(self):
         self.assertNotEqual(self._key("HomeCountA"),
@@ -676,14 +648,10 @@ class SimilarScopeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FORMAT_DIFFERS")
 
     def test_substitutewithindex_nested_iterator_stays_certain(self):
-        self.assertFalse(self._canon("SubstNestCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "SubstNestCtrlB", "SubstNestCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("SubstNestCtrlA", "SubstNestCtrlB")
 
     def test_substitutewithindex_rankx_value_stays_certain(self):
-        self.assertFalse(self._canon("SubstRankCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "SubstRankCtrlB", "SubstRankCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("SubstRankCtrlA", "SubstRankCtrlB")
 
     def test_narrowed_swi_caller_is_refused(self):
         for dup, into in (("SwiNarrowB", "SwiNarrowA"), ("AllMultiB", "AllMultiA"),
@@ -693,41 +661,25 @@ class SimilarScopeTests(unittest.TestCase):
                           ("CtorCommaB", "CtorCommaA"), ("UnionPadB", "UnionPadA"),
                           ("ShadowCtorB", "ShadowCtorA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_measure_outside_narrowed_source_stays_certain(self):
-        self.assertFalse(self._canon("NarrowMeasCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "NarrowMeasCtrlB", "NarrowMeasCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("NarrowMeasCtrlA", "NarrowMeasCtrlB")
 
     def test_rankx_nested_and_topn_callers_stay_certain(self):
         for name, dup in (("RankNestCtrlA", "RankNestCtrlB"),
                           ("TopnCallerCtrlA", "TopnCallerCtrlB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_constructor_nested_iterator_stays_certain(self):
-        self.assertFalse(self._canon("CtorNestCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "CtorNestCtrlB", "CtorNestCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("CtorNestCtrlA", "CtorNestCtrlB")
 
     def test_constructor_narrowed_outer_stays_certain(self):
-        self.assertFalse(self._canon("CtorNarrowCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "CtorNarrowCtrlB", "CtorNarrowCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("CtorNarrowCtrlA", "CtorNarrowCtrlB")
 
     def test_owner_captured_name_is_refused(self):
-        self.assertEqual(self._key("CapSelfA"), self._key("CapSelfB"))
-        self.assertTrue(self._canon("CapSelfA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "CapSelfB", "CapSelfA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("CapSelfB", "CapSelfA")
 
     def test_var_union_and_intermediate_consumers_are_refused(self):
         for dup, into in (("VarUnionPadB", "VarUnionPadA"), ("IntermB", "IntermA"),
@@ -742,31 +694,19 @@ class SimilarScopeTests(unittest.TestCase):
                           ("IterStaleB", "IterStaleA"), ("VarParenSeqB", "VarParenSeqA"),
                           ("IterStale2B", "IterStale2A")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_var_join_shadow_is_refused(self):
-        self.assertEqual(self._key("JoinShadowVarA"), self._key("JoinShadowVarB"))
-        self.assertTrue(self._canon("JoinShadowVarA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "JoinShadowVarB", "JoinShadowVarA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("JoinShadowVarB", "JoinShadowVarA")
 
     def test_projection_drop_and_span_except_stay_certain(self):
         for name, dup in (("ProjDropCtrlA", "ProjDropCtrlB"),
                           ("SpanExcCtrlA", "SpanExcCtrlB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_except_second_operand_names_stay_certain(self):
-        self.assertFalse(self._canon("ExcCapCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "ExcCapCtrlB", "ExcCapCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("ExcCapCtrlA", "ExcCapCtrlB")
 
     def test_nested_owner_exempts_sort_and_capture_guards(self):
         for name, dup in (("NestTopnA", "NestTopnB"), ("CapNestCtrlA", "CapNestCtrlB"),
@@ -778,16 +718,10 @@ class SimilarScopeTests(unittest.TestCase):
                           ("SwiCapCtrlA", "SwiCapCtrlB"),
                           ("VarPredCtrlA", "VarPredCtrlB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_enclosing_var_topn_is_refused(self):
-        self.assertEqual(self._key("VarTopnCtrlA"), self._key("VarTopnCtrlB"))
-        self.assertTrue(self._canon("VarTopnCtrlA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "VarTopnCtrlB", "VarTopnCtrlA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("VarTopnCtrlB", "VarTopnCtrlA")
 
     def test_identity_dependent_format_is_refused(self):
         with self.assertRaises(PbzError) as caught:
@@ -798,55 +732,35 @@ class SimilarScopeTests(unittest.TestCase):
         for dup, into in (("SubstB", "SubstA"), ("SubstLateB", "SubstLateA"),
                           ("SubstUnkB", "SubstUnkA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
 
     def test_span_chain_stays_certain(self):
-        self.assertFalse(self._canon("SpanChainCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "SpanChainCtrlB", "SpanChainCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("SpanChainCtrlA", "SpanChainCtrlB")
 
     def test_xnpv_rate_argument_stays_certain(self):
-        self.assertFalse(self._canon("XnpvRateCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "XnpvRateCtrlB", "XnpvRateCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("XnpvRateCtrlA", "XnpvRateCtrlB")
 
     def test_xnpv_nested_iterator_stays_certain(self):
-        self.assertFalse(self._canon("XnpvNestCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "XnpvNestCtrlB", "XnpvNestCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("XnpvNestCtrlA", "XnpvNestCtrlB")
 
     def test_concatx_sort_argument_stays_certain(self):
-        self.assertFalse(self._canon("ConcatxSortCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "ConcatxSortCtrlB", "ConcatxSortCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("ConcatxSortCtrlA", "ConcatxSortCtrlB")
 
     def test_interval_keyword_argument_stays_certain(self):
-        self.assertFalse(self._canon("YearCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "YearCtrlB", "YearCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("YearCtrlA", "YearCtrlB")
 
     def test_topn_scalar_arguments_stay_certain(self):
         for name, dup in (("TopnCountCtrlA", "TopnCountCtrlB"), ("TopnSortCtrlA", "TopnSortCtrlB"),
                           ("TopnCountCtorCtrlA", "TopnCountCtorCtrlB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_bare_column_in_topn_sort_is_uncertain(self):
-        self.assertEqual(self._key("TopnBareA"), self._key("TopnBareB"))
-        self.assertTrue(self._canon("TopnBareA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "TopnBareB", "TopnBareA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("TopnBareB", "TopnBareA")
 
     def test_count_taught_and_clause_brackets_are_uncertain(self):
         for dup, into in (("TopnCntB", "TopnCntA"), ("RankBareB", "RankBareA"),
-                          ("FailB", "FailA"), ("ExcB", "ExcA"), ("MissingB", "MissingA"),
+                          ("FailB", "FailA"), ("ExcB", "ExcA"),
                           ("PoisB", "PoisA"), ("UnionRowB", "UnionRowA"), ("WinOptB", "WinOptA"),
                           ("UnionWrapB", "UnionWrapA"), ("UnionAllB", "UnionAllA"),
                           ("TopnExcB", "TopnExcA"), ("NestUnionB", "NestUnionA"),
@@ -872,62 +786,41 @@ class SimilarScopeTests(unittest.TestCase):
                           ("WinXnpvB", "WinXnpvA"), ("XnpvColShadowB", "XnpvColShadowA"),
                           ("TopnColShadowB", "TopnColShadowA"), ("FnbColB", "FnbColA")):
             with self.subTest(into=into):
-                self.assertEqual(self._key(dup), self._key(into))
-                self.assertTrue(self._canon(into).uncertain)
-                with self.assertRaises(PbzError) as caught:
-                    consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
-                self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+                self._assert_uncertain_into_pair(dup, into)
+
+        with self.subTest(into="MissingA"):
+            self._assert_uncertain_pair("MissingB", "MissingA")
 
     def test_unlisted_scalar_wrapper_still_poisons(self):
-        self.assertEqual(self._key("ContainsA"), self._key("ContainsB"))
-        self.assertTrue(self._canon("ContainsA").uncertain)
-        with self.assertRaises(PbzError) as caught:
-            consolidate.merge(self.ws, self.project, "ContainsB", "ContainsA", dry_run=True)
-        self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        self._assert_uncertain_into_pair("ContainsB", "ContainsA")
 
     def test_predicate_table_calls_stay_certain(self):
         for name, dup in (("PredCountCtrlA", "PredCountCtrlB"), ("MaxxCtrlA", "MaxxCtrlB"),
                           ("PredMaxxA", "PredMaxxB"), ("PredValuesA", "PredValuesB"),
                           ("PredVarA", "PredVarB")):
             with self.subTest(name=name):
-                self.assertFalse(self._canon(name).uncertain)
-                result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
-                self.assertEqual(result["equivalence"], "identical")
+                self._assert_certain_pair(name, dup)
 
     def test_conditional_predicate_with_lookup_stays_certain(self):
-        self.assertFalse(self._canon("IfPredCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "IfPredCtrlB", "IfPredCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("IfPredCtrlA", "IfPredCtrlB")
 
     def test_conditional_predicate_source_stays_certain(self):
-        self.assertFalse(self._canon("IfCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "IfCtrlB", "IfCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("IfCtrlA", "IfCtrlB")
 
     def test_nested_predicate_source_stays_certain(self):
-        self.assertFalse(self._canon("NestCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "NestCtrlB", "NestCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("NestCtrlA", "NestCtrlB")
 
     def test_filtered_same_table_source_stays_certain(self):
-        self.assertFalse(self._canon("TopNCtrlA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "TopNCtrlB", "TopNCtrlA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("TopNCtrlA", "TopNCtrlB")
 
     def test_table_consuming_scalar_var_does_not_poison(self):
-        self.assertFalse(self._canon("CountA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "CountB", "CountA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("CountA", "CountB")
 
     def test_quoted_qualified_scalar_var_does_not_poison(self):
-        self.assertFalse(self._canon("ScalarQA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "ScalarQB", "ScalarQA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("ScalarQA", "ScalarQB")
 
     def test_scalar_var_does_not_block_learned_row_table(self):
-        self.assertFalse(self._canon("ScalarA").uncertain)
-        result = consolidate.merge(self.ws, self.project, "ScalarB", "ScalarA", dry_run=True)
-        self.assertEqual(result["equivalence"], "identical")
+        self._assert_certain_pair("ScalarA", "ScalarB")
 
     def test_similar_run_does_not_group_scoped_pair(self):
         groups = similar.run(self.ws, self.project)["identical"]

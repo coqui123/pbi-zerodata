@@ -12,22 +12,79 @@ from .common import TOOLS_BIN, PbzError, Project, engine_call
 BRIDGE = os.path.join(TOOLS_BIN, "powerbi-desktop.cmd")
 
 
-def _ps(script: str, timeout: int = 60) -> str | None:
+class _DeadlineExceeded(Exception):
+    """Internal signal: a positive wait budget expired before a conclusive probe."""
+
+
+class _DeadlineBeforeProbe(_DeadlineExceeded):
+    """Budget exhausted before the next probe started; prior conclusive
+    evidence remains valid, unlike expiration during a probe."""
+
+
+# Deadline threading (A-desktop-1): for wait > 0 a single monotonic deadline
+# caps every timeout-capable blocking probe at min(default, remaining),
+# checked before and after each probe; a result returning at or after the
+# deadline is expiration, not a usable observation. Synchronous residuals
+# cannot be bounded in-process and are not hidden: os.startfile, the bridge
+# existence check in bridge_status, the local port-file read in engine_port
+# (deadline-checked immediately before and after), and process-launch
+# overhead generally. Worst case is the requested wait plus scheduling slack
+# plus those residuals. deadline=None preserves the unbounded defaults, which
+# is also the exact wait=0 contract.
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _DeadlineExceeded
+
+
+def _timeout_for(default: float, deadline: float | None) -> tuple[float, bool]:
+    """(effective timeout, capped by the deadline) for one blocking probe."""
+    if deadline is None:
+        return default, False
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineBeforeProbe
+    return min(default, remaining), remaining <= default
+
+
+def _ps(script: str, timeout: int = 60, deadline: float | None = None) -> str | None:
     """Run a PowerShell snippet. None when PowerShell is missing or the process fails.
 
     An empty string is a successful run with no output. Callers must not treat None as that.
+    With a deadline, each executable attempt recomputes the remaining budget,
+    so the pwsh-to-powershell fallback cannot consume the budget twice; a
+    probe expiring at or past the deadline raises _DeadlineExceeded instead
+    of returning None, while an ordinary failure before it still returns None.
     """
+    attempted = False
     for exe in ("pwsh", "powershell"):
         try:
+            effective, capped = _timeout_for(timeout, deadline)
+        except _DeadlineBeforeProbe:
+            # Exhaustion after an executable attempt already started is
+            # expiration during this logical probe, not pre-probe
+            # exhaustion; prior evidence does not carry through it.
+            if attempted:
+                raise _DeadlineExceeded from None
+            raise
+        attempted = True
+        try:
             p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
-                               capture_output=True, timeout=timeout)
+                               capture_output=True, timeout=effective)
         except FileNotFoundError:
             continue
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired:
+            if capped:
+                raise _DeadlineExceeded from None
+            _check_deadline(deadline)
             return None
+        except OSError:
+            _check_deadline(deadline)
+            return None
+        _check_deadline(deadline)
         if p.returncode != 0:
             return None
         return p.stdout.decode("utf-8", errors="replace")
+    _check_deadline(deadline)
     return None
 
 
@@ -42,15 +99,17 @@ def _json_list(text: str) -> list:
     return data if isinstance(data, list) else [data]
 
 
-def processes() -> list[dict]:
+def processes(deadline: float | None = None) -> list[dict]:
     """PBIDesktop.exe processes with their command lines (file paths are metadata)."""
     out = _ps("$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | "
-              "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress")
+              "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress", deadline=deadline)
     if out is None:
         raise PbzError("ENGINE_UNAVAILABLE", "Desktop process probe failed")
     if not out.strip():
         return []
-    return [{"pid": int(p["ProcessId"]), "cmd": p.get("CommandLine") or ""} for p in _json_list(out)]
+    result = [{"pid": int(p["ProcessId"]), "cmd": p.get("CommandLine") or ""} for p in _json_list(out)]
+    _check_deadline(deadline)
+    return result
 
 
 def _dirty_state(inst: dict) -> bool | None:
@@ -59,15 +118,29 @@ def _dirty_state(inst: dict) -> bool | None:
     return True if True in values else False if values else None
 
 
-def bridge_status() -> list[dict]:
+def bridge_status(deadline: float | None = None) -> list[dict]:
+    _check_deadline(deadline)
     if not os.path.exists(BRIDGE):
+        _check_deadline(deadline)
+        return []
+    effective, capped = _timeout_for(60, deadline)
+    try:
+        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=effective)
+    except subprocess.TimeoutExpired:
+        if capped:
+            raise _DeadlineExceeded from None
+        _check_deadline(deadline)
+        return []
+    except (subprocess.SubprocessError, OSError):
+        _check_deadline(deadline)
+        return []
+    _check_deadline(deadline)
+    if p.returncode != 0:
         return []
     try:
-        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=60)
-        if p.returncode != 0:
-            return []
         data = json.loads(p.stdout.decode("utf-8", errors="replace") or "{}")
-    except (ValueError, subprocess.SubprocessError, OSError):
+    except ValueError:
+        _check_deadline(deadline)
         return []
     insts = data.get("instances") if isinstance(data, dict) else None
     out = []
@@ -84,6 +157,7 @@ def bridge_status() -> list[dict]:
         paths = [str(v) for k, v in inst.items() if isinstance(v, str) and re.search(r"(?i)path|file", k)]
         out.append({"pid": int(pid) if pid else None, "paths": paths,
                     "unsaved": _dirty_state(inst)})
+    _check_deadline(deadline)
     return out
 
 
@@ -91,25 +165,27 @@ def _norm(p: str) -> str:
     return os.path.normcase(os.path.normpath(p.strip().strip('"')))
 
 
-def find_instance(project: Project) -> dict | None:
+def find_instance(project: Project, deadline: float | None = None) -> dict | None:
     target = _norm(project.pbip)
     matches: dict[int, dict] = {}
-    for inst in bridge_status():
+    for inst in bridge_status(deadline=deadline):
         if any(_norm(p) == target for p in inst["paths"]):
             matches[inst["pid"]] = {"pid": inst["pid"], "via": "bridge", "unsaved": inst["unsaved"]}
-    for proc in processes():
+    for proc in processes(deadline=deadline):
         args = [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', proc["cmd"])]
         if any(_norm(arg) == target for arg in args):
             matches.setdefault(proc["pid"], {"pid": proc["pid"], "via": "process", "unsaved": None})
+    _check_deadline(deadline)
     if len(matches) > 1:
         raise PbzError("AMBIGUOUS_DESKTOP", "multiple Desktop instances match this project; close the extra instance")
     return next(iter(matches.values()), None)
 
 
-def engine_port(pid: int) -> int | None:
+def engine_port(pid: int, deadline: float | None = None) -> int | None:
     """Port of the msmdsrv.exe started by this PBIDesktop process."""
     out = _ps("Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
-              "Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress")
+              "Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress",
+              deadline=deadline)
     if out is None:
         raise PbzError("ENGINE_UNAVAILABLE", "Desktop process probe failed")
     if not out.strip():
@@ -121,24 +197,31 @@ def engine_port(pid: int) -> int | None:
         mm = re.search(r'-s\s+"([^"]+)"', cmd) or re.search(r"-s\s+(\S+)", cmd)
         if mm:
             pf = os.path.join(mm.group(1), "msmdsrv.port.txt")
+            # The port-file read itself has no timeout (synchronous
+            # residual); it is deadline-checked immediately before and after.
+            _check_deadline(deadline)
             try:
                 with open(pf, "rb") as f:
                     raw = f.read()
+            except OSError:
+                raw = None
+            _check_deadline(deadline)
+            if raw is not None:
                 txt = raw.decode("utf-16-le" if raw[1:2] == b"\x00" else "utf-8", errors="ignore")
                 digits = re.sub(r"\D", "", txt)
                 if digits:
                     return int(digits)
-            except OSError:
-                pass
         ports = _ps(f"Get-NetTCPConnection -OwningProcess {int(m['ProcessId'])} -State Listen -ErrorAction "
-                    "SilentlyContinue | Select-Object -ExpandProperty LocalPort")
+                    "SilentlyContinue | Select-Object -ExpandProperty LocalPort", deadline=deadline)
         if ports is None:
             raise PbzError("ENGINE_UNAVAILABLE", "Desktop process probe failed")
         if not ports.strip():
             continue
         nums = [int(x) for x in ports.split() if x.isdigit()]
         if nums:
+            _check_deadline(deadline)
             return min(nums)
+    _check_deadline(deadline)
     return None
 
 
@@ -150,11 +233,13 @@ def _instance_status(project: Project, inst: dict | None, ready: bool = False) -
             "engine": "READY" if ready else "NOT_READY"}
 
 
-def _ready(project: Project, inst: dict | None) -> bool:
-    port = engine_port(inst["pid"]) if inst and inst.get("pid") else None
+def _ready(project: Project, inst: dict | None, deadline: float | None = None) -> bool:
+    port = engine_port(inst["pid"], deadline=deadline) if inst and inst.get("pid") else None
     if not port:
         return False
-    res = engine_call("connect", {"private_dir": project.ws.private, "port": port}, timeout=30)
+    effective, _capped = _timeout_for(30, deadline)
+    res = engine_call("connect", {"private_dir": project.ws.private, "port": port}, timeout=effective)
+    _check_deadline(deadline)
     return res.get("ok") is True
 
 
@@ -164,48 +249,135 @@ def status(project: Project) -> dict:
 
 
 def open_(project: Project, wait: int = 240) -> dict:
-    inst = find_instance(project)
-    already_open = inst is not None
-    if not already_open:
-        # File association supports the Store build as well as the desktop build.
-        os.startfile(project.pbip)
-    deadline = time.monotonic() + max(0, wait)
-    while True:
-        inst = find_instance(project)
-        if _ready(project, inst):
-            return {**_instance_status(project, inst, True), "result": "READY",
-                    "action": "already_open" if already_open else "opened"}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {**_instance_status(project, inst), "result": "TIMEOUT", "action": "timeout"}
-        time.sleep(min(2, remaining))
+    # wait > 0: the deadline starts before the initial probe and bounds every
+    # blocking probe. wait <= 0: deadline stays None, preserving the current
+    # zero-wait contract exactly (default probe timeouts, one loop pass, an
+    # early READY returned before any deadline check).
+    deadline = time.monotonic() + wait if wait > 0 else None
+    unset = object()
+    last_conclusive: object = unset  # instance dict, or None for conclusively absent
+    launch_pending = False
+    already_open = False
+
+    def timeout_response() -> dict:
+        if launch_pending or last_conclusive is unset:
+            # Never established, or launched but no instance established yet:
+            # omit open/pid rather than claim an unestablished fact.
+            return {"verb": "desktop", "project": project.name, "engine": "NOT_READY",
+                    "result": "TIMEOUT", "action": "timeout"}
+        return {**_instance_status(project, last_conclusive),  # type: ignore[arg-type]
+                "result": "TIMEOUT", "action": "timeout"}
+
+    try:
+        inst = find_instance(project, deadline=deadline)
+        _check_deadline(deadline)
+        last_conclusive = inst
+        already_open = inst is not None
+        if not already_open:
+            # Launch only after conclusive absence with budget remaining; an
+            # inconclusive (deadline-expired) discovery never launches.
+            _check_deadline(deadline)
+            launch_pending = True
+            # File association supports the Store build as well as the desktop
+            # build. os.startfile cannot be bounded in-process (residual).
+            os.startfile(project.pbip)
+            _check_deadline(deadline)
+        while True:
+            _check_deadline(deadline)
+            inst = find_instance(project, deadline=deadline)
+            _check_deadline(deadline)
+            if inst is not None:
+                last_conclusive = inst
+                launch_pending = False
+            elif not launch_pending:
+                # Established-then-absent (or still absent pre-launch expiry):
+                # the last conclusive observation supplies the status. While
+                # a launch is pending, absence does not clear launch_pending.
+                last_conclusive = None
+            ready = _ready(project, inst, deadline=deadline)
+            _check_deadline(deadline)
+            if ready:
+                return {**_instance_status(project, inst, True), "result": "READY",
+                        "action": "already_open" if already_open else "opened"}
+            if deadline is None:
+                return {**_instance_status(project, inst), "result": "TIMEOUT", "action": "timeout"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return timeout_response()
+            time.sleep(min(2, remaining))
+    except _DeadlineExceeded:
+        return timeout_response()
 
 
 def close(project: Project, wait: int = 60) -> dict:
-    inst = find_instance(project)
+    # wait > 0: the deadline starts before the initial probe and bounds the
+    # close request and every alive probe. wait <= 0: deadline stays None,
+    # preserving all four zero-wait outcomes and fields exactly, including
+    # the affirmative-alive WAITING_ON_DIALOG exempt from expiration rules.
+    deadline = time.monotonic() + wait if wait > 0 else None
+    unknown_hint = "Desktop close could not be confirmed. It may still be open."
+    try:
+        inst = find_instance(project, deadline=deadline)
+        _check_deadline(deadline)
+    except _DeadlineExceeded:
+        # Expiry during initial discovery: omit open/pid.
+        return {"verb": "desktop", "project": project.name,
+                "action": "unknown", "result": "UNKNOWN", "hint": unknown_hint}
     if not inst:
         return {"verb": "desktop", "project": project.name, "open": False,
                 "action": "not_open", "result": "NOT_OPEN"}
     # A close request cannot save or dismiss a modal. Never force-kill Desktop.
     pid = int(inst["pid"])
-    _ps(f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($p) {{ [void]$p.CloseMainWindow() }}")
-    deadline = time.monotonic() + max(0, wait)
+
+    def unknown() -> dict:
+        return {"verb": "desktop", "project": project.name, "open": True, "pid": pid,
+                "action": "unknown", "result": "UNKNOWN", "hint": unknown_hint}
+
+    def waiting() -> dict:
+        return {"verb": "desktop", "project": project.name, "open": True,
+                "action": "WAITING_ON_DIALOG", "result": "WAITING_ON_DIALOG", "reason": "UNKNOWN",
+                "hint": "Desktop did not close. Ask the user to inspect pending dialogs; no dialog contents were read."}
+
+    try:
+        _ps(f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($p) {{ [void]$p.CloseMainWindow() }}",
+            deadline=deadline)
+        _check_deadline(deadline)
+    except _DeadlineExceeded:
+        # Expiry during (or immediately after) the close request: delivery
+        # cannot be confirmed, and no pending dialog is inferred.
+        return unknown()
+    alive_confirmed = False
     while True:
-        alive = _ps(
-            f"$errs = $null; $p = Get-Process -Id {pid} -ErrorAction SilentlyContinue -ErrorVariable errs; "
-            f"if ($p) {{ 'alive' }} elseif ($errs | Where-Object {{ $_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId*' }}) {{ exit 1 }}")
+        if deadline is not None and time.monotonic() >= deadline:
+            # Budget exhausted before another probe starts: WAITING only
+            # after confirmed-alive evidence, otherwise UNKNOWN.
+            return waiting() if alive_confirmed else unknown()
+        try:
+            alive = _ps(
+                f"$errs = $null; $p = Get-Process -Id {pid} -ErrorAction SilentlyContinue -ErrorVariable errs; "
+                f"if ($p) {{ 'alive' }} elseif ($errs | Where-Object {{ $_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId*' }}) {{ exit 1 }}",
+                deadline=deadline)
+            _check_deadline(deadline)
+        except _DeadlineBeforeProbe:
+            # Budget exhausted before this probe started: confirmed-alive
+            # evidence stands (WAITING_ON_DIALOG); without it, UNKNOWN.
+            return waiting() if alive_confirmed else unknown()
+        except _DeadlineExceeded:
+            # A probe expiring without a conclusive result (including a
+            # first affirmative returning at or after expiration) is
+            # UNKNOWN: the process may have exited while it ran.
+            return unknown()
         if alive is None:
-            return {"verb": "desktop", "project": project.name, "open": True, "pid": pid,
-                    "action": "unknown", "result": "UNKNOWN",
-                    "hint": "Desktop close could not be confirmed. It may still be open."}
+            return unknown()
         if not alive:
             return {"verb": "desktop", "project": project.name, "open": False,
                     "action": "closed", "result": "CLOSED"}
+        if deadline is None:
+            return waiting()
+        alive_confirmed = True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {"verb": "desktop", "project": project.name, "open": True,
-                    "action": "WAITING_ON_DIALOG", "result": "WAITING_ON_DIALOG", "reason": "UNKNOWN",
-                    "hint": "Desktop did not close. Ask the user to inspect pending dialogs; no dialog contents were read."}
+            return waiting()
         time.sleep(min(2, remaining))
 
 

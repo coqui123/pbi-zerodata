@@ -52,6 +52,35 @@ class ModelingAtomicTests(unittest.TestCase):
                "function AddOne = (x : int64) => x + 1\n\tlineageTag: t1\n")
         return ws, project, mdef
 
+    def _recording_fault(self):
+        real = common.write_text
+        calls = {"attempted": [], "completed": [], "failed": []}
+
+        def boom(path, text, bom=b"", *, root=None, **_kw):
+            calls["attempted"].append(path)
+            if len(calls["attempted"]) >= 2:
+                calls["failed"].append(path)
+                raise OSError("disk")
+            result = real(path, text, bom, root=root)
+            with open(path, "rb") as f:
+                calls["completed"].append((path, f.read()))
+            return result
+
+        return boom, calls
+
+    def _assert_causal(self, calls, before, mirror, eligible):
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual([path for path, _data in calls["completed"]],
+                         calls["attempted"][:1],
+                         "the first write did not complete first")
+        completed_path, completed_bytes = calls["completed"][0]
+        completed_rel = os.path.relpath(completed_path, mirror)
+        self.assertIn(completed_rel, eligible,
+                      "completed write is not an eligible final destination")
+        self.assertNotEqual(completed_bytes, before.get(completed_rel),
+                            "completed destination content did not change")
+
     def test_table_refs_preserve_line_endings(self):
         for ending in (b"\n", b"\r\n"):
             for old in ("Sales", "Old Table"):
@@ -130,19 +159,16 @@ class ModelingAtomicTests(unittest.TestCase):
     def test_format_upgrade_mid_write_rolls_back(self):
         ws, project, _mdef = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
+        definition = os.path.join("Mini.SemanticModel", "definition")
+        eligible = {os.path.join(definition, "database.tmdl"),
+                    os.path.join(definition, "tables", "Sales.tmdl")}
+        boom, calls = self._recording_fault()
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 modeling.format_expression(ws, project, "[Keep]", '"0"', upgrade=True)
         self.assertEqual(caught.exception.code, "FAILED")
+        self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
@@ -155,19 +181,16 @@ class ModelingAtomicTests(unittest.TestCase):
     def test_cross_file_rename_rolls_back(self):
         ws, project, mdef = self._project()
         before = _bytes(ws.mirror)
-        real = common.write_text
-        calls = {"n": 0}
-
-        def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
-                raise OSError("disk")
-            return real(path, text, bom, root=root)
+        definition = os.path.join("Mini.SemanticModel", "definition")
+        eligible = {os.path.join(definition, "functions.tmdl"),
+                    os.path.join(definition, "tables", "Sales.tmdl")}
+        boom, calls = self._recording_fault()
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 modeling.function_rename(ws, project, "AddOne", "AddTwo")
         self.assertEqual(caught.exception.code, "FAILED")
+        self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
         text = Path(os.path.join(mdef, "functions.tmdl")).read_text(encoding="utf-8")
         sales = Path(os.path.join(mdef, "tables", "Sales.tmdl")).read_text(encoding="utf-8")
