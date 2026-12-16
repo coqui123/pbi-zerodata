@@ -590,6 +590,20 @@ def main() -> int:
                                  "fontColor": solid("#FFFFFF")})],
         "v_isolation": [entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}),
                         entry({"backColor": DARK_BG, "fontColor": solid("#FFFFFF")}, meta="Sales.Sales Copy")],
+        # Green gate round 1 amendment fixtures: endpoint-probe gradient cutoffs and
+        # malformed binding wrappers (binding classification needs an exact wrapper).
+        "v_grad_endpoint": [entry({"backColor": grad([(0, "#000000"), ("0.000000000002D", "#FFFFFF")]),
+                                   "fontColor": solid("#FFFFFF")})],
+        "v_grad_endpoint_rev": [entry({"backColor": grad([(0, "#FFFFFF"), ("0.000000000002D", "#000000")]),
+                                       "fontColor": solid("#FFFFFF")})],
+        "v_bindwrap_col": [entry({"backColor": {"expr": {"Column": {}}, "unexpected": True},
+                                  "fontColor": solid("#FFFFFF")})],
+        "v_bindwrap_agg": [entry({"backColor": {"solid": {"color": {"expr": {"Aggregation": {}}},
+                                                          "extra": 1}},
+                                  "fontColor": solid("#FFFFFF")})],
+        "v_bindwrap_unknown": [entry({"backColor": {"solid": {"color": {"expr": {"Mystery": {}}},
+                                                              "extra": 1}},
+                                      "fontColor": solid("#FFFFFF")})],
     }
     fixtures["v_badbg_operandextra"][0]["properties"]["backColor"]["solid"]["color"]["expr"][
         "Conditional"]["Cases"][0]["Condition"]["Comparison"]["Left"] = dict(MEAS, Extra=1)
@@ -1238,6 +1252,40 @@ def main() -> int:
           f"N-06 isolated sanitized diff report: {iso_diff}")
     check(CANARY not in json.dumps(iso_diff), "N-06 isolated sanitized diff canary")
 
+    # --- green gate round 1 amendment: ordinary text, endpoint probes, binding wrappers
+    # Ordinary text values that merely start with the conditional prefixes stay text,
+    # including combined with another ordinary assignment.
+    do4("v_light", sets=["container.title.text=Rules: Monthly Revenue", "values.fontSize=12"])
+    rows = show4("v_light")
+    check(any("container.title.text" in r and "Rules: Monthly Revenue" in r for r in rows),
+          f"N-06 ordinary Rules: text: {rows}")
+    do4("v_light", sets=["container.title.text=Match: Point"])
+    rows = show4("v_light")
+    check(any("container.title.text" in r and "Match: Point" in r for r in rows),
+          f"N-06 ordinary Match: text: {rows}")
+    # Conditional grammar targeted at backColor stays a precise refusal.
+    refused4("v_rules", "UNSUPPORTED",
+             sets=["values.backColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"],
+             series="[Total Sales]")
+    # Endpoint-probe cutoffs: the cutoff is strictly interior, the adjacent
+    # validation probe sits exactly on a scale endpoint, both orientations.
+    do4("v_grad_endpoint",
+        sets=["values.fontColor=match:backColor:#000000:#FFFFFF"], series="[Total Sales]")
+    check(props4("v_grad_endpoint").get("fontColor") ==
+          cond([(3, "0.000000000001", "#FFFFFF"), (2, "0.000000000001", "#000000")], default=None),
+          f"N-06 gradient endpoint probe: {props4('v_grad_endpoint').get('fontColor')}")
+    do4("v_grad_endpoint_rev",
+        sets=["values.fontColor=match:backColor:#000000:#FFFFFF"], series="[Total Sales]")
+    check(props4("v_grad_endpoint_rev").get("fontColor") ==
+          cond([(4, "0.000000000001", "#000000"), (1, "0.000000000001", "#FFFFFF")], default=None),
+          f"N-06 gradient endpoint probe reversed: {props4('v_grad_endpoint_rev').get('fontColor')}")
+    # Binding classification requires an exact wrapper; extra members stay (complex).
+    for vid in ("v_bindwrap_col", "v_bindwrap_agg", "v_bindwrap_unknown"):
+        rows = show4(vid)
+        check(any("values.backColor" in r and "(complex)" in r for r in rows)
+              and all("(unsupported binding" not in r for r in rows),
+              f"N-06 malformed binding wrapper {vid}: {rows}")
+
     # Privacy diagnostics run while the conditional-expression, string-literal, and
     # unknown-expression-key canary fixtures are still present. Structural errors are
     # allowed; canary disclosure is not.
@@ -1266,7 +1314,7 @@ def main() -> int:
                 "v_grad_auto", "v_grad_equal", "v_badfont_measurecase", "v_badfont_nested",
                 "v_badfont_shorthex", "v_badbg_nocond", "v_grad_omitted", "v_grad_themestop",
                 "v_canarycond", "v_badfont_wrap", "v_badbg_operandextra", "v_badbg_expop",
-                "v_unknownprop"):
+                "v_unknownprop", "v_bindwrap_col", "v_bindwrap_agg", "v_bindwrap_unknown"):
         _shutil.rmtree(os.path.dirname(mpath4(vid)), ignore_errors=True)
     check(not [f for f in validate.run_mirror(ws4, project4) if f["severity"] == "error"],
           f"N-06 edited fixture fails mirror validation: {validate.run_mirror(ws4, project4)}")
