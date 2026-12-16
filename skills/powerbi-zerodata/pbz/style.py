@@ -482,7 +482,28 @@ def _decode_color(node):
         if not any(isinstance(e, dict) and len(e) == 1 for e in (direct, wrapped)):
             return "(complex)"
         return f"(unsupported binding: {form})" if form in _BINDING_FORMS else "(unsupported binding)"
-    return _simple_color(_exact_color_expr(node)) or "(complex)"
+    simple = _simple_color(_exact_color_expr(node))
+    if simple is not None:
+        return simple
+    # Legacy precedence for values the exact forms reject: under an exact
+    # wrapper, a stored image reference wins, then a literal color, even
+    # beside a malformed competing member. Malformed wrappers, theme, and
+    # measure forms stay (complex).
+    direct = _member(node, "expr")
+    legacy_expr = direct if isinstance(direct, dict) else exact
+    if not isinstance(legacy_expr, dict):
+        return "(complex)"
+    from . import images
+    item = images.item_of(node)
+    if item is not None:
+        scal = ((node.get("image") or {}).get("scaling") if isinstance(node, dict) and isinstance(node.get("image"), dict)
+                else None)
+        return f"image:{item}" + (f" ({decode(scal).lower()})" if scal else "")
+    literal = legacy_expr.get("Literal")
+    value = literal.get("Value") if isinstance(literal, dict) else None
+    if isinstance(value, str) and re.fullmatch(r"'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})'", value):
+        return value[1:-1]
+    return "(complex)"
 
 
 # ---------------------------------------------------------------- conditional font colors
