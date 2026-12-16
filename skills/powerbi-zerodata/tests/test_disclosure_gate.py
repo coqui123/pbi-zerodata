@@ -2550,5 +2550,26 @@ class SchemaVersionInventoryTests(unittest.TestCase):
         self.assertEqual(list(schemaversions.matrix_rows()), projection)
         self.assertEqual(rows, projection)
 
+
+class StrictNumericOverflowTests(unittest.TestCase):
+    """A-tokens-7: non-finite and too-large numeric literals on a numeric column are hidden under the
+    column label in strict mode (like nan), never an escaping OverflowError."""
+
+    def setUp(self):
+        model = tmdl.load_model("", texts={"tables/T.tmdl": "table T\n\tcolumn Amount\n\t\tdataType: double\n"})
+        self.clf = Classifier(model, None, {"literals": "strict"})
+        self.assertEqual(self.clf.column_class("T", "Amount"), "numeric")
+
+    def test_overflowing_values_get_the_column_label(self):
+        for value in (float("inf"), float("-inf"), 10 ** 400):
+            with self.subTest(value=str(value)[:12]):
+                self.assertEqual(self.clf.literal(value, "number", ("T", "Amount")), "T[Amount]")
+
+    def test_pins(self):
+        self.assertIsNone(self.clf.literal(5, "number", ("T", "Amount")))
+        self.assertEqual(self.clf.literal(32, "number", ("T", "Amount")), "T[Amount]")
+        self.assertEqual(self.clf.literal(float("nan"), "number", ("T", "Amount")), "T[Amount]")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -516,7 +516,7 @@ def load_model(definition_dir: str, texts: dict | None = None, *, root: str | No
             elif node.kind == "column" and node.parent and node.parent.kind == "table":
                 t = model.tables.setdefault(node.parent.name, Table(node.parent.name, relp))
                 t.columns[node.name] = Column(
-                    t.name, node.name, node.props.get("dataType", "").strip(), any(r.kind == "dax" for r in doc.regions_for(node)),
+                    t.name, node.name, node.props.get("dataType", "").strip(), any(r.kind == "dax" and r.prop == "expression" for r in doc.regions_for(node)),
                     unquote(node.props.get("sourceColumn", "").strip()), unquote(node.props.get("sortByColumn", "").strip()),
                     node.flag("isHidden"), node)
             elif node.kind == "measure" and node.parent and node.parent.kind == "table":

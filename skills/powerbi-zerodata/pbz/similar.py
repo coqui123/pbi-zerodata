@@ -4,7 +4,7 @@ canon(): significant tokens with functions uppercased, names casefolded, bare [x
 the measure, numbers as exact decimals, strings and mirror tokens as opaque literal slots, VAR names renamed
 $v1.., outer parentheses and a trivial `VAR x = E RETURN x` stripped. A filterless top-level
 CALCULATE(E) is stripped for candidate discovery only (it performs context transition), never for
-"identical". Groups: identical (same canon, literals compared exactly), alias (the body is one other
+"identical" or "alias". Groups: identical (same canon, literals compared exactly), alias (the body is one other
 measure), same_shape (same canon once literals, columns and measures become slots: a calculation
 group candidate). Fuzzy pairs (difflib) are blocked by shared token 3-grams. Literal values are never
 shown, only that a literal differs.
@@ -1085,7 +1085,7 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
     aliases = []
     alias_pairs = set()
     for m in ms:
-        d = disc[id(m)]
+        d = canons[id(m)]
         if len(d.toks) == 1 and d.toks[0][1] == "meas" and d.toks[0][2].lower() != lab[id(m)].lower():
             aliases.append({"measure": lab[id(m)], "table": m.table, "alias_of": d.toks[0][2]})
             alias_pairs.add(frozenset((lab[id(m)].lower(), d.toks[0][2].lower())))

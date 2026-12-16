@@ -1017,6 +1017,24 @@ def main() -> int:
     mk = run(main_p, labels="measure-killer", scope="report")
     check(mk["report"]["grade"] in bpa.LABELS["measure-killer"] and "model" not in mk, "labels / scope output")
 
+    # --- A-bpa-6: imported (Tabular Editor) rules evaluate model views only, so a report-only scope
+    # refuses them instead of emitting scoped-out model findings
+    te_path = os.path.join(tmp, "te_rules.json")
+    with open(te_path, "w", encoding="utf-8") as f:
+        json.dump({"Rules": [{"ID": "CUSTOM1", "Name": "custom one", "Scope": "Measure", "Severity": 2,
+                              "Expression": 'Name = "Total Amount"'}]}, f)
+    try:
+        rep = bpa.run(ws, main_p, scope="report", import_rules=te_path)
+    except common.PbzError as e:
+        check(e.code == "BAD_REQUEST", f"A-bpa-6: report scope with imported rules raised {e.code}, not BAD_REQUEST")
+    else:
+        check(False, "A-bpa-6: report scope with imported rules was not refused; findings "
+              f"{[(f['rule'], f['scope']) for f in rep['findings'] if f['category'] == 'custom']}")
+    imp = run(main_p, scope="model", import_rules=te_path)
+    check(any(f["rule"] == "CUSTOM1" and f["object"] == "Total Amount" and f["scope"] == "model"
+              for f in imp["findings"]), "A-bpa-6 control: model scope lost the custom finding")
+    check(imp["model"]["by_rule"].get("CUSTOM1") == 1, f"A-bpa-6 control: model.by_rule {imp['model']['by_rule']}")
+
     # --- name matching, catalog shape, no values anywhere
     check(bpa.words("DimDate") == ["dim", "date"] and bpa.words("Updates") == ["updates"]
           and bpa.words("FYMonth") == ["fy", "month"] and "city" not in bpa.words("Capacity"), "word splitting")

@@ -174,6 +174,19 @@ def check_param_types(check):
             check(e.code == "BAD_REQUEST", f"A-modeling-4: {params}: {e.code} (want BAD_REQUEST)")
 
 
+def check_unknown_equals_prop(check):
+    """A-tmdl-4: only the column's own expression makes it calculated; an unknown `prop = value`
+    child property (tokenized as a DAX region, fail-closed) does not."""
+    text = ("table T\n"
+            "\tcolumn Plain\n\t\tdataType: string\n\t\tsourceColumn: Plain\n\t\tsomeFutureProp = \"x\"\n"
+            "\tcolumn Calc = 1 + 2\n\t\tdataType: int64\n")
+    t = tmdl.load_model("", {"tables/T.tmdl": text}).tables["T"]
+    plain = t.columns["Plain"]
+    check(not plain.calculated,
+          f"A-tmdl-4: data column with an unknown equals-prop is calculated (expr {plain.node.expr})")
+    check(t.columns["Calc"].calculated, "A-tmdl-4 control: declared calculated column lost its calculated flag")
+
+
 def check_unstated_compat(check):
     """A-modeling-1: an unstated compatibility level refuses the three guarded write
     paths (format_expression set path, function_add, function_import) with the
@@ -347,6 +360,7 @@ def main() -> int:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
     check_param_types(check)
+    check_unknown_equals_prop(check)
     check_unstated_compat(check)
     check_lint_casing(check)
 
