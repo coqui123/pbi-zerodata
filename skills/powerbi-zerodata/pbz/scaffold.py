@@ -196,9 +196,14 @@ def calc_group(ws, project, name: str, date_col: str, items: list[str], preceden
         raise PbzError("NOT_FOUND", "--date must be an existing 'Table'[Column]")
     dt, dc = m.group(1).replace("''", "'"), m.group(2)
     date_ref = f"{lexers.dax_table_name(dt)}[{dc.replace(']', ']]')}]"
+    if not items:
+        raise PbzError("BAD_REQUEST", "items needs at least one of: " + ", ".join(TI_ITEMS))
     bad = [i for i in items if i not in TI_ITEMS]
     if bad:
         raise PbzError("BAD_REQUEST", "items must be from: " + ", ".join(TI_ITEMS))
+    duplicates = sorted({i for i in items if items.count(i) > 1})
+    if duplicates:
+        raise PbzError("BAD_REQUEST", "duplicate items: " + ", ".join(duplicates))
     used = {int(p.strip()) for t in model.tables.values() for c in (t.node.children if t.node else [])
             if c.kind == "calculationGroup" for p in [c.props.get("precedence", "0")] if p.strip().isdigit()}
     prec = precedence if precedence is not None else (max(used) + 1 if used else 1)
