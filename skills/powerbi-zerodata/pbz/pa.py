@@ -24,7 +24,7 @@ def _band(ms) -> str:
         return "UNAVAILABLE"
     try:
         value = float(ms)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "UNAVAILABLE"
     if not math.isfinite(value) or value < 0:
         return "UNAVAILABLE"

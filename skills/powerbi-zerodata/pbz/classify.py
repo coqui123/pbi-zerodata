@@ -422,7 +422,7 @@ class Classifier:
         if vtype == "number" and column and cls not in ("date",):
             try:
                 small = float(value) == int(float(value)) and 0 <= float(value) <= 31
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 small = False
             return None if small else self.label(*column)
         return None
