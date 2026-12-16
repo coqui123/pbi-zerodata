@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 SKILL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SKILL))
-from pbz import desktop, evidence, handoff
+from pbz import common, desktop, evidence, handoff
 from pbz.common import PbzError
 
 
@@ -229,6 +230,86 @@ class HandoffTests(unittest.TestCase):
         self.push('002');third=self.build();self.assertNotEqual(third['packet'],first['packet'])
         self.assertEqual(packet.read_bytes(),original)
         self.assertEqual(alias.read_text(encoding='utf-8').count('Reviewer synthetic note'),1)
+
+    def page_json(self):
+        return Path(self.project.mirror_report, 'definition', 'pages', 'page', 'page.json')
+
+    def test_missing_page_json_uses_page_id(self):
+        self.page_json().unlink()
+        self.push('001')
+        out = self.build()
+        self.assertIn('## page\n', out['checklist'])
+        self.assertIn('- [ ] page settings changed:', out['checklist'])
+
+    def test_missing_page_directory_uses_page_id(self):
+        shutil.rmtree(self.page_json().parent)
+        self.push('001')
+        out = self.build()
+        self.assertIn('## page\n', out['checklist'])
+        self.assertIn('- [ ] page settings changed:', out['checklist'])
+
+    def test_present_page_json_uses_display_name(self):
+        self.push('001')
+        out = self.build()
+        self.assertIn('## Page\n', out['checklist'])
+        self.assertNotIn('## page\n', out['checklist'])
+
+    def test_unsafe_page_json_path_still_raises(self):
+        page = self.page_json()
+        page.unlink()
+        page.mkdir()
+        self.push('001')
+        with self.assertRaises(PbzError) as ctx:
+            self.build()
+        self.assertEqual(ctx.exception.code, 'UNSAFE_PATH')
+
+    def test_regular_file_page_ancestor_still_raises(self):
+        page_dir = self.page_json().parent
+        shutil.rmtree(page_dir)
+        page_dir.write_text('synthetic', encoding='utf-8')
+        self.push('001')
+        with self.assertRaises(PbzError) as ctx:
+            self.build()
+        self.assertEqual(ctx.exception.code, 'UNSAFE_PATH')
+
+    def test_page_json_lstat_permission_error_still_raises(self):
+        self.push('001')
+        target = os.fspath(self.page_json())
+        real_lstat = os.lstat
+
+        def denied(path, *args, **kwargs):
+            if os.fspath(path) == target:
+                raise PermissionError('synthetic denial')
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(os, 'lstat', side_effect=denied):
+            with self.assertRaises(PbzError) as ctx:
+                self.build()
+        self.assertEqual(ctx.exception.code, 'UNSAFE_PATH')
+
+    def test_page_json_deleted_during_checked_read_still_raises(self):
+        self.push('001')
+        target = os.fspath(self.page_json())
+        calls = []
+
+        def delete_target(path):
+            if os.fspath(path) == target:
+                calls.append(path)
+                if len(calls) == 1:
+                    os.unlink(path)
+
+        previous = common._read_checked_hook
+        common._read_checked_hook = delete_target
+        raised = None
+        try:
+            self.build()
+        except PbzError as exc:
+            raised = exc
+        finally:
+            common._read_checked_hook = previous
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(raised)
+        self.assertEqual(raised.code, 'UNSAFE_PATH')
 
     def test_acceptance_requires_matching_revision(self):
         self.push('001');self.build()
