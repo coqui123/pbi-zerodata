@@ -51,6 +51,212 @@ def main() -> int:
         import shutil
         shutil.rmtree(td, ignore_errors=True)
 
+    # ------------------------------------------------- malformed documents (PKG-N-05)
+    # Synthetic mirrors: a malformed JSON value must not crash the read-only
+    # audit. Each case collects its exception as a named failure so the red
+    # witness lists every guard crash instead of aborting main().
+    def synth_write(path, doc):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(doc if isinstance(doc, str) else json.dumps(doc) + "\n")
+
+    def synth_card(**over):
+        doc = {"name": "card1",
+               "position": {"x": 0, "y": 0, "width": 200, "height": 100, "tabOrder": 0},
+               "visual": {"visualType": "card"}}
+        doc.update(over)
+        return doc
+
+    def synth(pages_json, page_docs=None, visual_docs=None, mobile_docs=None):
+        root = tempfile.mkdtemp(prefix="pbz-a11y-synth-")
+        ws2 = common.Workspace(root)
+        synth_write(os.path.join(root, "Mini.pbip"), "{}")
+        project2 = common.Project(ws2, "Mini")
+        pages_dir = os.path.join(project2.mirror_report, "definition", "pages")
+        synth_write(os.path.join(pages_dir, "pages.json"), pages_json)
+        for pid in ("PageA", "PageB", "PageC"):
+            if pid == "PageC" and not (page_docs and pid in page_docs):
+                continue
+            page_doc = (page_docs or {}).get(
+                pid, {"name": pid, "displayName": pid, "width": 1280, "height": 720})
+            synth_write(os.path.join(pages_dir, pid, "page.json"), page_doc)
+            visual_doc = (visual_docs or {}).get(pid, synth_card())
+            synth_write(os.path.join(pages_dir, pid, "visuals", "card1", "visual.json"),
+                        visual_doc)
+            if mobile_docs and pid in mobile_docs:
+                synth_write(os.path.join(pages_dir, pid, "visuals", "card1", "mobile.json"),
+                            mobile_docs[pid])
+        return ws2, project2
+
+    def synth_case(name, fn):
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - collected as a named failure
+            fails.append(f"{name}: {type(exc).__name__}: {exc}")
+
+    def synth_audit(pages_json, **kw):
+        ws2, project2 = synth(pages_json, **kw)
+        return a11y.audit(ws2, project2)
+
+    valid = synth_audit({"pageOrder": ["PageA", "PageB"]})
+
+    def case_page_order_int():
+        got = synth_audit({"pageOrder": 5})
+        check(got == valid, f"int pageOrder audit differs from valid: {got['summary']}")
+    synth_case("pageOrder int", case_page_order_int)
+
+    def case_pages_json_list():
+        got = synth_audit(["PageA"])
+        check(got == valid, f"list pages.json audit differs from valid: {got['summary']}")
+    synth_case("pages.json list", case_pages_json_list)
+
+    def case_page_json_list():
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          page_docs={"PageB": ["PageB"]})
+        check(got["pages"] == 1 and got["visuals"] == 1,
+              f"list page.json not skipped: pages={got['pages']} visuals={got['visuals']}")
+        check(all(f["page"] == "PageA" for f in got["findings"]),
+              "list page.json: findings from the skipped page remain")
+    synth_case("page.json list", case_page_json_list)
+
+    def case_visual_json_list():
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          visual_docs={"PageB": ["card1"]})
+        check(got["pages"] == 2 and got["visuals"] == 1,
+              f"list visual.json not skipped: pages={got['pages']} visuals={got['visuals']}")
+        check(any(f["code"] == "A11Y_ALT_TEXT_MISSING" and f["page"] == "PageA"
+                  for f in got["findings"]),
+              "list visual.json: PageA findings lost")
+    synth_case("visual.json list", case_visual_json_list)
+
+    def case_page_binding_int():
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          page_docs={"PageA": {"name": "PageA", "displayName": "PageA",
+                                               "width": 1280, "height": 720,
+                                               "pageBinding": 5}})
+        check(got == valid, f"int pageBinding audit differs from valid: {got['summary']}")
+    synth_case("pageBinding int", case_page_binding_int)
+
+    def title_case(title):
+        card = synth_card()
+        card["visual"]["visualContainerObjects"] = {"title": title}
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          visual_docs={"PageA": card})
+        check(not any(f["code"] == "A11Y_TITLE_HIDDEN" for f in got["findings"]),
+              "malformed title produced A11Y_TITLE_HIDDEN")
+        check(any(f["code"] == "A11Y_ALT_TEXT_MISSING" and f["page"] == "PageA"
+                  for f in got["findings"]),
+              "malformed title: alt-text finding lost")
+    synth_case("title entry int", lambda: title_case([5]))
+    synth_case("title properties int", lambda: title_case([{"properties": 5}]))
+
+    def visual_type_case(vt):
+        card = synth_card()
+        card["visual"]["visualType"] = vt
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          visual_docs={"PageB": card})
+        check(got["visuals"] == 2, f"unhashable visualType not counted: {got['visuals']}")
+        check(not any(f["page"] == "PageB" and f["code"].startswith("A11Y_ALT_TEXT")
+                      for f in got["findings"]),
+              "unhashable visualType produced data-visual findings")
+    synth_case("visualType list", lambda: visual_type_case(["card"]))
+    synth_case("visualType dict", lambda: visual_type_case({"t": "card"}))
+
+    def parent_group_case(group):
+        card = synth_card(parentGroupName=group)
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          visual_docs={"PageB": card})
+        check(got == valid, f"unhashable parentGroupName differs from ungrouped: {got['summary']}")
+    synth_case("parentGroupName list", lambda: parent_group_case(["G"]))
+    synth_case("parentGroupName dict", lambda: parent_group_case({"id": "G"}))
+
+    def case_valid_order_control():
+        got = synth_audit({"pageOrder": ["PageB", "PageA"]})
+        order = [f["page"] for f in got["findings"]
+                 if f["code"] == "A11Y_ALT_TEXT_MISSING"]
+        check(order == ["PageB", "PageA"], f"valid pageOrder not followed: {order}")
+    synth_case("valid pageOrder control", case_valid_order_control)
+
+    def case_string_page_order_control():
+        got = synth_audit({"pageOrder": "PageBPageA"})
+        check(got == valid, f"string pageOrder differs from directory order: {got['summary']}")
+    synth_case("string pageOrder control", case_string_page_order_control)
+
+    def case_dict_page_order_declared():
+        got = synth_audit({"pageOrder": {"PageB": 1, "PageA": 1}})
+        check(got == valid,
+              f"dict pageOrder not normalized to directory order: {got['summary']}")
+    synth_case("dict pageOrder normalization", case_dict_page_order_declared)
+
+    def case_repeated_page_id_declared():
+        root = tempfile.mkdtemp(prefix="pbz-a11y-synth-")
+        ws2 = common.Workspace(root)
+        synth_write(os.path.join(root, "Mini.pbip"), "{}")
+        project2 = common.Project(ws2, "Mini")
+        pages_dir = os.path.join(project2.mirror_report, "definition", "pages")
+        synth_write(os.path.join(pages_dir, "pages.json"), {"pageOrder": "AA"})
+        synth_write(os.path.join(pages_dir, "A", "page.json"),
+                    {"name": "A", "displayName": "A", "width": 1280, "height": 720})
+        synth_write(os.path.join(pages_dir, "A", "visuals", "card1", "visual.json"),
+                    synth_card())
+        got = a11y.audit(ws2, project2)
+        synth_write(os.path.join(pages_dir, "pages.json"), {"pageOrder": ["A"]})
+        want = a11y.audit(ws2, project2)
+        check(got == want and got["pages"] == 1 and got["visuals"] == 1,
+              f"repeated page id audited more than once: pages={got['pages']} "
+              f"visuals={got['visuals']} summary={got['summary']}")
+    synth_case("repeated single-character page id", case_repeated_page_id_declared)
+
+    def case_int_visual_type_control():
+        card = synth_card()
+        card["visual"]["visualType"] = 5
+        got = synth_audit({"pageOrder": ["PageA", "PageB"]},
+                          visual_docs={"PageB": card})
+        check(any(f["code"] == "A11Y_ALT_TEXT_MISSING" and f["page"] == "PageB"
+                  for f in got["findings"]),
+              "int visualType lost its alt-text finding")
+    synth_case("int visualType control", case_int_visual_type_control)
+
+    def mobile_case(pages_json, **kw):
+        ws2, project2 = synth(pages_json, **kw)
+        out = a11y.mobile(ws2, project2, "PageA", "all")
+        written = os.path.join(project2.mirror_report, "definition", "pages", "PageA",
+                               "visuals", "card1", "mobile.json")
+        check(os.path.isfile(written) and out["placed"],
+              f"mobile placement wrote nothing: {out}")
+    synth_case("mobile int pageOrder", lambda: mobile_case({"pageOrder": 5}))
+    synth_case("mobile list page.json on non-target page",
+               lambda: mobile_case({"pageOrder": ["PageA", "PageB"]},
+                                   page_docs={"PageB": ["PageB"]}))
+    synth_case("mobile list visual.json on non-target page",
+               lambda: mobile_case({"pageOrder": ["PageA", "PageB"]},
+                                   visual_docs={"PageB": ["card1"]}))
+
+    def case_mobile_schema_tie():
+        schema = ("https://developer.microsoft.com/json-schemas/fabric/item/report/"
+                  "definition/visualContainerMobileState/{}/schema.json")
+        ws2, project2 = synth(
+            {"pageOrder": {"PageB": 1, "PageA": 1}},
+            page_docs={"PageA": {"name": "PageA", "displayName": "PageA",
+                                 "width": 1280, "height": 720},
+                       "PageB": {"name": "PageB", "displayName": "PageB",
+                                 "width": 1280, "height": 720},
+                       "PageC": {"name": "PageC", "displayName": "PageC",
+                                 "width": 1280, "height": 720}},
+            mobile_docs={"PageA": {"$schema": schema.format("2.0.0"),
+                                   "position": {"x": 0, "y": 0, "width": 320, "height": 100}},
+                         "PageB": {"$schema": schema.format("2.1.0"),
+                                   "position": {"x": 0, "y": 0, "width": 320, "height": 100}}})
+        a11y.mobile(ws2, project2, "PageC", "all")
+        written = os.path.join(project2.mirror_report, "definition", "pages", "PageC",
+                               "visuals", "card1", "mobile.json")
+        with open(written, encoding="utf-8") as handle:
+            got_schema = json.load(handle)["$schema"]
+        check(got_schema == schema.format("2.0.0"),
+              f"mobile schema tie wrote {got_schema}, want the 2.0.0 schema")
+    synth_case("mobile schema tie", case_mobile_schema_tie)
+
+
     def refused(fn, *args, code, **kw):
         try:
             fn(*args, **kw)
