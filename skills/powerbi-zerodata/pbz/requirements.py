@@ -173,6 +173,17 @@ def import_spec(ws, project, spec):
 def status(ws, project):
     ledger = _load(ws, project)
     live = _binding(ws, project, strict=False, need_sync=False)
+    # Effective acceptance is the least fixed point: own acceptance bound to live and every dependency
+    # already effectively accepted. Cycles and unknown dependencies never bootstrap acceptance.
+    accepted: set = set()
+    grew = True
+    while grew:
+        grew = False
+        for ident, task in ledger["tasks"].items():
+            if ident not in accepted and _bound(task.get("accepted_revision"), live) \
+                    and all(dep in accepted for dep in task["depends_on"]):
+                accepted.add(ident)
+                grew = True
     result = []
     for ident, task in ledger["tasks"].items():
         proof = task.get("verification") or {}
@@ -182,8 +193,10 @@ def status(ws, project):
                 state = "VERIFIED" if proof.get("passed") else "INCOMPLETE"
             else:
                 state = "STALE"
-        if task.get("accepted_revision"):
-            state = "ACCEPTED" if _bound(task.get("accepted_revision"), live) else "STALE"
+        if ident in accepted:
+            state = "ACCEPTED"
+        elif task.get("accepted_revision") and not _bound(task.get("accepted_revision"), live):
+            state = "STALE"
         result.append({"id": ident, "status": state, "cells": task["cells"], "required_checks": task["required_checks"],
                        "depends_on": task["depends_on"], "human_review": "ACCEPTED" if state == "ACCEPTED" else "PENDING"})
     return {"verb": "requirements status", "revision": None if live is None else live["mirror"], "tasks": result}

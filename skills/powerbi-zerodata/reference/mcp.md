@@ -163,3 +163,10 @@ Exceeding a budget returns `OUTPUT_LIMIT` without partial output and terminates
 the subprocess tree. Both `OUTPUT_LIMIT` and `TIMEOUT` report `outcome: UNKNOWN`
 for a tool that can write, with a hint to inspect its journal using `recover`
 before retrying. A killed writer may already have changed files.
+
+Incoming messages have one budget: 8 MiB of payload bytes per JSON-RPC line, not
+counting the line terminator (LF or CRLF); surrounding whitespace counts. An
+oversized line is never parsed: the server discards the rest of it in bounded
+chunks, answers with one error `-32600` ("message too large", id null), and serves
+the next line. Executable requests stay far smaller, since each tool argument
+becomes one command-line argument for the verb.

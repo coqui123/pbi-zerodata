@@ -389,6 +389,79 @@ class RequirementsHonestyTests(unittest.TestCase):
                 requirements.verify(self.ws, self.project, "R2")
         self.assertEqual(caught.exception.code, "CONFLICT")
 
+    # A-requirements-3: reported acceptance is transitive. A task is ACCEPTED only when its own
+    # acceptance is bound to the live revision and every declared dependency exists and is itself
+    # effectively accepted (least fixed point: cycles and unknown ids never bootstrap acceptance).
+
+    def _accept(self, ident):
+        with patch("pbz.requirements._human_terminal", return_value=True):
+            return requirements.accept(self.ws, self.project, ident, human=True)
+
+    def _verify(self, ident):
+        with patch("pbz.checks.run_checks", self._pass()):
+            self.ran = []
+            return requirements.verify(self.ws, self.project, ident)
+
+    def _rows(self):
+        return {t["id"]: (t["status"], t["human_review"]) for t in requirements.status(self.ws, self.project)["tasks"]}
+
+    def test_reverified_dependency_demotes_dependent(self):
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2", checks=[CHECK], deps=["R1"])])
+        self.assertEqual(self._verify("R1")["result"], "VERIFIED")
+        self._accept("R1")
+        self.assertEqual(self._verify("R2")["result"], "VERIFIED")
+        self._accept("R2")
+        self.assertEqual(self._rows(), {"R1": ("ACCEPTED", "ACCEPTED"), "R2": ("ACCEPTED", "ACCEPTED")})
+        self.assertEqual(self._verify("R1")["result"], "VERIFIED")
+        # R2 keeps its own bound acceptance record but falls back to its verification-derived state.
+        self.assertEqual(self._rows(), {"R1": ("VERIFIED", "PENDING"), "R2": ("VERIFIED", "PENDING")})
+
+    def test_malformed_ledger_dependencies_never_bootstrap_acceptance(self):
+        idents = ["S", "X", "Y", "Z", "U", "K"]
+        self._import([self._task(i) for i in idents])
+        for ident in idents:
+            self._accept(ident)
+        self.assertEqual(set(self._rows().values()), {("ACCEPTED", "ACCEPTED")})
+        edits = {"S": ["S"],          # self-cycle
+                 "X": ["Y"], "Y": ["X"],  # two-task cycle
+                 "Z": ["X"],          # depends on a cycle
+                 "U": ["Ghost"]}      # unknown dependency
+        path = requirements._path(self.ws, self.project)
+        ledger = json.loads(Path(path).read_text(encoding="utf-8"))
+        for ident, deps in edits.items():
+            ledger["tasks"][ident]["depends_on"] = deps
+        Path(path).write_text(json.dumps(ledger), encoding="utf-8")
+        (secret,) = [p for p in self.store if p.endswith(".bin")]
+        private = json.loads(self.store[secret].decode())
+        for ident, deps in edits.items():
+            private[ident]["depends_on"] = deps
+        self.protect(secret, json.dumps(private).encode())
+        before = Path(path).read_bytes()
+        rows = self._rows()
+        self.assertEqual(Path(path).read_bytes(), before)
+        self.assertEqual(rows, {**{i: ("OPEN", "PENDING") for i in edits}, "K": ("ACCEPTED", "ACCEPTED")})
+
+    def test_class_transitive_chain_demotes_and_restores(self):
+        """Class-level: a reported status claims no more than was evaluated, through a three-deep chain."""
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2", deps=["R1"]),
+                      self._task("R3", deps=["R2"]), self._task("R4", deps=["R2"])])
+        self._verify("R1")
+        for ident in ("R1", "R2", "R3"):
+            self._accept(ident)
+        self.assertEqual({k: v for k, v in self._rows().items() if k != "R4"},
+                         {i: ("ACCEPTED", "ACCEPTED") for i in ("R1", "R2", "R3")})
+        self._verify("R1")
+        rows = self._rows()
+        self.assertEqual(rows["R1"], ("VERIFIED", "PENDING"))
+        self.assertEqual(rows["R2"], ("OPEN", "PENDING"))
+        self.assertEqual(rows["R3"], ("OPEN", "PENDING"))
+        # accept() still reads R2's raw bound acceptance, so accepting R4 succeeds; status demotes it.
+        self.assertEqual(self._accept("R4")["result"], "ACCEPTED")
+        self.assertEqual(self._rows()["R4"], ("OPEN", "PENDING"))
+        # Re-accepting R1 at the same revision restores every dependent bound to that revision.
+        self._accept("R1")
+        self.assertEqual(self._rows(), {i: ("ACCEPTED", "ACCEPTED") for i in ("R1", "R2", "R3", "R4")})
+
 
 if __name__ == "__main__":
     unittest.main()
