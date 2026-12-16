@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 
 from . import tmdl, tokens
 from .common import (PbzError, _workspace_root, anchor_mirror, commit_bytes, pbz_state_path,
@@ -14,6 +15,31 @@ from .describe import field_usage
 
 START = "<!-- pbz:generated:start -->"
 END = "<!-- pbz:generated:end -->"
+
+
+def _page_json_present(path: str, root: str) -> bool:
+    """True if present; False only for FileNotFoundError absence after preflight."""
+    preflight_regular(path, root=root)
+    rel = os.path.relpath(path, root)
+    parts = rel.split(os.sep)
+    current = root
+    for part in parts[:-1]:
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise PbzError("UNSAFE_PATH", "refusing to write through a link") from None
+        if not stat.S_ISDIR(info.st_mode):
+            raise PbzError("UNSAFE_PATH", "refusing to write through a link")
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise PbzError("UNSAFE_PATH", "refusing to write through a link") from None
+    return True
 
 
 def _checked_text(path: str, root: str, *, sig: bool) -> str | None:
@@ -207,13 +233,17 @@ def build(ws, project, include_all: bool = False) -> dict:
                     continue
                 pjson = os.path.join(project.mirror_report, "definition", "pages", pid, "page.json")
                 pname = pid
-                try:
-                    raw = read_checked(pjson, root=ws.mirror)
-                    pname = json.loads(raw.decode("utf-8-sig")).get("displayName", pid)
-                except PbzError:
-                    raise
-                except (OSError, ValueError, UnicodeError):
-                    pass
+                if _page_json_present(pjson, ws.mirror):
+                    try:
+                        raw = read_checked(pjson, root=ws.mirror)
+                    except PbzError:
+                        raise
+                    except OSError:
+                        raise PbzError("UNSAFE_PATH", "refusing to write through a link") from None
+                    try:
+                        pname = json.loads(raw.decode("utf-8-sig")).get("displayName", pid)
+                    except (ValueError, UnicodeError):
+                        pass
                 if vid:
                     item = f"{vid}: layout/format/binding changed"
                     if _page_segment(vid):
