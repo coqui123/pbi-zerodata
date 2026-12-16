@@ -645,6 +645,20 @@ def main() -> int:
             {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": "1", "Percent": 0}}}}}})],
         "v_guard_strpercent": [entry({"backColor": DARK_BG, "fontColor":
             {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": "0"}}}}}})],
+        "v_wrap_outer": [entry({"backColor": dict(DARK_BG, Extra=1),
+                                "fontColor": solid("#FFFFFF")})],
+        "v_wrap_solid": [entry({"backColor": {"solid": {
+            "color": DARK_BG["solid"]["color"], "extra": 1}},
+                                "fontColor": solid("#FFFFFF")})],
+        "v_wrap_color": [entry({"backColor": {"solid": {"color": {
+            "expr": DARK_BG["solid"]["color"]["expr"], "extra": 1}}},
+                                "fontColor": solid("#FFFFFF")})],
+        "v_wrap_expr": [entry({"backColor": {"solid": {"color": {"expr": dict(
+            DARK_BG["solid"]["color"]["expr"], Other={})}}},
+                               "fontColor": solid("#FFFFFF")})],
+        "v_wrap_grad": [entry({"backColor": dict(
+            grad([(-50, "#8B0000"), (150, "#FFFFFF")]), Extra=1),
+                               "fontColor": solid("#FFFFFF")})],
     }
     fixtures["v_badbg_operandextra"][0]["properties"]["backColor"]["solid"]["color"]["expr"][
         "Conditional"]["Cases"][0]["Condition"]["Comparison"]["Left"] = dict(MEAS, Extra=1)
@@ -1494,6 +1508,35 @@ def main() -> int:
     check(pdoc4["objects"]["outspace"][0]["properties"]["color"] == solid("#112233"),
           f"N-06 wallpaper recognized color set: {pdoc4.get('objects')}")
 
+    # Malformed outer wrappers inspect as (complex); edits still refuse byte-identical.
+    for vid in ("v_wrap_outer", "v_wrap_solid", "v_wrap_color", "v_wrap_expr", "v_wrap_grad"):
+        rows = show4(vid)
+        check(any("values.backColor" in r and "(complex)" in r for r in rows)
+              and all("(unsupported conditional" not in r and "(unsupported gradient" not in r
+                      for r in rows),
+              f"N-06 malformed wrapper inspection {vid}: {rows}")
+        refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+    # A resolved non-color fontColor property keeps ordinary handling, combined
+    # assignments included, with no --series requirement for match:-looking text.
+    real_objects_for = style._objects_for
+    style._objects_for = lambda ws, project, vt: (
+        {"values": {"fontColor": "text", "fontSize": "numeric"}}, "contract")
+    try:
+        do4("v_light", sets=["values.fontColor=match:backColor:foo:bar", "values.fontSize=14"])
+        check(props4("v_light").get("fontColor") ==
+              {"expr": {"Literal": {"Value": "'match:backColor:foo:bar'"}}},
+              f"N-06 non-color fontColor text: {props4('v_light').get('fontColor')}")
+        check(props4("v_light").get("fontSize") ==
+              {"expr": {"Literal": {"Value": "14D"}}},
+              f"N-06 non-color combined fontSize: {props4('v_light').get('fontSize')}")
+        do4("v_light", sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+        check(props4("v_light").get("fontColor") ==
+              {"expr": {"Literal": {"Value":
+               "'rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A'"}}},
+              f"N-06 non-color fontColor rules text: {props4('v_light').get('fontColor')}")
+    finally:
+        style._objects_for = real_objects_for
+
     # Privacy diagnostics run while the conditional-expression, string-literal, and
     # unknown-expression-key canary fixtures are still present. Structural errors are
     # allowed; canary disclosure is not.
@@ -1526,7 +1569,8 @@ def main() -> int:
                 "v_kindbool", "v_kindfloat", "v_kindstr", "v_kindfont",
                 "v_guard_boolcolorid", "v_guard_boolpercent",
                 "v_guard_tokenmeasure", "v_guard_extrawrap", "v_kindfontfloat", "v_kindfontstr",
-                "v_guard_floatcolorid", "v_guard_strcolorid", "v_guard_strpercent"):
+                "v_guard_floatcolorid", "v_guard_strcolorid", "v_guard_strpercent",
+                "v_wrap_outer", "v_wrap_solid", "v_wrap_color", "v_wrap_expr", "v_wrap_grad"):
         _shutil.rmtree(os.path.dirname(mpath4(vid)), ignore_errors=True)
     check(not [f for f in validate.run_mirror(ws4, project4) if f["severity"] == "error"],
           f"N-06 edited fixture fails mirror validation: {validate.run_mirror(ws4, project4)}")
