@@ -628,8 +628,7 @@ def schema_availability_checks(check):
         ("non-dict", b"[1, 2]"),
         ("absent-schema", b"{}"),
         ("non-string-schema", b'{"$schema": 340}'),
-        ("near-miss-url", json.dumps(
-             {"$schema": (url % "3.4.0").replace("https://", "http://")}).encode()),
+        ("near-miss-url", json.dumps({"$schema": (url % "3.4.0") + "\n"}).encode()),
         ("non-report-kind", json.dumps({"$schema":
             "https://developer.microsoft.com/json-schemas/fabric/item/report/"
             "definition/page/2.1.0/schema.json"}).encode()),
