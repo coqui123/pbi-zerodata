@@ -71,7 +71,9 @@ def _pages(project) -> list[tuple[str, str, dict, str]]:
     meta = os.path.join(pdir, "pages.json")
     if os.path.exists(meta):
         try:
-            order = list(json.loads(read_definition_text(meta)[0]).get("pageOrder") or [])
+            doc = json.loads(read_definition_text(meta)[0])
+            order = doc.get("pageOrder") if isinstance(doc, dict) else None
+            order = list(order) if isinstance(order, list) else []
         except ValueError:
             order = []
     order = [p for p in order if _page_segment(p)]
@@ -85,6 +87,8 @@ def _pages(project) -> list[tuple[str, str, dict, str]]:
         try:
             page = json.loads(read_definition_text(pj)[0])
         except ValueError:
+            continue
+        if not isinstance(page, dict):
             continue
         out.append((pid, page.get("displayName") or pid, page, os.path.join(pdir, pid)))
     return out
@@ -203,11 +207,17 @@ def _visuals(page_dir: str) -> list[dict]:
             doc = json.loads(read_definition_text(path)[0])
         except (OSError, ValueError):
             continue
+        if not isinstance(doc, dict):
+            continue
         body = doc.get("visual") if isinstance(doc.get("visual"), dict) else None
         vt = body.get("visualType") if body else ("group" if "visualGroup" in doc else "?")
+        if isinstance(vt, (list, dict)):
+            vt = "?"
         pos = doc.get("position") if isinstance(doc.get("position"), dict) else {}
+        group = doc.get("parentGroupName")
         out.append({"id": vid, "type": vt, "doc": doc, "body": body or {}, "pos": pos, "path": path,
-                    "hidden": doc.get("isHidden") is True, "group": doc.get("parentGroupName") or "",
+                    "hidden": doc.get("isHidden") is True,
+                    "group": group if isinstance(group, str) else "",
                     "mobile": os.path.join(vdir, vid, "mobile.json")})
     return out
 
@@ -346,7 +356,8 @@ def audit(ws, project, page: str | None = None, min_font: float = 9.0) -> dict:
     for pid, pname, pjson, pdir in pages:
         vis = _visuals(pdir)
         n_vis += len(vis)
-        page_hidden = pjson.get("visibility") == "HiddenInViewMode" or (pjson.get("pageBinding") or {}).get("type") in ("Tooltip", "Drillthrough")
+        binding = pjson.get("pageBinding")
+        page_hidden = pjson.get("visibility") == "HiddenInViewMode" or (isinstance(binding, dict) and binding.get("type") in ("Tooltip", "Drillthrough"))
         for v in vis:
             body, vid = v["body"], v["id"]
             vco = body.get("visualContainerObjects") if isinstance(body.get("visualContainerObjects"), dict) else {}
@@ -366,7 +377,10 @@ def audit(ws, project, page: str | None = None, min_font: float = 9.0) -> dict:
                     elif len(text) > ALT_MAX:
                         add("warning", "A11Y_ALT_TEXT_LONG", pname, vid,
                             f"alt text is {len(text)} characters; Power BI keeps {ALT_MAX}", _hint_alt(pname, vid))
-                title = (vco.get("title") or [{}])[0].get("properties", {}) if isinstance(vco.get("title"), list) and vco.get("title") else {}
+                title_entries = vco.get("title")
+                title_entry = title_entries[0] if isinstance(title_entries, list) and title_entries else None
+                title = title_entry.get("properties") if isinstance(title_entry, dict) else None
+                title = title if isinstance(title, dict) else {}
                 if _lit(title.get("show")) == "false":
                     add("warning" if alt is None else "info", "A11Y_TITLE_HIDDEN", pname, vid,
                         "the title is switched off: screen readers announce titles",
