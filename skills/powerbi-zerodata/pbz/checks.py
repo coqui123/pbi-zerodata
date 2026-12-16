@@ -364,7 +364,7 @@ class _StateLock:
         return self
 
     def __exit__(self, *exc):
-        fd, path = self.fd, self.path
+        fd = self.fd
         self.fd = -1
         if fd >= 0:
             try:
@@ -375,11 +375,8 @@ class _StateLock:
                 os.close(fd)
             except OSError:
                 pass
-        if path and self.name is None:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        # The lock file is never unlinked, named or default: a waiter and a
+        # later contender must always lock the same inode.
         return False
 
 

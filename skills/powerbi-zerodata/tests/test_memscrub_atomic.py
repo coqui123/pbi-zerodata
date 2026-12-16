@@ -96,20 +96,43 @@ class MemscrubAtomicTests(unittest.TestCase):
 
     def test_mid_write_restores_notes(self):
         before = {p: open(p, "rb").read() for p in (self.a, self.b)}
+        eligible = {self.a, self.b}
         real = common.write_text
-        seen = {"n": 0}
+        calls = {"attempted": [], "completed": [], "failed": []}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
-            if path.replace("\\", "/").endswith(".md") and "memory-backup" not in path.replace("\\", "/"):
-                seen["n"] += 1
-                if seen["n"] > 1:
+            selected = (path.replace("\\", "/").endswith(".md")
+                        and "memory-backup" not in path.replace("\\", "/"))
+            if selected:
+                calls["attempted"].append(path)
+                if len(calls["attempted"]) > 1:
+                    calls["failed"].append(path)
                     raise OSError("mid")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            if selected:
+                with open(path, "rb") as f:
+                    calls["completed"].append((path, f.read()))
+            return result
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, self.notes, apply=True, human=True)
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual([path for path, _data in calls["completed"]],
+                         calls["attempted"][:1],
+                         "the first write did not complete first")
+        completed_path, completed_bytes = calls["completed"][0]
+        self.assertIn(completed_path, eligible)
+        self.assertNotIn("memory-backup", completed_path.replace("\\", "/"))
+        self.assertEqual(calls["failed"][0],
+                         (eligible - {completed_path}).pop(),
+                         "the failed write is not the other note")
+        self.assertNotEqual(completed_bytes, before[completed_path],
+                            "completed note content did not change")
+        self.assertNotIn(b"1000 hours", completed_bytes,
+                         "completed note content is not scrubbed")
         self.assertEqual({p: open(p, "rb").read() for p in before}, before)
 
     def test_short_temp_path_is_inside_approved_roots(self):

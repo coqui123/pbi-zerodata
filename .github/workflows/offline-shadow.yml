@@ -28,9 +28,6 @@ env:
   PYTHONIOENCODING: utf-8
 permissions:
   contents: read
-concurrency:
-  group: offline-shadow-${{ inputs.mode }}-${{ github.ref }}-${{ github.run_id }}
-  cancel-in-progress: false
 jobs:
   reference:
     if: inputs.mode == 'serial'
@@ -40,9 +37,6 @@ jobs:
       run:
         shell: pwsh
         working-directory: skills/powerbi-zerodata
-    concurrency:
-      group: shadow-reference-${{ github.run_id }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,9 +54,7 @@ jobs:
           dotnet nuget locals all --clear
       - run: python -m pip install --disable-pip-version-check jsonschema
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-      - env:
-          PBZ_CI_CONTROLS: ${{ inputs.controls }}
-        run: python tests/run_offline.py --report ci-results/serial.json --output-root "${{ runner.temp }}"
+      - run: python tests/run_offline.py --report ci-results/serial.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -98,9 +90,7 @@ jobs:
           dotnet nuget locals all --clear
       - run: python -m pip install --disable-pip-version-check jsonschema
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-      - env:
-          PBZ_CI_CONTROLS: ${{ inputs.controls }}
-        run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards 2 --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
+      - run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards 2 --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -129,12 +119,8 @@ jobs:
           Write-Host "reference job result: ${{ needs.reference.result }}"
           Write-Host "shard job result: ${{ needs.shard.result }}"
       - if: inputs.mode == 'serial'
-        env:
-          PBZ_CI_CONTROLS: ${{ inputs.controls }}
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence
       - if: inputs.mode == 'sharded'
-        env:
-          PBZ_CI_CONTROLS: ${{ inputs.controls }}
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only evidence
       - name: Reject unsuccessful or cancelled jobs
         if: always()

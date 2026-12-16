@@ -97,7 +97,7 @@ class WritersAtomicTests(unittest.TestCase):
             text = Path(os.path.join(project.mirror_model, "definition", "tables", f"{name}.tmdl")).read_text(encoding="utf-8")
             self.assertIn("1 + 2", text)
 
-    def test_refresh_policy_rolls_back_expressions(self):
+    def _refresh_project(self):
         ws, project = self._project()
         mdef = os.path.join(project.mirror_model, "definition")
         expr = os.path.join(mdef, "expressions.tmdl")
@@ -107,6 +107,10 @@ class WritersAtomicTests(unittest.TestCase):
                "\tcolumn When\n\t\tdataType: dateTime\n\t\tsourceColumn: When\n"
                "\tpartition Sales = m\n\t\tmode: import\n"
                "\t\tsource = let x = 1 in x\n")
+        return ws, project, mdef, expr
+
+    def test_refresh_policy_rolls_back_expressions(self):
+        ws, project, mdef, expr = self._refresh_project()
         before = _bytes(ws.mirror)
         boom, calls = _second_write_fault()
 
@@ -119,6 +123,28 @@ class WritersAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(Path(expr).read_text(encoding="utf-8"), "expression Kept = 1\n")
         self.assertNotIn("refreshPolicy", Path(os.path.join(mdef, "tables", "Sales.tmdl")).read_text(encoding="utf-8"))
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_refresh_policy_writes_both(self):
+        ws, project, mdef, expr = self._refresh_project()
+        before = _bytes(ws.mirror)
+        out = refreshpolicy.set_policy(ws, project, "Sales", "When", 1, "year", 1, "month")
+        self.assertEqual(out["status"], "CONFIGURED_NOT_REFRESH_VERIFIED")
+        self.assertEqual(out["parameters_created"], ["RangeStart", "RangeEnd"])
+        self.assertEqual(out["filter_step"], "ADDED")
+        self.assertEqual(out["store"], "1 year(s)")
+        self.assertEqual(out["refresh"], "1 month(s)")
+        sales = Path(os.path.join(mdef, "tables", "Sales.tmdl")).read_text(encoding="utf-8")
+        self.assertIn("refreshPolicy", sales)
+        self.assertIn("[When] >= RangeStart and [When] < RangeEnd", sales)
+        expressions = Path(expr).read_text(encoding="utf-8")
+        self.assertIn("expression Kept = 1", expressions)
+        self.assertIn("expression RangeStart =", expressions)
+        self.assertIn("expression RangeEnd =", expressions)
+        after = _bytes(ws.mirror)
+        changed = {os.path.basename(k) for k in set(before) | set(after)
+                   if before.get(k) != after.get(k)}
+        self.assertEqual(changed, {"Sales.tmdl", "expressions.tmdl"})
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
 

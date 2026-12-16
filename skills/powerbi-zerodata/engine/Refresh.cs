@@ -25,7 +25,9 @@ public static class Refresh
         var tables = req.StrList("tables");
         string dbName;
         var names = new List<string>();
-        var allowed = new HashSet<string>(StringComparer.Ordinal);
+        // One entry per distinct object (database, table, partition); multiplicity is
+        // retained so a bare name shared by distinct objects can be suppressed (E13-4).
+        var candidates = new List<string>();
         using (var conn = Conn.Open(ctx, port))
         {
             dbName = conn.Meta.DatabaseName;
@@ -40,23 +42,23 @@ public static class Refresh
                     if (!names.Contains(tm.Name)) names.Add(tm.Name);
                 }
             }
-            Allow(allowed, dbName);
+            Allow(candidates, dbName);
             if (names.Count == 0)
             {
                 foreach (var t in conn.Meta.UserTables)
                 {
-                    Allow(allowed, t.Name);
-                    foreach (var p in t.Partitions) Allow(allowed, p.Name);
+                    Allow(candidates, t.Name);
+                    foreach (var p in t.Partitions) Allow(candidates, p.Name);
                 }
             }
             else
             {
                 foreach (var n in names)
                 {
-                    Allow(allowed, n);
+                    Allow(candidates, n);
                     var tm = conn.Meta.FindTable(n);
                     if (tm == null) continue;
-                    foreach (var p in tm.Partitions) Allow(allowed, p.Name);
+                    foreach (var p in tm.Partitions) Allow(candidates, p.Name);
                 }
             }
         }
@@ -129,7 +131,7 @@ public static class Refresh
                 return o;
             }
             var fields = new JsonObject { ["status"] = "PASS" };
-            var objects = DurationObjects(hits, allowed);
+            var objects = DurationObjects(hits, candidates);
             if (objects != null) fields["objects"] = objects;
             return Ctx.Ok("refresh", fields);
         }
@@ -144,9 +146,9 @@ public static class Refresh
         }
     }
 
-    static void Allow(HashSet<string> allowed, string name)
+    static void Allow(List<string> candidates, string name)
     {
-        if (Printable(name)) allowed.Add(name);
+        if (Printable(name)) candidates.Add(name);
     }
 
     static bool Printable(string name)
@@ -157,14 +159,25 @@ public static class Refresh
         return true;
     }
 
-    /// <summary>Known table, partition and database names only. Raw durations stay in this process. Null when nothing was captured.</summary>
-    static JsonArray? DurationObjects(List<EngineTrace.Hit> hits, HashSet<string> allowed)
+    /// <summary>
+    /// Known table, partition and database names only, one candidate entry per distinct object.
+    /// A bare name shared by distinct objects, or a raw name with more than one recognized
+    /// interpretation, is suppressed rather than attributed (E13-4). Raw durations stay in
+    /// this process. Null when nothing was captured.
+    /// </summary>
+    static JsonArray? DurationObjects(List<EngineTrace.Hit> hits, List<string> candidates)
     {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var candidate in candidates)
+        {
+            if (!Printable(candidate)) continue;
+            counts[candidate] = counts.TryGetValue(candidate, out int seen) ? seen + 1 : 1;
+        }
         var best = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var h in hits)
         {
             if (!string.Equals(h.Class, "ProgressReportEnd", StringComparison.Ordinal)) continue;
-            string? name = MatchName(h.ObjectName, allowed);
+            string? name = MatchName(h.ObjectName, counts);
             if (name == null) continue;
             long d = h.Duration < 0 ? 0 : h.Duration;
             if (!best.TryGetValue(name, out long cur) || d > cur) best[name] = d;
@@ -182,16 +195,39 @@ public static class Refresh
         return arr;
     }
 
-    static string? MatchName(string raw, HashSet<string> allowed)
+    static string? MatchName(string raw, Dictionary<string, int> counts)
     {
-        if (allowed.Contains(raw)) return raw;
-        int dot = raw.LastIndexOf('.');
-        if (dot >= 0 && dot + 1 < raw.Length)
+        // Eligibility is exactly the base rule: an exact known name, else the substring
+        // after the final dot when known, else ignored. Intermediate dot suffixes are
+        // ambiguity evidence only and never make a name eligible.
+        string? eligible = null;
+        if (counts.ContainsKey(raw))
         {
-            string tail = raw[(dot + 1)..];
-            if (allowed.Contains(tail)) return tail;
+            eligible = raw;
         }
-        return null;
+        else
+        {
+            int dot = raw.LastIndexOf('.');
+            if (dot >= 0 && dot + 1 < raw.Length)
+            {
+                string tail = raw[(dot + 1)..];
+                if (counts.ContainsKey(tail)) eligible = tail;
+            }
+        }
+        if (eligible == null || counts[eligible] != 1) return null;
+        // Suppress when any other recognized interpretation exists: the exact raw name
+        // or any dot suffix present in the counts map.
+        if (!string.Equals(raw, eligible, StringComparison.Ordinal) && counts.ContainsKey(raw))
+            return null;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            if (raw[i] != '.' || i + 1 >= raw.Length) continue;
+            string suffix = raw[(i + 1)..];
+            if (!string.Equals(suffix, eligible, StringComparison.Ordinal)
+                && counts.ContainsKey(suffix))
+                return null;
+        }
+        return eligible;
     }
 
     static string BuildTmsl(string db, List<string> tables)
