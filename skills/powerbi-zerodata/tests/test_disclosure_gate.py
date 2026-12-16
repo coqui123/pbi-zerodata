@@ -2257,7 +2257,8 @@ class SchemaVersionInventoryTests(unittest.TestCase):
         },
     }
     # Declared in product material but not published (canonical URL 404,
-    # absent from the report changelog); review owned by PKG-N-04.
+    # absent from the report changelog); future review follow-up
+    # N-schema-report-recheck in the execution ledger.
     UNPUBLISHED = {("report", "3.4.0")}
     # The reviewed set, pinned literally: the four modeled rows carry the
     # IMPLIED BY MODELING basis and visualContainer 2.13.0 was reviewed
