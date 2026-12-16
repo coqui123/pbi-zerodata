@@ -424,6 +424,8 @@ def comparison_checks(check):
                 check([f["code"] for f in findings] == [expected_code], "wrong schema-only/fallback findings")
                 check(run.call_count == (1 if schema_only else 2), "wrong schema-only/fallback attempts")
 
+    schema_availability_checks(check)
+
     # Exercise the live lane: optional availability must not skip control rejection
     # once a clean baseline and copy have run.
     def report_author(_root, _project, _redact, **kwargs):
@@ -440,6 +442,218 @@ def comparison_checks(check):
     check(result == 1 and "FAIL invalid control missing required displayName diagnostic:" in output.getvalue(),
           "optional failed control escaped the live lane rejection assertion")
     check(any(call.kwargs.get("schema_only") for call in runner.call_args_list), "live lane never ran schema-only control")
+
+
+def schema_availability_checks(check):
+    # PKG-N-04: unavailable declared report schema is recorded distinctly
+    # from malformed JSON and from a real violation, never as a pass.
+    from pbz import tmdl as _tmdl
+    url = ("https://developer.microsoft.com/json-schemas/fabric/item/report/"
+           "definition/report/%s/schema.json")
+    project = types.SimpleNamespace(name="Canary")
+    clean = types.SimpleNamespace(stdout=b'{"data":{"result":"succeeded"}}', returncode=0)
+    top_error = types.SimpleNamespace(stdout=b'{"error":"schema unavailable"}', returncode=1)
+
+    def stage_with(report_bytes):
+        tmp = tempfile.TemporaryDirectory(prefix="pbzn04-")
+        rdir = os.path.join(tmp.name, "Canary.Report", "definition")
+        os.makedirs(rdir)
+        if report_bytes is not None:
+            with open(os.path.join(rdir, "report.json"), "wb") as f:
+                f.write(report_bytes)
+        return tmp
+
+    def declared(version):
+        return json.dumps({"$schema": url % version}).encode()
+
+    def run(report_bytes, side_effect, schema_only=False, scrub=lambda s: s):
+        tmp = stage_with(report_bytes)
+        try:
+            with patch.object(validate, "REPORT_AUTHOR", "validator"), \
+                    patch.object(validate.os.path, "exists", return_value=True), \
+                    patch.object(validate.subprocess, "run", side_effect=side_effect) as runner:
+                findings = validate.report_author(tmp.name, project, scrub,
+                                                  schema_only=schema_only)
+            return findings, runner.call_count
+        finally:
+            tmp.cleanup()
+
+    def expect(name, report_bytes, side_effect, codes, severities, attempts,
+               ran, attempted, schema_only=False, scrub=lambda s: s):
+        findings, calls = run(report_bytes, side_effect, schema_only, scrub)
+        check([f["code"] for f in findings] == codes,
+              f"N04 {name}: codes {[f['code'] for f in findings]} != {codes}")
+        check([f["severity"] for f in findings] == severities,
+              f"N04 {name}: severities {[f['severity'] for f in findings]} != {severities}")
+        check(calls == attempts, f"N04 {name}: attempts {calls} != {attempts}")
+        check(validate.validator_ran(findings) is ran, f"N04 {name}: validator_ran")
+        check(validate.validator_attempted(findings) is attempted,
+              f"N04 {name}: validator_attempted")
+        return findings
+
+    unavail = "REPORT_SCHEMA_UNAVAILABLE"
+    not_run = "REPORT_SCHEMA_NOT_RUN"
+    failed = "REPORT_VALIDATOR_FAILED"
+    d340 = declared("3.4.0")
+    # RED case 1: unavailable + clean offline retry, exact message.
+    findings = expect("case1", d340, [top_error, clean], [unavail, not_run],
+                      ["warning", "info"], 2, False, True)
+    check(findings and findings[0]["message"] ==
+          "report schema 3.4.0 is recorded as unpublished in the compatibility "
+          "inventory; the schema validation attempt reported an error and did "
+          "not establish a schema pass (validator error: schema unavailable)",
+          f"N04 case1: message {findings[0]['message'] if findings else None!r}")
+    check(findings and findings[0]["where"] == "report", "N04 case1: where")
+    # RED case 1b: explicitly unrelated top-level error, declared 3.4.0.
+    unrelated = types.SimpleNamespace(
+        stdout=b'{"error":"failed to initialize validator configuration"}', returncode=1)
+    findings = expect("case1b", d340, [unrelated, clean], [unavail, not_run],
+                      ["warning", "info"], 2, False, True)
+    check(findings and "failed to initialize validator configuration" in findings[0]["message"],
+          "N04 case1b: unrelated detail quoted")
+    # RED case 1c: BOM-prefixed valid declaration.
+    expect("case1c-bom", b"\xef\xbb\xbf" + d340, [top_error, clean],
+           [unavail, not_run], ["warning", "info"], 2, False, True)
+    # RED case 2: offline vendor error diagnostic preserved exactly.
+    violation = types.SimpleNamespace(stdout=json.dumps({
+        "data": {"result": "failed", "errorCount": 1},
+        "diagnostics": [{"severity": "error", "code": "PBIR_SYNTHETIC",
+                         "path": "definition/report.json",
+                         "message": "synthetic violation"}]}).encode(), returncode=1)
+    findings = expect("case2", d340, [top_error, violation],
+                      [unavail, "PBIR_SYNTHETIC"], ["warning", "error"], 2, False, True)
+    check(len(findings) == 2 and findings[1]["where"] == "definition/report.json"
+          and findings[1]["message"] == "synthetic violation",
+          "N04 case2: diagnostic preserved")
+    # RED case 2b: offline warning-only diagnostic, succeeded summary.
+    warn_only = types.SimpleNamespace(stdout=json.dumps({
+        "data": {"result": "succeeded"},
+        "diagnostics": [{"severity": "warning", "code": "PBIR_SYNTHETIC_WARN",
+                         "path": "definition/report.json",
+                         "message": "synthetic warning"}]}).encode(), returncode=0)
+    expect("case2b", d340, [top_error, warn_only],
+           [unavail, "PBIR_SYNTHETIC_WARN", not_run],
+           ["warning", "warning", "info"], 2, False, True)
+    # RED case 2c: offline unrecognized response.
+    empty = types.SimpleNamespace(stdout=b'{"data":{}}', returncode=0)
+    expect("case2c", d340, [top_error, empty],
+           [unavail, "REPORT_VALIDATOR_RESPONSE"], ["warning", "error"],
+           2, False, False)
+    # RED case 2d: offline summary-only violation not suppressed.
+    summary_only = types.SimpleNamespace(
+        stdout=b'{"data":{"result":"failed","errorCount":2}}', returncode=1)
+    findings = expect("case2d", d340, [top_error, summary_only],
+                      [unavail, "PBIR_INVALID"], ["warning", "error"], 2, False, True)
+    check(len(findings) == 2 and findings[1]["message"] == "2 error(s)",
+          "N04 case2d: PBIR_INVALID message preserved")
+    # RED case 3: schema_only top-level error.
+    expect("case3", d340, [top_error], [unavail, failed],
+           ["warning", "error"], 1, False, False, schema_only=True)
+    # RED case 4: double failure, three offline failure kinds.
+    for label, offline in (("oserror", OSError("crash")),
+                           ("timeout", subprocess.TimeoutExpired("validator", 600)),
+                           ("garbage", types.SimpleNamespace(stdout=b"not json",
+                                                             returncode=1))):
+        expect(f"case4-{label}", d340, [top_error, offline], [unavail, failed],
+               ["warning", "error"], 2, False, False)
+    # RED case 5: scrub before bound, boundary pair, coercion.
+    marker_error = types.SimpleNamespace(stdout=json.dumps(
+        {"error": "a" * 190 + "SECRET" + "b" * 50}).encode(), returncode=1)
+    findings = expect("case5-order", d340, [marker_error, clean],
+                      [unavail, not_run], ["warning", "info"], 2, False, True,
+                      scrub=lambda s: s.replace("SECRET", "R" * 30))
+    check(findings and findings[0]["message"].endswith(
+        "(validator error: " + "a" * 190 + "R" * 10 + "...)"),
+        "N04 case5-order: scrub-then-bound rendered detail")
+    for label, detail, rendered in (("200", "x" * 200, "x" * 200),
+                                    ("201", "y" * 201, "y" * 200 + "...")):
+        stub = types.SimpleNamespace(
+            stdout=json.dumps({"error": detail}).encode(), returncode=1)
+        findings = expect(f"case5-bound{label}", d340, [stub, clean],
+                          [unavail, not_run], ["warning", "info"], 2, False, True)
+        check(findings and findings[0]["message"].endswith(
+            f"(validator error: {rendered})"),
+            f"N04 case5-bound{label}: rendered detail")
+    dict_error = types.SimpleNamespace(
+        stdout=b'{"error":{"z":1,"a":2}}', returncode=1)
+    findings = expect("case5-coerce", d340, [dict_error, clean],
+                      [unavail, not_run], ["warning", "info"], 2, False, True)
+    check(findings and findings[0]["message"].endswith(
+        '(validator error: {"a": 2, "z": 1})'),
+        "N04 case5-coerce: sorted json coercion")
+    # CONTROL case 6 companion: no declaration, severities and helpers.
+    for label, first in (("oserror", OSError("crash")),
+                         ("timeout", subprocess.TimeoutExpired("validator", 600)),
+                         ("toperror", top_error),
+                         ("garbage", types.SimpleNamespace(stdout=b"not json",
+                                                           returncode=1))):
+        expect(f"case6-{label}", None, [first, clean], [not_run], ["info"],
+               2, False, True)
+        expect(f"case6-{label}-only", None, [first], [failed], ["error"],
+               1, False, False, schema_only=True)
+    # CONTROL case 7: declared published version + top-level error.
+    expect("case7", declared("3.3.0"), [top_error, clean], [not_run],
+           ["info"], 2, False, True)
+    # CONTROL case 8: declared 3.4.0 + clean schema attempt.
+    expect("case8", d340, [clean], ["REPORT_SCHEMA_PASSED"], ["info"],
+           1, True, True)
+    # CONTROL case 9: declared 3.4.0 + crash/timeout/garbage.
+    for label, first in (("oserror", OSError("crash")),
+                         ("timeout", subprocess.TimeoutExpired("validator", 600)),
+                         ("garbage", types.SimpleNamespace(stdout=b"not json",
+                                                           returncode=1))):
+        expect(f"case9-{label}", d340, [first, clean], [not_run], ["info"],
+               2, False, True)
+        expect(f"case9-{label}-only", d340, [first], [failed], ["error"],
+               1, False, False, schema_only=True)
+    # CONTROL case 10: pure violation and summary-only, declared 3.3.0.
+    expect("case10-violation", declared("3.3.0"), [violation],
+           ["PBIR_SYNTHETIC"], ["error"], 1, False, True)
+    expect("case10-summary", declared("3.3.0"), [summary_only],
+           ["PBIR_INVALID"], ["error"], 1, False, True)
+    # CONTROL case 11: malformed JSON through field_refs.
+    tmp = stage_with(b"{not json")
+    try:
+        findings = validate.field_refs(tmp.name, project, _tmdl.Model(),
+                                       lambda s: s)
+    finally:
+        tmp.cleanup()
+    check(findings == [{"severity": "error", "code": "BAD_JSON",
+                        "where": "definition/report.json",
+                        "message": "not valid JSON"}],
+          f"N04 case11: malformed outcome {findings}")
+    # CONTROL case 11b: declaration-reader branches through report_author.
+    branches = (
+        ("malformed", b'{"$schema": "' + (url % "3.4.0").encode() + b'",'),
+        ("non-dict", b"[1, 2]"),
+        ("absent-schema", b"{}"),
+        ("non-string-schema", b'{"$schema": 340}'),
+        ("near-miss-url", json.dumps({"$schema": (url % "3.4.0") + "\n"}).encode()),
+        ("non-report-kind", json.dumps({"$schema":
+            "https://developer.microsoft.com/json-schemas/fabric/item/report/"
+            "definition/page/2.1.0/schema.json"}).encode()),
+        ("unlisted", declared("9.9.9")),
+        ("invalid-utf8", b'{"$schema": "' + (url % "3.4.0").encode()
+         + b'", "x": "\xff"}'),
+        ("deep-nesting", json.dumps(
+            {"$schema": url % "3.4.0"}).encode()[:-1]
+         + b', "deep": ' + b"[" * 200 + b"]" * 200 + b"}"),
+    )
+    for label, payload in branches:
+        expect(f"case11b-{label}", payload, [top_error, clean], [not_run],
+               ["info"], 2, False, True)
+    # CONTROL case 12: invalid_control_rejected semantics pinned.
+    pair = [{"severity": "error", "code": "PBIR",
+             "where": "definition/pages/control/page.json",
+             "message": "must have required property 'displayName'"}]
+    warning = {"severity": "warning", "code": unavail, "where": "report",
+               "message": "synthetic"}
+    check(validate.invalid_control_rejected([warning] + pair, "control"),
+          "N04 case12: warning does not block control rejection")
+    check(not validate.invalid_control_rejected(
+        [warning, {"severity": "error", "code": failed, "where": "report",
+                   "message": "could not run"}] + pair, "control"),
+        "N04 case12: terminal failure rejects despite qualifying pair")
 
 
 if __name__ == "__main__":
