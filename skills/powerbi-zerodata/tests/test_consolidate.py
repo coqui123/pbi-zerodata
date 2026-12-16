@@ -206,18 +206,24 @@ def main() -> int:
         "position": {"x": 600, "y": 400, "z": 20, "height": 200, "width": 300},
         "visual": {"visualType": "tableEx",
                    "query": {"queryState": {"Values": {"projections": [
-                       {"field": meas("Sales", "Sales Copy"), "queryRef": "Sales.Sales Copy", "nativeQueryRef": "Sales Copy"},
+                       {"field": meas("Sales", "Sales Copy"), "queryRef": "Sales.Sales Copy", "nativeQueryRef": "Sales Copy",
+                        "displayName": "Sales.Sales Copy"},  # A-consolidate-2: display text, not a reference
                        {"field": col("Sales", "Region"), "queryRef": "Sales.Region", "nativeQueryRef": "Region"}]}},
                              "sortDefinition": {"sort": [{"field": meas("Sales", "Sales Copy"), "direction": "Descending"}],
                                                 "isDefaultSort": True}},
                    "objects": {"values": [{"properties": {"fontColor": {"solid": {"color": {"expr": meas("Sales", "Sales Copy")}}}},
-                                           "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}]}}]}}})
+                                           "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}]}}]},
+                   # A-consolidate-2: a title literal equal to the qualified name is text, not a reference
+                   "visualContainerObjects": {"title": [{"properties": {"text": {"expr": {
+                       "Literal": {"Value": "Sales.Sales Copy"}}}}}]}}})
     filters.add(ws, project, "[Sales Copy]", page="p1", visual="v_copy", where=["> 0"])
     bp = os.path.join(rdef, "bookmarks", "BmUsed.bookmark.json")
     bm = json.loads(rd(bp))
     bm["explorationState"]["sections"] = {"p1": {"visualContainers": {"v_copy": {"singleVisual": {
         "visualType": "tableEx", "orderBy": [{"Direction": 2, "Expression": meas("Sales", "Sales Copy")}],
-        "activeProjections": {"Values": ["Sales.Sales Copy", "Sales.Region"]}}}}}}
+        "activeProjections": {"Values": ["Sales.Sales Copy", "Sales.Region"]}},
+        # A-consolidate-2: an activeProjections descendant that is not a direct role-list element
+        "probe": {"activeProjections": {"Values": [{"nested": "Sales.Sales Copy"}]}}}}}}
     wj(bp, bm)
     xp = os.path.join(rdef, "reportExtensions.json")
     ext = json.loads(rd(xp))
@@ -257,8 +263,12 @@ def main() -> int:
           f"reference total: {r['references']}")
     mt = mirror.mirror_texts(ws, project)
     blob = "\n".join(mt.values())
-    check("Sales Copy" not in blob and "10000000-0000-0000-0000-000000000003" not in blob,
-          "the duplicate (or a reference to it) is still in the mirror")
+    # Superseded by A-consolidate-2: the only surviving occurrences are the three planted display/text
+    # negatives (projection displayName, title literal, nested activeProjections descendant).
+    check(blob.count("Sales Copy") == 3 and blob.count("Sales.Sales Copy") == 3
+          and "10000000-0000-0000-0000-000000000003" not in blob,
+          "the duplicate (or a reference to it) is still in the mirror: 'Sales Copy' occurs "
+          f"{blob.count('Sales Copy')} times, 'Sales.Sales Copy' {blob.count('Sales.Sales Copy')} (want 3 planted negatives)")
     sales = mt["Parity.SemanticModel/definition/tables/Sales.tmdl"]
     for frag in ("measure 'Copy Twice' = [Total Sales] * 2", "\"Copy\", [Total Sales])", "IF([Total Sales] > 1000",
                  "measure 'Copy Qualified' = 'Sales'[Total Sales] + Sales[Total Sales]", "column 'Copy Col' = [Total Sales]"):
@@ -274,6 +284,9 @@ def main() -> int:
     pr = v["visual"]["query"]["queryState"]["Values"]["projections"][0]
     check(pr["field"]["Measure"]["Property"] == "Total Sales" and pr["queryRef"] == "Sales.Total Sales"
           and pr["nativeQueryRef"] == "Total Sales", f"projection: {pr}")
+    check(pr.get("displayName") == "Sales.Sales Copy", f"A-consolidate-2: projection displayName rewritten: {pr}")
+    title = v["visual"]["visualContainerObjects"]["title"][0]["properties"]["text"]["expr"]["Literal"]["Value"]
+    check(title == "Sales.Sales Copy", f"A-consolidate-2: title literal rewritten: {title!r}")
     f0 = v["filterConfig"]["filters"][0]
     check(f0["field"]["Measure"]["Property"] == "Total Sales"
           and f0["filter"]["Where"][0]["Condition"]["Comparison"]["Left"]["Measure"]["Property"] == "Total Sales", "filter")
@@ -281,6 +294,9 @@ def main() -> int:
     sv = b["explorationState"]["sections"]["p1"]["visualContainers"]["v_copy"]["singleVisual"]
     check(sv["orderBy"][0]["Expression"]["Measure"]["Property"] == "Total Sales"
           and sv["activeProjections"]["Values"] == ["Sales.Total Sales", "Sales.Region"], f"bookmark: {sv}")
+    nested = b["explorationState"]["sections"]["p1"]["visualContainers"]["v_copy"]["probe"]
+    check(nested == {"activeProjections": {"Values": [{"nested": "Sales.Sales Copy"}]}},
+          f"A-consolidate-2: nested activeProjections descendant rewritten: {nested}")
     rm = next(m for m in json.loads(mt["Parity.Report/definition/reportExtensions.json"])["entities"][0]["measures"]
               if m["name"] == "Copy RM")
     check(rm["expression"] == "'Sales'[Total Sales] * 0.5" and rm["references"]["measures"][0]["name"] == "Total Sales",

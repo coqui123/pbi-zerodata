@@ -1,8 +1,11 @@
 """Offline usage graph regression tests for DAX and M bindings."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -90,6 +93,122 @@ class UsageBindingsTests(unittest.TestCase):
     def test_uncertainty_does_not_self_lock(self):
         graph, _ = self.graph({'expressions.tmdl': 'expression Self = try Self otherwise 1\n'})
         self.assertNotIn(usage.key('m_query', '', 'Self'), graph.locks)
+
+
+PROBE_MODEL = {
+    'tables/Sales.tmdl': 'table Sales\n\tcolumn Amount\n\tmeasure Total = SUM(Sales[Amount])\n',
+    'tables/Cust.tmdl': 'table Cust\n\tcolumn Name\n',
+}
+# Entity order matters on base: name-only keying lets the last entity (Sales) win.
+PROBE_EXTENSIONS = {'name': 'extension', 'entities': [
+    {'name': 'Cust', 'measures': [
+        {'name': 'Shared', 'dataType': 'Double', 'expression': '1'},
+        {'name': 'Dup', 'dataType': 'Double', 'expression': '1'},
+        {'name': 'Total', 'dataType': 'Double', 'expression': '3'},
+        {'name': 'CustRef', 'dataType': 'Double', 'expression': '[Shared] * 2'},
+    ]},
+    {'name': 'Sales', 'measures': [
+        {'name': 'Shared', 'dataType': 'Double', 'expression': '1'},
+        {'name': 'Dup', 'dataType': 'Double', 'expression': '1'},
+        {'name': 'SalesOnly', 'dataType': 'Double', 'expression': '2'},
+        {'name': 'Lonely', 'dataType': 'Double', 'expression': '2'},
+        {'name': 'Solo', 'dataType': 'Double', 'expression': '2'},
+        {'name': 'RealRef', 'dataType': 'Double', 'expression': '[Shared] + 1'},
+        {'name': 'StrRef', 'dataType': 'Text', 'expression': '"[Shared]"'},
+        {'name': 'CommentRef', 'dataType': 'Double', 'expression': '1 // [Shared]'},
+        {'name': 'QualRef', 'dataType': 'Double', 'expression': 'Cust[Shared] + 1'},
+    ]},
+    {'name': 'Other', 'measures': [
+        {'name': 'Amb', 'dataType': 'Double', 'expression': '[Dup] + 1'},
+        {'name': 'ModelRef', 'dataType': 'Double', 'expression': '[Total] + 0'},
+    ]},
+]}
+
+
+def _probe_field(prop, entity=None):
+    expr = {} if entity is None else {'SourceRef': {'Entity': entity}}
+    return {'field': {'Measure': {'Expression': expr, 'Property': prop}}}
+
+
+PROBE_VISUAL = {'name': 'v1', 'visual': {'visualType': 'tableEx', 'query': {'queryState': {'Values': {'projections': [
+    _probe_field('Shared', 'Cust'),      # explicit entity: Cust's Shared, never Sales'
+    _probe_field('SalesOnly', 'Cust'),   # explicit nonmatching entity: no fallback to Sales
+    _probe_field('Lonely', ''),          # blank entity, unique name: falls back
+    _probe_field('Solo'),                # absent entity, unique name: falls back
+]}}}}}
+
+
+class ReportMeasureLinkTests(unittest.TestCase):
+    """A-usage-2: report-measure links come from resolved DAX references keyed by (entity, name), not
+    from '[name]' substrings or last-entity-wins name lookups."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix='pbzusage-')
+        cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        rdir = os.path.join(tmp, 'R.Report')
+        ddir = os.path.join(rdir, 'definition')
+        os.makedirs(os.path.join(ddir, 'pages', 'p1', 'visuals', 'v1'))
+        Path(ddir, 'reportExtensions.json').write_text(json.dumps(PROBE_EXTENSIONS), encoding='utf-8')
+        Path(ddir, 'pages', 'p1', 'visuals', 'v1', 'visual.json').write_text(json.dumps(PROBE_VISUAL),
+                                                                             encoding='utf-8')
+        cls.g, model = UsageBindingsTests.graph(None, PROBE_MODEL)
+        usage._report(cls.g, model, deps.Resolver(model), 'R', rdir)
+
+    @staticmethod
+    def rm(entity, name):
+        return usage.key('report_measure', entity, name, 'R')
+
+    def dsts(self, entity, name):
+        src = self.rm(entity, name)
+        self.assertIn(src, self.g.objects)
+        return {e.dst for e in self.g.out.get(src, [])}
+
+    def test_string_and_comment_mentions_are_not_links(self):
+        shared = {self.rm('Sales', 'Shared'), self.rm('Cust', 'Shared')}
+        self.assertFalse(self.dsts('Sales', 'StrRef') & shared)
+        self.assertFalse(self.dsts('Sales', 'CommentRef') & shared)
+
+    def test_bare_ref_binds_same_entity_first(self):
+        self.assertEqual(self.dsts('Sales', 'RealRef'), {self.rm('Sales', 'Shared')})
+        self.assertEqual(self.dsts('Cust', 'CustRef'), {self.rm('Cust', 'Shared')})
+
+    def test_qualified_ref_links_only_its_entity(self):
+        self.assertEqual(self.dsts('Sales', 'QualRef'), {self.rm('Cust', 'Shared')})
+
+    def test_ambiguous_bare_ref_links_all_matches_without_issue(self):
+        self.assertEqual(self.dsts('Other', 'Amb'), {self.rm('Cust', 'Dup'), self.rm('Sales', 'Dup')})
+        self.assertEqual(self.g.objects[self.rm('Other', 'Amb')].issues, [])
+
+    def test_model_resolved_ref_keeps_model_edge_only(self):
+        self.assertEqual(self.dsts('Other', 'ModelRef'), {usage.key('measure', 'Sales', 'Total')})
+
+    def test_visual_field_entity_selects_the_report_measure(self):
+        self.assertIn(self.rm('Cust', 'Shared'), self.g.usages)
+        self.assertNotIn(self.rm('Sales', 'Shared'), self.g.usages)
+
+    def test_explicit_nonmatching_entity_marks_nothing(self):
+        self.assertNotIn(self.rm('Sales', 'SalesOnly'), self.g.usages)
+
+    def test_blank_or_absent_entity_falls_back_to_unique_name(self):
+        self.assertIn(self.rm('Sales', 'Lonely'), self.g.usages)
+        self.assertIn(self.rm('Sales', 'Solo'), self.g.usages)
+
+    def test_parity_fixture_states_unchanged(self):
+        import test_parity
+        from pbz import common, mirror
+        tmp = tempfile.mkdtemp(prefix='pbzusage-parity-')
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, 'ws')
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, 'private')
+        project = ws.project()
+        mirror.pull(ws, project)
+        g = usage.build(ws, project)
+        st = {g.label(k) + ('@' + o.table if o.kind == 'measure' else ''): g.state[k] for k, o in g.objects.items()}
+        self.assertEqual({k: st.get(k) for k in ('[Report Margin]', '[Dead RM]', '[Total Sales]@Sales')},
+                         {'[Report Margin]': 'used', '[Dead RM]': 'unused', '[Total Sales]@Sales': 'used'})
 
 
 DEAD_CHAIN = {'tables/T.tmdl': 'table T\n\tmeasure M = 1\n\tmeasure D = [M]\n'}
