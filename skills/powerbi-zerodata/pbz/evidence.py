@@ -881,12 +881,12 @@ def _smoke_counts(summary, visuals) -> dict:
             bucket = summary.get(part)
             if isinstance(bucket, dict):
                 for k, v in bucket.items():
-                    if isinstance(v, int) and not isinstance(v, bool):
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                         key = _verdict(k)
                         counts[key] = counts.get(key, 0) + v
         return counts
     if isinstance(summary, dict) and summary and all(isinstance(v, int) and not isinstance(v, bool) for v in summary.values()):
-        return {_verdict(k): v for k, v in summary.items()}
+        return {_verdict(k): v for k, v in summary.items() if v > 0}
     return _counts(visuals)
 
 

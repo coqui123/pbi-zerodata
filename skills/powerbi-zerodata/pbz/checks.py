@@ -396,6 +396,23 @@ def spend(ws, kind: str, n: int = 1) -> bool:
         return True
 
 
+def _literal_values(toks) -> set[str]:
+    """Canonical literal extraction shared by every accounting path.
+
+    A string that is exactly a token is excluded; any other string, including
+    "" and one containing a token substring, is kept whole. Numeric 0 and 1
+    are free; other numbers are kept by exact text (so 0.0 and 00 count, as
+    do the quoted strings "0" and "1").
+    """
+    out = set()
+    for t in toks:
+        if t.kind == "str" and not tokens.TOKEN_RE.fullmatch(t.value or ""):
+            out.add(t.value or "")
+        elif t.kind == "num" and t.text not in ("0", "1"):
+            out.add(t.text)
+    return out
+
+
 def record_authored(ws, before: dict, after: dict) -> int:
     """Remember (as hashes) the literals a push introduced into DAX / M, so later checks that reach them
     through measure definitions count them as constants. before/after: {rel: sanitized text}."""
@@ -405,11 +422,8 @@ def record_authored(ws, before: dict, after: dict) -> int:
         for reg in doc.regions:
             if reg.kind not in ("dax", "m"):
                 continue
-            for t in (lexers.lex_dax if reg.kind == "dax" else lexers.lex_m)(text[reg.start:reg.end]):
-                if t.kind == "str" and t.value and not tokens.TOKEN_RE.search(t.value):
-                    out.add(t.value)
-                elif t.kind == "num" and t.text not in ("0", "1"):
-                    out.add(t.text)
+            out |= _literal_values(
+                (lexers.lex_dax if reg.kind == "dax" else lexers.lex_m)(text[reg.start:reg.end]))
         return out
 
     new = set()
@@ -434,11 +448,7 @@ def _reached_literals(model, res, expr: str, home: str) -> set[str]:
     out, seen, todo = set(), set(), [(expr, home)]
     while todo:
         text, tab = todo.pop()
-        for t in lexers.significant(lexers.lex_dax(text)):
-            if t.kind == "str" and t.value and not tokens.TOKEN_RE.search(t.value):
-                out.add(t.value)
-            elif t.kind == "num":
-                out.add(t.text)
+        out |= _literal_values(lexers.significant(lexers.lex_dax(text)))
         for ref in deps.dax(text, tab, res).refs:
             if ref.kind == "measure" and (ref.table, ref.name) not in seen:
                 seen.add((ref.table, ref.name))
@@ -488,11 +498,7 @@ def model_literals(project) -> set[str]:
             if reg.kind not in ("dax", "m"):
                 continue
             seg = doc.text[reg.start:reg.end]
-            for t in (lexers.lex_dax(seg) if reg.kind == "dax" else lexers.lex_m(seg)):
-                if t.kind == "str" and not tokens.TOKEN_RE.search(t.value):
-                    out.add(t.value)
-                elif t.kind == "num":
-                    out.add(t.text)
+            out |= _literal_values(lexers.lex_dax(seg) if reg.kind == "dax" else lexers.lex_m(seg))
     return out
 
 
@@ -514,13 +520,7 @@ def _norm_expr(expr: str) -> str:
 
 
 def _constants(expr: str) -> set[str]:
-    out = set()
-    for t in lexers.significant(lexers.lex_dax(expr)):
-        if t.kind == "str" and not tokens.TOKEN_RE.fullmatch(t.value or ""):
-            out.add(t.value)
-        elif t.kind == "num" and t.text not in ("0", "1"):
-            out.add(t.text)
-    return out
+    return _literal_values(lexers.significant(lexers.lex_dax(expr)))
 
 
 def _canon_col(ref: str) -> str:
@@ -625,12 +625,19 @@ def run_checks(ws, project, spec: dict) -> dict:
             for w in c.get("where", []) or []:
                 if isinstance(w, str):
                     consts |= _constants(w)
+            for b in c.get("by", []) or []:
+                if isinstance(b, str):
+                    consts |= _constants(b)
             consts = {x for x in consts if x not in known}
             # literals the agent pushed into measures this target reaches count as constants too: editing a
             # measure body must not turn a fixed check into a fresh guessing channel
             for f in EXPR_FIELDS:
                 if isinstance(c.get(f), str):
                     consts |= {x for x in _reached_literals(mmodel, mres, c[f], next(iter(mmodel.tables), ""))
+                               if _h(x) in authored}
+            for b in c.get("by", []) or []:
+                if isinstance(b, str):
+                    consts |= {x for x in _reached_literals(mmodel, mres, b, next(iter(mmodel.tables), ""))
                                if _h(x) in authored}
             ledger = st["ledger"]["constants"].setdefault(th, [])
             seen_consts = {e["h"] for e in ledger}

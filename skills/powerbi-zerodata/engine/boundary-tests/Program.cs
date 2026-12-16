@@ -2,9 +2,10 @@ using System.Text.Json.Nodes;
 using PbzEngine;
 
 // Synthetic boundary tests for DepsCollect.Collect, the production deps
-// enumeration seam, and for RiAgg, the referential-integrity accumulator
-// seam. No Desktop and no model: synthetic inputs only. Prints one PASS/FAIL
-// line per case and exits nonzero on any failure.
+// enumeration seam, for RiAgg, the referential-integrity accumulator seam,
+// and for the MemoryCounting and ProvenanceVerdict seams. No Desktop and no
+// model: synthetic inputs only. Prints one PASS/FAIL line per case and exits
+// nonzero on any failure.
 
 int failures = 0;
 
@@ -223,6 +224,94 @@ var E = Row("Other", "Extra");
     Check("refresh-decide-missing-table", RefreshTargets.Decide(new[] { "Calc", "Gone" }, snapshot, true) == RefreshDecision.Unsupported);
     Check("refresh-decide-zero-partitions", RefreshTargets.Decide(new[] { "Empty" }, snapshot, true) == RefreshDecision.Unsupported);
     Check("refresh-decide-disallowed-partition-type", RefreshTargets.Decide(new[] { "Data" }, snapshot, true) == RefreshDecision.Unsupported);
+}
+
+// PKG-T2-03 (E03-5): MemoryCounting.Classify attribution matrix. The object
+// name plays no part: a known RowNumber id is table rest whatever it is
+// called and whether or not a user column also resolves; an unknown id with
+// no resolved column is unattributed even when its name looks like a
+// RowNumber column; a resolved user column takes its own storage.
+{
+    Check("classify-known-rownumber-unresolved",
+        MemoryCounting.Classify(true, false) == MemoryCounting.Attribution.TableRest);
+    Check("classify-known-rownumber-resolved",
+        MemoryCounting.Classify(true, true) == MemoryCounting.Attribution.TableRest);
+    Check("classify-unknown-resolved-column",
+        MemoryCounting.Classify(false, true) == MemoryCounting.Attribution.Column);
+    Check("classify-unknown-rownumber-name-unresolved",
+        MemoryCounting.Classify(false, false) == MemoryCounting.Attribution.Unattributed);
+    Check("classify-unknown-unrelated-unresolved",
+        MemoryCounting.Classify(false, false) == MemoryCounting.Attribution.Unattributed);
+}
+
+// PKG-T2-03 (E03-6): MemoryCounting.AddCap saturates at long.MaxValue instead
+// of wrapping. An exact long.MaxValue sum loses nothing and does not set the
+// flag; a negative addend clamps to zero; once set, the flag is sticky and
+// later additions still compute (and still cap).
+{
+    bool sat = false;
+    Check("addcap-zero", MemoryCounting.AddCap(0, 0, ref sat) == 0 && !sat);
+    Check("addcap-normal", MemoryCounting.AddCap(40, 2, ref sat) == 42 && !sat);
+    Check("addcap-negative-clamp", MemoryCounting.AddCap(40, -5, ref sat) == 40 && !sat);
+    Check("addcap-exact-max", MemoryCounting.AddCap(long.MaxValue - 5, 5, ref sat) == long.MaxValue && !sat);
+    Check("addcap-max-plus-zero", MemoryCounting.AddCap(long.MaxValue, 0, ref sat) == long.MaxValue && !sat);
+    Check("addcap-zero-plus-max", MemoryCounting.AddCap(0, long.MaxValue, ref sat) == long.MaxValue && !sat);
+    Check("addcap-just-over", MemoryCounting.AddCap(long.MaxValue - 5, 6, ref sat) == long.MaxValue && sat);
+    Check("addcap-flag-sticky-small", MemoryCounting.AddCap(1, 1, ref sat) == 2 && sat);
+    Check("addcap-flag-sticky-capped", MemoryCounting.AddCap(long.MaxValue, 1, ref sat) == long.MaxValue && sat);
+    bool sat2 = false;
+    Check("addcap-max-plus-one", MemoryCounting.AddCap(long.MaxValue, 1, ref sat2) == long.MaxValue && sat2);
+}
+
+// PKG-T2-03 (E03-6): MemoryCounting.DictionaryHeavy is the exact component
+// predicate (dictionary at least half of dictionary + data + hierarchy), so
+// neither the multiplication nor the total can overflow. The caller keeps
+// the bytes > 0 guard, so all-zero components never publish as heavy.
+{
+    Check("dictheavy-counterexample",
+        !MemoryCounting.DictionaryHeavy(4_800_000_000_000_000_000L, 5_200_000_000_000_000_000L, 0));
+    Check("dictheavy-exact-half", MemoryCounting.DictionaryHeavy(50, 30, 20));
+    Check("dictheavy-just-below-half", !MemoryCounting.DictionaryHeavy(49, 31, 20));
+    Check("dictheavy-just-above-half", MemoryCounting.DictionaryHeavy(51, 29, 20));
+    Check("dictheavy-multiplication-overflow",
+        MemoryCounting.DictionaryHeavy(5_000_000_000_000_000_000L, 1_000_000_000_000_000_000L, 0));
+    Check("dictheavy-data-dominant", !MemoryCounting.DictionaryHeavy(30, 50, 0));
+    Check("dictheavy-hierarchy-dominant", !MemoryCounting.DictionaryHeavy(10, 0, 90));
+    Check("dictheavy-zero-components", MemoryCounting.DictionaryHeavy(0, 0, 0));
+}
+
+// PKG-T2-03 (E10-1): ProvenanceVerdict.Verdict over all 16 flag combinations
+// (anyPartition, anyEmptyTable, stale, unknown). A zero-partition user table
+// is unobserved: UNKNOWN/PARTIAL unless a partition is already STALE.
+// Coverage is COMPLETE only when a partition was observed with no empty
+// table and no unknown state; staleness alone keeps COMPLETE.
+{
+    var cases = new (bool Any, bool Empty, bool Stale, bool Unknown, string Refresh, string Coverage)[]
+    {
+        (false, false, false, false, "UNKNOWN", "PARTIAL"),
+        (false, false, false, true, "UNKNOWN", "PARTIAL"),
+        (false, false, true, false, "STALE", "PARTIAL"),
+        (false, false, true, true, "STALE", "PARTIAL"),
+        (false, true, false, false, "UNKNOWN", "PARTIAL"),
+        (false, true, false, true, "UNKNOWN", "PARTIAL"),
+        (false, true, true, false, "STALE", "PARTIAL"),
+        (false, true, true, true, "STALE", "PARTIAL"),
+        (true, false, false, false, "FRESH", "COMPLETE"),
+        (true, false, false, true, "UNKNOWN", "PARTIAL"),
+        (true, false, true, false, "STALE", "COMPLETE"),
+        (true, false, true, true, "STALE", "PARTIAL"),
+        (true, true, false, false, "UNKNOWN", "PARTIAL"),
+        (true, true, false, true, "UNKNOWN", "PARTIAL"),
+        (true, true, true, false, "STALE", "PARTIAL"),
+        (true, true, true, true, "STALE", "PARTIAL"),
+    };
+    foreach (var c in cases)
+    {
+        var v = ProvenanceVerdict.Verdict(c.Any, c.Empty, c.Stale, c.Unknown);
+        Check($"verdict-any={c.Any}-empty={c.Empty}-stale={c.Stale}-unknown={c.Unknown}",
+            v.Refresh == c.Refresh && v.Coverage == c.Coverage,
+            $"got {v.Refresh}/{v.Coverage}, want {c.Refresh}/{c.Coverage}");
+    }
 }
 
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");

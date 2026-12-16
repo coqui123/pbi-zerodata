@@ -534,7 +534,7 @@ def _excessive(cx, rule):
     n = len(cx.rels)
     if not n:
         return 0, []
-    bad = sum(1 for r in cx.rels if r.both) + sum(1 for r in cx.rels if _card(r, "to") == "many" and _card(r, "from") != "one")
+    bad = sum(1 for r in cx.rels if r.both or (_card(r, "to") == "many" and _card(r, "from") != "one"))
     return 1, [Hit("model", "model", node=cx.model.model_node, detail=f"{bad} of {n}")] if bad / n > limit else []
 
 

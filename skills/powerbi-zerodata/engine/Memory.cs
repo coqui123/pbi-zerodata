@@ -49,7 +49,18 @@ public static class Memory
     {
         public long Dictionary, Data, Hierarchy;
         public int Segments;
-        public long Total => Dictionary + Data + Hierarchy;
+        public bool Saturated;
+        public long Total
+        {
+            get
+            {
+                bool saturated = Saturated;
+                long total = MemoryCounting.AddCap(
+                    MemoryCounting.AddCap(Dictionary, Data, ref saturated), Hierarchy, ref saturated);
+                Saturated = saturated;
+                return total;
+            }
+        }
     }
 
     sealed record HierInfo(ulong Id, TableMeta Table, string Name);
@@ -77,6 +88,7 @@ public static class Memory
         public long Total, Private, Other;
         public int Unattributed;
         public bool Truncated;
+        public bool Saturated;   // internal only: an accumulation capped at long.MaxValue; coverage PARTIAL, never serialized
         public readonly Dictionary<ColumnMeta, ColumnSize> Columns = new();
         public readonly Dictionary<TableMeta, long> TableRest = new();     // RowNumber and unattributed storage of a known table
         public readonly Dictionary<ulong, long> Hierarchies = new();
@@ -213,7 +225,7 @@ public static class Memory
 
     static void Attribute(Storage st, Ids ids, string dimension, string tableId, string columnId, long bytes, bool dictionary)
     {
-        st.Total += bytes;
+        st.Total = MemoryCounting.AddCap(st.Total, bytes, ref st.Saturated);
         char kind = 'T';
         TableMeta? table = null;
         ulong objId = 0;
@@ -246,7 +258,7 @@ public static class Memory
         }
         if (table.IsPrivate)
         {
-            st.Private += bytes;
+            st.Private = MemoryCounting.AddCap(st.Private, bytes, ref st.Saturated);
             return;
         }
         switch (kind)
@@ -256,7 +268,8 @@ public static class Memory
                 var col = FindColumn(ids, table, objId, objName);
                 if (col != null)
                 {
-                    st.Of(col).Hierarchy += bytes;
+                    var s = st.Of(col);
+                    s.Hierarchy = MemoryCounting.AddCap(s.Hierarchy, bytes, ref st.Saturated);
                     return;
                 }
                 break;
@@ -268,7 +281,7 @@ public static class Memory
                     : Unique(ids.Hierarchies.Values.Where(x => x.Table == table && SameName(x.Name, objName)));
                 if (h != null)
                 {
-                    st.Hierarchies[h.Id] = st.Hierarchies.GetValueOrDefault(h.Id) + bytes;
+                    st.Hierarchies[h.Id] = MemoryCounting.AddCap(st.Hierarchies.GetValueOrDefault(h.Id), bytes, ref st.Saturated);
                     return;
                 }
                 break;
@@ -281,10 +294,10 @@ public static class Memory
                 if (rel != null)
                 {
                     // relationships to auto date/time tables go with those tables
-                    if (rel.Private) st.Private += bytes;
+                    if (rel.Private) st.Private = MemoryCounting.AddCap(st.Private, bytes, ref st.Saturated);
                     else
                     {
-                        st.Relationships[rel.Id] = st.Relationships.GetValueOrDefault(rel.Id) + bytes;
+                        st.Relationships[rel.Id] = MemoryCounting.AddCap(st.Relationships.GetValueOrDefault(rel.Id), bytes, ref st.Saturated);
                         st.RelationshipHome.TryAdd(rel.Id, table);
                     }
                     return;
@@ -293,28 +306,26 @@ public static class Memory
             }
             default:
             {
-                if (ids.RowNumbers.Contains(objId))
-                {
-                    AddRest(st, table, bytes);
-                    return;
-                }
                 var col = FindColumn(ids, table, objId, objName);
-                if (col != null)
+                switch (MemoryCounting.Classify(ids.RowNumbers.Contains(objId), col != null))
                 {
-                    var s = st.Of(col);
-                    if (dictionary) s.Dictionary += bytes;
-                    else
+                    case MemoryCounting.Attribution.TableRest:
+                        AddRest(st, table, bytes);
+                        return;
+                    case MemoryCounting.Attribution.Column:
                     {
-                        s.Data += bytes;
-                        // Segment rows already read here (dictionary:false, default kind). Not a new DMV.
-                        s.Segments++;
+                        var s = st.Of(col!);
+                        if (dictionary) s.Dictionary = MemoryCounting.AddCap(s.Dictionary, bytes, ref st.Saturated);
+                        else
+                        {
+                            s.Data = MemoryCounting.AddCap(s.Data, bytes, ref st.Saturated);
+                            // Segment rows already read here (dictionary:false, default kind). Not a new DMV.
+                            s.Segments++;
+                        }
+                        return;
                     }
-                    return;
-                }
-                if (objName.StartsWith("RowNumber", StringComparison.Ordinal))
-                {
-                    AddRest(st, table, bytes);
-                    return;
+                    case MemoryCounting.Attribution.Unattributed:
+                        break;
                 }
                 break;
             }
@@ -363,11 +374,12 @@ public static class Memory
         return sb.ToString();
     }
 
-    static void AddRest(Storage st, TableMeta table, long bytes) => st.TableRest[table] = st.TableRest.GetValueOrDefault(table) + bytes;
+    static void AddRest(Storage st, TableMeta table, long bytes) =>
+        st.TableRest[table] = MemoryCounting.AddCap(st.TableRest.GetValueOrDefault(table), bytes, ref st.Saturated);
 
     static void Unattributed(Storage st, TableMeta? table, string tableId, string columnId, long bytes)
     {
-        st.Other += bytes;
+        st.Other = MemoryCounting.AddCap(st.Other, bytes, ref st.Saturated);
         st.Unattributed++;
         if (table != null) AddRest(st, table, bytes);
         if (st.UnattributedIds.Count < MaxLoggedIds) st.UnattributedIds.Add(tableId + " / " + columnId);
@@ -565,14 +577,14 @@ public static class Memory
             {
                 st.Columns.TryGetValue(c, out var s);
                 long bytes = s?.Total ?? 0;
-                tableBytes += bytes;
+                tableBytes = MemoryCounting.AddCap(tableBytes, bytes, ref st.Saturated);
                 var o = new JsonObject { ["name"] = c.Name };
                 if (!strict)
                 {
                     o["size_band"] = Buckets.Size(bytes);
                     o["share_band"] = Buckets.StorageShare(bytes, total);
                 }
-                o["dictionary_heavy"] = s != null && bytes > 0 && s.Dictionary * 2 >= bytes;
+                o["dictionary_heavy"] = s != null && bytes > 0 && MemoryCounting.DictionaryHeavy(s.Dictionary, s.Data, s.Hierarchy);
                 if (st.Encoding.TryGetValue(c, out var enc)) o["encoding"] = enc;
                 if (!strict) o["segment_band"] = Buckets.Count(s?.Segments ?? 0);
                 if (ri.Col.TryGetValue(c, out long orphans))
@@ -587,13 +599,13 @@ public static class Memory
             foreach (var h in ByName(ids.Hierarchies.Values.Where(h => h.Table == t), h => h.Name))
             {
                 long bytes = st.Hierarchies.GetValueOrDefault(h.Id);
-                tableBytes += bytes;
+                tableBytes = MemoryCounting.AddCap(tableBytes, bytes, ref st.Saturated);
                 var o = new JsonObject { ["name"] = Named(h.Name) };
                 if (!strict) o["size_band"] = Buckets.Size(bytes);
                 hiers.Add(o);
             }
             foreach (var r in ids.Relationships.Values.Where(r => !r.Private && Home(st, r) == t))
-                tableBytes += st.Relationships.GetValueOrDefault(r.Id);
+                tableBytes = MemoryCounting.AddCap(tableBytes, st.Relationships.GetValueOrDefault(r.Id), ref st.Saturated);
             var to = new JsonObject { ["name"] = t.Name };
             if (!strict)
             {
@@ -631,12 +643,18 @@ public static class Memory
         return resp;
     }
 
-    /// <summary>Sets the coverage fields of the memory response: coverage exactly as before
-    /// (FULL iff nothing is unattributed and storage is not truncated), plus the additive
-    /// storage_truncated disclosure.</summary>
+    /// <summary>Sets the coverage fields of the memory response: FULL iff nothing is
+    /// unattributed, storage is not truncated, and no accumulation saturated at
+    /// long.MaxValue (the saturation flag itself is internal and never serialized),
+    /// plus the additive storage_truncated disclosure.</summary>
     internal static void AddCoverage(JsonObject resp, Storage st)
     {
-        resp["coverage"] = st.Unattributed == 0 && !st.Truncated ? "FULL" : "PARTIAL";
+        foreach (var s in st.Columns.Values)
+        {
+            _ = s.Total;
+            if (s.Saturated) st.Saturated = true;
+        }
+        resp["coverage"] = st.Unattributed == 0 && !st.Truncated && !st.Saturated ? "FULL" : "PARTIAL";
         resp["storage_truncated"] = st.Truncated;
     }
 
