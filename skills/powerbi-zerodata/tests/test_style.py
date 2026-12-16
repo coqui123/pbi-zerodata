@@ -604,6 +604,47 @@ def main() -> int:
         "v_bindwrap_unknown": [entry({"backColor": {"solid": {"color": {"expr": {"Mystery": {}}},
                                                               "extra": 1}},
                                       "fontColor": solid("#FFFFFF")})],
+        "v_kindbool": [entry({"backColor": cond([(True, 0, "#8B0000")]),
+                              "fontColor": solid("#FFFFFF")})],
+        "v_kindfloat": [entry({"backColor": cond([(3.0, 0, "#8B0000")]),
+                               "fontColor": solid("#FFFFFF")})],
+        "v_kindstr": [entry({"backColor": cond([("3", 0, "#8B0000")]),
+                             "fontColor": solid("#FFFFFF")})],
+        "v_kindfont": [entry({"backColor": DARK_BG,
+                              "fontColor": cond([(True, 0, "#FFFFFF")], default="#1A1A1A")})],
+        "v_kinds": [entry({"backColor": cond([(0, 0, "#8B0000"), (1, 1, "#8B0000"),
+                                              (2, 2, "#8B0000"), (3, 3, "#8B0000"),
+                                              (4, 4, "#8B0000")]),
+                           "fontColor": solid("#FFFFFF")})],
+        "v_guard_boolcolorid": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": True, "Percent": 0}}}}}})],
+        "v_guard_boolpercent": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": True}}}}}})],
+        "v_guard_tokenmeasure": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"Measure": {
+                "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "«x»"}}}}}})],
+        "v_guard_extrawrap": [entry({"backColor": DARK_BG,
+                                     "fontColor": dict(solid("#FFFFFF"), Extra=1)})],
+        "v_kindfontfloat": [entry({"backColor": DARK_BG,
+                                   "fontColor": cond([(3.0, 0, "#FFFFFF")], default="#1A1A1A")})],
+        "v_kindfontstr": [entry({"backColor": DARK_BG,
+                                 "fontColor": cond([("3", 0, "#FFFFFF")], default="#1A1A1A")})],
+        "v_kindvalid": [entry({"backColor": DARK_BG,
+                               "fontColor": cond([(0, 0, "#FFFFFF"), (4, 4, "#1A1A1A")],
+                                                 default="#1A1A1A")})],
+        "v_guard_measfont": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": MEAS}}}})],
+        "v_guard_directlit": [entry({"backColor": DARK_BG,
+                                     "fontColor": {"expr": {"Literal": {"Value": "'#FFFFFF'"}}}})],
+        "v_guard_directtheme": [entry({"backColor": DARK_BG, "fontColor":
+            {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": 0.5}}}})],
+        "v_guard_shorthex": [entry({"backColor": DARK_BG, "fontColor": solid("#FFF")})],
+        "v_guard_floatcolorid": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 1.0, "Percent": 0}}}}}})],
+        "v_guard_strcolorid": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": "1", "Percent": 0}}}}}})],
+        "v_guard_strpercent": [entry({"backColor": DARK_BG, "fontColor":
+            {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 1, "Percent": "0"}}}}}})],
     }
     fixtures["v_badbg_operandextra"][0]["properties"]["backColor"]["solid"]["color"]["expr"][
         "Conditional"]["Cases"][0]["Condition"]["Comparison"]["Left"] = dict(MEAS, Extra=1)
@@ -1286,6 +1327,173 @@ def main() -> int:
               and all("(unsupported binding" not in r for r in rows),
               f"N-06 malformed binding wrapper {vid}: {rows}")
 
+    # --- green gate round 2 amendment: canvas guard, type-resolved disambiguation
+    # Conditional syntax on a non-font color property refuses precisely whatever the
+    # candidate or field spelling; the same strings on a text property stay text.
+    for raw in ("values.backColor=match:backColor:theme:1:#1A1A1A",
+                "values.backColor=rules:Sales[Total Sales]<0:#FFFFFF,default:#1A1A1A",
+                "values.backColor=rules:[Total Sales]<0:#FFF,default:#1A1A1A"):
+        detail = refused4("v_rules", "UNSUPPORTED", sets=[raw], series="[Total Sales]")
+        check("fontColor" in detail, f"N-06 non-font diagnostic names restriction: {detail}")
+    do4("v_light", sets=["container.title.text=match:backColor:foo:bar", "values.fontSize=13"])
+    rows = show4("v_light")
+    check(any("container.title.text" in r and "match:backColor:foo:bar" in r for r in rows)
+          and any("values.fontSize" in r and "13" in r for r in rows),
+          f"N-06 conditional-looking text stays text, combined: {rows}")
+    do4("v_light", sets=["container.title.text=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"])
+    rows = show4("v_light")
+    check(any("container.title.text" in r
+              and "rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A" in r for r in rows),
+          f"N-06 conditional-looking rules text stays text: {rows}")
+    # Canvas colors carry the same overwrite guard; recognized values stay replaceable
+    # and unset still removes a conditional canvas color.
+    pj4 = os.path.join(project4.mirror_report, "definition", "pages", "p1", "page.json")
+    pdoc4 = json.load(open(pj4, encoding="utf-8"))
+    pdoc4.setdefault("objects", {})["background"] = [{"properties": {"color": DARK_BG}}]
+    with open(pj4, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pdoc4, indent=2))
+    canvas_before = open(pj4, "rb").read()
+    for raw in ("background.color=#112233", "background.color=theme:1"):
+        try:
+            style.run_canvas(ws4, project4, "p1", sets=[raw])
+            check(False, f"N-06 canvas guard {raw} should fail")
+        except PbzError as e:
+            check(e.code == "UNSUPPORTED", f"N-06 canvas guard {raw}: {e.code} {e.detail}")
+        check(open(pj4, "rb").read() == canvas_before,
+              f"N-06 canvas guard {raw} changed page bytes")
+    style.run_canvas(ws4, project4, "p1", unsets=["background.color"])
+    pdoc4 = json.load(open(pj4, encoding="utf-8"))
+    check("color" not in json.dumps(pdoc4.get("objects") or {}),
+          f"N-06 canvas unset conditional: {pdoc4.get('objects')}")
+    def canvas_color():
+        doc = json.load(open(pj4, encoding="utf-8"))
+        return doc["objects"]["background"][0]["properties"]["color"]
+    style.run_canvas(ws4, project4, "p1", sets=["background.color=#112233"])
+    check(canvas_color() == solid("#112233"), f"N-06 canvas literal set: {canvas_color()}")
+    style.run_canvas(ws4, project4, "p1", sets=["background.color=theme:1"])
+    check(canvas_color() == {"solid": {"color": {"expr":
+          {"ThemeDataColor": {"ColorId": 1, "Percent": 0}}}}},
+          f"N-06 canvas theme replaces literal: {canvas_color()}")
+    style.run_canvas(ws4, project4, "p1", sets=["background.color=#445566"])
+    check(canvas_color() == solid("#445566"),
+          f"N-06 canvas literal replaces theme: {canvas_color()}")
+
+    # Guard refusal does not suppress inspection: conditional, gradient, and binding
+    # values stay inspectable while ordinary overwrites refuse byte-identical.
+    rows = show4("v_grad")
+    check(any("values.backColor" in r and "gradient: [Total Sales] -50 #8B0000 .. 150 #FFFFFF" in r
+               for r in rows), f"N-06 gradient inspectable under guard: {rows}")
+    refused4("v_grad", "UNSUPPORTED", sets=["values.backColor=#112233"], series="[Total Sales]")
+    rows = show4("v_colbg")
+    check(any("(unsupported binding: Column)" in r for r in rows),
+          f"N-06 binding inspectable under guard: {rows}")
+    refused4("v_colbg", "UNSUPPORTED", sets=["values.backColor=#112233"], series="[Total Sales]")
+    # ComparisonKind strict typing: boolean, float, and string kinds are unknown.
+    for vid in ("v_kindbool", "v_kindfloat", "v_kindstr"):
+        rows = show4(vid)
+        check(any("(unsupported case 1: unknown comparison kind)" in r for r in rows),
+              f"N-06 comparison kind typing {vid}: {rows}")
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check("case 1" in detail and "unknown comparison kind" in detail,
+              f"N-06 copied kind diagnostic {vid}: {detail}")
+
+    for vid in ("v_kindfont", "v_kindfontfloat", "v_kindfontstr"):
+        detail = refused4(vid, "UNSUPPORTED", sets=MATCH, series="[Total Sales]")
+        check("unknown comparison kind" in detail, f"N-06 target kind diagnostic {vid}: {detail}")
+        detail = refused4(vid, "UNSUPPORTED",
+                          sets=["values.fontColor=rules:[Total Sales]<0:#FFFFFF,default:#1A1A1A"],
+                          series="[Total Sales]")
+        check("unknown comparison kind" in detail, f"N-06 target kind rules diagnostic {vid}: {detail}")
+    rows = show4("v_kinds")
+    check(any(all(f"[Total Sales] {op} {n} -> #8B0000" in r
+                  for op, n in (("=", 0), (">", 1), (">=", 2), ("<", 3), ("<=", 4)))
+              for r in rows), f"N-06 valid comparison kinds 0..4: {rows}")
+    # Valid kinds copy and replace successfully, conditions preserved.
+    check(props4("v_kinds")["backColor"]["solid"]["color"]["expr"]["Conditional"]
+          ["DefaultValue"] == nlit("'#FFFFFF'"),
+          "N-06 v_kinds background default precondition (cond() default #FFFFFF)")
+    before_kinds = bytes4("v_kinds")
+    do4("v_kinds", sets=MATCH, series="[Total Sales]")
+    check_preserved("v_kinds", before_kinds)
+    check(props4("v_kinds").get("fontColor") ==
+          cond([(0, 0, "#FFFFFF"), (1, 1, "#FFFFFF"), (2, 2, "#FFFFFF"),
+                (3, 3, "#FFFFFF"), (4, 4, "#FFFFFF")], default="#1A1A1A"),
+          f"N-06 valid kinds copied: {props4('v_kinds').get('fontColor')}")
+    do4("v_kindvalid", sets=MATCH, series="[Total Sales]")
+    check(props4("v_kindvalid").get("fontColor") == want_font,
+          f"N-06 valid conditional target match: {props4('v_kindvalid').get('fontColor')}")
+    before_valid = bytes4("v_kindvalid")
+    do4("v_kindvalid",
+        sets=["values.fontColor=rules:[Total Sales]>=5:#1A1A1A,default:#FFFFFF"],
+        series="[Total Sales]")
+    check_preserved("v_kindvalid", before_valid)
+    check(props4("v_kindvalid").get("fontColor") ==
+          cond([(2, 5, "#1A1A1A")], default="#FFFFFF"),
+          f"N-06 valid conditional target rules: {props4('v_kindvalid').get('fontColor')}")
+    # Recognized stored forms remain replaceable: measure, direct literal, direct theme.
+    for vid in ("v_guard_measfont", "v_guard_directlit", "v_guard_directtheme",
+                "v_guard_shorthex"):
+        do4(vid, sets=["values.fontColor=#112233"], series="[Total Sales]")
+        check(props4(vid).get("fontColor") == solid("#112233"),
+              f"N-06 recognized form replaceable {vid}: {props4(vid).get('fontColor')}")
+    # Non-finite Percent: strict document parsing refuses such a file before style
+    # loads it, so the classifier is pinned directly, with finite controls.
+    import inspect as _inspect
+    def decode_color(node):
+        if len(_inspect.signature(style.decode).parameters) > 1:
+            return style.decode(node, "color")
+        return style.decode(node)
+    for pct in (float("inf"), float("-inf"), float("nan")):
+        check(decode_color({"solid": {"color": {"expr": {"ThemeDataColor":
+              {"ColorId": 1, "Percent": pct}}}}}) == "(complex)",
+              f"N-06 non-finite Percent decode {pct}")
+    simple = getattr(style, "_simple_color", None)
+    exact = getattr(style, "_exact_color_expr", None)
+    nan_theme = {"solid": {"color": {"expr": {"ThemeDataColor":
+                 {"ColorId": 1, "Percent": float("nan")}}}}}
+    check(simple is not None and exact is not None
+          and simple(exact(nan_theme)) is None,
+          "N-06 non-finite Percent guard predicate")
+    for pct, want in ((0, "theme:1:0"), (0.5, "theme:1:0.5")):
+        check(decode_color({"solid": {"color": {"expr": {"ThemeDataColor":
+              {"ColorId": 1, "Percent": pct}}}}}) == want,
+              f"N-06 finite Percent decode {pct}")
+    # Structural guard recognition: malformed theme/measure/wrapper values decode
+    # (complex) and refuse ordinary overwrites byte-identical.
+    for vid in ("v_guard_boolcolorid", "v_guard_boolpercent", "v_guard_floatcolorid",
+                "v_guard_strcolorid", "v_guard_strpercent",
+                "v_guard_tokenmeasure", "v_guard_extrawrap"):
+        rows = show4(vid)
+        check(any("values.fontColor" in r and "(complex)" in r for r in rows),
+              f"N-06 guard recognition decode {vid}: {rows}")
+        refused4(vid, "UNSUPPORTED", sets=["values.fontColor=#112233"], series="[Total Sales]")
+    for vid in ("v_kindfont", "v_kindfontfloat", "v_kindfontstr"):
+        rows = show4(vid)
+        check(any("values.fontColor" in r
+                  and "(unsupported case 1: unknown comparison kind)" in r for r in rows),
+              f"N-06 invalid kind target inspection {vid}: {rows}")
+        refused4(vid, "UNSUPPORTED", sets=["values.fontColor=#112233"], series="[Total Sales]")
+    # Wallpaper canvas color carries the guard too.
+    pdoc4 = json.load(open(pj4, encoding="utf-8"))
+    pdoc4.setdefault("objects", {})["outspace"] = [{"properties": {"color": DARK_BG}}]
+    with open(pj4, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pdoc4, indent=2))
+    canvas_before = open(pj4, "rb").read()
+    try:
+        style.run_canvas(ws4, project4, "p1", sets=["wallpaper.color=#112233"])
+        check(False, "N-06 wallpaper guard should fail")
+    except PbzError as e:
+        check(e.code == "UNSUPPORTED", f"N-06 wallpaper guard: {e.code} {e.detail}")
+    check(open(pj4, "rb").read() == canvas_before, "N-06 wallpaper guard changed page bytes")
+    style.run_canvas(ws4, project4, "p1", unsets=["wallpaper.color"])
+    pdoc4 = json.load(open(pj4, encoding="utf-8"))
+    check("outspace" not in (pdoc4.get("objects") or {}),
+          f"N-06 wallpaper unset conditional: {pdoc4.get('objects')}")
+    style.run_canvas(ws4, project4, "p1", sets=["wallpaper.color=#112233"])
+    pdoc4 = json.load(open(pj4, encoding="utf-8"))
+    check(pdoc4["objects"]["outspace"][0]["properties"]["color"] == solid("#112233"),
+          f"N-06 wallpaper recognized color set: {pdoc4.get('objects')}")
+
     # Privacy diagnostics run while the conditional-expression, string-literal, and
     # unknown-expression-key canary fixtures are still present. Structural errors are
     # allowed; canary disclosure is not.
@@ -1314,7 +1522,11 @@ def main() -> int:
                 "v_grad_auto", "v_grad_equal", "v_badfont_measurecase", "v_badfont_nested",
                 "v_badfont_shorthex", "v_badbg_nocond", "v_grad_omitted", "v_grad_themestop",
                 "v_canarycond", "v_badfont_wrap", "v_badbg_operandextra", "v_badbg_expop",
-                "v_unknownprop", "v_bindwrap_col", "v_bindwrap_agg", "v_bindwrap_unknown"):
+                "v_unknownprop", "v_bindwrap_col", "v_bindwrap_agg", "v_bindwrap_unknown",
+                "v_kindbool", "v_kindfloat", "v_kindstr", "v_kindfont",
+                "v_guard_boolcolorid", "v_guard_boolpercent",
+                "v_guard_tokenmeasure", "v_guard_extrawrap", "v_kindfontfloat", "v_kindfontstr",
+                "v_guard_floatcolorid", "v_guard_strcolorid", "v_guard_strpercent"):
         _shutil.rmtree(os.path.dirname(mpath4(vid)), ignore_errors=True)
     check(not [f for f in validate.run_mirror(ws4, project4) if f["severity"] == "error"],
           f"N-06 edited fixture fails mirror validation: {validate.run_mirror(ws4, project4)}")
