@@ -17,7 +17,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import checks, common, governance as gv, mirror, move, refreshpolicy as rp, rename, tmdl, unused, validate  # noqa: E402
+from pbz import checks, common, deps, governance as gv, mirror, move, refreshpolicy as rp, rename, tmdl, unused, validate  # noqa: E402
 from pbz import guard  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -358,20 +358,64 @@ def main() -> int:
     check(mirror.push(ws2, p2)["result"] == "NOTHING_TO_PUSH", "strict round trip not exact")
 
     # ---------------------------------------------------------------- disclosure ledger
+    # One mirror edit installs the authored literal in [Base Unused] and inserts
+    # [Wrapped] = [Base Unused] after the base measure's own lineageTag, so a
+    # check on [Wrapped] must charge that literal transitively, one hop further
+    # than the direct check on [Base Unused].
     text = open(sp, encoding="utf-8", newline="").read()
-    text = text.replace("measure 'Base Unused' = [Total Revenue] * 2",
-                        "measure 'Base Unused' = IF(SELECTEDVALUE(Customer[Segment]) = \"GuessOne\", 1, BLANK())")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    wrapped_tag = "10000000-0000-0000-0000-000000000099"
+    old_block = ("measure 'Base Unused' = [Total Revenue] * 2" + eol
+                 + "\t\tlineageTag: 10000000-0000-0000-0000-000000000004")
+    new_block = ("measure 'Base Unused' = IF(SELECTEDVALUE(Customer[Segment]) = \"GuessOne\", 1, BLANK())" + eol
+                 + "\t\tlineageTag: 10000000-0000-0000-0000-000000000004" + eol + eol
+                 + "\tmeasure 'Wrapped' = [Base Unused]" + eol
+                 + "\t\tlineageTag: " + wrapped_tag)
+    check(text.count(old_block) == 1, "disclosure ledger fixture anchor is not present exactly once")
+    check("measure 'Wrapped'" not in text
+          and all(wrapped_tag not in t for t in mirror.mirror_texts(ws, project).values()),
+          "disclosure ledger wrapper or its fresh lineageTag already exists in the mirror")
+    text = text.replace(old_block, new_block)
+    check(text.count(new_block) == 1 and old_block not in text,
+          "disclosure ledger mirror edit did not install the base replacement and wrapper exactly once")
     open(sp, "w", encoding="utf-8", newline="").write(text)
     pushed("agent literal")
+    mirror_text = open(sp, encoding="utf-8", newline="").read()
+    real_text = open(os.path.join(real_def, "tables", "Fact Sales.tmdl"), encoding="utf-8", newline="").read()
+    check(mirror_text.count(new_block) == 1 and mirror_text.count(wrapped_tag) == 1,
+          "base replacement and wrapper did not survive push in the mirror")
+    check(real_text.replace("\r\n", "\n").count(new_block.replace("\r\n", "\n")) == 1
+          and real_text.count(wrapped_tag) == 1,
+          "base replacement and wrapper did not survive push in the real model")
+    model = tmdl.load_model(mdef)
+    base_measure = model.measure("Base Unused")
+    wrapped_measure = model.measure("Wrapped")
+    check(base_measure is not None and wrapped_measure is not None
+          and wrapped_measure.table == base_measure.table
+          and wrapped_measure.expression.strip() == "[Base Unused]",
+          "wrapper measure is not in the base measure's table with the base as its expression")
+    wrapped_refs = (deps.dax(wrapped_measure.expression, wrapped_measure.table,
+                             deps.Resolver(model)).refs
+                    if wrapped_measure is not None else [])
+    check(base_measure is not None
+          and any(r.kind == "measure" and r.name == "Base Unused" and r.table == base_measure.table
+                  for r in wrapped_refs),
+          "wrapper reference does not resolve to the intended base measure")
     st = checks._load_state(ws)
     check(checks._h("GuessOne") in st["ledger"]["authored"], "pushed literal not recorded in the ledger")
     pol_path = os.path.join(root, ".pbz", "policy.json")
     os.makedirs(os.path.dirname(pol_path), exist_ok=True)
     json.dump({"budgets": {"constants_per_target": 0}}, open(pol_path, "w"))
-    check("GuessOne" in open(sp, encoding="utf-8").read(), "test setup: agent literal not in the mirror")
-    # [Wrapped] reaches [Base Unused], where the pushed literal lives
+    check("GuessOne" in mirror_text, "test setup: agent literal not in the mirror")
     out = checks.run_checks(ws, project, {"checks": [{"id": "a", "kind": "nonblank", "expr": "[Base Unused] + 0"}]})
-    check(out["results"][0]["status"] == "BUDGET", f"a literal reached through a measure was not charged: {out['results']}")
+    check(out["results"][0]["status"] == "BUDGET",
+          f"a literal reached through a measure was not charged: {out['results'][0].get('status')}")
+    out = checks.run_checks(ws, project, {"checks": [{"id": "b", "kind": "nonblank", "expr": "[Wrapped] + 0"}]})
+    check(out["results"][0]["status"] == "BUDGET",
+          f"transitive literal charging through Wrapped was not charged: {out['results'][0].get('status')}")
+    st = checks._load_state(ws)
+    check(checks._h("GuessOne") in st["ledger"]["authored"],
+          "authored literal did not remain in the disclosure ledger")
     json.dump({"budgets": {"probes_per_day": 1}}, open(pol_path, "w"))
     check(checks.spend(ws, "probes") and not checks.spend(ws, "probes"), "daily probe budget")
 

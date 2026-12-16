@@ -973,6 +973,72 @@ class TestWatch(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
             self.assertEqual(ctx.exception.detail, "workspace root replaced during scan")
 
+    def _assert_symlink_root_refused_without_traversal(self, ws, project):
+        # Traversal entry points raise if reached, so a refusal that first
+        # walks, inspects an input path, or reads a file cannot pass.
+        with patch("os.walk", side_effect=AssertionError("traversal entered: os.walk")) as mock_walk, \
+             patch.object(watch, "_inspect_path",
+                          side_effect=AssertionError("traversal entered: _inspect_path")) as mock_inspect, \
+             patch.object(common, "read_checked",
+                          side_effect=AssertionError("traversal entered: read_checked")) as mock_read:
+            with self.assertRaises(PbzError) as ctx:
+                watch.tree_digest(ws, project)
+        self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+        mock_walk.assert_not_called()
+        mock_inspect.assert_not_called()
+        mock_read.assert_not_called()
+        self.assertEqual(ctx.exception.detail, "refusing to scan link")
+
+    def test_workspace_root_symlink_mocked_lstat_refused_without_traversal(self):
+        # Deterministic on every platform: the real root stays a plain
+        # directory, so the mocked lstat mode is the only link signal and
+        # the refusal must come from that mode, not a reparse predicate
+        # that would also reject the junction root allowed above.
+        symlink_mode = stat.S_IFLNK | 0o777
+        self.assertTrue(stat.S_ISLNK(symlink_mode))
+        self.assertFalse(stat.S_ISDIR(symlink_mode))
+        self.assertFalse(os.path.islink(self.root))
+
+        real_lstat = os.lstat
+        root_lstat_calls = []
+
+        def spy_lstat(path, *a, **k):
+            res = real_lstat(path, *a, **k)
+            if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.root)):
+                root_lstat_calls.append(path)
+                return _fake_stat(res, st_mode=symlink_mode)
+            return res
+
+        with patch("os.lstat", side_effect=spy_lstat):
+            self._assert_symlink_root_refused_without_traversal(self.ws, self.project)
+        self.assertTrue(root_lstat_calls)
+
+    def test_workspace_root_dangling_symlink_refused_without_traversal(self):
+        link_root = os.path.join(self.tmp, "dangling-ws")
+        try:
+            os.symlink(os.path.join(self.tmp, "nonexistent-target"), link_root)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable on this platform")
+        self.assertTrue(os.path.islink(link_root))
+        self.assertFalse(os.path.exists(link_root))
+
+        ws_link = DummyWorkspace(link_root)
+        project_link = DummyProject(link_root)
+        self._assert_symlink_root_refused_without_traversal(ws_link, project_link)
+
+    def test_workspace_root_directory_symlink_refused_without_traversal(self):
+        link_root = os.path.join(self.tmp, "linked-ws")
+        try:
+            os.symlink(self.root, link_root, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink creation unavailable on this platform")
+        self.assertTrue(os.path.islink(link_root))
+        self.assertTrue(os.path.isdir(link_root))
+
+        ws_link = DummyWorkspace(link_root)
+        project_link = DummyProject(link_root)
+        self._assert_symlink_root_refused_without_traversal(ws_link, project_link)
+
     def test_intermediate_ancestor_replacement_during_scan_is_rejected(self):
         nested_model = os.path.join(self.root, "subgroup", "model")
         os.makedirs(nested_model, exist_ok=True)
