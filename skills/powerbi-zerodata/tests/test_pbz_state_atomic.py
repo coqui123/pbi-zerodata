@@ -756,6 +756,126 @@ class StateAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
 
+    def test_default_state_lock_file_persists_after_exit(self):
+        # A-checks-1: the default lock is never unlinked, so a waiter and a
+        # later contender always lock the same inode, like every named lock.
+        self.ws.private = os.path.join(self.tmp.name, "private")
+        lock_path = os.path.join(self.ws.private, "state.json.lock")
+        with checks._StateLock(self.ws):
+            first = os.stat(lock_path)
+        self.assertTrue(os.path.exists(lock_path),
+                        "default state lock file must persist after exit")
+        with checks._StateLock(self.ws):
+            second = os.stat(lock_path)
+        self.assertEqual((second.st_dev, second.st_ino), (first.st_dev, first.st_ino))
+        self.assertTrue(os.path.exists(lock_path))
+
+    def _concurrent_create(self, path, create):
+        """One-shot wrapper on the absence observation in append_checked.
+
+        The first lexists(path) is preflight_regular's; the second is the
+        absence check in append_checked itself, the seam both versions
+        exercise. It returns the observed absence while `create` lands the
+        competing file before control returns to append_checked.
+        """
+        real_lexists = os.path.lexists
+        state = {"seen": 0, "fired": 0}
+
+        def lexists(target):
+            if str(target) == path:
+                state["seen"] += 1
+                if state["seen"] == 2:
+                    observed = real_lexists(target)
+                    create()
+                    state["fired"] += 1
+                    return observed
+            return real_lexists(target)
+
+        return lexists, state
+
+    def test_uncapped_append_appends_to_concurrently_created_file(self):
+        # A-core-2: a file created between the absence check and the write
+        # is appended to, never replaced.
+        path = os.path.join(self.tmp.name, "append.log")
+        sentinel = b"sentinel\n"
+
+        def create():
+            with open(path, "wb") as handle:
+                handle.write(sentinel)
+
+        lexists, state = self._concurrent_create(path, create)
+        with patch("os.path.lexists", lexists):
+            append_checked(path, "payload\n", root=self.tmp.name)
+        self.assertEqual(state["fired"], 1, "competing creation must have fired")
+        # Existing-file append byte behavior is preserved from base
+        # (design r17): on Windows the preserved flags translate LF.
+        appended = b"payload\r\n" if os.name == "nt" else b"payload\n"
+        self.assertEqual(Path(path).read_bytes(), sentinel + appended)
+
+    def test_uncapped_append_refuses_concurrently_created_symlink(self):
+        # A-core-2 control: a concurrently created symlink is refused and
+        # its target is untouched.
+        outside = self._outside()
+        canary = os.path.join(outside, "canary.log")
+        Path(canary).write_bytes(CANARY)
+        path = os.path.join(self.tmp.name, "append-link.log")
+
+        def create():
+            try:
+                os.symlink(canary, path)
+            except OSError:
+                raise unittest.SkipTest("file symlink is unavailable")
+
+        lexists, state = self._concurrent_create(path, create)
+        with patch("os.path.lexists", lexists):
+            with self.assertRaises(PbzError) as caught:
+                append_checked(path, "payload\n", root=self.tmp.name)
+        self.assertEqual(state["fired"], 1, "competing creation must have fired")
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(Path(canary).read_bytes(), CANARY)
+        self.assertTrue(os.path.islink(path))
+
+    def test_uncapped_append_absent_and_existing_exact_bytes(self):
+        # A-core-2 controls: absent-create stores the payload bytes exactly
+        # (LF and CRLF payloads); existing-append stores exactly the bytes
+        # base stores on this platform (text-mode translation on Windows,
+        # unchanged by this package).
+        for label, payload in (("lf", "a\nb\n"), ("crlf", "a\r\nb\r\n")):
+            with self.subTest(case=label, path_kind="absent"):
+                path = os.path.join(self.tmp.name, f"absent-{label}.log")
+                append_checked(path, payload, root=self.tmp.name)
+                self.assertEqual(Path(path).read_bytes(), payload.encode("utf-8"))
+                if os.name != "nt":
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            with self.subTest(case=label, path_kind="existing"):
+                path = os.path.join(self.tmp.name, f"existing-{label}.log")
+                Path(path).write_bytes(b"seed\n")
+                append_checked(path, payload, root=self.tmp.name)
+                appended = payload.encode("utf-8")
+                if os.name == "nt":
+                    appended = appended.replace(b"\n", b"\r\n")
+                self.assertEqual(Path(path).read_bytes(), b"seed\n" + appended)
+
+    def test_uncapped_append_partial_write_failure_leaves_partial_destination(self):
+        # A-core-2 approved failure state: the error propagates, the
+        # destination remains with exactly the bytes written before the
+        # failure, and no temp file remains.
+        path = os.path.join(self.tmp.name, "partial.log")
+        real_write = os.write
+        calls = {"n": 0}
+
+        def partial_then_fail(fd, data):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_write(fd, bytes(data[:3]))
+            raise OSError("injected write failure")
+
+        with patch("os.write", partial_then_fail):
+            with self.assertRaises(OSError):
+                append_checked(path, "payload\n", root=self.tmp.name)
+        self.assertEqual(Path(path).read_bytes(), b"pay")
+        self.assertEqual(list(Path(self.tmp.name).rglob("*.pbz-tmp")), [])
+
     def test_failed_waiver_replace_keeps_old_bytes(self):
         audit._save_json(self.ws, ("audit", "waivers.json"), {"keep": {"reason": "old"}})
         before = open(os.path.join(self.ws.pbz_dir, "audit", "waivers.json"), "rb").read()

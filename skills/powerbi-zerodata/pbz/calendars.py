@@ -21,6 +21,9 @@ def _model(project):
 def _insert(path: str, doc, node, block: str, root: str, bom: bytes, expected: bytes) -> bytes:
     _s, end = tmdl.block_span(doc, node)
     eol = "\r\n" if "\r\n" in doc.text else "\n"
+    # The generated block adopts the document line endings. Safe because
+    # _one_line forbids CR/LF in every interpolated name and expression.
+    block = block.replace("\r\n", "\n").replace("\n", eol)
     if end > 0 and doc.text[end - 1] != "\n":
         block = eol + block
     text = doc.text[:end] + block + ("" if block.endswith(eol) else eol) + doc.text[end:]
