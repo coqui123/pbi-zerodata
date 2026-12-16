@@ -4,13 +4,53 @@ import sys
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
-sys.path.insert(0, os.path.join(SKILL, 'tests'))
 
 import ast
 import subprocess
 import tempfile
 import textwrap
 import unittest
+
+# Shared child-script snippets. Each is defined once here and prepended to the
+# child bodies that need it, instead of being inlined per test.
+_BOOM = textwrap.dedent("""\
+    class _Boom:
+        def __init__(self):
+            self.accesses = []
+        def __getattr__(self, name):
+            self.accesses.append(name)
+            raise AttributeError("windll sabotaged")
+    """)
+
+_WIN32_DPAPI = textwrap.dedent("""\
+    import ctypes
+    import ctypes.wintypes as wt
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char))]
+    _crypt32 = ctypes.WinDLL("crypt32")
+    _kernel32 = ctypes.WinDLL("kernel32")
+    protect = _crypt32.CryptProtectData
+    unprotect = _crypt32.CryptUnprotectData
+    for _fn in (protect, unprotect):
+        _fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                        wt.DWORD, ctypes.POINTER(DATA_BLOB)]
+        _fn.restype = wt.BOOL
+    _free = _kernel32.LocalFree
+    _free.argtypes = [ctypes.c_void_p]
+    _free.restype = ctypes.c_void_p
+    def raw(fn, data):
+        buf = ctypes.create_string_buffer(data, len(data))
+        src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out = DATA_BLOB()
+        if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+            return None
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            _free(ctypes.cast(out.pbData, ctypes.c_void_p))
+    """)
 
 
 def _child_code_strings():
@@ -64,20 +104,14 @@ class DpapiSeamTests(unittest.TestCase):
             cwd=SKILL, env=env, capture_output=True, text=True, timeout=120)
 
     def test_import_does_not_bind_windll(self):
-        child = self._child('''
+        child = self._child(_BOOM + textwrap.dedent('''
             import ctypes
-            class _Boom:
-                def __init__(self):
-                    self.accesses = []
-                def __getattr__(self, name):
-                    self.accesses.append(name)
-                    raise AttributeError("windll sabotaged")
             boom = _Boom()
             ctypes.windll = boom
             import pbz.dpapi
             assert not boom.accesses, boom.accesses
             print("import ok")
-        ''', {})
+        '''), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('import ok', child.stdout)
 
@@ -112,77 +146,31 @@ class DpapiSeamTests(unittest.TestCase):
             ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, path)
             self.assertEqual(fake.returncode, 0, fake.stderr)
             self.assertIn('fake ok', fake.stdout)
-            native = self._child('''
-                import ctypes
-                import ctypes.wintypes as wt
+            native = self._child(_WIN32_DPAPI + textwrap.dedent('''
                 import sys
-                class DATA_BLOB(ctypes.Structure):
-                    _fields_ = [("cbData", wt.DWORD),
-                                ("pbData", ctypes.POINTER(ctypes.c_char))]
-                fn = ctypes.windll.crypt32.CryptUnprotectData
-                fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
-                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                               wt.DWORD, ctypes.POINTER(DATA_BLOB)]
-                fn.restype = wt.BOOL
-                free = ctypes.windll.kernel32.LocalFree
-                free.argtypes = [ctypes.c_void_p]
-                free.restype = ctypes.c_void_p
                 with open(sys.argv[1], "rb") as handle:
                     data = handle.read()
-                buf = ctypes.create_string_buffer(data, len(data))
-                src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-                out = DATA_BLOB()
-                if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+                if raw(unprotect, data) is None:
                     sys.exit(3)
-                free(ctypes.cast(out.pbData, ctypes.c_void_p))
                 print("native read")
-            ''', {}, path)
+            '''), {}, path)
             self.assertEqual(native.returncode, 3, native.stdout + native.stderr)
 
     @unittest.skipUnless(os.name == 'nt', 'real DPAPI requires Windows')
     def test_real_dpapi_interop_fresh_process(self):
-        child = self._child('''
-            import ctypes
-            import ctypes.wintypes as wt
+        child = self._child(_WIN32_DPAPI + textwrap.dedent("""
             from pbz import dpapi
-            class DATA_BLOB(ctypes.Structure):
-                _fields_ = [("cbData", wt.DWORD),
-                            ("pbData", ctypes.POINTER(ctypes.c_char))]
-            crypt32 = ctypes.WinDLL("crypt32")
-            kernel32 = ctypes.WinDLL("kernel32")
-            protect = crypt32.CryptProtectData
-            unprotect = crypt32.CryptUnprotectData
-            for fn in (protect, unprotect):
-                fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
-                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                               wt.DWORD, ctypes.POINTER(DATA_BLOB)]
-                fn.restype = wt.BOOL
-            free = kernel32.LocalFree
-            free.argtypes = [ctypes.c_void_p]
-            free.restype = ctypes.c_void_p
-            def raw(fn, data):
-                buf = ctypes.create_string_buffer(data, len(data))
-                src = DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-                out = DATA_BLOB()
-                assert fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out))
-                try:
-                    return ctypes.string_at(out.pbData, out.cbData)
-                finally:
-                    free(ctypes.cast(out.pbData, ctypes.c_void_p))
             assert raw(unprotect, dpapi.protect(b"seam-probe")) == b"seam-probe"
             assert dpapi.unprotect(raw(protect, b"seam-probe")) == b"seam-probe"
             print("interop ok")
-        ''', {})
+        """), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('interop ok', child.stdout)
 
     def test_fake_provider_covers_key_and_file_call_sites(self):
         with tempfile.TemporaryDirectory() as tmp:
-            child = self._child('''
+            child = self._child(_BOOM + textwrap.dedent('''
                 import ctypes
-                class _Boom:
-                    def __getattr__(self, name):
-                        raise AttributeError("windll sabotaged")
                 ctypes.windll = _Boom()
                 import os, sys
                 from pbz import dpapi
@@ -194,7 +182,7 @@ class DpapiSeamTests(unittest.TestCase):
                 dpapi.write_protected(path, b"payload")
                 assert dpapi.read_protected(path) == b"payload"
                 print("callsites ok")
-            ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+            '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('callsites ok', child.stdout)
 
@@ -243,11 +231,8 @@ class DpapiSeamTests(unittest.TestCase):
 
     def test_enabled_seam_is_the_fake_prefix_transform(self):
         with tempfile.TemporaryDirectory() as tmp:
-            child = self._child('''
+            child = self._child(_BOOM + textwrap.dedent('''
                 import ctypes
-                class _Boom:
-                    def __getattr__(self, name):
-                        raise AttributeError("windll sabotaged")
                 ctypes.windll = _Boom()
                 import os, sys
                 from pbz import dpapi
@@ -278,7 +263,7 @@ class DpapiSeamTests(unittest.TestCase):
                 else:
                     raise SystemExit("read_protected accepted an unprefixed file")
                 print("seam ok")
-            ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+            '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
         self.assertIn('seam ok', child.stdout)
 

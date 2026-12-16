@@ -822,14 +822,27 @@ def _private_root_memo() -> tuple[int, int, int]:
             return real(path)
 
         _f = failures
+        _denied = 0
+        _first_allowed = None
         with patch("os.path.realpath", counting):
-            for _ in range(500):
-                guard.global_denied(guard.norm(note))
+            for _i in range(500):
+                if guard.global_denied(guard.norm(note)):
+                    _denied += 1
+                elif _first_allowed is None:
+                    _first_allowed = _i
         checks += 1
         if calls["n"]:
             print(f"FAIL realpath after warm: {calls['n']}")
             failures += 1
         _record("memo check: realpath after warm", "fail" if failures > _f else "pass")
+        checks += 1
+        _f = failures
+        if _denied != 500:
+            print(f"FAIL denial in warm loop after warm: {_denied}/500 denied, "
+                  f"first allowed at iteration {_first_allowed}")
+            failures += 1
+        _record("memo check: denial in warm loop after warm",
+                "fail" if failures > _f else "pass")
 
         base = os.path.join(tmp, "ancestor")
         real_dir = os.path.join(base, "real")
@@ -893,14 +906,27 @@ def _private_root_memo() -> tuple[int, int, int]:
                     return real(path)
 
                 _f = failures
+                _denied = 0
+                _first_allowed = None
                 with patch("os.path.realpath", counting2):
-                    for _ in range(500):
-                        guard.global_denied(guard.norm(new_note))
+                    for _i in range(500):
+                        if guard.global_denied(guard.norm(new_note)):
+                            _denied += 1
+                        elif _first_allowed is None:
+                            _first_allowed = _i
                 checks += 1
                 if calls2["n"]:
                     print(f"FAIL realpath within unchanged evaluation: {calls2['n']}")
                     failures += 1
                 _record("memo check: realpath within unchanged evaluation", "fail" if failures > _f else "pass")
+                checks += 1
+                _f = failures
+                if _denied != 500:
+                    print(f"FAIL denial in warm loop within unchanged evaluation: {_denied}/500 denied, "
+                          f"first allowed at iteration {_first_allowed}")
+                    failures += 1
+                _record("memo check: denial in warm loop within unchanged evaluation",
+                        "fail" if failures > _f else "pass")
 
         # Two-hop: configured → hop → old; retarget only hop → new with same env.
         chain = os.path.join(tmp, "chain")
@@ -963,14 +989,27 @@ def _private_root_memo() -> tuple[int, int, int]:
                     return real(path)
 
                 _f = failures
+                _denied = 0
+                _first_allowed = None
                 with patch("os.path.realpath", counting3):
-                    for _ in range(500):
-                        guard.global_denied(guard.norm(new_note))
+                    for _i in range(500):
+                        if guard.global_denied(guard.norm(new_note)):
+                            _denied += 1
+                        elif _first_allowed is None:
+                            _first_allowed = _i
                 checks += 1
                 if calls3["n"]:
                     print(f"FAIL realpath after two-hop warm: {calls3['n']}")
                     failures += 1
                 _record("memo check: realpath after two hop warm", "fail" if failures > _f else "pass")
+                checks += 1
+                _f = failures
+                if _denied != 500:
+                    print(f"FAIL denial in warm loop after two hop warm: {_denied}/500 denied, "
+                          f"first allowed at iteration {_first_allowed}")
+                    failures += 1
+                _record("memo check: denial in warm loop after two hop warm",
+                        "fail" if failures > _f else "pass")
 
         # Descendant root: PBZ_PRIVATE_ROOT=configured/store with configured→hop→old.
         # Retarget hop after renaming old→new (leaf store identity preserved).
@@ -1042,14 +1081,27 @@ def _private_root_memo() -> tuple[int, int, int]:
                     return real(path)
 
                 _f = failures
+                _denied = 0
+                _first_allowed = None
                 with patch("os.path.realpath", counting4):
-                    for _ in range(500):
-                        guard.global_denied(guard.norm(new_note2))
+                    for _i in range(500):
+                        if guard.global_denied(guard.norm(new_note2)):
+                            _denied += 1
+                        elif _first_allowed is None:
+                            _first_allowed = _i
                 checks += 1
                 if calls4["n"]:
                     print(f"FAIL realpath after descendant two-hop warm: {calls4['n']}")
                     failures += 1
                 _record("memo check: realpath after descendant two hop warm", "fail" if failures > _f else "pass")
+                checks += 1
+                _f = failures
+                if _denied != 500:
+                    print(f"FAIL denial in warm loop after descendant two hop warm: {_denied}/500 denied, "
+                          f"first allowed at iteration {_first_allowed}")
+                    failures += 1
+                _record("memo check: denial in warm loop after descendant two hop warm",
+                        "fail" if failures > _f else "pass")
 
         # Nested target: configured → hop/leaf, hop → old; root is configured/store.
         # Retarget only hop after rename old→new; hop itself must be in the stamp.
@@ -1124,14 +1176,27 @@ def _private_root_memo() -> tuple[int, int, int]:
                     return real(path)
 
                 _f = failures
+                _denied = 0
+                _first_allowed = None
                 with patch("os.path.realpath", counting5):
-                    for _ in range(500):
-                        guard.global_denied(guard.norm(new_note3))
+                    for _i in range(500):
+                        if guard.global_denied(guard.norm(new_note3)):
+                            _denied += 1
+                        elif _first_allowed is None:
+                            _first_allowed = _i
                 checks += 1
                 if calls5["n"]:
                     print(f"FAIL realpath after nested-target warm: {calls5['n']}")
                     failures += 1
                 _record("memo check: realpath after nested target warm", "fail" if failures > _f else "pass")
+                checks += 1
+                _f = failures
+                if _denied != 500:
+                    print(f"FAIL denial in warm loop after nested target warm: {_denied}/500 denied, "
+                          f"first allowed at iteration {_first_allowed}")
+                    failures += 1
+                _record("memo check: denial in warm loop after nested target warm",
+                        "fail" if failures > _f else "pass")
 
         # Deep nest under an aliased ancestor: 70 ordinary dirs then store.
         # Retarget configured alone; memo must still deny the new canonical target.

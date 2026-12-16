@@ -56,6 +56,7 @@ class ConsumersAtomicTests(unittest.TestCase):
     def test_cache_write_failure_leaves_registry(self):
         consumers.add(self.ws, self.project, objects=["[Total Sales]"], label="one")
         before = self._reg()
+        before_private = _bytes(self.ws.private)
         real = common.write_text
         fired = []
 
@@ -72,11 +73,14 @@ class ConsumersAtomicTests(unittest.TestCase):
         self.assertTrue(fired, "the c2.json write fault never fired")
         self.assertEqual(self._reg(), before)
         self.assertFalse(os.path.exists(consumers._cache_path(self.ws, "c2")))
-        self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
+        self.assertEqual(_bytes(self.ws.private), before_private)
+        for root in (self.ws.root, self.ws.private):
+            self.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [])
 
     def test_cache_delete_failure_restores_registry(self):
         consumers.add(self.ws, self.project, objects=["[Total Sales]"], label="one")
         before = self._reg()
+        before_private = _bytes(self.ws.private)
         real = os.remove
 
         def boom(path):
@@ -90,6 +94,9 @@ class ConsumersAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(self._reg(), before)
         self.assertTrue(os.path.isfile(consumers._cache_path(self.ws, "c1")))
+        self.assertEqual(_bytes(self.ws.private), before_private)
+        for root in (self.ws.root, self.ws.private):
+            self.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [])
 
     def test_discover_register_is_one_commit(self):
         folder = os.path.join(self.tmp.name, "found")
