@@ -16,10 +16,11 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import ciout, common, expand, rewrite, scripts, sourceline, tmdl  # noqa: E402
+from pbz import ciout, common, dpapi, expand, lexers, rewrite, scripts, sourceline, tmdl  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 LEAK = "DO_NOT_LEAK_EXPR"
+NATIVE_KEY = b"synthetic-native-sql-key"
 TOTAL = "SUM(Sales[Amount])"
 EDITS = {"Total Sales": TOTAL + " + 0", "Rows": "COUNTROWS(Sales) + 0"}
 
@@ -544,6 +545,282 @@ class FollowupAuthorTests(unittest.TestCase):
             self.assertNotIn(name, item["columns"])
         self.assertNotIn("server", item)
         self.assertNotIn("database", item)
+
+    def _native_report(self, sources: dict[str, str]) -> dict:
+        mdef = os.path.join(self.project.mirror_model, "definition")
+        _write(os.path.join(mdef, "model.tmdl"), "model Model\n")
+        for name, source in sources.items():
+            indented = "\n".join("\t\t\t\t" + line for line in source.split("\n"))
+            _write(
+                os.path.join(mdef, "tables", name + ".tmdl"),
+                f"table {name}\n"
+                f"\tpartition {name} = m\n"
+                "\t\tmode: import\n"
+                f"\t\tsource =\n{indented}\n",
+            )
+        with patch("pbz.sourceline.dpapi.load_key", return_value=NATIVE_KEY):
+            return sourceline.native_sql(self.ws, self.project)
+
+    def _run_native_cases(self, cases) -> None:
+        # Each case: (table, source, expected, forbidden). Expected is None for an
+        # absent partition, else (status, columns or None, server, database) where
+        # server and database are raw synthetic values, "OPAQUE", or None when the
+        # field must be absent. Forbidden markers must appear neither raw nor as
+        # their protected HMAC anywhere in the JSON report.
+        report = self._native_report({case[0]: case[1] for case in cases})
+        by_table = {item["table"]: item for item in report["native_sql"]}
+        blob = json.dumps(report)
+        for name, _source, expected, forbidden in cases:
+            with self.subTest(case=name):
+                if expected is None:
+                    self.assertNotIn(name, by_table)
+                else:
+                    status, columns, server, database = expected
+                    item = {"table": name, "partition": name, "status": status}
+                    if columns is not None:
+                        item["columns"] = columns
+                    for field, raw in (("server", server), ("database", database)):
+                        if raw is None:
+                            continue
+                        if raw == "OPAQUE":
+                            item[field] = "OPAQUE"
+                        else:
+                            item[field] = dpapi.hmac_hex(NATIVE_KEY, raw)
+                            self.assertNotIn(raw, blob)
+                    self.assertEqual(by_table.get(name), item)
+                for marker in forbidden:
+                    self.assertNotIn(marker, blob)
+                    self.assertNotIn(dpapi.hmac_hex(NATIVE_KEY, marker), blob)
+
+    def test_native_sql_fake_only_partitions_are_absent(self):
+        self._run_native_cases([
+            ("LineFake",
+             'let // Value.NativeQuery(Sql.Database("FakeLineSrv", "FakeLineDb"), '
+             '"SELECT FakeLineCol FROM Fact")\nSource = 1 in Source',
+             None, ("FakeLineCol", "FakeLineSrv", "FakeLineDb")),
+            ("BlockFake",
+             'let /* Value.NativeQuery(Sql.Database("FakeBlockSrv", "FakeBlockDb"), '
+             '"SELECT FakeBlockCol FROM Fact") */ Source = 1 in Source',
+             None, ("FakeBlockCol", "FakeBlockSrv", "FakeBlockDb")),
+            ("StringFake",
+             'let Note = "Value.NativeQuery(Sql.Database(""FakeStringSrv"", ""FakeStringDb""), '
+             '""SELECT FakeStringCol FROM Fact"")", Source = 1 in Source',
+             None, ("FakeStringCol", "FakeStringSrv", "FakeStringDb")),
+            ("StringDbOnly",
+             'let Note = "Sql.Database(""FakeStrOnlySrv"", ""FakeStrOnlyDb"")", Source = 1 in Source',
+             None, ("FakeStrOnlySrv", "FakeStrOnlyDb")),
+            ("QuotedFake",
+             'let Source = #"Value.NativeQuery"(#"Sql.Database"("FakeQuotedSrv", "FakeQuotedDb"), '
+             '"SELECT FakeQuotedCol FROM Fact") in Source',
+             None, ("FakeQuotedCol", "FakeQuotedSrv", "FakeQuotedDb")),
+            ("BracketFake",
+             'let Source = Holder[NativeQuery](Holder[Sql.Database]("FakeBracketSrv", "FakeBracketDb"), '
+             '"SELECT FakeBracketCol FROM Fact") in Source',
+             None, ("FakeBracketCol", "FakeBracketSrv", "FakeBracketDb")),
+            ("LongerFake",
+             'let A = MyNativeQuery(MySql.Database("FakeLongSrv", "FakeLongDb"), '
+             '"SELECT FakeLongCol FROM Fact"), '
+             'B = NativeQueryExtra(Sql.DatabaseExtra("FakeLongSrvB", "FakeLongDbB"), '
+             '"SELECT FakeLongColB FROM Fact") in A',
+             None, ("FakeLongCol", "FakeLongSrv", "FakeLongDb",
+                    "FakeLongColB", "FakeLongSrvB", "FakeLongDbB")),
+            ("LongerQualified",
+             'let Source = Value.NativeQueryExtra(Sql.DatabaseExtra("FakeLongQSrv", "FakeLongQDb"), '
+             '"SELECT FakeLongQCol FROM Fact") in Source',
+             None, ("FakeLongQCol", "FakeLongQSrv", "FakeLongQDb")),
+            ("SpacedFake",
+             'let Source = Value . NativeQuery(Sql . Database("FakeSpacedSrv", "FakeSpacedDb"), '
+             '"SELECT FakeSpacedCol FROM Fact") in Source',
+             None, ("FakeSpacedCol", "FakeSpacedSrv", "FakeSpacedDb")),
+            ("LowerFake",
+             'let Source = value.nativequery(sql.database("FakeLowerSrv", "FakeLowerDb"), '
+             '"SELECT FakeLowerCol FROM Fact") in Source',
+             None, ("FakeLowerCol", "FakeLowerSrv", "FakeLowerDb")),
+            ("LowerMixed",
+             'let Source = Value.Nativequery(Sql.database("FakeLowerMixSrv", "FakeLowerMixDb"), '
+             '"SELECT FakeLowerMixCol FROM Fact") in Source',
+             None, ("FakeLowerMixCol", "FakeLowerMixSrv", "FakeLowerMixDb")),
+        ])
+
+    def test_native_sql_comment_only_sql_database_class_level(self):
+        # Class-level assertion, labeled independently: non-code text must not be
+        # treated as a binding source description, here through Sql.Database
+        # alone rather than through the NativeQuery reproduction.
+        self._run_native_cases([
+            ("CommentDbOnly",
+             'let /* Sql.Database("FakeOnlySrv", "FakeOnlyDb") */ Source = 1 in Source',
+             None, ("FakeOnlySrv", "FakeOnlyDb")),
+        ])
+
+    def test_native_sql_fake_then_real_shadowing(self):
+        self._run_native_cases([
+            ("LineShadow",
+             'let // Value.NativeQuery(Sql.Database("FakeShadowSrv", "FakeShadowDb"), '
+             '"SELECT FakeShadowCol FROM Fact")\n'
+             'Source = Value.NativeQuery(Sql.Database("RealShadowSrv", "RealShadowDb"), '
+             '"SELECT RealShadowCol FROM Fact") in Source',
+             ("PARSED", ["RealShadowCol"], "RealShadowSrv", "RealShadowDb"),
+             ("FakeShadowCol", "FakeShadowSrv", "FakeShadowDb")),
+            ("BlockShadow",
+             'let /* Value.NativeQuery(Sql.Database("FakeBlockShadowSrv", "FakeBlockShadowDb"), '
+             '"SELECT FakeBlockShadowCol FROM Fact") */ '
+             'Source = Value.NativeQuery(Sql.Database("RealBlockShadowSrv", "RealBlockShadowDb"), '
+             '"SELECT RealBlockShadowCol FROM Fact") in Source',
+             ("PARSED", ["RealBlockShadowCol"], "RealBlockShadowSrv", "RealBlockShadowDb"),
+             ("FakeBlockShadowCol", "FakeBlockShadowSrv", "FakeBlockShadowDb")),
+            ("FakeDbThenReal",
+             'let /* Sql.Database("FakeDbSrv", "FakeDbDb") */ '
+             'Source = Value.NativeQuery(Sql.Database("RealDbSrv", "RealDbDb"), '
+             '"SELECT RealDbCol FROM Fact") in Source',
+             ("PARSED", ["RealDbCol"], "RealDbSrv", "RealDbDb"),
+             ("FakeDbSrv", "FakeDbDb")),
+            ("CommentFakeRealDb",
+             'let /* Value.NativeQuery(Sql.Database("FakeMixSrv", "FakeMixDb"), '
+             '"SELECT FakeMixCol FROM Fact") */ '
+             'Source = Sql.Database("RealMixSrv", "RealMixDb") in Source',
+             ("OPAQUE", None, "RealMixSrv", "RealMixDb"),
+             ("FakeMixCol", "FakeMixSrv", "FakeMixDb")),
+            ("FakeDbRealQuery",
+             'let /* Sql.Database("FakeQueryDbSrv", "FakeQueryDbDb") */ '
+             'Source = Value.NativeQuery(Source, "SELECT RealFakeDbCol FROM Fact") in Source',
+             ("PARSED", ["RealFakeDbCol"], None, None),
+             ("FakeQueryDbSrv", "FakeQueryDbDb")),
+            ("LowerRealDb",
+             'let Source = value.nativequery(Sql.Database("RealLowerSrv", "RealLowerDb"), '
+             '"SELECT FakeLowerRealCol FROM Fact") in Source',
+             ("OPAQUE", None, "RealLowerSrv", "RealLowerDb"),
+             ("FakeLowerRealCol",)),
+            ("BracketRealDb",
+             'let Source = Holder[NativeQuery](Sql.Database("RealBracketSrv", "RealBracketDb"), '
+             '"SELECT FakeBracketRealCol FROM Fact") in Source',
+             ("OPAQUE", None, "RealBracketSrv", "RealBracketDb"),
+             ("FakeBracketRealCol",)),
+        ])
+
+    def test_native_sql_sql_database_argument_bounds(self):
+        self._run_native_cases([
+            ("LitNonlitLater",
+             'let Source = Value.NativeQuery(Sql.Database("FirstLitSrv", DbName), '
+             '"SELECT RealLitCol FROM Fact"), '
+             'Other = Sql.Database("LaterLitSrv", "LaterLitDb") in Source',
+             ("PARSED", ["RealLitCol"], "LaterLitSrv", "LaterLitDb"),
+             ("FirstLitSrv",)),
+            ("ConcatFirstLater",
+             'let Source = Value.NativeQuery(Sql.Database("ConcatFirstSrv" & "ConcatFirstTail", '
+             '"ConcatFirstDb"), "SELECT RealConcatFirstCol FROM Fact"), '
+             'Other = Sql.Database("LaterConcatFirstSrv", "LaterConcatFirstDb") in Source',
+             ("PARSED", ["RealConcatFirstCol"], "LaterConcatFirstSrv", "LaterConcatFirstDb"),
+             ("ConcatFirstSrv", "ConcatFirstTail", "ConcatFirstDb")),
+            ("ConcatSecondLater",
+             'let Source = Value.NativeQuery(Sql.Database("ConcatSecondSrv", '
+             '"ConcatSecondDb" & "ConcatSecondTail"), "SELECT RealConcatSecondCol FROM Fact"), '
+             'Other = Sql.Database("LaterConcatSecondSrv", "LaterConcatSecondDb") in Source',
+             ("PARSED", ["RealConcatSecondCol"], "LaterConcatSecondSrv", "LaterConcatSecondDb"),
+             ("ConcatSecondSrv", "ConcatSecondDb", "ConcatSecondTail")),
+            ("InvalidDbThenValid",
+             'let A = Sql.Database("InvalidDbSrv", DbName), '
+             'B = Sql.Database("ValidDbSrv", "ValidDbDb") in B',
+             ("OPAQUE", None, "ValidDbSrv", "ValidDbDb"),
+             ("InvalidDbSrv",)),
+            ("UnrelatedQuoted",
+             'let A = Sql.Database("UnrelSrv", DbName), '
+             'Note = {"BorrowedSrv", "BorrowedDb"} in A',
+             ("OPAQUE", None, None, None),
+             ("UnrelSrv", "BorrowedSrv", "BorrowedDb")),
+            ("EscapedQuotes",
+             'let Source = Value.NativeQuery(Sql.Database("RealEsc""Srv", "RealEsc""Db"), '
+             '"SELECT RealEscCol FROM Fact") in Source',
+             ("PARSED", ["RealEscCol"], 'RealEsc"Srv', 'RealEsc"Db'),
+             ('RealEsc""Srv', 'RealEsc""Db')),
+            ("LitNonlitOnly",
+             'let Source = Value.NativeQuery(Sql.Database("OnlyLitSrv", DbName), '
+             '"SELECT RealOnlyLitCol FROM Fact") in Source',
+             ("PARSED", ["RealOnlyLitCol"], None, None),
+             ("OnlyLitSrv",)),
+            ("NonliteralDb",
+             'let Source = Value.NativeQuery(Sql.Database(ServerName, DbName), '
+             '"SELECT RealNonlitCol FROM Fact") in Source',
+             ("PARSED", ["RealNonlitCol"], None, None),
+             ()),
+            ("QuotedTokenDb",
+             'let Source = Value.NativeQuery(Sql.Database("«lit#7»", "«lit#8»"), '
+             '"SELECT RealTokenDbCol FROM Fact") in Source',
+             ("PARSED", ["RealTokenDbCol"], "OPAQUE", "OPAQUE"),
+             ("«lit#7»", "«lit#8»")),
+            ("SpacedDbRealQuery",
+             'let Source = Value.NativeQuery(Sql . Database("SpacedDbSrv", "SpacedDbDb"), '
+             '"SELECT RealSpacedDbCol FROM Fact") in Source',
+             ("PARSED", ["RealSpacedDbCol"], None, None),
+             ("SpacedDbSrv", "SpacedDbDb")),
+        ])
+
+    def test_native_sql_real_call_controls(self):
+        self._run_native_cases([
+            ("BareNative",
+             'let Source = NativeQuery(Sql.Database("RealBareSrv", "RealBareDb"), '
+             '"SELECT RealBareCol FROM Fact") in Source',
+             ("PARSED", ["RealBareCol"], "RealBareSrv", "RealBareDb"),
+             ()),
+            ("NameCommentParen",
+             'let Source = Value.NativeQuery /* note */ '
+             '(Sql.Database("RealNameCommentSrv", "RealNameCommentDb"), '
+             '"SELECT RealNameCommentCol FROM Fact") in Source',
+             ("PARSED", ["RealNameCommentCol"], "RealNameCommentSrv", "RealNameCommentDb"),
+             ()),
+            ("ArgsComments",
+             'let Source = Value.NativeQuery(Sql.Database("RealArgCommentSrv", "RealArgCommentDb") '
+             '/* note */, /* note */ "SELECT RealArgCommentCol FROM Fact" /* note */) in Source',
+             ("PARSED", ["RealArgCommentCol"], "RealArgCommentSrv", "RealArgCommentDb"),
+             ()),
+            ("SqlMarkers",
+             'let Source = Value.NativeQuery(Sql.Database("RealMarkerSrv", "RealMarkerDb"), '
+             '"SELECT RealMarkerCol FROM Fact WHERE Note = \'NativeQuery( /* marker */ // marker\'") '
+             'in Source',
+             ("PARSED", ["RealMarkerCol"], "RealMarkerSrv", "RealMarkerDb"),
+             ()),
+            ("InvalidNativeThenValid",
+             'let A = Value.NativeQuery(Sql.Database("FirstNativeSrv", "FirstNativeDb"), '
+             '"SELECT FakeInvalidCol FROM Fact" & Suffix), '
+             'Source = Value.NativeQuery(Sql.Database("RealValidSrv", "RealValidDb"), '
+             '"SELECT RealValidCol FROM Fact") in Source',
+             ("PARSED", ["RealValidCol"], "FirstNativeSrv", "FirstNativeDb"),
+             ("FakeInvalidCol", "RealValidSrv", "RealValidDb")),
+            ("CommentDbName",
+             'let Source = Value.NativeQuery(Sql.Database /* note */ '
+             '("CommentNameSrv", "CommentNameDb"), '
+             '"SELECT RealCommentNameCol FROM Fact") in Source',
+             ("PARSED", ["RealCommentNameCol"], None, None),
+             ("CommentNameSrv", "CommentNameDb")),
+            ("CommentDbBefore",
+             'let Source = Value.NativeQuery(Sql.Database(/* note */ '
+             '"CommentBeforeSrv", "CommentBeforeDb"), '
+             '"SELECT RealCommentBeforeCol FROM Fact") in Source',
+             ("PARSED", ["RealCommentBeforeCol"], None, None),
+             ("CommentBeforeSrv", "CommentBeforeDb")),
+            ("CommentDbBetween",
+             'let Source = Value.NativeQuery(Sql.Database("CommentBetweenSrv" /* note */, '
+             '"CommentBetweenDb"), "SELECT RealCommentBetweenCol FROM Fact") in Source',
+             ("PARSED", ["RealCommentBetweenCol"], None, None),
+             ("CommentBetweenSrv", "CommentBetweenDb")),
+            ("CommentDbAfterComma",
+             'let Source = Value.NativeQuery(Sql.Database("CommentAfterSrv", /* note */ '
+             '"CommentAfterDb"), "SELECT RealCommentAfterCol FROM Fact") in Source',
+             ("PARSED", ["RealCommentAfterCol"], None, None),
+             ("CommentAfterSrv", "CommentAfterDb")),
+        ])
+
+    def test_native_sql_lexer_tokenization_controls(self):
+        tokens = [(tok.kind, tok.text) for tok in lexers.lex_m(
+            'Value.NativeQuery Sql.Database MyNativeQuery #"NativeQuery" Holder[NativeQuery]')
+            if tok.kind != "ws"]
+        self.assertEqual(tokens, [
+            ("ident", "Value.NativeQuery"),
+            ("ident", "Sql.Database"),
+            ("ident", "MyNativeQuery"),
+            ("qident", '#"NativeQuery"'),
+            ("ident", "Holder"),
+            ("bracket", "[NativeQuery]"),
+        ])
 
     def _many_mapping(self, n: int) -> list[dict]:
         """n model columns that all come from Sales.Amount, each through its own step."""

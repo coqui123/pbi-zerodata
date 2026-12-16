@@ -7,10 +7,12 @@ of N recent passes (default 50).
 Single-session developer model:
 Watch runs in a single developer session against local mirrors. It detects local
 modifications, additions, and deletions between polls. It provides safe traversal
-within workspace bounds, rejecting symlinks and reparse points strictly below
-the workspace root (consistent with guard._reparse_blocked and common.refuse_below,
-where the root itself may be reached through a junction on Dev Drives or redirected
-profiles), and performs detection of in-flight root, intermediate ancestor, and directory
+within workspace bounds. The workspace root may be a Windows junction or be
+reached through a junction or symlink ancestor (consistent with
+guard._reparse_blocked and common.refuse_below, where the root itself may be
+reached through a junction on Dev Drives or redirected profiles); a symlink
+as the root itself is refused, and links strictly below the root are refused.
+It also performs detection of in-flight root, intermediate ancestor, and directory
 replacement during walk via dev/inode re-verification, failing closed on unexpected
 filesystem mutations or link introductions.
 Concurrent adversarial directory-swapping attacks by hostile unprivileged processes
@@ -153,8 +155,11 @@ def tree_digest(ws, project) -> str:
     """Compute deterministic SHA-256 digest of mirror files, policy.json, rule files, and the memory document.
 
     Traverses strictly without following symlinks and enforces containment.
-    Fails closed on any read or traversal error. Hashes explicit presence/absence
-    records for roots and subdirectories.
+    The workspace root may be a Windows junction or be reached through a
+    junction or symlink ancestor; a symlink as the root itself is refused,
+    as are links strictly below the root. Fails closed on any read or
+    traversal error. Hashes explicit presence/absence records for roots
+    and subdirectories.
     """
     ws_root = getattr(ws, "root", None)
     if not ws_root:
@@ -165,6 +170,11 @@ def tree_digest(ws, project) -> str:
         st_ws = os.lstat(abs_ws_root)
     except OSError:
         raise PbzError("SCAN_FAILED", "filesystem scan failed") from None
+    # A symlink root is refused with the same detail as every other link.
+    # S_ISLNK only, never a broad reparse predicate: a junction root is the
+    # supported case and must still pass the directory check below.
+    if stat.S_ISLNK(st_ws.st_mode):
+        raise PbzError("UNSAFE_PATH", "refusing to scan link")
     if not stat.S_ISDIR(st_ws.st_mode):
         raise PbzError("UNSAFE_PATH", "unrecognized file type during scan")
     ws_initial_id = (st_ws.st_dev, st_ws.st_ino)

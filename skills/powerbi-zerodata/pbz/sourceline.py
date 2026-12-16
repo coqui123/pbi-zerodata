@@ -11,13 +11,11 @@ import os
 import re
 import uuid
 
-from . import dpapi, mlineage, tmdl, unused
+from . import dpapi, lexers, mlineage, tmdl, unused
 from .common import PbzError, write_text, _workspace_root
 from .tokens import TOKEN_RE
 
-_SQL_DB = re.compile(r"(?is)Sql\.Database\s*\(\s*(?P<q1>\"\"\"|\")(?P<server>.*?)(?P=q1)\s*,\s*(?P<q2>\"\"\"|\")(?P<db>.*?)(?P=q2)")
 _SELECT = re.compile(r"(?is)\bselect\b(?P<cols>.*?)\bfrom\b")
-_NATIVE_CALL = re.compile(r"(?i)(?:Value\.)?NativeQuery\s*\(")
 
 
 def _key(ws, value: str) -> str:
@@ -183,15 +181,138 @@ def _sql_literal(text: str, i: int) -> tuple[str, str] | None:
     return '"', text[i + 1:j - 1].replace('""', '"')
 
 
-def _native_query_sql(text: str) -> tuple[str, str] | None:
-    """SQL string passed to the first NativeQuery in `text`, if its arguments parse."""
-    for match in _NATIVE_CALL.finditer(text):
-        comma = _comma_after_balanced_arg(text, match.end())
+def _call_candidates(sig: list, names: set) -> list:
+    """Exact-case call candidates from significant M tokens.
+
+    A candidate is an `ident` token whose text is in `names`, whose previous
+    significant token is not `.`, and whose next significant token is `(`.
+    Comments and whitespace are insignificant, so a comment between the name
+    and `(` still candidates; text inside comments, strings, quoted
+    identifiers, and bracket field access never lexes as such an ident, and
+    longer or differently cased identifiers do not match.
+    """
+    found = []
+    for idx, tok in enumerate(sig):
+        if tok.kind != "ident" or tok.text not in names:
+            continue
+        if idx > 0 and sig[idx - 1].text == ".":
+            continue
+        if idx + 1 >= len(sig) or sig[idx + 1].text != "(":
+            continue
+        found.append((tok, sig[idx + 1]))
+    return found
+
+
+def _native_query_sql(text: str, candidates: list) -> tuple[str, str] | None:
+    """SQL string passed to the first parseable NativeQuery candidate, if any."""
+    for _name, paren in candidates:
+        comma = _comma_after_balanced_arg(text, paren.end)
         if comma is None:
             continue
         found = _sql_literal(text, comma + 1)
         if found is not None:
             return found
+    return None
+
+
+def _argument_end(text: str, i: int) -> int | None:
+    """Index of the top-level comma or closing paren that ends an argument.
+
+    Same nesting rules as `_comma_after_balanced_arg`, but the candidate's
+    own closing paren also ends the argument, so extraction stays bounded
+    inside that candidate's parentheses.
+    """
+    n = len(text)
+    paren = brace = bracket = 0
+    while i < n:
+        if text.startswith("«", i):
+            j = text.find("»", i + 1)
+            if j < 0 or "\n" in text[i:j]:
+                return None
+            i = j + 1
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                return None
+            i = j + 2
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        ch = text[i]
+        if ch == '"':
+            j = _skip_m_string(text, i)
+            if j is None:
+                return None
+            i = j
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                return i if brace == 0 and bracket == 0 else None
+            paren -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if brace == 0:
+                return None
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket == 0:
+                return None
+            bracket -= 1
+        elif ch == "," and paren == 0 and brace == 0 and bracket == 0:
+            return i
+        i += 1
+    return None
+
+
+def _eligible_literal(arg: str) -> str | None:
+    """Value of a complete argument that is one M string or one whole token.
+
+    Only whitespace may surround the literal, so a comment, a concatenation,
+    or any other expression in the argument yields None.
+    """
+    stripped = arg.strip()
+    if TOKEN_RE.fullmatch(stripped):
+        return stripped
+    if not stripped.startswith('"'):
+        return None
+    if _skip_m_string(stripped, 0) != len(stripped):
+        return None
+    return stripped[1:-1].replace('""', '"')
+
+
+def _sql_database(text: str, candidates: list) -> tuple[str, str] | None:
+    """(server, database) from the first fully valid Sql.Database candidate.
+
+    Extraction is bounded to each candidate's own first two balanced
+    arguments; an invalid candidate yields no fields and cannot borrow
+    delimiters or literal text from a later call. Only whitespace may
+    surround the literals, so a comment between the name and `(`, before
+    the first literal, or between the literal arguments fails closed.
+    """
+    for name, paren in candidates:
+        if text[name.end:paren.start].strip():
+            continue
+        comma = _comma_after_balanced_arg(text, paren.end)
+        if comma is None:
+            continue
+        server = _eligible_literal(text[paren.end:comma])
+        if server is None:
+            continue
+        end = _argument_end(text, comma + 1)
+        if end is None:
+            continue
+        database = _eligible_literal(text[comma + 1:end])
+        if database is None:
+            continue
+        return server, database
     return None
 
 
@@ -227,10 +348,13 @@ def native_sql(ws, project) -> dict:
             if reg is None:
                 continue
             text = doc.text[reg.start:reg.end]
-            if "NativeQuery" not in text and "Sql.Database" not in text:
+            sig = lexers.significant(lexers.lex_m(text))
+            native_candidates = _call_candidates(sig, {"NativeQuery", "Value.NativeQuery"})
+            db_candidates = _call_candidates(sig, {"Sql.Database"})
+            if not native_candidates and not db_candidates:
                 continue
             item = {"table": table.name, "partition": part.name}
-            sql = _native_query_sql(text)
+            sql = _native_query_sql(text, native_candidates)
             body = "" if sql is None else sql[1]
             if (sql is None or sql[0] == "«" or '"' in body or "#(" in body
                     or TOKEN_RE.search(body) or not re.match(r"(?i)\s*select\b", body)):
@@ -238,11 +362,10 @@ def native_sql(ws, project) -> dict:
             else:
                 item["status"] = "PARSED"
                 item["columns"] = _select_list(body)
-            db = _SQL_DB.search(text)
-            server, database = (db.group("server"), db.group("db")) if db else ("", "")
-            if db and not TOKEN_RE.search(server) and not TOKEN_RE.search(database):
-                item["server"] = _key(ws, server)
-                item["database"] = _key(ws, database)
+            db = _sql_database(text, db_candidates)
+            if db and not TOKEN_RE.search(db[0]) and not TOKEN_RE.search(db[1]):
+                item["server"] = _key(ws, db[0])
+                item["database"] = _key(ws, db[1])
             elif db:
                 item["server"] = "OPAQUE"
                 item["database"] = "OPAQUE"
