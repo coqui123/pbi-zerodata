@@ -57,19 +57,39 @@ def _write(path: str, text: str) -> None:
 
 
 def _boom():
+    """Recording second-write fault: attempted, completed (with destination
+    bytes), and failed paths, in order."""
     real = common.write_text
-    calls = {"n": 0}
+    calls = {"n": 0, "attempted": [], "completed": [], "failed": []}
 
     def wrapped(path, text, bom=b"", *, root=None, **_kw):
         calls["n"] += 1
+        calls["attempted"].append(path)
         if calls["n"] >= 2:
+            calls["failed"].append(path)
             raise OSError("disk")
-        return real(path, text, bom, root=root)
+        result = real(path, text, bom, root=root)
+        with open(path, "rb") as f:
+            calls["completed"].append((path, f.read()))
+        return result
 
     return calls, wrapped
 
 
 class RepairPropsAtomicTests(unittest.TestCase):
+    def _assert_causal(self, calls, before, mirror, eligible):
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual([path for path, _data in calls["completed"]],
+                         calls["attempted"][:1],
+                         "the first write did not complete first")
+        completed_path, completed_bytes = calls["completed"][0]
+        completed_rel = os.path.relpath(completed_path, mirror)
+        self.assertIn(completed_rel, eligible,
+                      "completed write is not an eligible final destination")
+        self.assertNotEqual(completed_bytes, before.get(completed_rel),
+                            "completed destination content did not change")
+
     def _project(self, *, broken_page=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -91,24 +111,32 @@ class RepairPropsAtomicTests(unittest.TestCase):
     def test_props_second_write_rolls_back(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
+        tables = os.path.join("Mini.SemanticModel", "definition", "tables")
+        eligible = {os.path.join(tables, "Sales.tmdl"),
+                    os.path.join(tables, "Other.tmdl")}
         calls, boom = _boom()
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 props.run(ws, project, kind="measure", sets=["displayFolder=Pack"])
             self.assertEqual(caught.exception.code, "FAILED")
         self.assertGreaterEqual(calls["n"], 2)
+        self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_repair_second_write_rolls_back(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
+        tables = os.path.join("Mini.SemanticModel", "definition", "tables")
+        eligible = {os.path.join(tables, "Sales.tmdl"),
+                    os.path.join(tables, "Other.tmdl")}
         calls, boom = _boom()
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 repair.run(ws, project, lineage=True)
             self.assertEqual(caught.exception.code, "FAILED")
         self.assertGreaterEqual(calls["n"], 2)
+        self._assert_causal(calls, before, ws.mirror, eligible)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 

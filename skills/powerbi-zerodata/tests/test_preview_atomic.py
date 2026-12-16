@@ -60,17 +60,46 @@ class PreviewAtomicTests(unittest.TestCase):
         with open(seeded, "wb") as f:
             f.write(b"OLD")
         before = _files(self.ws.mirror)
+        # Eligible final destinations, enumerated before the fault is armed:
+        # each page's svg and json outputs under previews/.
+        eligible = {os.path.join(out, stem + ext)
+                    for stem in (first, second) for ext in (".svg", ".json")}
         real = common.write_text
+        events = []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             if second in path.replace("\\", "/"):
+                events.append(("failed", path, None))
                 raise OSError("second")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            with open(path, "rb") as f:
+                events.append(("completed", path, f.read()))
+            return result
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 preview.run(self.ws, self.project)
         self.assertEqual(caught.exception.code, "FAILED")
+        failed = [path for kind, path, _data in events if kind == "failed"]
+        self.assertTrue(failed, "the intended second-page fault never fired")
+        self.assertIn(second, failed[0].replace("\\", "/"))
+        first_svg = os.path.join(out, first + ".svg")
+        self.assertIn(first_svg, eligible)
+        completed_first = [(index, data) for index, (kind, path, data) in enumerate(events)
+                           if kind == "completed" and path == first_svg]
+        self.assertTrue(completed_first,
+                        "the first-page SVG was not published before the fault")
+        first_index, first_bytes = completed_first[0]
+        self.assertNotEqual(first_bytes, b"OLD",
+                            "first-page SVG content did not change")
+        first_failure_index = next(index for index, (kind, _path, _data)
+                                   in enumerate(events) if kind == "failed")
+        self.assertLess(first_index, first_failure_index,
+                        "first-page SVG completed after the second-page fault")
+        for kind, path, _data in events:
+            if kind == "completed":
+                self.assertIn(path, eligible,
+                              "completed write is not an eligible final destination")
         self.assertEqual(_files(self.ws.mirror), before)
         self.assertEqual(open(seeded, "rb").read(), b"OLD")
         self.assertEqual(list(Path(self.ws.mirror).rglob("*.pbz-tmp")), [])

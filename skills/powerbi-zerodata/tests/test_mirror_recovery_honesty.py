@@ -3,11 +3,16 @@ Run: python tests/test_mirror_recovery_honesty.py
 """
 from __future__ import annotations
 
+import base64
+import builtins
+import copy
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -17,7 +22,7 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
 from _junction import make_junction  # noqa: E402
-from pbz import common, mirror  # noqa: E402
+from pbz import common, mirror, mirror_txn  # noqa: E402
 
 SECRET = "SECRET_JOURNAL_PAYLOAD_9f3a"
 
@@ -1527,6 +1532,1379 @@ with open(sys.argv[1], 'a+b') as handle:
         self.assertEqual(common.read_checked(second, root=self.ws.mirror), second_before)
         parent = mirror._transaction_dir(self.ws, self.project)
         self.assertFalse([n for n in os.listdir(parent) if n.startswith("edit-")])
+
+
+class MirrorTxnRestoreHonestyTests(unittest.TestCase):
+    """PKG-T2-01 A-mirror-1: mirror-edit rollback preserves intervening saves.
+
+    Synthetic journals only. Targets live under a stub mirror root; restore
+    needs only ws.mirror and project.name.
+    """
+
+    # Native no-replace rename exists on Windows and Linux; other POSIX
+    # fails closed by design. Success scenarios are scoped to supported
+    # platforms; the platform-dispatch tests run everywhere.
+    _PLATFORM_TESTS = {
+        "test_no_replace_rename_primitive",
+        "test_non_linux_posix_fails_closed",
+        "test_windows_rename_path_uses_os_rename",
+    }
+
+    def setUp(self):
+        if (os.name != "nt" and not sys.platform.startswith("linux")
+                and self._testMethodName not in self._PLATFORM_TESTS):
+            self.skipTest("native no-replace rename unsupported on this platform")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mirror_root = os.path.join(self.tmp.name, "mirror")
+        os.makedirs(self.mirror_root)
+        self.ws = types.SimpleNamespace(
+            mirror=self.mirror_root, private=os.path.join(self.tmp.name, "private"))
+        os.makedirs(self.ws.private)
+        self.project = types.SimpleNamespace(name="Canary")
+        self._case = 0
+
+    # -- helpers ---------------------------------------------------------
+    def _rel(self, name="Sales.tmdl", sub="definition"):
+        return "Canary.SemanticModel/%s/%s" % (sub, name)
+
+    def _path(self, rel):
+        return os.path.join(self.mirror_root, *rel.split("/"))
+
+    def _entry(self, rel, before, applied, after, marker=None, omit_applied=False):
+        entry = {"scope": "mirror", "path": rel,
+                 "before": None if before is None else common.sha(before),
+                 "data": None if before is None else base64.b64encode(before).decode("ascii"),
+                 "after": None if after is None else common.sha(after)}
+        if not omit_applied:
+            entry["applied"] = None if applied is None else common.sha(applied)
+        if marker is not None:
+            entry["recovery"] = marker
+        return entry
+
+    def _completed(self):
+        return {"state": "completed", "stage": "verified"}
+
+    def _setup(self, entries, files, state="APPLYING"):
+        """files: rel -> bytes or None (absent). Returns (directory, journal)."""
+        self._case += 1
+        directory = os.path.join(self.tmp.name, "journal-%d" % self._case)
+        os.makedirs(directory)
+        for rel, data in files.items():
+            if data is None:
+                continue
+            path = self._path(rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(data)
+        journal = {"version": 1, "kind": "mirror_edit", "state": state,
+                   "entries": copy.deepcopy(entries)}
+        with open(os.path.join(directory, "journal.json"), "w", encoding="utf-8") as handle:
+            json.dump(journal, handle)
+        return directory, copy.deepcopy(journal)
+
+    def _disk(self, directory):
+        with open(os.path.join(directory, "journal.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _bytes(self, rel):
+        path = self._path(rel)
+        if not os.path.lexists(path):
+            return None
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def _write_rel(self, rel, data):
+        path = self._path(rel)
+        if data is None:
+            if os.path.lexists(path):
+                os.remove(path)
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+
+    def _artifacts(self, rel):
+        directory = os.path.dirname(self._path(rel))
+        base = os.path.basename(rel)
+        if not os.path.isdir(directory):
+            return []
+        out = []
+        for name in sorted(os.listdir(directory)):
+            suffix = name[len(base) + len(".pbz-restore-"):] \
+                if name.startswith(base + ".pbz-restore-") else None
+            if suffix is not None and len(suffix) == 32 and \
+                    all(c in "0123456789abcdef" for c in suffix):
+                out.append(os.path.join(directory, name))
+        return out
+
+    def _artifact_bytes(self, rel):
+        out = []
+        for artifact in self._artifacts(rel):
+            with open(artifact, "rb") as handle:
+                out.append(handle.read())
+        return out
+
+    def _restore(self, directory, journal):
+        return mirror_txn.restore(self.ws, self.project, directory, journal)
+
+    def _retry(self, directory):
+        return self._restore(directory, self._disk(directory))
+
+    def _raw_hook(self, fn):
+        """Wrap mirror_txn._raw; fn(path, data, count_for_path) runs after the
+        real read and may mutate the filesystem (intervening writer)."""
+        real = mirror_txn._raw
+        counts = {}
+
+        def wrapper(path, root):
+            data = real(path, root)
+            counts[path] = counts.get(path, 0) + 1
+            fn(path, data, counts[path])
+            return data
+        return patch.object(mirror_txn, "_raw", wrapper)
+
+    def _save_fault(self, predicate, mode, armed=None):
+        """Patch mirror_txn._save. mode: 'pre' raise before publishing,
+        'post' publish then raise. predicate(journal) selects the save.
+        Returns (patcher, calls list). If armed is a dict, armed['on'] is set
+        when the fault fires (for reload-failure injection)."""
+        real = mirror_txn._save
+        calls = []
+
+        def wrapper(directory, journal):
+            calls.append(copy.deepcopy(journal))
+            if predicate(journal):
+                if mode == "post":
+                    real(directory, journal)
+                if armed is not None:
+                    armed["on"] = True
+                raise OSError("injected save failure (%s)" % mode)
+            return real(directory, journal)
+        return patch.object(mirror_txn, "_save", wrapper), calls
+
+    def _reload_blocker(self, armed):
+        real_open = builtins.open
+
+        def wrapper(file, mode="r", *args, **kwargs):
+            if armed.get("on") and str(file).endswith("journal.json") \
+                    and mode in ("r", "rt"):
+                raise OSError("injected journal reload failure")
+            return real_open(file, mode, *args, **kwargs)
+        return patch.object(builtins, "open", wrapper)
+
+    # -- core red witnesses ---------------------------------------------
+    def test_intervening_save_after_ownership_check_preserved(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        target = self._path(rel)
+
+        def editor(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"editor bytes")
+        with self._raw_hook(editor):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"editor bytes")
+        self.assertEqual(self._artifact_bytes(rel), [b"editor bytes"])
+        disk = self._disk(directory)
+        self.assertEqual(disk["state"], "RECOVERY_REQUIRED")
+        self.assertEqual(disk["entries"][0]["recovery"]["state"], "failed")
+        # Retry from disk preserves both and never clears the obligation.
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"editor bytes")
+        self.assertEqual(self._artifact_bytes(rel), [b"editor bytes"])
+
+    def test_intervening_save_delete_created_preserved(self):
+        rel = self._rel()
+        entry = self._entry(rel, None, b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        target = self._path(rel)
+
+        def editor(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"editor bytes")
+        with self._raw_hook(editor):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"editor bytes")
+        self.assertEqual(self._artifact_bytes(rel), [b"editor bytes"])
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+
+    def test_class_level_two_entry_conflict_then_unaffected_restore(self):
+        # Section 5: conflicted entry stored last (processed first under
+        # reversed traversal), unaffected entry restored after the conflict.
+        good_rel = self._rel("Good.tmdl")
+        bad_rel = self._rel("Bad.tmdl")
+        good = self._entry(good_rel, b"good before", b"good applied", b"good applied")
+        bad = self._entry(bad_rel, b"bad before", b"bad applied", b"bad applied")
+        directory, journal = self._setup(
+            [good, bad], {good_rel: b"good applied", bad_rel: b"bad applied"})
+        events = []
+        bad_target = self._path(bad_rel)
+        good_target = self._path(good_rel)
+
+        def editor(path, data, count):
+            if path == bad_target and count == 1:
+                events.append("conflict")
+                self._write_rel(bad_rel, b"editor bytes")
+        real_install = getattr(mirror_txn, "_install_no_clobber", None)
+        real_replace = mirror_txn.replace_bytes
+
+        def install(path, data, root=None):
+            if path == good_target:
+                events.append("good-restore")
+            return real_install(path, data, root=root)
+
+        def replace(path, data, root=None):
+            if path == good_target:
+                events.append("good-restore")
+            return real_replace(path, data, root=root)
+        with self._raw_hook(editor), \
+                patch.object(mirror_txn, "_install_no_clobber", install, create=True), \
+                patch.object(mirror_txn, "replace_bytes", replace):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(bad_rel), b"editor bytes")
+        self.assertEqual(self._artifact_bytes(bad_rel), [b"editor bytes"])
+        self.assertEqual(self._bytes(good_rel), b"good before")
+        self.assertEqual(self._artifacts(good_rel), [])
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+        self.assertIn("conflict", events)
+        self.assertIn("good-restore", events)
+        self.assertLess(events.index("conflict"), events.index("good-restore"))
+
+    def test_success_restore_delete_recreate_no_quarantine_left(self):
+        cases = [
+            ("restore", b"before", b"applied", b"applied", b"applied", b"before"),
+            ("delete", None, b"applied", b"applied", b"applied", None),
+            ("recreate", b"before", None, None, None, b"before"),
+            ("already-before", b"before", b"applied", b"applied", b"before", b"before"),
+            ("already-absent", None, b"applied", b"applied", None, None),
+        ]
+        for name, before, applied, after, current, expected in cases:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, applied, after)
+                directory, journal = self._setup([entry], {rel: current})
+                out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "ROLLED_BACK")
+                self.assertEqual(self._bytes(rel), expected)
+                self.assertEqual(self._artifacts(rel), [])
+                disk = self._disk(directory)
+                self.assertEqual(disk["state"], "ROLLED_BACK")
+                self.assertEqual(disk["entries"][0]["recovery"]["state"], "completed")
+
+    def test_current_unowned_untouched_and_before_benign(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"after")
+        directory, journal = self._setup([entry], {rel: b"stranger"})
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"stranger")
+        self.assertEqual(self._artifacts(rel), [])
+        # Retry still refuses; matching an owned hash later does not clear
+        # the failed marker.
+        self._write_rel(rel, b"applied")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+
+    def test_captured_before_benign_restoration_succeeds(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        target = self._path(rel)
+
+        def restore_before(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"before")
+        with self._raw_hook(restore_before):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._artifacts(rel), [])
+
+    def test_captured_before_quarantine_modified_before_cleanup_retained(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        target = self._path(rel)
+
+        def hook(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"before")
+            elif ".pbz-restore-" in path and count == 1:
+                with open(path, "wb") as handle:
+                    handle.write(b"open-handle bytes")
+        with self._raw_hook(hook):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._artifact_bytes(rel), [b"open-handle bytes"])
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+
+    def test_owned_quarantine_modified_after_inspection_retained(self):
+        for before in (b"before", None):
+            with self.subTest(before=before):
+                rel = self._rel("Q%s.tmdl" % ("absent" if before is None else "present"))
+                entry = self._entry(rel, before, b"applied", b"applied")
+                directory, journal = self._setup([entry], {rel: b"applied"})
+
+                def hook(path, data, count):
+                    if ".pbz-restore-" in path and count == 1:
+                        with open(path, "wb") as handle:
+                            handle.write(b"open-handle bytes")
+                with self._raw_hook(hook):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), before)
+                self.assertEqual(self._artifact_bytes(rel), [b"open-handle bytes"])
+
+    def test_captured_other_owned_hash_is_intervening_modification(self):
+        # applied -> after and after -> applied between inspection and
+        # capture: ownership requires captured == inspected owned hash.
+        for name, before, inspected, captured in [
+                ("applied-to-after", b"before", b"applied", b"after"),
+                ("after-to-applied", b"before", b"after", b"applied"),
+                ("applied-to-after-delete", None, b"applied", b"after"),
+                ("after-to-applied-delete", None, b"after", b"applied")]:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, b"applied", b"after")
+                directory, journal = self._setup([entry], {rel: inspected})
+                target = self._path(rel)
+
+                def hook(path, data, count, captured=captured, target=target, rel=rel):
+                    if path == target and count == 1:
+                        self._write_rel(rel, captured)
+                with self._raw_hook(hook):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), captured)
+                self.assertEqual(self._artifact_bytes(rel), [captured])
+
+    def test_disappearance_before_quarantine(self):
+        # before present: absence preserved, RECOVERY_REQUIRED even with an
+        # older absent applied hash. before absent: desired state, success.
+        cases = [
+            ("present", b"before", b"applied", b"applied", "RECOVERY_REQUIRED", None),
+            ("stale-applied-deletion", b"before", None, b"intended", "RECOVERY_REQUIRED", None),
+            ("absent", None, b"applied", b"applied", "ROLLED_BACK", None),
+        ]
+        for name, before, applied, after, expected, final in cases:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, applied, after)
+                current = b"applied" if applied is not None else b"intended"
+                directory, journal = self._setup([entry], {rel: current})
+                target = self._path(rel)
+
+                def hook(path, data, count, target=target, rel=rel):
+                    if path == target and count == 1:
+                        self._write_rel(rel, None)
+                with self._raw_hook(hook):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], expected)
+                self.assertEqual(self._bytes(rel), final)
+                self.assertEqual(self._artifacts(rel), [])
+                if expected == "RECOVERY_REQUIRED":
+                    # Retry must not recreate: marker blocks automatic work.
+                    out = self._retry(directory)
+                    self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                    self.assertIsNone(self._bytes(rel))
+
+    def test_target_recreation_after_quarantine_preserved(self):
+        for name, before in [("restore", b"before"), ("delete", None)]:
+            with self.subTest(name=name):
+                rel = self._rel(name + "-recreate.tmdl")
+                entry = self._entry(rel, before, b"applied", b"applied")
+                directory, journal = self._setup([entry], {rel: b"applied"})
+
+                def hook(path, data, count, rel=rel):
+                    if ".pbz-restore-" in path and count == 1:
+                        self._write_rel(rel, b"competing")
+                with self._raw_hook(hook):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), b"competing")
+                if before is None:
+                    # Delete branch removed its verified quarantine, then
+                    # found the competing target and preserved it.
+                    self.assertEqual(self._artifacts(rel), [])
+                else:
+                    self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+                # Retry never deletes the competing bytes, even though in
+                # the delete branch they could later match an owned hash.
+                self._write_rel(rel, b"applied")
+                out = self._retry(directory)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), b"applied")
+
+    def test_preservation_collision_newer_target_wins_path(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        target = self._path(rel)
+
+        def hook(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"captured editor")
+            elif ".pbz-restore-" in path and count == 1:
+                self._write_rel(rel, b"newer editor")
+        with self._raw_hook(hook):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"newer editor")
+        self.assertEqual(self._artifact_bytes(rel), [b"captured editor"])
+
+    # -- absence ownership ----------------------------------------------
+    def test_absence_ownership_rules(self):
+        cases = [
+            # name, before, applied, after, omit_applied, expected, final
+            ("owned-deletion", b"before", None, None, False, "ROLLED_BACK", b"before"),
+            ("intended-unapplied", b"before", b"present", None, False,
+             "RECOVERY_REQUIRED", None),
+            ("intended-no-applied", b"before", None, None, True,
+             "RECOVERY_REQUIRED", None),
+            ("applied-present-after-present", b"before", b"applied", b"after", False,
+             "RECOVERY_REQUIRED", None),
+        ]
+        for name, before, applied, after, omit, expected, final in cases:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, applied, after, omit_applied=omit)
+                directory, journal = self._setup([entry], {rel: None})
+                # Parent directory exists (as in a real mirror).
+                os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+                out = self._restore(directory, journal)
+                self.assertEqual(out["result"], expected)
+                self.assertEqual(self._bytes(rel), final)
+                if expected == "RECOVERY_REQUIRED":
+                    out = self._retry(directory)
+                    self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                    self.assertIsNone(self._bytes(rel))
+
+    def test_competing_creation_during_recreation_preserved(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", None, None)
+        directory, journal = self._setup([entry], {rel: None})
+        os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+        target = self._path(rel)
+
+        def hook(path, data, count):
+            if path == target and count == 1:
+                self._write_rel(rel, b"competing")
+        with self._raw_hook(hook):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"competing")
+
+    def test_partial_recreation_and_verification_failures(self):
+        # Partial recreation matching `after`, empty partial for an empty
+        # owned version, and verification failure with wrong bytes: the
+        # marker, not the hash, carries the obligation on retry.
+        scenarios = [
+            ("partial-matches-after", b"abcdef", b"abc", b"abc"),
+            ("empty-partial", b"before", b"", b""),
+            ("wrong-bytes", b"before", b"applied", b"wrong"),
+        ]
+        for name, before, after, partial in scenarios:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, None, after)
+                directory, journal = self._setup([entry], {rel: None})
+                os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+                real_install = mirror_txn._install_no_clobber
+
+                def install(path, data, root=None, partial=partial, name=name):
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(partial)
+                    if name != "wrong-bytes":
+                        raise OSError("injected partial write")
+                with patch.object(mirror_txn, "_install_no_clobber", install):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), partial)
+                disk = self._disk(directory)
+                self.assertEqual(disk["entries"][0]["recovery"]["state"], "failed")
+                # Even an intervening replacement matching an owned hash
+                # does not discharge the obligation.
+                self._write_rel(rel, after if after else b"applied")
+                out = self._retry(directory)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), after if after else b"applied")
+
+    def test_interruption_after_partial_write_marker_survives_reload(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", None, b"abc")
+        directory, journal = self._setup([entry], {rel: None})
+        os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+
+        def install(path, data, root=None):
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(b"abc")
+            raise KeyboardInterrupt()
+        with patch.object(mirror_txn, "_install_no_clobber", install):
+            with self.assertRaises(KeyboardInterrupt):
+                self._restore(directory, journal)
+        disk = self._disk(directory)
+        self.assertIn(disk["entries"][0]["recovery"]["state"],
+                      ("in_progress", "failed"))
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"abc")
+
+    # -- artifact grammar, discovery, collisions -------------------------
+    def test_artifact_grammar_discovery_rules(self):
+        # Overlapping basenames: an artifact of Sales.tmdl.bak is not an
+        # artifact of Sales.tmdl.
+        rel = self._rel("Sales.tmdl")
+        bak_rel = self._rel("Sales.tmdl.bak")
+        entries = [self._entry(rel, b"before", b"applied", b"applied"),
+                   self._entry(bak_rel, b"bak before", b"bak applied", b"bak applied")]
+        artifact_rel = bak_rel + ".pbz-restore-" + "a" * 32
+        directory, journal = self._setup(
+            entries, {rel: b"applied", bak_rel: b"bak applied",
+                      artifact_rel: b"retained"})
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._bytes(bak_rel), b"bak applied")
+        self.assertEqual(self._bytes(artifact_rel), b"retained")
+
+        # Unrelated lookalikes do not match the grammar exactly.
+        for lookalike in ("Sales.tmdl.pbz-restore-" + "A" * 32,
+                          "Sales.tmdl.pbz-restore-" + "a" * 31,
+                          "Sales.tmdl.pbz-restore-" + "a" * 32 + ".bak",
+                          "Sales.tmdl.pbz-restore-" + "g" * 32):
+            with self.subTest(lookalike=lookalike):
+                rel2 = self._rel("Sales.tmdl", sub="other")
+                look_rel = self._rel(lookalike, sub="other")
+                entry = self._entry(rel2, b"before", b"applied", b"applied")
+                directory, journal = self._setup(
+                    [entry], {rel2: b"applied", look_rel: b"lookalike"})
+                out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "ROLLED_BACK")
+                self.assertEqual(self._bytes(rel2), b"before")
+                self.assertEqual(self._bytes(look_rel), b"lookalike")
+
+        # A grammar-matching pre-existing sibling blocks the entry even
+        # when the visible target already matches before.
+        rel3 = self._rel("Blocked.tmdl")
+        art_rel = rel3 + ".pbz-restore-" + "b" * 32
+        entry = self._entry(rel3, b"before", b"applied", b"applied")
+        directory, journal = self._setup(
+            [entry], {rel3: b"before", art_rel: b"retained"})
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel3), b"before")
+        self.assertEqual(self._bytes(art_rel), b"retained")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(art_rel), b"retained")
+
+    def test_enumeration_failure_blocks_only_affected_directory(self):
+        rel = self._rel("Sales.tmdl")
+        other_rel = self._rel("Other.tmdl", sub="elsewhere")
+        entries = [self._entry(other_rel, b"other before", b"other applied",
+                               b"other applied"),
+                   self._entry(rel, b"before", b"applied", b"applied")]
+        directory, journal = self._setup(
+            entries, {rel: b"applied", other_rel: b"other applied"})
+        real_listdir = os.listdir
+        bad_dir = os.path.dirname(self._path(rel))
+
+        def listdir(path="."):
+            if os.path.abspath(str(path)) == bad_dir:
+                raise PermissionError("injected enumeration failure")
+            return real_listdir(path)
+        with patch.object(os, "listdir", listdir):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        self.assertEqual(self._bytes(other_rel), b"other before")
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+
+    def _collision_case(self, order, enumerate_fail=False):
+        base_rel = self._rel("Sales.tmdl")
+        art_rel = base_rel + ".pbz-restore-" + "c" * 32
+        third_rel = self._rel("Third.tmdl", sub="elsewhere")
+        a = self._entry(base_rel, b"a before", b"a applied", b"a applied")
+        b = self._entry(art_rel, b"b before", b"b applied", b"b applied")
+        third = self._entry(third_rel, b"third before", b"third applied",
+                            b"third applied")
+        pair = [a, b] if order == "ab" else [b, a]
+        entries = [third] + pair
+        directory, journal = self._setup(
+            entries, {base_rel: b"a applied", art_rel: b"b applied",
+                      third_rel: b"third applied"})
+        if enumerate_fail:
+            real_listdir = os.listdir
+            bad_dir = os.path.dirname(self._path(base_rel))
+
+            def listdir(path="."):
+                if os.path.abspath(str(path)) == bad_dir:
+                    raise PermissionError("injected enumeration failure")
+                return real_listdir(path)
+            ctx = patch.object(os, "listdir", listdir)
+        else:
+            import contextlib
+            ctx = contextlib.nullcontext()
+        with ctx:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(base_rel), b"a applied")
+        self.assertEqual(self._bytes(art_rel), b"b applied")
+        self.assertEqual(self._bytes(third_rel), b"third before")
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+        # Retry keeps the conflicting bytes untouched.
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(base_rel), b"a applied")
+        self.assertEqual(self._bytes(art_rel), b"b applied")
+
+    def test_journal_wide_artifact_target_collision_both_orders(self):
+        for order in ("ab", "ba"):
+            with self.subTest(order=order):
+                self._collision_case(order)
+
+    def test_collision_with_enumeration_failure_both_orders(self):
+        for order in ("ab", "ba"):
+            with self.subTest(order=order):
+                self._collision_case(order, enumerate_fail=True)
+
+    def test_destination_collision_after_prepass_retained(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        fixed = "d" * 32
+        dest_rel = rel + ".pbz-restore-" + fixed
+        real_uuid4 = mirror_txn.uuid.uuid4
+
+        def uuid4():
+            # Competing sibling appears after the pre-pass, before the move.
+            self._write_rel(dest_rel, b"competing sibling")
+            return types.SimpleNamespace(hex=fixed)
+        with patch.object(mirror_txn.uuid, "uuid4", uuid4):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        self.assertEqual(self._bytes(dest_rel), b"competing sibling")
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(dest_rel), b"competing sibling")
+        self.assertEqual(self._bytes(rel), b"applied")
+
+    def test_capture_boundary_source_replacement_and_deletion(self):
+        for name, before in [("restore", b"before"), ("delete", None)]:
+            for action in ("replace", "delete"):
+                with self.subTest(name=name, action=action):
+                    rel = self._rel("%s-%s.tmdl" % (name, action))
+                    entry = self._entry(rel, before, b"applied", b"applied")
+                    directory, journal = self._setup([entry], {rel: b"applied"})
+                    real_rename = mirror_txn._rename_no_replace
+
+                    def rename(src, dst, action=action, rel=rel):
+                        if action == "replace":
+                            self._write_rel(rel, b"editor bytes")
+                        else:
+                            self._write_rel(rel, None)
+                        return real_rename(src, dst)
+                    with patch.object(mirror_txn, "_rename_no_replace", rename):
+                        out = self._restore(directory, journal)
+                    if action == "replace":
+                        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                        self.assertEqual(self._bytes(rel), b"editor bytes")
+                        self.assertEqual(self._artifact_bytes(rel),
+                                         [b"editor bytes"])
+                    elif before is None:
+                        self.assertEqual(out["result"], "ROLLED_BACK")
+                        self.assertIsNone(self._bytes(rel))
+                    else:
+                        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                        self.assertIsNone(self._bytes(rel))
+                    self.assertEqual(self._disk(directory)["state"], out["result"])
+
+    def test_no_replace_rename_primitive(self):
+        src = os.path.join(self.tmp.name, "src.bin")
+        dst = os.path.join(self.tmp.name, "dst.bin")
+        with open(src, "wb") as handle:
+            handle.write(b"src")
+        with open(dst, "wb") as handle:
+            handle.write(b"dst")
+        with self.assertRaises(OSError):
+            mirror_txn._rename_no_replace(src, dst)
+        with open(src, "rb") as handle:
+            self.assertEqual(handle.read(), b"src")
+        with open(dst, "rb") as handle:
+            self.assertEqual(handle.read(), b"dst")
+        os.remove(dst)
+        if os.name != "nt" and not sys.platform.startswith("linux"):
+            # Unsupported platform: fail closed, source untouched.
+            with self.assertRaises(OSError):
+                mirror_txn._rename_no_replace(src, dst)
+            with open(src, "rb") as handle:
+                self.assertEqual(handle.read(), b"src")
+            self.assertFalse(os.path.lexists(dst))
+            return
+        mirror_txn._rename_no_replace(src, dst)
+        self.assertFalse(os.path.lexists(src))
+        with open(dst, "rb") as handle:
+            self.assertEqual(handle.read(), b"src")
+        with self.assertRaises(FileNotFoundError):
+            mirror_txn._rename_no_replace(src, dst + ".other")
+
+    def test_non_linux_posix_fails_closed(self):
+        # Primitive level: platform identity patched only around the
+        # direct dispatch call.
+        src = os.path.join(self.tmp.name, "src.bin")
+        dst = os.path.join(self.tmp.name, "dst.bin")
+        with open(src, "wb") as handle:
+            handle.write(b"src")
+        with patch.object(os, "name", "posix"), \
+                patch.object(sys, "platform", "darwin"):
+            with self.assertRaises(OSError):
+                mirror_txn._rename_no_replace(src, dst)
+        with open(src, "rb") as handle:
+            self.assertEqual(handle.read(), b"src")
+        self.assertFalse(os.path.lexists(dst))
+        # Restore level: rename seam raising fails the entry closed.
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        with patch.object(mirror_txn, "_rename_no_replace",
+                          side_effect=OSError("unsupported platform")):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        self.assertEqual(self._artifacts(rel), [])
+
+    def test_windows_rename_path_uses_os_rename(self):
+        calls = []
+
+        def fake_rename(src, dst):
+            calls.append((src, dst))
+            raise FileExistsError("destination exists")
+        with patch.object(os, "name", "nt"), \
+                patch.object(os, "rename", fake_rename):
+            with self.assertRaises(FileExistsError):
+                mirror_txn._rename_no_replace("src", "dst")
+        self.assertEqual(calls, [("src", "dst")])
+
+    # -- post-quarantine failure stages ----------------------------------
+    def test_post_quarantine_failure_stages(self):
+        # Inspection failure.
+        rel = self._rel("Inspect.tmdl")
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        real_raw = mirror_txn._raw
+
+        def raw(path, root):
+            if ".pbz-restore-" in path:
+                raise common.PbzError("UNSAFE_PATH", "injected")
+            return real_raw(path, root)
+        with patch.object(mirror_txn, "_raw", raw):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertIsNone(self._bytes(rel))
+        self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+
+        # Partial installation and verification failure.
+        for name, payload, raises in [("partial", b"bef", True),
+                                      ("verify", b"wrong", False)]:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, b"before", b"applied", b"applied")
+                directory, journal = self._setup([entry], {rel: b"applied"})
+
+                def install(path, data, root=None, payload=payload, raises=raises):
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(payload)
+                    if raises:
+                        raise OSError("injected partial install")
+                with patch.object(mirror_txn, "_install_no_clobber", install):
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), payload)
+                self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+
+        # Cleanup failure after otherwise successful restoration.
+        rel = self._rel("Cleanup.tmdl")
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        real_remove = mirror_txn.remove_file
+
+        def remove(path, root=None):
+            if ".pbz-restore-" in path:
+                raise OSError("injected cleanup failure")
+            return real_remove(path, root=root)
+        with patch.object(mirror_txn, "remove_file", remove):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._artifact_bytes(rel), [b"applied"])
+
+    def test_mixed_artifact_and_artifact_free_failures_retry(self):
+        art_rel = self._rel("Art.tmdl")
+        free_rel = self._rel("Free.tmdl", sub="elsewhere")
+        entries = [self._entry(free_rel, b"free before", b"free applied",
+                               b"free applied"),
+                   self._entry(art_rel, b"art before", b"art applied",
+                               b"art applied")]
+        sibling = art_rel + ".pbz-restore-" + "e" * 32
+        directory, journal = self._setup(
+            entries, {art_rel: b"art applied", sibling: b"retained",
+                      free_rel: b"stranger"})
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        # Resolve only the artifact; the artifact-free obligation remains.
+        os.remove(self._path(sibling))
+        self._write_rel(art_rel, b"art before")
+        self._write_rel(free_rel, b"free before")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(free_rel), b"free before")
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+
+    # -- markers, transitions, authoritative reload ----------------------
+    def test_initialization_save_failure_before_publication_no_mutation(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", None, None)
+        directory, journal = self._setup([entry], {rel: None})
+        os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+        # First save is initialization; it fails before publication.
+        patcher, calls = self._save_fault(lambda j: True, "pre")
+        with patcher:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertIsNone(self._bytes(rel))
+        self.assertEqual(len(calls), 1)
+        disk = self._disk(directory)
+        self.assertNotIn("recovery", disk["entries"][0])
+        self.assertEqual(disk["state"], "APPLYING")
+
+    def test_initialization_save_raising_after_publication_continues(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        seen = {"n": 0}
+
+        def first_save(j):
+            seen["n"] += 1
+            return seen["n"] == 1
+        patcher, _calls = self._save_fault(first_save, "post")
+        with patcher:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._disk(directory)["state"], "ROLLED_BACK")
+
+    def test_discovery_interruption_leaves_durable_marker(self):
+        # Artifact present; interruption during discovery, after the
+        # initialization markers were persisted.
+        rel = self._rel()
+        sibling = rel + ".pbz-restore-" + "f" * 32
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup(
+            [entry], {rel: b"applied", sibling: b"retained"})
+        real_listdir = os.listdir
+        bad_dir = os.path.dirname(self._path(rel))
+
+        def listdir(path="."):
+            if os.path.abspath(str(path)) == bad_dir:
+                raise KeyboardInterrupt()
+            return real_listdir(path)
+        with patch.object(os, "listdir", listdir):
+            with self.assertRaises(KeyboardInterrupt):
+                self._restore(directory, journal)
+        disk = self._disk(directory)
+        self.assertEqual(disk["entries"][0]["recovery"]["state"], "in_progress")
+        # Even after the artifact is removed and target matches before,
+        # the marker keeps retry at RECOVERY_REQUIRED.
+        os.remove(self._path(sibling))
+        self._write_rel(rel, b"before")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+
+    def test_collision_discovery_interruption_both_orders(self):
+        for order in ("ab", "ba"):
+            with self.subTest(order=order):
+                base_rel = self._rel("Sales-%s.tmdl" % order)
+                art_rel = base_rel + ".pbz-restore-" + "c" * 32
+                a = self._entry(base_rel, b"a before", b"a applied", b"a applied")
+                b = self._entry(art_rel, b"b before", b"b applied", b"b applied")
+                entries = [a, b] if order == "ab" else [b, a]
+                directory, journal = self._setup(
+                    entries, {base_rel: b"a applied", art_rel: b"b applied"})
+                real_listdir = os.listdir
+                bad_dir = os.path.dirname(self._path(base_rel))
+
+                def listdir(path=".", bad_dir=bad_dir):
+                    if os.path.abspath(str(path)) == bad_dir:
+                        raise KeyboardInterrupt()
+                    return real_listdir(path)
+                with patch.object(os, "listdir", listdir):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._restore(directory, journal)
+                disk = self._disk(directory)
+                self.assertTrue(all(
+                    e["recovery"]["state"] == "in_progress"
+                    for e in disk["entries"]))
+                out = self._retry(directory)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(base_rel), b"a applied")
+                self.assertEqual(self._bytes(art_rel), b"b applied")
+
+    def test_completion_transition_publication_matrix(self):
+        for mode, expected, marker in [
+                ("pre", "RECOVERY_REQUIRED", "in_progress"),
+                ("post", "ROLLED_BACK", "completed")]:
+            with self.subTest(mode=mode):
+                rel = self._rel("Complete-%s.tmdl" % mode)
+                entry = self._entry(rel, b"before", b"applied", b"applied")
+                directory, journal = self._setup([entry], {rel: b"applied"})
+
+                def is_completion(j):
+                    return any(e.get("recovery", {}).get("state") == "completed"
+                               for e in j["entries"])
+                patcher, _calls = self._save_fault(is_completion, mode)
+                with patcher:
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], expected)
+                self.assertEqual(self._bytes(rel), b"before")
+                disk = self._disk(directory)
+                self.assertEqual(disk["entries"][0]["recovery"]["state"], marker)
+                if mode == "pre":
+                    # In-progress marker: retry fails untouched even though
+                    # the target already matches before.
+                    out = self._retry(directory)
+                    self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                    self.assertEqual(self._bytes(rel), b"before")
+                    # Operator removes the marker; retry then verifies.
+                    disk = self._disk(directory)
+                    del disk["entries"][0]["recovery"]
+                    disk["state"] = "RECOVERY_REQUIRED"
+                    with open(os.path.join(directory, "journal.json"), "w",
+                              encoding="utf-8") as handle:
+                        json.dump(disk, handle)
+                    out = self._retry(directory)
+                    self.assertEqual(out["result"], "ROLLED_BACK")
+
+    def test_failure_transition_matrix_with_subsequent_entry_save(self):
+        for mode in ("pre", "post"):
+            with self.subTest(mode=mode):
+                bad_rel = self._rel("Bad-%s.tmdl" % mode)
+                good_rel = self._rel("Good-%s.tmdl" % mode, sub="elsewhere")
+                # Bad stored last: processed first; good saves afterwards.
+                entries = [self._entry(good_rel, b"good before", b"good applied",
+                                       b"good applied"),
+                           self._entry(bad_rel, b"bad before", b"bad applied",
+                                       b"bad applied")]
+                directory, journal = self._setup(
+                    entries, {bad_rel: b"stranger", good_rel: b"good applied"})
+
+                def is_bad_failure(j, bad_rel=bad_rel):
+                    return any(e["path"] == bad_rel and
+                               e.get("recovery", {}).get("state") == "failed"
+                               for e in j["entries"])
+                patcher, _calls = self._save_fault(is_bad_failure, mode)
+                with patcher:
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(bad_rel), b"stranger")
+                self.assertEqual(self._bytes(good_rel), b"good before")
+                disk = self._disk(directory)
+                by_path = {e["path"]: e for e in disk["entries"]}
+                self.assertEqual(by_path[bad_rel]["recovery"]["state"],
+                                 "in_progress" if mode == "pre" else "failed")
+                self.assertEqual(by_path[good_rel]["recovery"]["state"],
+                                 "completed")
+                out = self._retry(directory)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(bad_rel), b"stranger")
+
+    def test_authoritative_reload_failure_stops_invocation(self):
+        bad_rel = self._rel("Bad.tmdl")
+        good_rel = self._rel("Good.tmdl", sub="elsewhere")
+        entries = [self._entry(good_rel, b"good before", b"good applied",
+                               b"good applied"),
+                   self._entry(bad_rel, b"bad before", b"bad applied",
+                               b"bad applied")]
+        directory, journal = self._setup(
+            entries, {bad_rel: b"stranger", good_rel: b"good applied"})
+        armed = {}
+
+        def is_bad_failure(j):
+            return any(e["path"] == bad_rel and
+                       e.get("recovery", {}).get("state") == "failed"
+                       for e in j["entries"])
+        patcher, calls = self._save_fault(is_bad_failure, "pre", armed=armed)
+        with patcher, self._reload_blocker(armed):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        # No further entries processed and no further saves attempted.
+        self.assertEqual(self._bytes(good_rel), b"good applied")
+        self.assertEqual(len(calls), 2)  # initialization + failed transition
+
+    def test_mixed_state_reload_retry(self):
+        for mode in ("ok", "pre", "post"):
+            with self.subTest(mode=mode):
+                done_rel = self._rel("Done-%s.tmdl" % mode)
+                stuck_rel = self._rel("Stuck-%s.tmdl" % mode, sub="elsewhere")
+                free_rel = self._rel("Free-%s.tmdl" % mode, sub="third")
+                entries = [
+                    self._entry(free_rel, b"free before", b"free applied",
+                                b"free applied"),
+                    self._entry(stuck_rel, b"stuck before", b"stuck applied",
+                                b"stuck applied",
+                                marker={"state": "failed", "stage": "conflict"}),
+                    self._entry(done_rel, b"done before", b"done applied",
+                                b"done applied", marker=self._completed()),
+                ]
+                directory, journal = self._setup(
+                    entries, {done_rel: b"done applied",
+                              stuck_rel: b"stuck applied",
+                              free_rel: b"free applied"},
+                    state="RECOVERY_REQUIRED")
+                if mode == "ok":
+                    out = self._restore(directory, journal)
+                else:
+                    seen = {"n": 0}
+
+                    def first_save(j, seen=seen):
+                        seen["n"] += 1
+                        return seen["n"] == 1
+                    patcher, _calls = self._save_fault(first_save, mode)
+                    with patcher:
+                        out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(done_rel), b"done applied")
+                self.assertEqual(self._bytes(stuck_rel), b"stuck applied")
+                self.assertEqual(
+                    self._bytes(free_rel),
+                    b"free applied" if mode == "pre" else b"free before")
+                disk = self._disk(directory)
+                self.assertEqual(disk["state"], "RECOVERY_REQUIRED")
+                by_path = {e["path"]: e for e in disk["entries"]}
+                self.assertEqual(by_path[done_rel]["recovery"]["state"],
+                                 "completed")
+                self.assertEqual(by_path[stuck_rel]["recovery"]["state"],
+                                 "failed")
+                if mode != "pre":
+                    self.assertEqual(by_path[free_rel]["recovery"]["state"],
+                                     "completed")
+
+    def test_completed_entry_retry_rules(self):
+        cases = [
+            ("still-before", b"before", b"before", "ROLLED_BACK"),
+            ("owned-again", b"before", b"applied", "RECOVERY_REQUIRED"),
+            ("disappeared", b"before", None, "RECOVERY_REQUIRED"),
+            ("reappeared", None, b"applied", "RECOVERY_REQUIRED"),
+            ("still-absent", None, None, "ROLLED_BACK"),
+        ]
+        for name, before, current, expected in cases:
+            with self.subTest(name=name):
+                rel = self._rel(name + ".tmdl")
+                entry = self._entry(rel, before, b"applied", b"applied",
+                                    marker=self._completed())
+                directory, journal = self._setup(
+                    [entry], {rel: current}, state="RECOVERY_REQUIRED")
+                if current is None:
+                    os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+                out = self._restore(directory, journal)
+                self.assertEqual(out["result"], expected)
+                self.assertEqual(self._bytes(rel), current)
+                disk = self._disk(directory)
+                self.assertEqual(disk["entries"][0]["recovery"]["state"],
+                                 "completed")
+
+    def test_completed_entry_protected_after_other_failure_and_terminal_fault(self):
+        # Separate entry failure, then an intervening save matching an old
+        # owned hash at the completed target.
+        done_rel = self._rel("Done.tmdl")
+        bad_rel = self._rel("Bad.tmdl", sub="elsewhere")
+        entries = [self._entry(done_rel, b"done before", b"done applied",
+                               b"done applied"),
+                   self._entry(bad_rel, b"bad before", b"bad applied",
+                               b"bad applied")]
+        directory, journal = self._setup(
+            entries, {done_rel: b"done applied", bad_rel: b"stranger"})
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(done_rel), b"done before")
+        self._write_rel(done_rel, b"done applied")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(done_rel), b"done applied")
+
+        # Pre-publication terminal-save failure, then the same intervening
+        # save; retry preserves it.
+        rel = self._rel("Term.tmdl", sub="third")
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        patcher, _calls = self._save_fault(
+            lambda j: j["state"] == "ROLLED_BACK", "pre")
+        with patcher:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self._write_rel(rel, b"applied")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+
+    def test_operator_marker_removal_allows_retry(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied",
+                            marker={"state": "in_progress", "stage": "restore"})
+        directory, journal = self._setup(
+            [entry], {rel: b"applied"}, state="RECOVERY_REQUIRED")
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        disk = self._disk(directory)
+        del disk["entries"][0]["recovery"]
+        with open(os.path.join(directory, "journal.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(disk, handle)
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+
+    # -- terminal-state publication protocol -----------------------------
+    def test_terminal_save_matrix(self):
+        # ROLLED_BACK pre-publication: RECOVERY_REQUIRED, retry eligible.
+        rel = self._rel("TermPre.tmdl")
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        patcher, _c = self._save_fault(lambda j: j["state"] == "ROLLED_BACK", "pre")
+        with patcher:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertTrue(os.path.isdir(directory))
+        self.assertNotEqual(self._disk(directory)["state"], "ROLLED_BACK")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+
+        # ROLLED_BACK post-publication: adopted, cleanup permitted.
+        rel = self._rel("TermPost.tmdl")
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        patcher, _c = self._save_fault(lambda j: j["state"] == "ROLLED_BACK", "post")
+        with patcher:
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._disk(directory)["state"], "ROLLED_BACK")
+        shutil.rmtree(directory)
+        self.assertFalse(os.path.exists(directory))
+
+        # RECOVERY_REQUIRED terminal, pre and post publication.
+        for mode in ("pre", "post"):
+            with self.subTest(mode=mode):
+                rel = self._rel("TermRec-%s.tmdl" % mode)
+                entry = self._entry(rel, b"before", b"applied", b"applied")
+                directory, journal = self._setup([entry], {rel: b"stranger"})
+                patcher, _c = self._save_fault(
+                    lambda j: j["state"] == "RECOVERY_REQUIRED", mode)
+                with patcher:
+                    out = self._restore(directory, journal)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertTrue(os.path.isdir(directory))
+                self.assertEqual(self._bytes(rel), b"stranger")
+                out = self._retry(directory)
+                self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+                self.assertEqual(self._bytes(rel), b"stranger")
+
+    def test_terminal_save_unknown_then_retained_reconciliation(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied")
+        directory, journal = self._setup([entry], {rel: b"applied"})
+        armed = {}
+        patcher, _c = self._save_fault(
+            lambda j: j["state"] == "ROLLED_BACK", "post", armed=armed)
+        with patcher, self._reload_blocker(armed):
+            out = self._restore(directory, journal)
+        # Authoritative state unestablishable in that invocation.
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertTrue(os.path.isdir(directory))
+        self.assertEqual(self._disk(directory)["state"], "ROLLED_BACK")
+        # Later invocation reading the retained journal reconciles it
+        # without rerunning destructive restoration.
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+        shutil.rmtree(directory)
+        self.assertFalse(os.path.exists(directory))
+
+    def test_retained_terminal_journal_not_verifying(self):
+        rel = self._rel()
+        entry = self._entry(rel, b"before", b"applied", b"applied",
+                            marker=self._completed())
+        directory, journal = self._setup(
+            [entry], {rel: b"applied"}, state="ROLLED_BACK")
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        self.assertEqual(self._disk(directory)["state"], "RECOVERY_REQUIRED")
+        self.assertTrue(os.path.isdir(directory))
+
+        # Artifacts present: also retained, nothing modified.
+        rel2 = self._rel("Art.tmdl", sub="elsewhere")
+        sibling = rel2 + ".pbz-restore-" + "a" * 32
+        entry2 = self._entry(rel2, b"before", b"applied", b"applied",
+                             marker=self._completed())
+        directory, journal = self._setup(
+            [entry2], {rel2: b"before", sibling: b"retained"},
+            state="ROLLED_BACK")
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel2), b"before")
+        self.assertEqual(self._bytes(sibling), b"retained")
+
+    def test_transaction_caller_terminal_publication(self):
+        from test_mirror_writers_root import _tiny
+        for mode in ("pre", "post", "unknown"):
+            with self.subTest(mode=mode):
+                root = os.path.join(self.tmp.name, "ws-" + mode)
+                os.makedirs(root)
+                _tiny(root)
+                ws = common.Workspace(root)
+                ws.private = os.path.join(self.tmp.name, "private-" + mode)
+                os.makedirs(ws.private)
+                project = ws.project()
+                mirror.pull(ws, project)
+                path = os.path.join(project.mirror_model, "definition",
+                                    "tables", "T.tmdl")
+                before = common.read_checked(path, root=ws.mirror)
+                armed = {}
+                patcher, _c = self._save_fault(
+                    lambda j: j["state"] == "ROLLED_BACK",
+                    "pre" if mode == "pre" else "post", armed=armed)
+
+                def edit():
+                    common.commit_bytes(
+                        [("write_bytes", path, b"table T\n\tmeasure M = 2\n")],
+                        root=ws.mirror)
+                    raise RuntimeError("inert")
+                ctx = [patcher]
+                if mode == "unknown":
+                    ctx.append(self._reload_blocker(armed))
+                for c in ctx:
+                    c.__enter__()
+                try:
+                    if mode == "post":
+                        with self.assertRaises(RuntimeError):
+                            mirror_txn.transaction(ws.mirror, edit, ws=ws,
+                                                   project=project)
+                    else:
+                        with self.assertRaises(common.PbzError) as caught:
+                            mirror_txn.transaction(ws.mirror, edit, ws=ws,
+                                                   project=project)
+                        self.assertEqual(caught.exception.code,
+                                         "RECOVERY_REQUIRED")
+                finally:
+                    for c in reversed(ctx):
+                        c.__exit__(None, None, None)
+                self.assertEqual(common.read_checked(path, root=ws.mirror),
+                                 before)
+                parent = mirror._transaction_dir(ws, project)
+                edits = [n for n in os.listdir(parent)
+                         if n.startswith("edit-")]
+                if mode == "post":
+                    self.assertEqual(edits, [])
+                else:
+                    self.assertEqual(len(edits), 1)
+                    if mode == "unknown":
+                        directory = os.path.join(parent, edits[0])
+                        with open(os.path.join(directory, "journal.json"),
+                                  encoding="utf-8") as handle:
+                            disk = json.load(handle)
+                        self.assertEqual(disk["state"], "ROLLED_BACK")
+                        out = mirror_txn.restore(ws, project, directory, disk)
+                        self.assertEqual(out["result"], "ROLLED_BACK")
+                        shutil.rmtree(directory)
+
+
+    def test_additional_marker_and_verification_controls(self):
+        # Initialization save failure, then reload and retry succeeds.
+        rel = self._rel("InitRetry.tmdl")
+        entry = self._entry(rel, b"before", None, None)
+        directory, journal = self._setup([entry], {rel: None})
+        os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+        patcher, _c = self._save_fault(lambda j: True, "pre")
+        with patcher:
+            self.assertEqual(self._restore(directory, journal)["result"],
+                             "RECOVERY_REQUIRED")
+        self.assertIsNone(self._bytes(rel))
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(self._bytes(rel), b"before")
+
+        # Malformed marker is unresolved evidence, never overwritten.
+        rel = self._rel("Malformed.tmdl", sub="elsewhere")
+        entry = self._entry(rel, b"before", b"applied", b"applied",
+                            marker={"state": "bogus", "stage": "x"})
+        directory, journal = self._setup(
+            [entry], {rel: b"applied"}, state="RECOVERY_REQUIRED")
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"applied")
+        self.assertEqual(self._disk(directory)["entries"][0]["recovery"],
+                         {"state": "bogus", "stage": "x"})
+
+        # Verification failure with correct target bytes still obligates.
+        rel = self._rel("VerifyCorrect.tmdl", sub="third")
+        entry = self._entry(rel, b"before", None, None)
+        directory, journal = self._setup([entry], {rel: None})
+        os.makedirs(os.path.dirname(self._path(rel)), exist_ok=True)
+        target = self._path(rel)
+        real_raw = mirror_txn._raw
+        counts = {}
+
+        def raw(path, root):
+            counts[path] = counts.get(path, 0) + 1
+            if path == target and counts[path] == 2:
+                return b"wrong"
+            return real_raw(path, root)
+        with patch.object(mirror_txn, "_raw", raw):
+            out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        out = self._retry(directory)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+
+        # Completed entry with a retained artifact fails verification.
+        rel = self._rel("DoneArt.tmdl", sub="fourth")
+        sibling = rel + ".pbz-restore-" + "a" * 32
+        entry = self._entry(rel, b"before", b"applied", b"applied",
+                            marker=self._completed())
+        directory, journal = self._setup(
+            [entry], {rel: b"before", sibling: b"retained"},
+            state="RECOVERY_REQUIRED")
+        out = self._restore(directory, journal)
+        self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(self._bytes(rel), b"before")
+        self.assertEqual(self._bytes(sibling), b"retained")
+        self.assertEqual(
+            self._disk(directory)["entries"][0]["recovery"]["state"],
+            "completed")
 
 
 if __name__ == "__main__":

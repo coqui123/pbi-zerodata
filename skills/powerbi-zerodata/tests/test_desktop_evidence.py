@@ -1,6 +1,7 @@
 """Synthetic unit tests for Desktop lifecycle, scoped evidence and review packets."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,73 @@ from pbz.common import PbzError
 
 
 class DesktopTests(unittest.TestCase):
+    class _AdvancingClock:
+        """Fake monotonic clock: sleep records and advances; call-capped."""
+
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+            self._calls = 0
+
+        def _tick(self):
+            self._calls += 1
+            if self._calls > 1000:
+                raise AssertionError('fake clock call cap exceeded')
+
+        def monotonic(self):
+            self._tick()
+            return self.now
+
+        def sleep(self, seconds):
+            self._tick()
+            if len(self.sleeps) >= 100:
+                raise AssertionError('fake clock sleep cap exceeded')
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    @contextmanager
+    def _fake_clock(self):
+        clock = self._AdvancingClock()
+        with patch.object(desktop.time, 'monotonic', clock.monotonic), \
+                patch.object(desktop.time, 'sleep', clock.sleep):
+            yield clock
+
+    def _desktop_probe_fakes(self, clock, records, engine_results, advance, port_dir):
+        """Real bridge/process/engine-port probes over recording fakes.
+
+        Each blocking call records (kind, target, timeout, start time) and
+        advances the fake clock by ``advance`` seconds.
+        """
+        def fake_run(cmd, capture_output=True, timeout=None):
+            records.append(('subprocess', cmd, timeout, clock.now))
+            if len(records) > 50:
+                raise AssertionError('probe call cap exceeded')
+            clock.advance(advance)
+            if cmd[0] == desktop.BRIDGE:
+                payload = {'instances': [{'pid': 123, 'pbixPath': 'Synthetic.pbip',
+                                          'unsaved': False}]}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
+            script = cmd[-1]
+            if 'PBIDesktop.exe' in script:
+                return SimpleNamespace(returncode=0, stdout=b'[]')
+            if 'msmdsrv.exe' in script:
+                payload = [{'ProcessId': 456, 'ParentProcessId': 123,
+                            'CommandLine': f'-s "{port_dir}"'}]
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode())
+            raise AssertionError(f'unexpected subprocess {cmd!r}')
+
+        results = iter(engine_results)
+
+        def fake_engine(verb, request, timeout=None):
+            records.append(('engine', verb, timeout, clock.now))
+            clock.advance(advance)
+            return next(results)
+
+        return fake_run, fake_engine
+
     def setUp(self):
         self.project=SimpleNamespace(name='Synthetic',pbip='Synthetic.pbip',ws=SimpleNamespace(private='synthetic-private'))
         self.inst={'pid':123,'via':'bridge','unsaved':False}
@@ -55,11 +123,42 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(desktop.status(self.project)['engine'],'NOT_READY')
 
     def test_existing_open_waits_for_handshake(self):
-        with patch.object(desktop,'find_instance',return_value=self.inst),patch.object(desktop,'engine_port',return_value=99),patch.object(desktop,'engine_call',side_effect=[{'ok':False,'class':'ENGINE_UNAVAILABLE'},{'ok':True}]) as connect,patch.object(desktop.time,'sleep'),patch.object(desktop.time,'monotonic',return_value=0):
+        # T31-6: advancing clock pins the exact sleep between probes.
+        with self._fake_clock() as clock, \
+                patch.object(desktop,'find_instance',return_value=self.inst), \
+                patch.object(desktop,'engine_port',return_value=99), \
+                patch.object(desktop,'engine_call',side_effect=[{'ok':False,'class':'ENGINE_UNAVAILABLE'},{'ok':True}]) as connect, \
+                patch.object(desktop.os,'startfile',create=True) as launch:
             result=desktop.open_(self.project,wait=10)
+        self.assertEqual(clock.sleeps,[2])
         self.assertEqual(connect.call_count,2)
         self.assertEqual(result['result'],'READY')
         self.assertEqual(result['action'],'already_open')
+        launch.assert_not_called()
+
+    def test_open_positive_wait_timeout_stops_at_deadline(self):
+        # T31-6 behavioral red: probes at t=0, 2, 4 only; no probe at t=5.
+        probe_times=[]
+        timeouts=[]
+        results=iter([{'ok':False,'class':'ENGINE_UNAVAILABLE'}]*4)
+        with self._fake_clock() as clock:
+            def fake_engine(verb,request,timeout=None):
+                probe_times.append(clock.now)
+                timeouts.append(timeout)
+                return next(results)
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(probe_times,[0,2,4])
+        self.assertEqual(timeouts,[5,3,1])
+        self.assertEqual(clock.sleeps,[2,2,1])
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        launch.assert_not_called()
 
     def test_existing_not_ready_times_out(self):
         with patch.object(desktop,'find_instance',return_value=self.inst),patch.object(desktop,'engine_port',return_value=None):
@@ -83,6 +182,524 @@ class DesktopTests(unittest.TestCase):
     def test_close_not_open_is_idempotent(self):
         with patch.object(desktop,'find_instance',return_value=None):
             self.assertEqual(desktop.close(self.project)['result'],'NOT_OPEN')
+
+    # A-desktop-1: for wait > 0 every blocking probe is capped by the
+    # remaining budget, checked before and after each probe.
+
+    def test_open_wait_bounds_every_probe_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp,'msmdsrv.port.txt').write_text('99',encoding='utf-8')
+            records=[]
+            with self._fake_clock() as clock:
+                fake_run,fake_engine=self._desktop_probe_fakes(
+                    clock,records,[{'ok':False,'class':'ENGINE_UNAVAILABLE'}]*4,0.5,tmp)
+                with patch.object(desktop.os.path,'exists',return_value=True), \
+                        patch.object(desktop.subprocess,'run',side_effect=fake_run), \
+                        patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                        patch.object(desktop.os,'startfile',create=True) as launch:
+                    result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        launch.assert_not_called()
+        self.assertEqual(clock.sleeps,[2])
+        # In this five-second fixture every default exceeds the budget, so
+        # the recorded timeouts are also non-increasing.
+        self.assertEqual([r[2] for r in records],[5,4.5,4,3.5,3,2.5])
+        for kind,_target,timeout,started in records:
+            self.assertLessEqual(timeout,5-started)
+            self.assertLessEqual(timeout,30 if kind=='engine' else 60)
+
+    def test_open_mixed_default_timeouts_use_remaining_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp,'msmdsrv.port.txt').write_text('99',encoding='utf-8')
+            records=[]
+            with self._fake_clock() as clock:
+                fake_run,fake_engine=self._desktop_probe_fakes(
+                    clock,records,
+                    [{'ok':False,'class':'ENGINE_UNAVAILABLE'},{'ok':True}],1,tmp)
+                with patch.object(desktop.os.path,'exists',return_value=True), \
+                        patch.object(desktop.subprocess,'run',side_effect=fake_run), \
+                        patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                        patch.object(desktop.os,'startfile',create=True) as launch:
+                    result=desktop.open_(self.project,wait=50)
+        self.assertEqual(result['result'],'READY')
+        self.assertEqual(result['action'],'already_open')
+        launch.assert_not_called()
+        self.assertEqual(clock.sleeps,[2])
+        self.assertEqual([r[2] for r in records],
+                         [50,49,48,47,46,30,42,41,40,30])
+        for kind,_target,timeout,started in records:
+            default=30 if kind=='engine' else 60
+            self.assertEqual(timeout,min(default,50-started))
+        # The PowerShell timeout after the 30 second engine timeout is 42,
+        # not the smallest previous timeout carried forward.
+        self.assertGreater(records[6][2],30)
+
+    def test_open_discovery_expiration_omits_open_and_never_launches(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if len(records)>10:
+                    raise AssertionError('probe call cap exceeded')
+                clock.advance(5)
+                if cmd[0]==desktop.BRIDGE:
+                    raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+                return SimpleNamespace(returncode=0,stdout=b'[]')
+            with patch.object(desktop.os.path,'exists',return_value=True), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertNotIn('open',result)
+        self.assertNotIn('pid',result)
+        launch.assert_not_called()
+        self.assertEqual(records,[5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_open_expiration_immediately_after_launch_omits_open(self):
+        with self._fake_clock() as clock:
+            def fake_launch(path):
+                clock.advance(5)
+            with patch.object(desktop,'find_instance',return_value=None) as find, \
+                    patch.object(desktop.os,'startfile',create=True,side_effect=fake_launch) as launch, \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',return_value={'ok':True}) as connect:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertNotIn('open',result)
+        self.assertNotIn('pid',result)
+        launch.assert_called_once_with('Synthetic.pbip')
+        self.assertEqual(find.call_count,1)
+        connect.assert_not_called()
+        self.assertEqual(clock.sleeps,[])
+
+    def test_open_expiration_during_first_post_launch_discovery_omits_open(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if len(records)==1:
+                    clock.advance(1)
+                    return SimpleNamespace(returncode=0,stdout=b'[]')
+                clock.advance(4)
+                raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+            with patch.object(desktop.os.path,'exists',return_value=False), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertNotIn('open',result)
+        self.assertNotIn('pid',result)
+        launch.assert_called_once_with('Synthetic.pbip')
+        self.assertEqual(records,[5,4])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_open_established_then_absent_expiration_uses_last_conclusive_status(self):
+        calls=[0]
+        with self._fake_clock() as clock:
+            def fake_find(project,*args,**kwargs):
+                calls[0]+=1
+                if calls[0]<=2:
+                    return self.inst
+                if calls[0]==3:
+                    return None
+                # A successful discovery returning after the deadline is
+                # expiration, not a usable observation.
+                clock.advance(2)
+                return self.inst
+            with patch.object(desktop,'find_instance',side_effect=fake_find), \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',
+                                 return_value={'ok':False,'class':'ENGINE_UNAVAILABLE'}) as connect, \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertIs(result['open'],False)
+        self.assertNotIn('pid',result)
+        self.assertEqual(clock.sleeps,[2,2])
+        self.assertEqual(connect.call_count,1)
+        launch.assert_not_called()
+
+    def test_open_inconclusive_final_discovery_uses_established_status(self):
+        calls=[0]
+        with self._fake_clock() as clock:
+            def fake_find(project,*args,**kwargs):
+                calls[0]+=1
+                if calls[0]==1:
+                    return self.inst
+                clock.advance(6)
+                return None
+            with patch.object(desktop,'find_instance',side_effect=fake_find), \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',return_value={'ok':True}) as connect, \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        connect.assert_not_called()
+        launch.assert_not_called()
+
+    def test_open_launch_pending_absence_expiration_omits_open(self):
+        with self._fake_clock() as clock:
+            with patch.object(desktop,'find_instance',return_value=None), \
+                    patch.object(desktop.os,'startfile',create=True) as launch, \
+                    patch.object(desktop,'engine_call',return_value={'ok':True}) as connect:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['action'],'timeout')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertNotIn('open',result)
+        self.assertNotIn('pid',result)
+        launch.assert_called_once_with('Synthetic.pbip')
+        connect.assert_not_called()
+        self.assertEqual(clock.sleeps,[2,2,1])
+
+    def test_ps_fallback_recomputes_remaining_budget(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                script=cmd[-1]
+                if cmd[0]=='pwsh' and 'CloseMainWindow' in script:
+                    clock.advance(2)
+                    raise FileNotFoundError(cmd[0])
+                return SimpleNamespace(returncode=0,stdout=b'')
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'CLOSED')
+        # pwsh attempt, powershell fallback with recomputed remaining,
+        # then the alive probe.
+        self.assertEqual(records,[5,3,3])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_engine_port_fallback_query_is_deadline_capped(self):
+        records=[]
+        engine_timeouts=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                script=cmd[-1]
+                if 'msmdsrv.exe' in script:
+                    clock.advance(2)
+                    payload=[{'ProcessId':456,'ParentProcessId':123,
+                              'CommandLine':'msmdsrv.exe'}]
+                    return SimpleNamespace(returncode=0,
+                                           stdout=json.dumps(payload).encode())
+                if 'Get-NetTCPConnection' in script:
+                    return SimpleNamespace(returncode=0,stdout=b'99\n')
+                raise AssertionError(f'unexpected subprocess {cmd!r}')
+            def fake_engine(verb,request,timeout=None):
+                engine_timeouts.append(timeout)
+                return {'ok':True}
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run), \
+                    patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'READY')
+        self.assertEqual(result['action'],'already_open')
+        launch.assert_not_called()
+        self.assertEqual(records,[5,3])
+        self.assertEqual(engine_timeouts,[3])
+
+    def test_open_successful_probe_returning_after_deadline_is_expiration(self):
+        timeouts=[]
+        with self._fake_clock() as clock:
+            def fake_engine(verb,request,timeout=None):
+                timeouts.append(timeout)
+                clock.advance(6)
+                return {'ok':True}
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=5)
+        self.assertEqual(result['result'],'TIMEOUT')
+        self.assertEqual(result['engine'],'NOT_READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(timeouts,[5])
+        launch.assert_not_called()
+
+    def test_close_discovery_expiration_omits_open_and_pid(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if len(records)>10:
+                    raise AssertionError('probe call cap exceeded')
+                clock.advance(5)
+                if cmd[0]==desktop.BRIDGE:
+                    raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+                return SimpleNamespace(returncode=0,stdout=b'[]')
+            with patch.object(desktop.os.path,'exists',return_value=True), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertNotIn('open',result)
+        self.assertNotIn('pid',result)
+        self.assertEqual(records,[5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_close_request_expiration_is_unknown_with_established_instance(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    clock.advance(5)
+                    raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+                return SimpleNamespace(returncode=0,stdout=b'')
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(records,[5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_close_expiration_immediately_after_request_is_unknown(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    clock.advance(5)
+                return SimpleNamespace(returncode=0,stdout=b'')
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(records,[5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_close_alive_probe_expiration_is_unknown(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                clock.advance(5)
+                raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(records,[5,5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_close_first_alive_affirmative_at_deadline_is_unknown(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                clock.advance(5)
+                return SimpleNamespace(returncode=0,stdout=b'alive')
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(records,[5,5])
+        self.assertEqual(clock.sleeps,[])
+
+    def test_close_confirmed_alive_then_budget_exhaustion_waits_on_dialog(self):
+        records=[]
+        alive_calls=[0]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                alive_calls[0]+=1
+                if alive_calls[0]>10:
+                    raise AssertionError('alive probe call cap exceeded')
+                return SimpleNamespace(returncode=0,stdout=b'alive')
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'WAITING_ON_DIALOG')
+        self.assertEqual(result['action'],'WAITING_ON_DIALOG')
+        self.assertEqual(result['reason'],'UNKNOWN')
+        self.assertIs(result['open'],True)
+        self.assertEqual(alive_calls[0],3)
+        self.assertEqual(records,[5,5,3,1])
+        self.assertEqual(clock.sleeps,[2,2,1])
+
+    def test_close_confirmed_alive_then_probe_expiration_is_unknown(self):
+        records=[]
+        alive_calls=[0]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                alive_calls[0]+=1
+                if alive_calls[0]==1:
+                    return SimpleNamespace(returncode=0,stdout=b'alive')
+                clock.advance(3)
+                raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(records,[5,5,3])
+        self.assertEqual(clock.sleeps,[2])
+
+    def test_close_alive_exit_within_budget_is_closed(self):
+        records=[]
+        alive_results=iter([b'alive',b''])
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                return SimpleNamespace(returncode=0,stdout=next(alive_results))
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=5)
+        self.assertEqual(result['result'],'CLOSED')
+        self.assertEqual(result['action'],'closed')
+        self.assertIs(result['open'],False)
+        self.assertEqual(records,[5,5,3])
+        self.assertEqual(clock.sleeps,[2])
+
+    def test_close_ordinary_alive_failure_before_deadline_is_unknown(self):
+        records=[]
+        with self._fake_clock() as clock:
+            def fake_run(cmd,capture_output=True,timeout=None):
+                records.append(timeout)
+                if 'CloseMainWindow' in cmd[-1]:
+                    return SimpleNamespace(returncode=0,stdout=b'')
+                clock.advance(1)
+                raise desktop.subprocess.TimeoutExpired(cmd,timeout)
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop.subprocess,'run',side_effect=fake_run):
+                result=desktop.close(self.project,wait=100)
+        self.assertEqual(result['result'],'UNKNOWN')
+        self.assertEqual(result['action'],'unknown')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        # Remaining budget exceeds the default, so defaults are preserved.
+        self.assertEqual(records,[60,60])
+        self.assertEqual(clock.sleeps,[])
+
+    # Zero-wait preservation controls: wait=0 keeps its current observable
+    # contract exactly, exempt from positive-wait expiration precedence.
+
+    def test_open_zero_wait_already_open_ready_is_preserved(self):
+        timeouts=[]
+        with self._fake_clock() as clock:
+            def fake_engine(verb,request,timeout=None):
+                timeouts.append(timeout)
+                clock.advance(10)
+                return {'ok':True}
+            with patch.object(desktop,'find_instance',return_value=self.inst), \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',side_effect=fake_engine), \
+                    patch.object(desktop.os,'startfile',create=True) as launch:
+                result=desktop.open_(self.project,wait=0)
+        self.assertEqual(result['result'],'READY')
+        self.assertEqual(result['action'],'already_open')
+        self.assertEqual(result['engine'],'READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(timeouts,[30])
+        self.assertEqual(clock.sleeps,[])
+        launch.assert_not_called()
+
+    def test_open_zero_wait_launched_ready_first_pass_is_preserved(self):
+        timeouts=[]
+        with self._fake_clock() as clock:
+            def fake_launch(path):
+                clock.advance(10)
+            def fake_engine(verb,request,timeout=None):
+                timeouts.append(timeout)
+                clock.advance(10)
+                return {'ok':True}
+            with patch.object(desktop,'find_instance',side_effect=[None,self.inst]), \
+                    patch.object(desktop.os,'startfile',create=True,side_effect=fake_launch) as launch, \
+                    patch.object(desktop,'engine_port',return_value=99), \
+                    patch.object(desktop,'engine_call',side_effect=fake_engine):
+                result=desktop.open_(self.project,wait=0)
+        self.assertEqual(result['result'],'READY')
+        self.assertEqual(result['action'],'opened')
+        self.assertEqual(result['engine'],'READY')
+        self.assertIs(result['open'],True)
+        self.assertEqual(result['pid'],123)
+        self.assertEqual(timeouts,[30])
+        self.assertEqual(clock.sleeps,[])
+        launch.assert_called_once_with('Synthetic.pbip')
+
+    def test_close_zero_wait_preserves_all_four_outcomes(self):
+        cases=[
+            ('not_open',None,None,
+             {'verb':'desktop','project':'Synthetic','open':False,
+              'action':'not_open','result':'NOT_OPEN'}),
+            ('unknown',self.inst,['',None],
+             {'verb':'desktop','project':'Synthetic','open':True,'pid':123,
+              'action':'unknown','result':'UNKNOWN',
+              'hint':'Desktop close could not be confirmed. It may still be open.'}),
+            ('closed',self.inst,['',''],
+             {'verb':'desktop','project':'Synthetic','open':False,
+              'action':'closed','result':'CLOSED'}),
+            ('waiting',self.inst,['','alive'],
+             {'verb':'desktop','project':'Synthetic','open':True,
+              'action':'WAITING_ON_DIALOG','result':'WAITING_ON_DIALOG',
+              'reason':'UNKNOWN',
+              'hint':'Desktop did not close. Ask the user to inspect pending dialogs; no dialog contents were read.'}),
+        ]
+        for name,inst,ps_results,expected in cases:
+            with self.subTest(outcome=name),self._fake_clock() as clock:
+                if ps_results is None:
+                    with patch.object(desktop,'find_instance',return_value=inst):
+                        result=desktop.close(self.project,wait=0)
+                else:
+                    results=iter(ps_results)
+                    def fake_ps(script,*args,**kwargs):
+                        value=next(results)
+                        if value=='alive':
+                            # Affirmative alive at zero wait stays
+                            # WAITING_ON_DIALOG however long the probe took.
+                            clock.advance(100)
+                        return value
+                    with patch.object(desktop,'find_instance',return_value=inst), \
+                            patch.object(desktop,'_ps',side_effect=fake_ps):
+                        result=desktop.close(self.project,wait=0)
+                self.assertEqual(result,expected)
+                self.assertEqual(clock.sleeps,[])
 
     def test_reload_blocks_unknown_and_dirty(self):
         for state,expected in [(None,'DESKTOP_STATE_UNKNOWN'),(True,'DESKTOP_DIRTY')]:

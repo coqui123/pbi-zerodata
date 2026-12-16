@@ -85,8 +85,26 @@ class RecipeRollbackTests(unittest.TestCase):
             {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
             {"verb": "relationship", "args": ["add", "'No'[Such]", "'No'[Other]"]},
         ])
-        out = recipes.run(ws, project, spec)
+        real_call = recipes._call
+        calls = {"return_codes": [], "after_first": None}
+
+        def spy(*args, **kwargs):
+            rc, out = real_call(*args, **kwargs)
+            calls["return_codes"].append(rc)
+            if len(calls["return_codes"]) == 1:
+                calls["after_first"] = _bytes(ws.mirror)
+            return rc, out
+
+        with patch("pbz.recipes._call", spy):
+            out = recipes.run(ws, project, spec)
         self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(len(calls["return_codes"]), 2)
+        self.assertEqual(calls["return_codes"][0], 0)
+        self.assertNotEqual(calls["return_codes"][1], 0)
+        self.assertIsNotNone(calls["after_first"])
+        self.assertTrue(any(b"displayFolder" in data
+                            for data in calls["after_first"].values()),
+                        "displayFolder was not present after the first step")
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(out["files_changed"], [])
 
@@ -153,11 +171,13 @@ class RecipeRollbackTests(unittest.TestCase):
         spec = _spec([{"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]}])
 
         real = validate.run_mirror
-        calls = {"n": 0}
+        calls = {"n": 0, "at_validation_2": None}
 
         def boom(*a, **k):
             calls["n"] += 1
             if calls["n"] >= 2:
+                if calls["at_validation_2"] is None:
+                    calls["at_validation_2"] = _bytes(ws.mirror)
                 raise RuntimeError(SENTINEL)
             return real(*a, **k)
 
@@ -165,6 +185,11 @@ class RecipeRollbackTests(unittest.TestCase):
             out = recipes.run(ws, project, spec)
         blob = json.dumps(out)
         self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(calls["n"], 2)
+        self.assertIsNotNone(calls["at_validation_2"])
+        self.assertTrue(any(b"displayFolder" in data
+                            for data in calls["at_validation_2"].values()),
+                        "displayFolder was not present at post-step validation")
         self.assertNotIn(SENTINEL, blob)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertNotIn("displayFolder", self._evidence(ws))

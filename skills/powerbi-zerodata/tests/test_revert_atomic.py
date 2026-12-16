@@ -225,19 +225,36 @@ class RevertAtomicTests(unittest.TestCase):
 
     def test_second_write_rolls_back(self):
         before = file_map(self.ws.mirror)
+        eligible = {os.path.relpath(path, self.ws.mirror).replace("\\", "/")
+                    for path in self.paths}
         real = common.write_text
-        seen = {"n": 0}
+        calls = {"attempted": [], "completed": [], "failed": []}
 
         def wrapped(path, text, bom=b"", *, root=None, **_kw):
-            seen["n"] += 1
-            if seen["n"] >= 2:
+            calls["attempted"].append(path)
+            if len(calls["attempted"]) >= 2:
+                calls["failed"].append(path)
                 raise OSError("second write")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            with open(path, "rb") as f:
+                calls["completed"].append((path, f.read()))
+            return result
 
         with patch("pbz.common.write_text", wrapped):
             with self.assertRaises(common.PbzError) as caught:
                 mirror.revert(self.ws, self.project)
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(calls["failed"], "the injected write fault never fired")
+        self.assertEqual(calls["failed"][0], calls["attempted"][1])
+        self.assertEqual([path for path, _data in calls["completed"]],
+                         calls["attempted"][:1],
+                         "the first write did not complete first")
+        completed_path, completed_bytes = calls["completed"][0]
+        completed_rel = os.path.relpath(completed_path, self.ws.mirror).replace("\\", "/")
+        self.assertIn(completed_rel, eligible,
+                      "completed write is not an eligible final destination")
+        self.assertNotEqual(completed_bytes, before.get(completed_rel),
+                            "completed destination content did not change")
         self.assertEqual(file_map(self.ws.mirror), before)
         self.assertFalse(any(name.endswith(".pbz-tmp") for name in os.listdir(self.ws.mirror)))
         for dirpath, _dirs, names in os.walk(self.ws.root):

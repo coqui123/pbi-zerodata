@@ -3379,6 +3379,347 @@ return 0;
                {"body_found": bool(_body), "refuse_deep_at": _deep, "effects_at": _at})
 
 
+def test_trace_bands_refresh_names(tmp: Path) -> None:
+    """Offline .NET acceptance: E11-3 trace band boundaries, E13-4 ambiguous refresh names.
+
+    Requires the Windows .NET SDK; no Desktop connection. The E11-3 characterization tables are
+    green on the base by design (the finding is undocumented semantics); the red vehicle is the
+    semantic documentation source pin below. The E13-4 harness builds the candidate collection
+    the way the DurationObjects parameter type dictates: an ordinal HashSet with the base Allow
+    Printable filter (deduplicating, as base Run does) or the replacement List<string> fed to the
+    counting path unfiltered. The same logical fixtures therefore demonstrate the incorrectly
+    attributed entry on the base and suppression after the change; a missing seam is never the
+    red evidence.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "trace-bands-refresh-names"
+    helper.mkdir()
+    artifacts = tmp / "trace-bands-refresh-names-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "TraceBandsRefreshNames.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+using System.Text.Json.Nodes;
+
+// PKG-T2-01 E11-3/E13-4. Collecting checks: one hosted run reports every failing label.
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) failures.Add(label); }
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+// E11-3 characterization: exact outputs at every transition (green on the base by design).
+foreach (var (ms, msLabel, want) in new (double, string, string)[]
+{
+    (double.NaN, "NaN", "LT_100MS"),
+    (double.NegativeInfinity, "negative infinity", "LT_100MS"),
+    (-1, "-1", "LT_100MS"),
+    (0, "0", "LT_100MS"),
+    (99.999, "99.999", "LT_100MS"),
+    (100, "100", "100_500MS"),
+    (499.999, "499.999", "100_500MS"),
+    (500, "500", "500MS_2S"),
+    (1999.999, "1999.999", "500MS_2S"),
+    (2000, "2000", "2_10S"),
+    (9999.999, "9999.999", "2_10S"),
+    (10000, "10000", "GT_10S"),
+    (double.PositiveInfinity, "positive infinity", "GT_10S"),
+})
+    T(TraceBands.Duration(ms) == want,
+      $"E11-3 Duration({msLabel}) == {want}, got {TraceBands.Duration(ms)}");
+foreach (var (n, nLabel, want) in new (int, string, string)[]
+{
+    (int.MinValue, "int.MinValue", "0"),
+    (-1, "-1", "0"),
+    (0, "0", "0"),
+    (1, "1", "1_5"),
+    (2, "2", "1_5"),
+    (5, "5", "1_5"),
+    (6, "6", "6_20"),
+    (20, "20", "6_20"),
+    (21, "21", "21_100"),
+    (100, "100", "21_100"),
+    (101, "101", "GT_100"),
+    (int.MaxValue, "int.MaxValue", "GT_100"),
+})
+    T(TraceBands.Events(n) == want,
+      $"E11-3 Events({nLabel}) == {want}, got {TraceBands.Events(n)}");
+foreach (var (n, nLabel, want) in new (int, string, string)[]
+{
+    (int.MinValue, "int.MinValue", "0"),
+    (-1, "-1", "0"),
+    (0, "0", "0"),
+    (1, "1", "1"),
+    (2, "2", "2_5"),
+    (5, "5", "2_5"),
+    (6, "6", "6_20"),
+    (20, "20", "6_20"),
+    (21, "21", "GT_20"),
+    (100, "100", "GT_20"),
+    (101, "101", "GT_20"),
+    (int.MaxValue, "int.MaxValue", "GT_20"),
+})
+    T(TraceBands.Plan(n) == want,
+      $"E11-3 Plan({nLabel}) == {want}, got {TraceBands.Plan(n)}");
+
+// E13-4: DurationObjects over synthetic candidate universes. Each candidate entry is one
+// distinct object (database, table, or partition) in the emitted universe, so a repeated
+// name is two distinct objects sharing it.
+var durM = typeof(Refresh).GetMethods(SF)
+    .FirstOrDefault(m => m.Name == "DurationObjects" && m.GetParameters().Length == 2);
+T(durM != null, "E13-4: DurationObjects present");
+static bool PrintableMirror(string name)
+{
+    if (name.Length is < 1 or > 512) return false;
+    foreach (char c in name)
+        if (c < ' ') return false;
+    return true;
+}
+string Objects(string[] candidates, (string cls, string raw, long dur)[] hits)
+{
+    if (durM == null) return "<missing>";
+    var hitList = hits.Select(h => new EngineTrace.Hit
+    {
+        Class = h.cls,
+        ObjectName = h.raw,
+        Duration = h.dur,
+    }).ToList();
+    Type paramType = durM.GetParameters()[1].ParameterType;
+    object arg;
+    if (paramType == typeof(HashSet<string>))
+    {
+        // Base shape: Run's Allow filtered Printable names into an ordinal HashSet,
+        // deduplicating distinct objects that share a bare name before matching.
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var c in candidates)
+            if (PrintableMirror(c)) set.Add(c);
+        arg = set;
+    }
+    else if (paramType == typeof(List<string>))
+    {
+        // Replacement shape: multiplicity reaches the counting path unfiltered;
+        // the counts map applies the Printable filter.
+        arg = new List<string>(candidates);
+    }
+    else
+    {
+        return "<unexpected-param:" + paramType.Name + ">";
+    }
+    try
+    {
+        var result = (JsonArray?)durM.Invoke(null, new object?[] { hitList, arg });
+        return result?.ToJsonString() ?? "<null>";
+    }
+    catch (TargetInvocationException e)
+    {
+        return "<throw:" + (e.InnerException?.GetType().Name ?? "?") + ">";
+    }
+}
+static (string, string, long) H(string raw, long dur = 150) => ("ProgressReportEnd", raw, dur);
+static string Obj(string name, string band) =>
+    "[{\"name\":\"" + name + "\",\"duration_band\":\"" + band + "\"}]";
+static string Obj2(string n1, string b1, string n2, string b2) =>
+    "[{\"name\":\"" + n1 + "\",\"duration_band\":\"" + b1
+    + "\"},{\"name\":\"" + n2 + "\",\"duration_band\":\"" + b2 + "\"}]";
+const string Null = "<null>";
+void Case(string label, string[] candidates, (string, string, long)[] hits, string want)
+{
+    string got = Objects(candidates, hits);
+    T(got == want, $"E13-4 {label}: expected {want}, got {got}");
+}
+
+// Ambiguous bare names are suppressed entirely, including exact raw matches.
+Case("table and partition share a bare name",
+     new[] { "Db", "Sales", "Sales" }, new[] { H("Sales") }, Null);
+Case("same partition name in two tables",
+     new[] { "Db", "Alpha", "Sales", "Beta", "Sales" }, new[] { H("Sales") }, Null);
+Case("database name equals a table name",
+     new[] { "Sales", "Sales" }, new[] { H("Sales") }, Null);
+Case("qualified raw into a shared bare name",
+     new[] { "Sales", "Sales" }, new[] { H("Db.Sales") }, Null);
+Case("literal dotted name and its tail both allowed, exact raw",
+     new[] { "Db", "A.Sales", "Sales" }, new[] { H("A.Sales") }, Null);
+Case("suffix chain with dotted name and tail both allowed",
+     new[] { "A.Sales", "Sales" }, new[] { H("X.A.Sales") }, Null);
+Case("duplicated dotted name plus tail",
+     new[] { "A.Sales", "A.Sales", "Sales" }, new[] { H("A.Sales") }, Null);
+Case("dotted name plus duplicated tail",
+     new[] { "A.Sales", "Sales", "Sales" }, new[] { H("A.Sales") }, Null);
+Case("ambiguous name suppressed, unambiguous name still emitted",
+     new[] { "Sales", "Sales", "Orders" }, new[] { H("Sales"), H("Orders", 600) },
+     Obj("Orders", "500MS_2S"));
+
+// Preservation controls: unambiguous, unknown, and base-ignored cases are unchanged.
+Case("control: unambiguous qualified raw",
+     new[] { "Db", "Sales" }, new[] { H("Db.Sales") }, Obj("Sales", "100_500MS"));
+Case("control: unambiguous exact raw in a requested subset",
+     new[] { "Db", "Sales", "Part1" }, new[] { H("Sales") }, Obj("Sales", "100_500MS"));
+Case("control: unambiguous partition qualified raw",
+     new[] { "Db", "Sales", "Part1" }, new[] { H("Db.Part1") }, Obj("Part1", "100_500MS"));
+Case("control: only the dotted name allowed, suffix chain stays ignored as on base",
+     new[] { "A.Sales" }, new[] { H("X.A.Sales") }, Null);
+Case("control: only the dotted name allowed, exact raw emitted",
+     new[] { "A.Sales" }, new[] { H("A.Sales") }, Obj("A.Sales", "100_500MS"));
+Case("control: qualified dotted name stays ignored as on base",
+     new[] { "A.Sales" }, new[] { H("Db.A.Sales") }, Null);
+Case("control: unknown names ignored",
+     new[] { "Sales" }, new[] { H("Unknown"), H("Db.Unknown") }, Null);
+Case("control: non-ProgressReportEnd events ignored",
+     new[] { "Sales" }, new[] { ("QueryEnd", "Sales", 150L) }, Null);
+Case("control: negative duration clamped",
+     new[] { "Sales" }, new[] { H("Sales", -50) }, Obj("Sales", "LT_100MS"));
+Case("control: exactly 10000 ms bands GT_10S",
+     new[] { "Sales" }, new[] { H("Sales", 10000) }, Obj("Sales", "GT_10S"));
+Case("control: case-only-differing names stay distinct",
+     new[] { "Sales", "SALES" }, new[] { H("Db.Sales"), H("Db.SALES", 600) },
+     Obj2("SALES", "500MS_2S", "Sales", "100_500MS"));
+Case("control: unprintable candidate name excluded",
+     new[] { "Bad\nName", "Sales" }, new[] { H("Bad\nName") }, Null);
+string overlong = new string('x', 513);
+Case("control: overlong candidate name excluded",
+     new[] { overlong, "Sales" }, new[] { H(overlong) }, Null);
+Case("control: max duration wins and ordering is unchanged",
+     new[] { "Beta", "Alpha" }, new[] { H("Alpha"), H("Beta", 600), H("Alpha", 50) },
+     Obj2("Alpha", "100_500MS", "Beta", "500MS_2S"));
+Case("control: trailing-dot raw ignored",
+     new[] { "Sales" }, new[] { H("Sales.") }, Null);
+Case("control: no hits emits nothing",
+     new[] { "Sales" }, Array.Empty<(string, string, long)>(), Null);
+Case("control: empty candidate universe emits nothing",
+     Array.Empty<string>(), new[] { H("Sales") }, Null);
+
+if (failures.Count > 0)
+{
+    foreach (var f in failures) Console.WriteLine("trace bands refresh names failure: " + f);
+    Console.WriteLine("trace bands refresh names failures: " + failures.Count);
+    return 1;
+}
+Console.WriteLine("trace bands refresh names acceptance passed");
+return 0;
+''', "utf-8")
+    label = "offline trace bands and refresh names: exact band boundaries and ambiguous-name suppression"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    last_labels: list[str] = []
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "TraceBandsRefreshNames.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"trace bands refresh names build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            break
+        out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
+        last_labels = [line[len("trace bands refresh names failure: "):] for line in out_lines
+                       if line.startswith("trace bands refresh names failure: ")]
+        failure_count = next((int(line.rsplit(" ", 1)[1]) for line in out_lines
+                              if line.startswith("trace bands refresh names failures: ")), None)
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"trace bands refresh names acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "failures": failure_count,
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"trace bands refresh names build {attempt + 1}: source trees unchanged",
+                                  source_manifests)
+    for lab in last_labels:
+        expect(f"trace bands refresh names check: {lab}", False)
+
+    # E11-3 red vehicle: the boundary documentation on each TraceBands method states the exact
+    # intervals (semantic text, scoped to the doc block directly above each method).
+    trace_lines = (S / "engine" / "Trace.cs").read_text("utf-8").splitlines()
+
+    def _doc_before(signature: str) -> str:
+        for i, line in enumerate(trace_lines):
+            if signature in line:
+                doc = []
+                j = i - 1
+                while j >= 0 and trace_lines[j].lstrip().startswith("///"):
+                    doc.append(trace_lines[j].lstrip()[3:])
+                    j -= 1
+                text = " ".join(reversed(doc))
+                text = re.sub(r"<[^>]+>", "", text)
+                return " ".join(text.split())
+        return ""
+
+    doc_phrases = {
+        "public static string Duration(double ms)": (
+            "NaN, negative infinity, negatives, zero, and values below 100 map to LT_100MS",
+            "[100, 500) maps to 100_500MS",
+            "[500, 2000) maps to 500MS_2S",
+            "[2000, 10000) maps to 2_10S",
+            "10000 and above, including exactly 10000 and positive infinity, maps to GT_10S",
+            "boundary is greater-than-or-equal",
+        ),
+        "public static string Events(int n)": (
+            "Zero and negatives map to 0",
+            "1-5 map to 1_5",
+            "6-20 map to 6_20",
+            "21-100 map to 21_100",
+            "above 100 maps to GT_100",
+        ),
+        "public static string Plan(int n)": (
+            "Zero and negatives map to 0",
+            "1 maps to 1",
+            "2-5 map to 2_5",
+            "6-20 map to 6_20",
+            "above 20 maps to GT_20",
+        ),
+    }
+    docs = {}
+    for signature, phrases in doc_phrases.items():
+        method = signature.split("(")[0].rsplit(" ", 1)[-1]
+        docs[method] = _doc_before(signature)
+        for phrase in phrases:
+            expect(f"E11-3: TraceBands.{method} documentation states {phrase!r}",
+                   phrase in docs[method], {"doc": docs[method]})
+    expect("E11-3: band documentation claims no cross-implementation parity",
+           all("UNAVAILABLE" not in doc and "parity" not in doc.lower() for doc in docs.values()),
+           {"docs": docs})
+
+    # E13-4 supplementary wiring pin: Run itself needs a live connection, so pin that both
+    # branches feed database, table, and partition names into the counting path as a list,
+    # with no deduplication before counting.
+    refresh_src = (S / "engine" / "Refresh.cs").read_text("utf-8")
+
+    def _cs_body(src: str, signature: str) -> str:
+        try:
+            j = src.index("{", src.index(signature))
+        except ValueError:
+            return ""
+        depth = 0
+        for k in range(j, len(src)):
+            if src[k] == "{":
+                depth += 1
+            elif src[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[j:k + 1]
+        return ""
+
+    run_body = _cs_body(refresh_src, "public static JsonObject Run(Req req, Ctx ctx)")
+    expect("E13-4 wiring: Run collects candidates into a List<string>",
+           "var candidates = new List<string>();" in run_body, {"body_found": bool(run_body)})
+    expect("E13-4 wiring: database name feeds the counting path",
+           "Allow(candidates, dbName);" in run_body, {"body_found": bool(run_body)})
+    expect("E13-4 wiring: all-tables branch feeds table names",
+           "Allow(candidates, t.Name);" in run_body, {"body_found": bool(run_body)})
+    expect("E13-4 wiring: requested-subset branch feeds table names",
+           "Allow(candidates, n);" in run_body, {"body_found": bool(run_body)})
+    expect("E13-4 wiring: both branches feed partition names",
+           run_body.count("Allow(candidates, p.Name);") == 2,
+           {"count": run_body.count("Allow(candidates, p.Name);")})
+    expect("E13-4 wiring: candidates reach DurationObjects without deduplication",
+           "DurationObjects(hits, candidates)" in run_body
+           and "new HashSet" not in run_body and ".Distinct(" not in run_body,
+           {"body_found": bool(run_body)})
+
+
 def test_ci_controls() -> None:
     # T115-R03: controls() validates every record before it runs any git command or creates any
     # temporary directory, and names the offending record in a ValueError.
@@ -3494,6 +3835,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
+    test_trace_bands_refresh_names(tmp)
     test_ci_controls()
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
@@ -4718,6 +5060,7 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
             (test_tmdl_cleanup, "tmdl cleanup"),
             (test_truncation_seams, "truncation seams"),
             (test_numeric_boundaries, "numeric boundaries"),
+            (test_trace_bands_refresh_names, "trace bands refresh names"),
         ]
         for func, label in sites:
             with self.subTest(site=label), tempfile.TemporaryDirectory() as directory:
