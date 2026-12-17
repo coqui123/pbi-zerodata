@@ -288,9 +288,15 @@ public static class Memory
             }
             case 'R':
             {
+                // E03-4: credit a relationship only when its From table is the
+                // storage table (or From is unknown, when the storage table is
+                // the only evidence). An ID match on another table falls
+                // through to Unattributed; the name fallback is filtered the
+                // same way, like the hierarchy branch above.
                 var rel = ids.Relationships.TryGetValue(objId, out var ri)
-                    ? ri
-                    : Unique(ids.Relationships.Values.Where(x => SameName(x.Name, objName)));
+                    ? (ri.From == null || ri.From.Table == table ? ri : null)
+                    : Unique(ids.Relationships.Values.Where(x =>
+                        SameName(x.Name, objName) && (x.From == null || x.From.Table == table)));
                 if (rel != null)
                 {
                     // relationships to auto date/time tables go with those tables

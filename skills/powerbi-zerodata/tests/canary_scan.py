@@ -4,11 +4,71 @@ import re
 from pathlib import Path
 
 FIXTURE = Path(__file__).resolve().parent / 'fixture'
-def load_canaries() -> dict[str, list[str]]:
-    text = (FIXTURE / "CANARIES.md").read_text("utf-8")
+
+_REQUIRED_SECTIONS = (
+    'canary-strings', 'canary-blob-strings', 'canary-request-strings',
+    'canary-stems', 'canary-numbers', 'canary-derived-numbers',
+)
+
+
+def load_canaries(text: str | None = None) -> dict[str, list[str]]:
+    """Load and validate the canary fixture (R05-3).
+
+    Exactly the six required sections, no duplicates, none empty, no
+    unknown canary-* section, no duplicate lines within a section, and the
+    numeric sections in their declared formats. Errors name the section,
+    rule and line index only, never a canary value.
+    """
+    if text is None:
+        text = (FIXTURE / "CANARIES.md").read_text("utf-8")
+    if not isinstance(text, str):
+        raise ValueError('canary fixture: text must be a string')
     blocks: dict[str, list[str]] = {}
-    for m in re.finditer(r"```(canary-[a-z-]+)\r?\n(.*?)```", text, re.S):
-        blocks[m.group(1)] = [ln.strip() for ln in m.group(2).splitlines() if ln.strip()]
+    headers = []
+    for header in re.finditer(r"```(canary-[^\r\n`]*)(?:\r?\n|\Z)", text):
+        info = header.group(1).strip()
+        if info not in _REQUIRED_SECTIONS:
+            raise ValueError(f'canary fixture: unknown section {info}')
+        if info in headers:
+            raise ValueError(f'canary fixture: duplicate section {info}')
+        headers.append(info)
+    for m in re.finditer(r"```(canary-[^\s`]+)[ \t]*\r?\n(.*?)```", text, re.S):
+        name = m.group(1)
+        if name not in _REQUIRED_SECTIONS:
+            raise ValueError(f'canary fixture: unknown section {name}')
+        if name in blocks:
+            raise ValueError(f'canary fixture: duplicate section {name}')
+        lines = [ln.strip() for ln in m.group(2).splitlines() if ln.strip()]
+        if not lines:
+            raise ValueError(f'canary fixture: section {name} is empty')
+        seen = set()
+        for index, line in enumerate(lines):
+            if line in seen:
+                raise ValueError(
+                    f'canary fixture: section {name} line {index} '
+                    'duplicates an earlier line')
+            seen.add(line)
+        blocks[name] = lines
+    if sorted(headers) != sorted(blocks):
+        raise ValueError('canary fixture: unterminated section')
+    for name in _REQUIRED_SECTIONS:
+        if name not in blocks:
+            raise ValueError(f'canary fixture: missing section {name}')
+    numbers = blocks['canary-numbers']
+    for index, line in enumerate(numbers):
+        if not re.fullmatch(r'-?\d+(\.\d+)?', line):
+            raise ValueError(
+                f'canary fixture: section canary-numbers line {index} '
+                'is not a number')
+    if sum(1 for line in numbers if re.fullmatch(r'\d{6}', line)) < 3:
+        raise ValueError(
+            'canary fixture: section canary-numbers must contain at '
+            'least three six-digit integers')
+    for index, line in enumerate(blocks['canary-derived-numbers']):
+        if not re.fullmatch(r'\d{4,}\.\d+', line):
+            raise ValueError(
+                f'canary fixture: section canary-derived-numbers line '
+                f'{index} is not a derived number')
     return blocks
 
 

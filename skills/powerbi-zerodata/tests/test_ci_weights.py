@@ -242,6 +242,16 @@ class CiWeightsTests(unittest.TestCase):
                 self.assertIn(field, message)
                 self.assertIn('1', message)
 
+    def test_r04_3_malformed_attempt_named_with_index(self):
+        for bad in ([], {}):
+            reports = [report('run-ctx', str(i % 2), a=1) for i in range(3)]
+            reports[1]['run']['attempt'] = bad
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    compute_weights(reports)
+                self.assertIn('attempt', str(caught.exception))
+                self.assertIn('1', str(caught.exception))
+
     def test_r04_3_main_routes_errors_to_stderr_nonzero(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, 'broken-report.json')

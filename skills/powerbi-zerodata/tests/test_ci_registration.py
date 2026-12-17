@@ -25842,11 +25842,12 @@ class EquivalenceTests(unittest.TestCase):
                             ast.unparse(decorator.func) == 'unittest.skipIf' and
                             len(decorator.args) == 2 and
                             ast.unparse(decorator.args[0]) == "os.name == 'nt'"):
-                        expected.append('PBZ_SKIP ' + json.dumps({
+                        expected.append({
                             'test': f'__main__.{cls.name}.{method.name}',
-                            'reason': ast.literal_eval(decorator.args[1])}))
+                            'reason': ast.literal_eval(decorator.args[1])})
         declared = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
-        self.assertEqual(sorted(declared), sorted(expected))
+        key = lambda record: (record['test'], record['reason'])
+        self.assertEqual(sorted(declared, key=key), sorted(expected, key=key))
 
     def test_run_identity_canonicalization(self):
         from ci_equivalence import run_id
@@ -25859,8 +25860,10 @@ class EquivalenceTests(unittest.TestCase):
                 run_id(value)
 
     def test_platform_scoped_mcp_skips(self):
-        allowed = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
-        self.assertEqual(len(allowed), 7)
+        approved = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
+        self.assertEqual(len(approved), 7)
+        # Observed skip_reasons keep the PBZ_SKIP string form.
+        allowed = ['PBZ_SKIP ' + json.dumps(record) for record in approved]
         for platform, extra, passes in [('Windows-2025', False, True), ('Windows-2025', True, False), ('Linux', False, False)]:
             ref, shards = self.reports()
             for report in [ref, *shards]:
@@ -27155,18 +27158,29 @@ ci_equivalence.main()
                         self.assertFalse(result.exists())
 
 
+# These R08 GitHookTests execute on both Windows and POSIX, so they are in
+# the POSIX inventory but are not approved Windows skips; subtract them
+# from the inventory before comparing it with approved Windows skips.
+CROSS_PLATFORM_POSIX_IDS = frozenset({
+    'test_mcp.GitHookTests.test_chain_reinstall_repairs_wrapper_exec_and_warns_disabled_host',
+    'test_mcp.GitHookTests.test_preflight_mutation_aborts_without_changes_and_cleans_lock',
+    'test_mcp.GitHookTests.test_preexisting_installer_lock_fails_closed_and_is_preserved',
+})
+
+
 def posix_skip_ownership_problems(windows, json_tests, json_exceptions, runner_ids):
     """Return problems with POSIX ownership of approved Windows platform skips."""
     problems = []
     windows_ids = []
     for suite, records in windows.items():
         for record in records:
-            payload = None
-            if isinstance(record, str) and record.startswith('PBZ_SKIP '):
-                try:
-                    payload = json.loads(record[len('PBZ_SKIP '):])
-                except (ValueError, RecursionError):
-                    pass
+            # R06-1: approvals are structured {test, reason} records.
+            payload = record if (
+                isinstance(record, dict)
+                and set(record) == {'test', 'reason'}
+                and isinstance(record['test'], str) and record['test']
+                and isinstance(record['reason'], str) and record['reason']
+            ) else None
             test = payload.get('test') if isinstance(payload, dict) else None
             if isinstance(test, str) and test.startswith('__main__.'):
                 remainder = test[len('__main__.'):]
@@ -27214,6 +27228,7 @@ def posix_skip_ownership_problems(windows, json_tests, json_exceptions, runner_i
         if exception_id in inventory:
             problems.append(f'exception also in the POSIX inventory: {exception_id}')
 
+    inventory = inventory - Counter(CROSS_PLATFORM_POSIX_IDS)
     if inventory + exceptions != approved:
         deficit = approved - (inventory + exceptions)
         surplus = (inventory + exceptions) - approved
@@ -27251,7 +27266,7 @@ class PosixSkipOwnershipTests(unittest.TestCase):
 
     def setUp(self):
         self.windows = {
-            'suite_a': ['PBZ_SKIP {"test": "__main__.SomeTests.test_one", "reason": "POSIX only"}'],
+            'suite_a': [{'test': '__main__.SomeTests.test_one', 'reason': 'POSIX only'}],
         }
         self.inventory = ['test_suite_a.SomeTests.test_one']
         self.exception = dict(id=self.inventory[0], rationale='POSIX only', owner='CI')
@@ -28093,7 +28108,9 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
                       'rmtree_fails': rmtree_fails}
             if tests is not None:
                 tests_path = tmp / 'declared.json'
-                tests_path.write_text(json.dumps({'tests': tests}), encoding='utf-8')
+                tests_path.write_text(
+                    json.dumps({'tests': tests, 'exceptions': []}),
+                    encoding='utf-8')
                 config['tests'] = str(tests_path)
             config_path = tmp / 'config.json'
             config_path.write_text(json.dumps(config), encoding='utf-8')
@@ -28331,6 +28348,16 @@ class PkgT207LaneBTests(unittest.TestCase):
             with self.subTest(billed=repr(bad)), self.assertRaises(ValueError):
                 metrics(run, jobs, bad)
 
+    def test_r04_1_hosted_conclusion_must_be_string(self):
+        run, jobs = self._hosted()
+        for bad in (None, [], {}):
+            with self.subTest(run_conclusion=repr(bad)), self.assertRaises(ValueError):
+                metrics(dict(run, conclusion=bad), jobs, 3)
+            bad_jobs = copy.deepcopy(jobs)
+            bad_jobs[0]['conclusion'] = bad
+            with self.subTest(job_conclusion=repr(bad)), self.assertRaises(ValueError):
+                metrics(run, bad_jobs, 3)
+
     def test_r04_1_hosted_timestamps_must_be_aware_and_ordered(self):
         run, jobs = self._hosted()
         variants = []
@@ -28412,6 +28439,7 @@ class PkgT207LaneBTests(unittest.TestCase):
             ('missing section', lambda s: [(n, v) for n, v in s if n != 'canary-stems'],
              'canary-stems'),
             ('unknown section', lambda s: s + [('canary-mystery', [secret])], 'canary-mystery'),
+            ('unknown underscore section', lambda s: s + [('canary-extra_section', [secret])], 'canary-extra_section'),
             ('duplicate line', lambda s: [(n, v + [v[0]] if n == 'canary-strings' else v)
                                           for n, v in s], 'canary-strings'),
         ]
@@ -28422,6 +28450,13 @@ class PkgT207LaneBTests(unittest.TestCase):
                 self.assertIn(section, str(caught.exception))
                 self.assertNotIn(secret, str(caught.exception))
                 self.assertNotIn('synthetic-string-alpha', str(caught.exception))
+
+    def test_r05_3_canary_eof_header_refused(self):
+        from canary_scan import load_canaries
+        valid = self._canary_text()
+        for suffix in ('```canary-strings', '```canary-extra_section'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                load_canaries(valid + suffix)
 
     def test_r05_3_canary_number_formats(self):
         from canary_scan import load_canaries

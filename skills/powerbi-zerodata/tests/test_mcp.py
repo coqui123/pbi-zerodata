@@ -2371,7 +2371,7 @@ class LifecycleReportTests(unittest.TestCase):
         import run_posix
         tests_json = Path(tmp, "tests.json")
         tests_json.write_text(
-            json.dumps({"tests": list(run_posix.REQUIRED_IDS)}),
+            json.dumps({"tests": list(run_posix.REQUIRED_IDS), "exceptions": []}),
             encoding="utf-8")
         captured = {}
         real_mkdtemp = tempfile.mkdtemp

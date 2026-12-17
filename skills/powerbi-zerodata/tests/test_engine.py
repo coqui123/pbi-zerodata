@@ -6302,6 +6302,21 @@ class ProjectionTests(unittest.TestCase):
             with self.subTest(schema=str(schema), value=repr(value)[:40], ok=ok):
                 self._assert_x(schema, value, ok)
 
+    def test_s016_union_rest_memoization_no_id_reuse_skip(self):
+        # Valid-rest union first must not let a later projection-bearing
+        # rest skip support validation via id() reuse of temporaries.
+        from pbz.engine import _check_document
+        good = {"anyOf": [{"type": "string"}], "required": ["a"]}
+        for bad in ({"anyOf": [{"type": "string"}],
+                     "properties": {"a": {"type": "string"}}},
+                    {"anyOf": [{}], "required": 123},
+                    {"anyOf": [{}], "type": "string"}):
+            with self.subTest(bad=repr(bad)[:60]):
+                with self.assertRaises(ValueError):
+                    _check_document({"$defs": {"a": good, "b": bad}})
+                with self.assertRaises(ValueError):
+                    _check_document({"$defs": {"b": bad, "a": good}})
+
     def test_s016_cardinality_counts_all_keys(self):
         # PROJECTION incl. properties + additionalProperties-schema combination.
         # additionalProperties is a schema (not False), so "junk" is allowed by

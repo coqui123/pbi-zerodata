@@ -27,11 +27,14 @@ public static class Program
 
         string verb = args.Length > 0 ? args[0].Trim() : "";
         // the verb is echoed in the envelope, so anything outside the safe charset is replaced
-        if (!System.Text.RegularExpressions.Regex.IsMatch(verb, "^[A-Za-z0-9_\\-]{0,64}$")) verb = "invalid";
+        if (!IsSafeVerb(verb)) verb = "invalid";
         var ctx = new Ctx(verb);
         JsonObject response;
         try
         {
+            // E01-1: an unknown verb is refused before Init creates anything,
+            // so the rejection carries no log_id and leaves no directories.
+            if (!IsKnownVerb(verb)) throw new BadRequestException("unknown verb");
             string input;
             using (var sr = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false)))
                 input = sr.ReadToEnd();
@@ -48,6 +51,18 @@ public static class Program
         Environment.Exit(rc);
         return rc;
     }
+
+    static readonly System.Text.RegularExpressions.Regex SafeVerbRx = new(
+        @"\A[A-Za-z0-9_\-]{0,64}\z", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>E01-6: the verb charset, anchored with \A/\z so a trailing newline
+    /// is not safe (the old ^...$ form matched before a final newline).</summary>
+    internal static bool IsSafeVerb(string verb) => SafeVerbRx.IsMatch(verb);
+
+    internal static bool IsKnownVerb(string verb) => verb is
+        "ping" or "connect" or "health" or "provenance" or "tmdl-validate" or "refresh"
+        or "compiles" or "index" or "check" or "probe" or "snapshot-save" or "snapshot-compare"
+        or "smoke" or "deps" or "synth-bind" or "synth-query" or "memory" or "perf";
 
     static JsonObject Dispatch(string verb, Req req, Ctx ctx) => verb switch
     {
@@ -116,7 +131,13 @@ public sealed class Ctx
 
     public void Init(Req req)
     {
+        // E01-1: validate everything before creating anything, in precedence
+        // order private_dir, LinkGuard on the subpaths, timeout_s, disclosure.
+        // Directories are created last and PrivateDir is set only after
+        // creation, so a rejected request creates no directories and its
+        // failure envelope carries no log_id (Fail cannot log without it).
         string? pd = req.Str("private_dir");
+        string? logs = null, snaps = null, results = null;
         if (pd == null)
         {
             if (Verb != "ping") throw new BadRequestException("private_dir is required");
@@ -125,17 +146,12 @@ public sealed class Ctx
         {
             if (!Path.IsPathFullyQualified(pd)) throw new BadRequestException("private_dir must be an absolute path");
             pd = Path.GetFullPath(pd);
-            string logs = Path.Combine(pd, "logs");
-            string snaps = Path.Combine(pd, "snapshots");
-            string results = Path.Combine(snaps, "results");
+            logs = Path.Combine(pd, "logs");
+            snaps = Path.Combine(pd, "snapshots");
+            results = Path.Combine(snaps, "results");
             LinkGuard.Refuse(logs);
             LinkGuard.Refuse(snaps);
             LinkGuard.Refuse(results);
-            Directory.CreateDirectory(pd);
-            Directory.CreateDirectory(logs);
-            Directory.CreateDirectory(snaps);
-            Directory.CreateDirectory(results);
-            PrivateDir = pd;
         }
         int? t = req.Int("timeout_s");
         if (t != null)
@@ -150,12 +166,23 @@ public sealed class Ctx
             "strict" => true,
             _ => throw new BadRequestException("disclosure must be shape or strict"),
         };
+        if (pd != null)
+        {
+            Directory.CreateDirectory(pd);
+            Directory.CreateDirectory(logs!);
+            Directory.CreateDirectory(snaps!);
+            Directory.CreateDirectory(results!);
+            PrivateDir = pd;
+        }
     }
 
     public string RequirePrivateDir() => PrivateDir ?? throw new BadRequestException("private_dir is required");
 
     public static JsonObject Ok(string verb, JsonObject fields)
     {
+        // E01-5: a payload field may never overwrite the envelope keys.
+        if (fields.ContainsKey("ok") || fields.ContainsKey("verb"))
+            throw new InvalidOperationException("payload must not contain ok or verb");
         var o = new JsonObject { ["ok"] = true, ["verb"] = verb };
         foreach (var kv in fields.ToList())
         {
