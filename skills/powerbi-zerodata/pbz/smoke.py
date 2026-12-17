@@ -259,23 +259,27 @@ def _page_has_slicers(page_dir: str) -> bool:
     return False
 
 
-def build_query(visual_root, page_root, model, tm, report_root=None, page_has_slicers=False) -> tuple[str | None, str]:
+def build_query_detailed(visual_root, page_root, model, tm, report_root=None,
+                         page_has_slicers=False) -> tuple[str | None, str, str | None]:
+    """build_query plus a closed-vocabulary reason when no query is built."""
     v = visual_root.get("visual") if isinstance(visual_root, pbir.JObj) else None
     if not isinstance(v, pbir.JObj):
-        return None, "UNSUPPORTED"
+        return None, "UNSUPPORTED", "opaque_visual"
     vt = v.get("visualType")
     vtype = vt.value if isinstance(vt, pbir.JStr) else ""
     if vtype in NON_DATA:
-        return None, "N/A"
+        return None, "N/A", "non_data_visual"
     q = v.get("query")
     qs = q.get("queryState") if isinstance(q, pbir.JObj) else None
     groups, measures = [], []
     skipped = False
     bad_agg = False
+    projections = 0
     if isinstance(qs, pbir.JObj):
         for _role, rnode in qs.pairs:
             projs = rnode.get("projections") if isinstance(rnode, pbir.JObj) else None
             for p in projs.items if isinstance(projs, pbir.JArr) else []:
+                projections += 1
                 fld = p.get("field") if isinstance(p, pbir.JObj) else None
                 ref = pbir.field_of(fld, {}, model)
                 if not ref or not ref.table:
@@ -293,8 +297,10 @@ def build_query(visual_root, page_root, model, tm, report_root=None, page_has_sl
                     c = col_dax(ref.table, ref.name)
                     if c not in groups:
                         groups.append(c)
-    if bad_agg or (not groups and not measures):
-        return None, "UNSUPPORTED"
+    if bad_agg:
+        return None, "UNSUPPORTED", "unknown_aggregation"
+    if not groups and not measures:
+        return None, "UNSUPPORTED", "no_projections" if not projections else "unresolvable_bindings"
     filters, partial = [], False
     for root in (visual_root, page_root, report_root):
         cfg = root.get("filterConfig") if isinstance(root, pbir.JObj) else None
@@ -307,15 +313,21 @@ def build_query(visual_root, page_root, model, tm, report_root=None, page_has_sl
     named = [f'"m{i}", {m}' for i, m in enumerate(measures)]
     if groups:
         args = ", ".join(groups + filters + named)
-        return f"EVALUATE TOPN(1, SUMMARIZECOLUMNS({args}))", coverage
+        return f"EVALUATE TOPN(1, SUMMARIZECOLUMNS({args}))", coverage, None
     row = f'ROW({", ".join(named)})'
     inner = f"CALCULATETABLE({row}, {', '.join(filters)})" if filters else row
     cond = " || ".join(f"NOT ISBLANK([m{i}])" for i in range(len(measures)))
-    return f"EVALUATE FILTER({inner}, {cond})", coverage
+    return f"EVALUATE FILTER({inner}, {cond})", coverage, None
+
+
+def build_query(visual_root, page_root, model, tm, report_root=None, page_has_slicers=False) -> tuple[str | None, str]:
+    dax, note, _reason = build_query_detailed(visual_root, page_root, model, tm, report_root,
+                                              page_has_slicers=page_has_slicers)
+    return dax, note
 
 
 def run(ws, project, page: str | None = None) -> dict:
-    from .checks import spend
+    from .checks import budget_status, spend
     pages_dir = os.path.join(project.mirror_report, "definition", "pages")
     if not os.path.isdir(pages_dir):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
@@ -351,32 +363,31 @@ def run(ws, project, page: str | None = None) -> dict:
     stopped = False
     budget_note = "daily smoke budget reached; the user can reset it"
     for pid, pname, proot, has_slicers, visuals in loaded:
-        if stopped:
-            break
         if page and page not in (pid, pname):
             continue
         for vid, vroot in visuals:
-            v = vroot.get("visual")
+            v = vroot.get("visual") if isinstance(vroot, pbir.JObj) else None
             vt = v.get("visualType").value if isinstance(v, pbir.JObj) and isinstance(v.get("visualType"), pbir.JStr) else "?"
             # Slicer visuals themselves are not cross-filtered by sibling slicers into their own query.
-            dax, note = build_query(vroot, proot, model, tm, report_root,
-                                    page_has_slicers=has_slicers and vt not in SLICER_TYPES)
+            dax, note, reason = build_query_detailed(
+                vroot, proot, model, tm, report_root,
+                page_has_slicers=has_slicers and vt not in SLICER_TYPES)
             row = {"page": pname, "visual": vid, "type": vt, "_pid": pid}
             if dax is None:
                 row["status"] = note if note in ("N/A", "UNSUPPORTED") else "UNSUPPORTED"
                 row["coverage"] = "NONE"
-            elif not spend(ws, "smoke"):
+                row["reason"] = reason
+            elif stopped or not spend(ws, "smoke"):
+                # Complete rows after the budget stops; spend is never called again.
                 stopped = True
                 row["status"] = "BUDGET"
                 row["coverage"] = "NONE"
+                row["reason"] = "budget_exhausted"
             else:
                 items.append({"id": f"{pid}/{vid}", "dax": dax})
                 row["coverage"] = note if note in ("FULL", "PARTIAL") else "PARTIAL"
             rows.append(row)
-            if stopped:
-                break
-    if stopped and not items:
-        return {"verb": "smoke", "status": "BUDGET", "note": budget_note}
+    budget = budget_status(ws, "smoke")
     port = desktop.require_port(project) if items else None
     ENGINE_CLASS = {"SYNTAX", "UNKNOWN_OBJECT", "TYPE_MISMATCH", "CONVERSION", "CIRCULAR",
                     "DUPLICATE_KEY", "TIMEOUT", "ENGINE_UNAVAILABLE", "BAD_REQUEST", "OTHER"}
@@ -414,12 +425,13 @@ def run(ws, project, page: str | None = None) -> dict:
                 continue
             row["status"] = status
             klass = r.get("class")
-            if klass is None:
-                continue
-            if isinstance(klass, str) and klass in ENGINE_CLASS:
-                row["class"] = klass
-            else:
-                row["status"] = "PROTOCOL_ERROR"
+            if klass is not None:
+                if isinstance(klass, str) and klass in ENGINE_CLASS:
+                    row["class"] = klass
+                else:
+                    row["status"] = "PROTOCOL_ERROR"
+            if row["status"] == "EMPTY":
+                row["reason"] = "no_rows_returned"
     executed, not_executed = {}, {}
     for row in rows:
         row.pop("_pid", None)
@@ -430,7 +442,8 @@ def run(ws, project, page: str | None = None) -> dict:
         bucket[row["status"]] = bucket.get(row["status"], 0) + 1
     from .outcomes import envelope
     payload = {"verb": "smoke", "project": project.name,
-               "summary": {"executed": executed, "not_executed": not_executed}, "visuals": rows}
+               "summary": {"executed": executed, "not_executed": not_executed},
+               "visuals": rows, "budget": budget}
     if stopped:
         payload["status"] = "BUDGET"
         payload["note"] = budget_note
