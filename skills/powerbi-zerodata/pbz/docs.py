@@ -291,7 +291,14 @@ def _changelog(ws, project) -> tuple[list[dict], int]:
         if not isinstance(stamp, str) or not isinstance(objects, list) or any(not isinstance(x, str) for x in objects):
             skipped += 1
             continue
-        kept.append({"stamp": stamp, "objects": objects[:30]})
+        row: dict = {"stamp": stamp, "objects": objects[:30]}
+        if "unsafe_waivers" in entry:
+            waivers = mirror.valid_unsafe_waivers(entry.get("unsafe_waivers"))
+            if waivers is None:
+                skipped += 1
+                continue
+            row["unsafe_waivers"] = waivers
+        kept.append(row)
     return kept[-20:], skipped
 
 
@@ -420,7 +427,8 @@ def render_md(d: dict) -> str:
     if d.get("changelog_status") == "INCOMPLETE":
         L += [f"INCOMPLETE: {int(d.get('changelog_skipped') or 0)} line(s) skipped.", ""]
     for e in reversed(d["changelog"]):
-        L += [f"- {e['stamp']}: " + "; ".join(e["objects"])]
+        waived = f" [waived: {', '.join(e['unsafe_waivers'])}]" if e.get("unsafe_waivers") else ""
+        L += [f"- {e['stamp']}{waived}: " + "; ".join(e["objects"])]
     if not d["changelog"] and d.get("changelog_status") != "INCOMPLETE":
         L += ["_(no pushes recorded)_"]
     return "\n".join(L) + "\n"
@@ -520,8 +528,11 @@ def render_html(d: dict) -> str:
     note = ""
     if d.get("changelog_status") == "INCOMPLETE":
         note = f"<p>INCOMPLETE: {_h(int(d.get('changelog_skipped') or 0))} line(s) skipped.</p>"
-    body = note + ("<ul>" + "".join(f"<li>{_h(e['stamp'])}: {_h('; '.join(e['objects']))}</li>"
-                                    for e in reversed(d["changelog"])) + "</ul>" if d["changelog"]
+    def _changelog_li(e: dict) -> str:
+        waived = f" [waived: {', '.join(e['unsafe_waivers'])}]" if e.get("unsafe_waivers") else ""
+        return f"<li>{_h(e['stamp'])}{_h(waived)}: {_h('; '.join(e['objects']))}</li>"
+
+    body = note + ("<ul>" + "".join(_changelog_li(e) for e in reversed(d["changelog"])) + "</ul>" if d["changelog"]
                    else "<p><em>(no pushes recorded)</em></p>")
     sec("Change log", body)
     css = ("body{font:14px/1.45 system-ui,sans-serif;margin:24px;max-width:1200px;color:#1b1f24;background:#fff}"

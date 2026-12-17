@@ -18,6 +18,8 @@ import time
 import sys
 from dataclasses import dataclass, field
 
+from .common import child_env
+
 CLI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli.py")
 SERVER = {"name": "pbz", "title": "pbz (data-blind Power BI PBIP tools)", "version": "1.0"}
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -40,7 +42,8 @@ def _kill_tree(p):
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True,
+                           env=child_env())
         else:
             os.killpg(p.pid, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError):
@@ -806,7 +809,7 @@ def call_tool(name: str, args: dict, workspace: str | None, project: str | None,
     if tool is None:
         raise ToolError(f"unknown tool: {name}")
     argv, cwd = build_argv(tool, args or {}, workspace, project)
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env = child_env(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     try:
         code, raw, error = _bounded_output([sys.executable, "-I", CLI, *argv], cwd, env, tool.timeout, mid)
     except OSError:

@@ -197,6 +197,7 @@ REASONS = {
     "consumers": ".pbz/consumers.json is managed by pbz: add consumers with `pbz consumers add`; only the user removes one (`pbz admin consumer-remove <id>`).",
     "selfprotect": "Guard, skill, hook and agent-rule files are read-only from a zero-data workspace session. Edit them from a session in the pbi-zerodata repo.",
     "memory": "Memory notes must not hold data values (amounts, percentages, counts, emails). Rewrite qualitatively; keep names of tables, measures, pages and visuals.",
+    "unsafe": "Unsafe mode (--unsafe / PBZ_UNSAFE=1) is for the human owner in their own terminal only, never for agent calls.",
     "error": "pbz guard could not evaluate this call safely, so it is blocked. Retry with a simpler command or use pbz.",
 }
 
@@ -273,6 +274,8 @@ def security_values_ok(data) -> bool:
     if "disclosure" in data and data["disclosure"] not in ("shape", "strict"):
         return False
     if "literals" in data and data["literals"] != "strict":
+        return False
+    if "unsafe" in data:
         return False
     for key in ("deny", "allow", "deny_scripts", "sensitive_hosts", "category_columns",
                 "sensitive_columns", "reveal_columns", "memory_dirs"):
@@ -1685,6 +1688,47 @@ def _r18_shell(part: str, toks: list[str], verb: str, cur: str, session_root: st
     return None
 
 
+_UNSAFE_ENV_ASSIGN = re.compile(
+    r"(?i)(?:^|[\s;&|(])(?:(?:export|set|env)\s+)?['\"]?(?:\$env:)?pbz_unsafe\s*=\s*(?:\"1\"|'1'|1)['\"]?(?=$|[\s;&|)])"
+)
+
+
+def _pbz_command_args(toks: list[str], cur: str) -> list[str] | None:
+    """Argument tokens after a pbz invocation (or python -m pbz / cli.py), else None."""
+    i = verb_index(toks)
+    while i < len(toks) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[i]):
+        i += 1
+    if i >= len(toks):
+        return None
+    sub = toks[i:]
+    if _pbz_basename(sub) or is_pbz(sub, cur):
+        return sub[1:]
+    v = verb_of(sub)
+    if v.startswith("python") or v in ("py", "py.exe"):
+        for j in range(1, len(sub) - 1):
+            if sub[j] == "-m" and sub[j + 1] in ("pbz", "pbz.cli"):
+                return sub[j + 2:]
+        for j in range(1, len(sub)):
+            t = sub[j]
+            if t in ("-m", "-c"):
+                break
+            if not t.startswith("-"):
+                if os.path.basename(t.replace("\\", "/")).lower() == "cli.py":
+                    return sub[j + 1:]
+                break
+    return None
+
+
+def _requests_unsafe_flag(args: list[str]) -> bool:
+    for tok in args:
+        if tok == "--":
+            break
+        opt = tok.split("=", 1)[0]
+        if opt.startswith("--") and len(opt) > 2 and "unsafe".startswith(opt[2:]):
+            return True
+    return False
+
+
 def check_shell(cmd: str, cwd: str, session_root: str | None = None, _depth: int = 0) -> str | None:
     if _depth == 0 and session_root is None:
         session_root = active_root(norm(cwd))
@@ -1716,6 +1760,11 @@ def check_shell(cmd: str, cwd: str, session_root: str | None = None, _depth: int
             toks = tokens(part)
             if not toks:
                 continue
+            if _UNSAFE_ENV_ASSIGN.search(part) or re.search(r"(?i)pbz_unsafe", part):
+                return "unsafe"
+            pbz_args = _pbz_command_args(toks, cur)
+            if pbz_args is not None and _requests_unsafe_flag(pbz_args):
+                return "unsafe"
             v = verb_of(toks)
             trusted = is_pbz(toks, cur)
             # Basename pbz is not the installed CLI. Admin is denied either way.
@@ -1929,6 +1978,8 @@ def _category_max(pol: dict):
 
 
 def policy_loosened(old: dict, new: dict) -> bool:
+    if "unsafe" in new:
+        return True
     if new.get("synthetic") and not old.get("synthetic"):
         return True
     if old.get("disclosure", "shape") == "strict" and new.get("disclosure", "shape") != "strict":
@@ -2092,6 +2143,8 @@ def decide(event: dict) -> str | None:
 
     for p in paths:
         why = classify_path(p)
+        if why == "error" and writes and _policy_target(p):
+            return check_write(p, tool, ti, session_root) or "error"
         if why:
             return why
         if writes:

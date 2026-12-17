@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import io
 import itertools
+import json
 import os
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -507,6 +511,522 @@ class CliMcpParityTests(unittest.TestCase):
         self.assertEqual(flag, "--spec")
         self.assertEqual(mode, "json")
         self.assertEqual(schema["type"], "object")
+
+
+class UnsafeActivationTests(unittest.TestCase):
+    """PKG-N-18 chunk 1: CLI --unsafe / PBZ_UNSAFE activation, banner, refusals, and recipe nesting."""
+
+    def setUp(self):
+        from pbz import guard
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-unsafe-cli-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+        guard._ROOT.clear()
+        guard._SYN.clear()
+        guard._POL.clear()
+        self.addCleanup(lambda: (guard._ROOT.clear(), guard._SYN.clear(), guard._POL.clear()))
+
+    def _run_cli(self, argv, *, env=None, human=False, extra_kwargs=None):
+        with contextlib.ExitStack() as stack:
+            env_updates = dict(env or {})
+            stack.enter_context(patch.dict(os.environ, env_updates))
+            if env is None or "PBZ_UNSAFE" not in env:
+                os.environ.pop("PBZ_UNSAFE", None)
+            effective_human = False if human is None else human
+            if human is None:
+                stack.enter_context(patch.object(sys, "stdin", io.StringIO("")))
+            stack.enter_context(patch("pbz.consent._human_terminal", return_value=effective_human))
+            if hasattr(cli, "_human_terminal"):
+                stack.enter_context(patch.object(cli, "_human_terminal", return_value=effective_human))
+            if hasattr(cli, "_is_human"):
+                stack.enter_context(patch.object(cli, "_is_human", return_value=effective_human))
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out_buf))
+            stack.enter_context(contextlib.redirect_stderr(err_buf))
+            try:
+                rc = cli.main(list(argv), **(extra_kwargs or {}))
+                return "return", rc, out_buf.getvalue(), err_buf.getvalue()
+            except SystemExit as exc:
+                return "exit", exc.code, out_buf.getvalue(), err_buf.getvalue()
+
+    def _call_envelope(self, argv, *, env=None, human=False):
+        kind, code, out, err = self._run_cli(argv, env=env, human=human)
+        if kind == "exit":
+            self.fail(f"cli.main({argv!r}) exited via SystemExit({code}) instead of returning JSON; stderr={err!r}")
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            self.fail(f"cli.main({argv!r}) stdout is not valid JSON ({exc}): stdout={out!r}, stderr={err!r}")
+        return code, data, err
+
+    def _project(self):
+        from pbz import common, mirror
+        ws_dir = tempfile.mkdtemp(dir=self.tmp.name, prefix="ws-")
+        with open(os.path.join(ws_dir, "Mini.pbip"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        mdef = os.path.join(ws_dir, "Mini.SemanticModel", "definition")
+        os.makedirs(os.path.join(mdef, "tables"), exist_ok=True)
+        with open(os.path.join(mdef, "model.tmdl"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("model Model\n\tculture: en-US\n\nref table Sales\n")
+        with open(os.path.join(mdef, "database.tmdl"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("database\n\tcompatibilityLevel: 1400\n")
+        with open(os.path.join(mdef, "tables", "Sales.tmdl"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                "table Sales\n"
+                "\tlineageTag: 11111111-1111-1111-1111-111111111111\n"
+                '\tmeasure Keep = CALCULATE(SUM(Sales[Amount]), Sales[Customer] = "CANARY_UNSAFE_VALUE")\n'
+                "\t\tlineageTag: 22222222-2222-2222-2222-222222222222\n"
+                "\tcolumn Customer\n"
+                "\t\tdataType: string\n"
+                "\t\tlineageTag: 33333333-3333-3333-3333-333333333333\n"
+                "\t\tsourceColumn: Customer\n"
+                "\tcolumn Amount\n"
+                "\t\tdataType: double\n"
+                "\t\tlineageTag: 44444444-4444-4444-4444-444444444444\n"
+                "\t\tsourceColumn: Amount\n"
+                "\tpartition Sales = m\n"
+                "\t\tmode: import\n"
+                "\t\tsource = let x = 1 in x\n"
+            )
+        rdef = os.path.join(ws_dir, "Mini.Report", "definition")
+        os.makedirs(rdef, exist_ok=True)
+        with open(os.path.join(ws_dir, "Mini.Report", "definition.pbir"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write('{"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}}\n')
+        with open(os.path.join(rdef, "report.json"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("{}\n")
+        ws = common.Workspace(ws_dir)
+        project = ws.project("Mini")
+        mirror.pull(ws, project)
+        return ws, project
+
+    def _assert_banner(self, err, expected_sources):
+        lines = err.splitlines()
+        self.assertTrue(lines, f"expected UNSAFE banner on stderr, got {err!r}")
+        self.assertIn("UNSAFE", lines[0])
+        for token in expected_sources:
+            self.assertIn(token, lines[0])
+        return lines
+
+    def test_active_unsafe_flag_env_and_combined_banner_and_envelope(self):
+        cases = (
+            ("flag", ["--unsafe", "capabilities"], {}),
+            ("env", ["capabilities"], {"PBZ_UNSAFE": "1"}),
+            ("flag+env", ["--unsafe", "capabilities"], {"PBZ_UNSAFE": "1"}),
+        )
+        for source, argv, env in cases:
+            with self.subTest(source=source):
+                rc, data, err = self._call_envelope(argv, env=env, human=True)
+                self.assertEqual(rc, 0)
+                lines = self._assert_banner(err, (source,))
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(data["verb"], "capabilities")
+                self.assertEqual(data["outcome"]["status"], "SUCCEEDED")
+                self.assertIs(data.get("unsafe"), True)
+                self.assertEqual(data.get("unsafe_source"), source)
+
+        missing_ws = os.path.join(self.tmp.name, "no-such-ws")
+        rc, data, err = self._call_envelope(
+            ["--unsafe", "--workspace", missing_ws, "status"], human=True,
+        )
+        self.assertNotEqual(rc, 0)
+        lines = self._assert_banner(err, ("flag",))
+        self.assertEqual(len(lines), 1)
+        self.assertIs(data.get("ok"), False)
+        self.assertIs(data.get("unsafe"), True)
+        self.assertEqual(data.get("unsafe_source"), "flag")
+
+    def test_invalid_unsafe_spelling_refuses_before_parse_help_and_mcp(self):
+        cases = (
+            ("abbrev", ["--unsaf", "capabilities"], {}, True, ("flag",)),
+            ("value", ["--unsafe=x", "capabilities"], {}, True, ("flag",)),
+            ("value-1", ["--unsafe=1", "capabilities"], {}, True, ("flag",)),
+            ("exact+abbrev", ["--unsafe", "--unsaf", "capabilities"], {}, True, ("flag",)),
+            ("env+abbrev", ["--unsaf", "capabilities"], {"PBZ_UNSAFE": "1"}, True, ("flag", "env")),
+            ("abbrev+help", ["--unsaf", "--help"], {}, True, ("flag",)),
+            ("value+help", ["--unsafe=x", "-h"], {}, True, ("flag",)),
+            ("abbrev+mcp", ["--unsaf", "mcp"], {}, True, ("flag",)),
+            ("after-global-opt", ["--project", "Mini", "--unsaf", "capabilities"], {}, False, ("flag",)),
+        )
+        with patch("pbz.mcp.serve", side_effect=AssertionError("mcp.serve must not run")):
+            for label, argv, env, human, expected_sources in cases:
+                with self.subTest(case=label):
+                    rc, data, err = self._call_envelope(argv, env=env, human=human)
+                    self.assertEqual(rc, 2)
+                    self._assert_banner(err, expected_sources)
+                    self.assertIs(data.get("ok"), False)
+                    self.assertEqual(data.get("error"), "UNSAFE_REQUEST_INVALID")
+                    self.assertIs(data.get("unsafe_requested"), True)
+                    self.assertIs(data.get("unsafe"), False)
+
+    def test_mcp_verb_refuses_unsafe_unconditionally(self):
+        cases = (
+            ("flag", ["--unsafe", "mcp"], {}),
+            ("env", ["mcp"], {"PBZ_UNSAFE": "1"}),
+            ("flag+env", ["--unsafe", "mcp"], {"PBZ_UNSAFE": "1"}),
+        )
+        with patch("pbz.mcp.serve", side_effect=AssertionError("mcp.serve must not run")):
+            for human in (True, False):
+                for source, argv, env in cases:
+                    with self.subTest(source=source, human=human):
+                        rc, data, err = self._call_envelope(argv, env=env, human=human)
+                        self.assertEqual(rc, 2)
+                        lines = self._assert_banner(err, (source,))
+                        self.assertEqual(len(lines), 1)
+                        self.assertIs(data.get("ok"), False)
+                        self.assertEqual(data.get("error"), "UNSAFE_MCP_REFUSED")
+                        self.assertIs(data.get("unsafe_requested"), True)
+                        self.assertIs(data.get("unsafe"), False)
+                        self.assertEqual(data.get("unsafe_source"), source)
+
+    def test_non_human_terminal_refuses_unsafe(self):
+        cases = (
+            ("flag", ["--unsafe", "capabilities"], {}),
+            ("env", ["capabilities"], {"PBZ_UNSAFE": "1"}),
+            ("flag+env", ["--unsafe", "capabilities"], {"PBZ_UNSAFE": "1"}),
+        )
+        with patch("pbz.capabilities.matrix", side_effect=AssertionError("verb must not execute")):
+            for human in (None, False):
+                for source, argv, env in cases:
+                    with self.subTest(source=source, human=human):
+                        rc, data, err = self._call_envelope(argv, env=env, human=human)
+                        self.assertEqual(rc, 2)
+                        lines = self._assert_banner(err, (source,))
+                        self.assertEqual(len(lines), 1)
+                        self.assertIs(data.get("ok"), False)
+                        self.assertEqual(data.get("error"), "UNSAFE_REQUIRES_HUMAN_TERMINAL")
+                        self.assertIs(data.get("unsafe_requested"), True)
+                        self.assertIs(data.get("unsafe"), False)
+                        self.assertEqual(data.get("unsafe_source"), source)
+
+    def test_misplaced_unsafe_after_verb_without_env_is_parser_error(self):
+        for argv in (["capabilities", "--unsafe"], ["status", "--unsafe"]):
+            with self.subTest(argv=argv):
+                kind, code, out, err = self._run_cli(argv, human=True)
+                self.assertEqual(kind, "exit")
+                self.assertEqual(code, 2)
+                self.assertNotIn("UNSAFE", err)
+                self.assertEqual(out, "")
+
+    def test_flag_after_verb_with_env_fires_banner_and_parser_error_stands(self):
+        for human in (True, False):
+            with self.subTest(human=human):
+                kind, code, out, err = self._run_cli(
+                    ["capabilities", "--unsafe"], env={"PBZ_UNSAFE": "1"}, human=human,
+                )
+                self.assertEqual(kind, "exit")
+                self.assertEqual(code, 2)
+                self._assert_banner(err, ("env",))
+                self.assertEqual(out, "")
+
+    def test_help_with_exact_flag_prints_banner_and_exits_zero(self):
+        cases = (
+            ("flag", ["--unsafe", "--help"], {}),
+            ("env", ["--help"], {"PBZ_UNSAFE": "1"}),
+        )
+        for source, argv, env in cases:
+            with self.subTest(source=source):
+                kind, code, out, err = self._run_cli(argv, env=env, human=True)
+                self.assertEqual(kind, "exit")
+                self.assertEqual(code, 0)
+                self._assert_banner(err, (source,))
+                self.assertIn("usage:", out)
+                self.assertNotIn('"outcome"', out)
+
+    def test_unsafe_as_option_value_and_after_double_dash_are_inert(self):
+        kind, code, out, err = self._run_cli(["--project", "--unsafe", "capabilities"], human=True)
+        self.assertEqual(kind, "exit")
+        self.assertEqual(code, 2)
+        self.assertNotIn("UNSAFE", err)
+        self.assertEqual(out, "")
+
+        rc, data, err = self._call_envelope(["--project=--unsafe", "capabilities"], human=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("unsafe", data)
+        self.assertNotIn("unsafe_requested", data)
+        self.assertNotIn("unsafe_source", data)
+
+        ws, _project = self._project()
+        rc, data, err = self._call_envelope(
+            ["--workspace", ws.root, "--project=--unsafe", "describe"], human=True,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(data.get("error"), "NO_PROJECT")
+        self.assertNotIn("unsafe", data)
+
+        rc, data, err = self._call_envelope(
+            ["--workspace", ws.root, "find", "--", "--unsafe"], human=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("unsafe", data)
+        self.assertNotIn("unsafe_requested", data)
+
+    def test_non_exact_env_values_are_inert(self):
+        for val in ("0", "true", "TRUE", "yes", "", " 1 "):
+            for human in (True, False):
+                with self.subTest(PBZ_UNSAFE=val, human=human):
+                    rc, data, err = self._call_envelope(
+                        ["capabilities"], env={"PBZ_UNSAFE": val}, human=human,
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(err, "")
+                    self.assertNotIn("unsafe", data)
+                    self.assertNotIn("unsafe_requested", data)
+                    self.assertNotIn("unsafe_source", data)
+
+    def test_no_state_leak_across_main_calls(self):
+        rc1, data1, err1 = self._call_envelope(["--unsafe", "capabilities"], human=True)
+        self.assertEqual(rc1, 0)
+        self._assert_banner(err1, ("flag",))
+        self.assertIs(data1.get("unsafe"), True)
+
+        rc2, data2, err2 = self._call_envelope(["capabilities"], human=True)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(err2, "")
+        self.assertNotIn("unsafe", data2)
+        self.assertNotIn("unsafe_requested", data2)
+        self.assertNotIn("unsafe_source", data2)
+
+        with patch("pbz.mcp.serve", side_effect=AssertionError("mcp.serve must not run")):
+            rc3, data3, _err3 = self._call_envelope(["--unsafe", "mcp"], human=True)
+            self.assertEqual(rc3, 2)
+            self.assertEqual(data3.get("error"), "UNSAFE_MCP_REFUSED")
+
+        rc4, data4, err4 = self._call_envelope(["capabilities"], human=True)
+        self.assertEqual(rc4, 0)
+        self.assertEqual(err4, "")
+        self.assertNotIn("unsafe", data4)
+
+    def test_recipe_nested_unsafe_detokenizes_and_marks_steps(self):
+        from pbz import recipes
+        spec = json.dumps({
+            "recipe": "nested-unsafe",
+            "version": 1,
+            "steps": [
+                {"verb": "set", "args": ["[Keep]", "displayFolder=--unsafe"]},
+                {"verb": "describe", "args": ["[Keep]"]},
+                {"verb": "diff", "args": ["--patch"]},
+            ],
+        })
+        cases = (
+            ("flag", True, {}),
+            ("env", False, {"PBZ_UNSAFE": "1"}),
+            ("flag+env", True, {"PBZ_UNSAFE": "1"}),
+        )
+        for source, use_flag, env in cases:
+            with self.subTest(source=source):
+                ws, project = self._project()
+                argv = ["--workspace", ws.root, "--project", project.name, "recipe", "run", spec]
+                if use_flag:
+                    argv = ["--unsafe", *argv]
+                captured = []
+                real_call = recipes._call
+
+                def spy(*args, **kwargs):
+                    res_rc, res_out = real_call(*args, **kwargs)
+                    captured.append((res_rc, res_out))
+                    return res_rc, res_out
+
+                with patch("pbz.recipes._call", spy):
+                    rc, data, err = self._call_envelope(argv, env=env, human=True)
+
+                self.assertEqual(rc, 0)
+                lines = self._assert_banner(err, (source,))
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(data.get("result"), "APPLIED")
+                self.assertIs(data.get("unsafe"), True)
+                self.assertEqual(data.get("unsafe_source"), source)
+                self.assertEqual(len(data.get("steps", [])), 3)
+                for step_rec in data["steps"]:
+                    self.assertIs(step_rec.get("unsafe"), True, step_rec)
+                self.assertEqual(len(captured), 3)
+                for nested_rc, nested_out in captured:
+                    self.assertEqual(nested_rc, 0)
+                    self.assertIs(nested_out.get("unsafe"), True)
+                    self.assertEqual(nested_out.get("unsafe_source"), source)
+                desc_out = captured[1][1]
+                self.assertIn("CANARY_UNSAFE_VALUE", desc_out.get("dax", ""))
+                self.assertNotIn("«Sales[Customer]#1»", desc_out.get("dax", ""))
+                diff_out = captured[2][1]
+                self.assertIn("CANARY_UNSAFE_VALUE", diff_out.get("patch", ""))
+                self.assertNotIn("«Sales[Customer]#1»", diff_out.get("patch", ""))
+                sales_mirror = os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
+                with open(sales_mirror, encoding="utf-8") as handle:
+                    mirror_text = handle.read()
+                self.assertIn("displayFolder: --unsafe", mirror_text)
+                self.assertIn("«Sales[Customer]#1»", mirror_text)
+                self.assertNotIn("CANARY_UNSAFE_VALUE", mirror_text)
+                self.assertFalse(os.path.exists(os.path.join(ws.pbz_dir, "evidence.jsonl")))
+
+                safe_rc, safe_data, safe_err = self._call_envelope(
+                    ["--workspace", ws.root, "--project", project.name, "describe", "[Keep]"],
+                    human=True,
+                )
+                self.assertEqual(safe_rc, 0)
+                self.assertEqual(safe_err, "")
+                self.assertNotIn("unsafe", safe_data)
+                self.assertIn("«Sales[Customer]#1»", safe_data.get("dax", ""))
+                self.assertNotIn("CANARY_UNSAFE_VALUE", safe_data.get("dax", ""))
+
+    def test_recipe_nested_refusals_step_errors_and_capability_boundary(self):
+        from pbz import recipes
+        from pbz.common import PbzError
+
+        ws, project = self._project()
+        valid_spec = json.dumps({
+            "recipe": "t",
+            "version": 1,
+            "steps": [{"verb": "describe", "args": ["[Keep]"]}],
+        })
+
+        with patch("pbz.recipes.run", side_effect=AssertionError("recipes.run must not execute")):
+            for human in (None, False):
+                with self.subTest(non_human_outer=human):
+                    rc, data, err = self._call_envelope(
+                        ["--unsafe", "--workspace", ws.root, "--project", project.name, "recipe", "run", valid_spec],
+                        human=human,
+                    )
+                    self.assertEqual(rc, 2)
+                    self._assert_banner(err, ("flag",))
+                    self.assertIs(data.get("ok"), False)
+                    self.assertEqual(data.get("error"), "UNSAFE_REQUIRES_HUMAN_TERMINAL")
+                    self.assertIs(data.get("unsafe_requested"), True)
+                    self.assertIs(data.get("unsafe"), False)
+
+        for bad_arg in ("--unsafe", "--unsaf", "--unsafe=x"):
+            bad_spec = json.dumps({
+                "recipe": "bad-step",
+                "version": 1,
+                "steps": [{"verb": "validate", "args": [bad_arg]}],
+            })
+            for use_unsafe in (False, True):
+                with self.subTest(bad_arg=bad_arg, unsafe=use_unsafe):
+                    calls = {"n": 0}
+                    real_call = recipes._call
+
+                    def spy(*args, **kwargs):
+                        calls["n"] += 1
+                        return real_call(*args, **kwargs)
+
+                    argv = ["--workspace", ws.root, "--project", project.name, "recipe", "run", bad_spec]
+                    if use_unsafe:
+                        argv = ["--unsafe", *argv]
+                    with patch("pbz.recipes._call", spy):
+                        rc, data, err = self._call_envelope(argv, human=True)
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(calls["n"], 0)
+                    self.assertIs(data.get("ok"), False)
+                    self.assertEqual(data.get("error"), "BAD_REQUEST")
+                    if use_unsafe:
+                        self._assert_banner(err, ("flag",))
+                        self.assertIs(data.get("unsafe"), True)
+                    else:
+                        self.assertEqual(err, "")
+                        self.assertNotIn("unsafe", data)
+
+        safe_literal_spec = json.dumps({
+            "recipe": "safe-literal",
+            "version": 1,
+            "steps": [
+                {"verb": "set", "args": ["[Keep]", "displayFolder=--unsafe"]},
+                {"verb": "get", "args": ["--folder=--unsafe"]},
+                {"verb": "set", "args": ["--", "[Keep]", "description=--unsafe"]},
+            ],
+        })
+        with self.subTest(case="safe-literal"):
+            rc, data, err = self._call_envelope(
+                ["--workspace", ws.root, "--project", project.name, "recipe", "run", safe_literal_spec, "--dry-run"],
+                human=True,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(data.get("result"), "DRY_RUN")
+            self.assertNotIn("unsafe", data)
+
+        unsafe_literal_spec = json.dumps({
+            "recipe": "unsafe-literal",
+            "version": 1,
+            "steps": [
+                {"verb": "set", "args": ["[Keep]", "displayFolder=--unsafe"]},
+                {"verb": "get", "args": ["--folder=--unsafe"]},
+                {"verb": "set", "args": ["--", "[Keep]", "description=--unsafe"]},
+            ],
+        })
+        with self.subTest(case="unsafe-literal"):
+            rc_u, data_u, err_u = self._call_envelope(
+                ["--unsafe", "--workspace", ws.root, "--project", project.name, "recipe", "run", unsafe_literal_spec, "--dry-run"],
+                human=True,
+            )
+            self.assertEqual(rc_u, 0)
+            self._assert_banner(err_u, ("flag",))
+            self.assertEqual(data_u.get("result"), "DRY_RUN")
+            self.assertIs(data_u.get("unsafe"), True)
+
+        err_spec = json.dumps({
+            "recipe": "step-err",
+            "version": 1,
+            "steps": [{"verb": "describe", "args": ["[NoSuchMeasure]"]}],
+        })
+        with self.subTest(case="nested-step-error"):
+            rc, data, err = self._call_envelope(
+                ["--unsafe", "--workspace", ws.root, "--project", project.name, "recipe", "run", err_spec],
+                human=True,
+            )
+            self.assertNotEqual(rc, 0)
+            self._assert_banner(err, ("flag",))
+            self.assertEqual(data.get("result"), "ROLLED_BACK")
+            self.assertIs(data.get("unsafe"), True)
+            self.assertEqual(data.get("unsafe_source"), "flag")
+            self.assertEqual(len(data.get("steps", [])), 1)
+            self.assertIs(data["steps"][0].get("unsafe"), True)
+            self.assertEqual(data["steps"][0].get("error"), "NOT_FOUND")
+
+        with self.subTest(case="independent-nested-env-refusal"):
+            rc, data, err = self._call_envelope(
+                ["--workspace", ws.root, "--project", project.name, "describe", "[Keep]"],
+                env={"PBZ_UNSAFE": "1"},
+                human=None,
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(data.get("error"), "UNSAFE_REQUIRES_HUMAN_TERMINAL")
+            self.assertIs(data.get("unsafe"), False)
+
+        with self.subTest(case="forged-unsafe-cap-refused"):
+            if "_unsafe_cap" not in inspect.signature(cli.main).parameters:
+                self.fail("cli.main() does not accept _unsafe_cap parameter yet")
+            try:
+                kind, code, out, err = self._run_cli(
+                    ["--workspace", ws.root, "--project", project.name, "describe", "[Keep]"],
+                    human=True,
+                    extra_kwargs={"_unsafe_cap": True},
+                )
+            except (PbzError, TypeError, ValueError):
+                pass
+            else:
+                self.assertNotEqual(kind, "exit")
+                self.assertNotEqual(code, 0)
+                payload = json.loads(out)
+                self.assertIs(payload.get("ok"), False)
+                self.assertIsNot(payload.get("unsafe"), True)
 
 
 if __name__ == "__main__":

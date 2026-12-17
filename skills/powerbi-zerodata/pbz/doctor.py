@@ -24,6 +24,7 @@ import zlib
 from pathlib import Path, PureWindowsPath
 
 from . import desktop
+from .common import child_env
 
 ISOLATION = (
     ("account", "Separate standard account for agent sessions"),
@@ -62,7 +63,7 @@ def cmd_doctor() -> dict:
 
 
 def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = {k: v for k, v in child_env().items() if not k.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
 
@@ -591,6 +592,7 @@ def _api_get(slug: str | None, path: str, cwd: Path | None = None, timeout: int 
                 cwd=str(cwd) if cwd else None,
                 capture_output=True,
                 timeout=timeout,
+                env=child_env(),
             )
             try:
                 stdout = proc.stdout.decode("utf-8") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
@@ -691,7 +693,7 @@ def _api_get_bytes(
                 gh_bin, "api", "--allow-escape-sequences", "--hostname", "github.com",
                 f"repos/{slug}/{path}", "--header", "Accept: application/vnd.github+json",
             ]
-            with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=child_env()) as proc:
                 if max_bytes is None:
                     try:
                         stdout, stderr_bytes = proc.communicate(timeout=timeout)
