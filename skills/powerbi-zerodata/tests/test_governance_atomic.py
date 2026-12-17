@@ -117,11 +117,49 @@ class GovernanceAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_remove_reports_files(self):
-        ws, project, _mdef = self._project()
+        ws, project, mdef = self._project()
+        before = _bytes(ws.mirror)
         governance.culture_add(ws, project, "fr-FR")
+        culture = os.path.join(mdef, "cultures", "fr-FR.tmdl")
+        model = os.path.join(mdef, "model.tmdl")
+        self.assertTrue(os.path.isfile(culture))
+        self.assertIn("ref cultureInfo 'fr-FR'", Path(model).read_text(encoding="utf-8"))
         out = governance.culture_remove(ws, project, "fr-FR")
         self.assertIn("files", out)
         self.assertTrue(any(name.endswith("fr-FR.tmdl") for name in out["files"]))
+        # The report alone proves nothing: the culture file and its model.tmdl
+        # reference must both be gone, and every unrelated byte must be back to
+        # the pre-add snapshot (a report-only removal fails here).
+        self.assertFalse(os.path.exists(culture))
+        self.assertNotIn("fr-FR", Path(model).read_text(encoding="utf-8"))
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_remove_failure_restores_file_and_ref_together(self):
+        ws, project, mdef = self._project()
+        governance.culture_add(ws, project, "fr-FR")
+        culture = os.path.join(mdef, "cultures", "fr-FR.tmdl")
+        model = os.path.join(mdef, "model.tmdl")
+        before = _bytes(ws.mirror)
+        real = common.write_text
+        fired = []
+
+        def boom(path, text, bom=b"", *, root=None, **_kw):
+            if os.path.normcase(str(path)) == os.path.normcase(model) and not fired:
+                fired.append(path)
+                raise OSError("injected")
+            return real(path, text, bom, root=root)
+
+        with patch("pbz.common.write_text", boom):
+            with self.assertRaises(PbzError) as caught:
+                governance.culture_remove(ws, project, "fr-FR")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(fired, "the model.tmdl write fault never fired")
+        # Delete and ref-removal commit together or not at all: both survive.
+        self.assertTrue(os.path.isfile(culture))
+        self.assertIn("ref cultureInfo 'fr-FR'", Path(model).read_text(encoding="utf-8"))
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_culture_multi_file_rolls_back(self):
         _ws, _project, mdef = self._project()

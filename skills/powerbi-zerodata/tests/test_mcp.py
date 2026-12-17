@@ -1027,6 +1027,261 @@ class GitHookTests(unittest.TestCase):
         out = subprocess.run(['sh', str(repo / 'scripts/git-hooks/pre-push')], cwd=self.root, env=env, capture_output=True)
         self.assertEqual(out.returncode, 17)
 
+    # ---- R08-8: interpreter resolution, phase diagnostics, KNOWN digests ----
+    def _r08_sh(self):
+        sh = shutil.which('sh')
+        if not sh:
+            for candidate in (r'C:\Program Files\Git\bin\sh.exe',
+                              r'C:\Program Files\Git\usr\bin\sh.exe'):
+                if os.path.exists(candidate):
+                    sh = candidate
+                    break
+        self.assertTrue(sh, 'POSIX sh shell is required for hook tests')
+        return sh
+
+    def _r08_shim(self, bins, name, body):
+        shim = bins / name
+        shim.write_text(body, encoding='utf-8')
+        shim.chmod(0o755)
+        return shim
+
+    def _r08_git(self, *args, cwd=None):
+        subprocess.run(['git', *args], cwd=cwd or self.root, check=True,
+                       capture_output=True)
+
+    def test_r08_8_missing_interpreter_diagnostic_before_build(self):
+        import re
+        import shlex
+        repo = Path(SKILL).parents[1]
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        (scripts / 'check_staged.py').write_text('raise SystemExit(0)\n',
+                                                 encoding='utf-8')
+        self._r08_git('add', 'scripts/check_staged.py')
+        bins = self.root / 'bin-no-python'
+        bins.mkdir()
+        record = self.root / 'dotnet-calls'
+        real_git = shutil.which('git')
+        self.assertTrue(real_git)
+        self._r08_shim(bins, 'git', '#!/bin/sh\nexec '
+                       + shlex.quote(real_git.replace(chr(92), '/')) + ' "$@"\n')
+        self._r08_shim(bins, 'dotnet',
+                       '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PBZ_DOTNET_RECORD"\n')
+        # Scaffolding only: the hook may need mktemp/rm before it discovers
+        # the missing interpreter on the base; neither shim puts a python
+        # or py command on PATH for the hook itself.
+        self._r08_shim(bins, 'mktemp',
+                       '#!/bin/sh\nf="${TMPDIR:-/tmp}/pbz-check-staged.$$"\n'
+                       ': > "$f"\nprintf "%s\\n" "$f"\n')
+        self._r08_shim(bins, 'rm', '#!/bin/sh\nexec '
+                       + shlex.quote(sys.executable.replace(chr(92), '/'))
+                       + ' -c "import os,sys; [os.unlink(p) for p in sys.argv[1:] '
+                         'if not p.startswith(chr(45))]" "$@"\n')
+        self.assertFalse((bins / 'python').exists())
+        self.assertFalse((bins / 'py').exists())
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env.update({'PATH': str(bins), 'PBZ_DOTNET_RECORD': str(record),
+                    'TMPDIR': self.root.as_posix()})
+        proc = subprocess.run(
+            [self._r08_sh(), str(repo / 'scripts/git-hooks/pre-commit')],
+            cwd=self.root, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(record.exists(),
+                         'engine build must not start without an interpreter')
+        self.assertRegex(
+            proc.stderr, r'(?i)python is required[^\n]*(staged|check_staged)')
+        self.assertNotIn('building the engine', proc.stdout + proc.stderr)
+
+    def test_r08_8_pre_commit_build_failure_phase_and_exit_code(self):
+        import re
+        import shlex
+        repo = Path(SKILL).parents[1]
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        (scripts / 'check_staged.py').write_text('raise SystemExit(0)\n',
+                                                 encoding='utf-8')
+        tests = self.root / 'skills/powerbi-zerodata/tests'
+        tests.mkdir(parents=True)
+        (tests / 'run_offline.py').write_text(
+            'print("MOCK_OFFLINE_RAN")\n', encoding='utf-8')
+        self._r08_git('add', '.')
+        bins = self.root / 'bin'
+        bins.mkdir()
+        self._r08_shim(bins, 'python', '#!/bin/sh\nexec '
+                       + shlex.quote(sys.executable.replace(chr(92), '/'))
+                       + ' "$@"\n')
+        self._r08_shim(bins, 'dotnet',
+                       '#!/bin/sh\necho DOTNET_PUBLISH_RAN\nexit 7\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env['PATH'] = str(bins) + os.pathsep + env.get('PATH', '')
+        proc = subprocess.run(
+            [self._r08_sh(), str(repo / 'scripts/git-hooks/pre-commit')],
+            cwd=self.root, env=env, capture_output=True, text=True)
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 7, combined)
+        self.assertIn('building the engine', proc.stdout)
+        self.assertIn('DOTNET_PUBLISH_RAN', proc.stdout)
+        self.assertLess(proc.stdout.index('building the engine'),
+                        proc.stdout.index('DOTNET_PUBLISH_RAN'))
+        self.assertNotIn('running the offline CI suites', combined)
+        self.assertNotIn('MOCK_OFFLINE_RAN', combined)
+        self.assertRegex(
+            combined,
+            r'(?i)(publish|building the engine)[^\n]*(fail|failed|failure)'
+            r'|(fail|failed|failure)[^\n]*(publish|building the engine)')
+
+    def _r08_staged_repo(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        subprocess.run(['git', 'init', '-q', str(root)], check=True,
+                       capture_output=True)
+        for relative, text in files.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        subprocess.run(['git', 'add', '.'], cwd=root, check=True,
+                       capture_output=True)
+        return root
+
+    def _r08_run_check_staged(self, root, patch_run=None):
+        repo = Path(SKILL).parents[1]
+        spec = importlib.util.spec_from_file_location(
+            'pbz_check_staged_r08', repo / 'scripts/check_staged.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        stderr = io.StringIO()
+        outcome = None
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            with contextlib.redirect_stderr(stderr):
+                if patch_run is None:
+                    outcome = module.main()
+                else:
+                    with patch.object(module.subprocess, 'run',
+                                      side_effect=patch_run), \
+                            patch.object(module.subprocess, 'check_output',
+                                         return_value=str(root) + '\n'):
+                        outcome = module.main()
+        except SystemExit as exc:
+            outcome = exc.code if isinstance(exc.code, int) else 1
+        except subprocess.CalledProcessError as exc:
+            outcome = exc.returncode
+        except SyntaxError:
+            outcome = 'syntax-error'
+        finally:
+            os.chdir(previous)
+        return outcome, stderr.getvalue()
+
+    def _r08_assert_phase_line(self, stderr, phase_tokens, file_token):
+        lines = stderr.splitlines()
+        self.assertTrue(
+            any(any(token in line.lower() for token in phase_tokens)
+                and file_token in line for line in lines),
+            f'no phase line naming {phase_tokens} and {file_token} in: {stderr!r}')
+
+    def test_r08_8_check_staged_phase_labels(self):
+        skill_files = {
+            'skills/powerbi-zerodata/tests/run_offline.py': 'raise SystemExit(0)\n',
+            'skills/powerbi-zerodata/tests/test_ci_registration.py': 'assert True\n',
+            'skills/powerbi-zerodata/tests/test_plan_pure.py': 'assert True\n',
+        }
+        with self.subTest(phase='export'):
+            root = self._r08_staged_repo(skill_files)
+
+            def failing_export(argv, **kwargs):
+                raise subprocess.CalledProcessError(5, argv)
+
+            outcome, stderr = self._r08_run_check_staged(root, failing_export)
+            self.assertEqual(outcome, 5, stderr)
+            self._r08_assert_phase_line(stderr, ('export',), 'checkout-index')
+        with self.subTest(phase='compile'):
+            root = self._r08_staged_repo(
+                dict(skill_files, **{'bad_synthetic.py': 'broken syntax (\n'}))
+            outcome, stderr = self._r08_run_check_staged(root)
+            self.assertIn(outcome, ('syntax-error', 1), stderr)
+            self._r08_assert_phase_line(stderr, ('compil',), 'bad_synthetic.py')
+        with self.subTest(phase='suite run_offline'):
+            files = dict(skill_files)
+            files['skills/powerbi-zerodata/tests/run_offline.py'] = (
+                'import sys; sys.exit(3)\n')
+            root = self._r08_staged_repo(files)
+            outcome, stderr = self._r08_run_check_staged(root)
+            self.assertEqual(outcome, 3, stderr)
+            self._r08_assert_phase_line(stderr, ('suite', 'running'),
+                                        'run_offline.py')
+        with self.subTest(phase='suite test_ci_registration'):
+            files = dict(skill_files)
+            files['skills/powerbi-zerodata/tests/test_ci_registration.py'] = (
+                'import sys; sys.exit(4)\n')
+            root = self._r08_staged_repo(files)
+            outcome, stderr = self._r08_run_check_staged(root)
+            self.assertEqual(outcome, 4, stderr)
+            self._r08_assert_phase_line(stderr, ('suite', 'running'),
+                                        'test_ci_registration.py')
+        with self.subTest(phase='success control'):
+            root = self._r08_staged_repo(skill_files)
+            outcome, stderr = self._r08_run_check_staged(root)
+            self.assertEqual(outcome, 0, stderr)
+
+    def test_r08_8_known_digest_upgrade_from_repo_hook_bytes(self):
+        repo = Path(SKILL).parents[1]
+        changed_source = self.root / 'changed-source'
+        changed_source.mkdir()
+        changed = {}
+        for name in self.inst.NAMES:
+            base_bytes = (repo / 'scripts/git-hooks' / name).read_bytes()
+            installed = self.hooks / name
+            installed.write_bytes(base_bytes)
+            installed.chmod(0o755)
+            changed[name] = base_bytes + b'\n# synthetic changed source fixture\n'
+            (changed_source / name).write_bytes(changed[name])
+        # Isolate the installer's two git queries from any ambient
+        # core.hooksPath in the host git configuration; the upgrade
+        # planning and writing under test are the real installer paths.
+        real_run = subprocess.run
+        real_check_output = subprocess.check_output
+
+        def isolated_run(argv, **kwargs):
+            if argv == ['git', 'config', '--get', 'core.hooksPath']:
+                return subprocess.CompletedProcess(argv, 1, '', '')
+            return real_run(argv, **kwargs)
+
+        def isolated_check_output(argv, **kwargs):
+            if argv[:3] == ['git', 'rev-parse', '--git-path']:
+                return str(self.hooks) + '\n'
+            return real_check_output(argv, **kwargs)
+
+        try:
+            with patch.object(self.inst.subprocess, 'run', isolated_run), \
+                    patch.object(self.inst.subprocess, 'check_output',
+                                 isolated_check_output):
+                self.inst.install(str(self.root), str(changed_source))
+        except ValueError as exc:
+            self.fail(f'installed repo hooks refused as foreign on upgrade: {exc}')
+        for name in self.inst.NAMES:
+            self.assertEqual((self.hooks / name).read_bytes(), changed[name])
+        base_digests = {
+            '260c6477be7f69e2ec8ef7ef641ac2166758193569e064fabd44bf5cf4891ae4',
+            'ee4de5dcf8d7fe076883ca2d255c45b5b033a1b4ca06d19b00275446042cf037',
+        }
+        self.assertTrue(
+            base_digests <= set(self.inst.KNOWN),
+            'KNOWN must contain the base shipped hook digests '
+            f'{sorted(base_digests)}; got {sorted(self.inst.KNOWN)}')
+        # The behavioral half above installs the working-tree hook bytes, so
+        # KNOWN must also contain the currently shipped hook digests (the
+        # post-green hooks once green edits them), not only the base pair.
+        import hashlib
+        current_digests = {
+            hashlib.sha256((repo / 'scripts/git-hooks' / name).read_bytes()).hexdigest()
+            for name in self.inst.NAMES}
+        self.assertTrue(
+            current_digests <= set(self.inst.KNOWN),
+            'KNOWN must contain the currently shipped hook digests '
+            f'{sorted(current_digests)}; got {sorted(self.inst.KNOWN)}')
+
     def install(self, chain=False):
         return self.inst.install(str(self.root), str(self.source), chain)
 

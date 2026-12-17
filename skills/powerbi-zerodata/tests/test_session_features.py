@@ -92,11 +92,41 @@ class Fixture(unittest.TestCase):
         self.assertNotIn('Private synthetic',public+json.dumps(out));self.assertNotIn('PrivateSheetCanary',public)
         self.assertEqual(requirements.status(self.ws,self.project)['tasks'][0]['status'],'OPEN')
 
+    def _tree_snapshot(self):
+        # Files (bytes) and directories under the whole fixture root, so any
+        # partial private/public store or directory creation is visible.
+        snap={}
+        for cur,dirs,files in os.walk(self.root):
+            for name in dirs:
+                snap[os.path.relpath(os.path.join(cur,name),self.root)+'/']=None
+            for name in files:
+                path=os.path.join(cur,name)
+                with open(path,'rb') as handle:snap[os.path.relpath(path,self.root)]=handle.read()
+        return snap
+
     def test_requirements_duplicate_and_cycle_rejected_before_store(self):
         src={'file':'Tasks.xlsx','sheet':'Tasks','cells':['AB5']}
-        for tasks in [[{'id':'R1','source':src},{'id':'R1','source':src}],
-                      [{'id':'R1','source':src,'depends_on':['R2']},{'id':'R2','source':src,'depends_on':['R1']}]]:
-            with self.assertRaises(common.PbzError):requirements.import_spec(self.ws,self.project,{'tasks':tasks})
+        cases={'duplicate':[{'id':'R1','source':src},{'id':'R1','source':src}],
+               'cycle':[{'id':'R1','source':src,'depends_on':['R2']},
+                        {'id':'R2','source':src,'depends_on':['R1']}]}
+        for label,tasks in cases.items():
+            with self.subTest(case=label):
+                protected=[];saved=[]
+                def write_spy(path,data):
+                    protected.append((str(path),bytes(data)))
+                def save_spy(path,data,**_kwargs):
+                    saved.append((str(path),data))
+                before=self._tree_snapshot()
+                with patch('pbz.dpapi.write_protected',write_spy), \
+                        patch('pbz.control.save',save_spy):
+                    with self.assertRaises(common.PbzError) as caught:
+                        requirements.import_spec(self.ws,self.project,{'tasks':tasks})
+                self.assertEqual(caught.exception.code,'BAD_REQUEST')
+                # Rejected before store: neither the protected write nor the
+                # public ledger save may occur, and no bytes/dirs may change.
+                self.assertEqual(protected,[])
+                self.assertEqual(saved,[])
+                self.assertEqual(self._tree_snapshot(),before)
 
     def test_no_agent_acceptance(self):
         with self.assertRaises(common.PbzError) as error:requirements.accept(self.ws,self.project,'R1')

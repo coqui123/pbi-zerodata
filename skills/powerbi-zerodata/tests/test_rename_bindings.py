@@ -1,8 +1,9 @@
 """Offline regression tests for the shared rename bindings and atomic refusals."""
 from __future__ import annotations
 
-import os
+import errno
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,23 @@ class RenameBindingsTests(unittest.TestCase):
         commit.assert_not_called()
         self.assertEqual(_bytes(ws.mirror), before)
         return caught.exception
+
+    def _symlink_or_skip(self, link, target, **kwargs):
+        """Create a symlink, skipping only for recognized privilege/platform unavailability.
+
+        Windows ERROR_PRIVILEGE_NOT_HELD (winerror 1314), EPERM/EACCES on symlink
+        creation, and NotImplementedError mean the host cannot grant the link, so
+        the coverage is honestly reported as skipped. Any other setup error
+        (for example ENOSPC) propagates and fails the test.
+        """
+        try:
+            link.symlink_to(target, **kwargs)
+        except NotImplementedError:
+            self.skipTest("symlink creation is unavailable")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314 or exc.errno in (errno.EPERM, errno.EACCES):
+                self.skipTest("symlink creation is unavailable")
+            raise
 
     def test_column_rename_to_other_tables_column_name_succeeds(self):
         obj = {"projections": [
@@ -2768,11 +2786,8 @@ class RenameBindingsTests(unittest.TestCase):
         outside = Path(tempfile.mkdtemp()) / "outside-ext.json"
         outside.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Budget", "measures": [{"name": "Margin", "expression": "1"}]}]}))
-        try:
-            ext_path.symlink_to(outside)
-        except OSError:
-            outside.unlink(missing_ok=True)
-            return  # Windows may not grant symlink creation.
+        self.addCleanup(lambda: outside.unlink(missing_ok=True))
+        self._symlink_or_skip(ext_path, outside)
         try:
             self._assert_refused(ws, "UNSAFE_PATH", lambda: rename.rename(ws, project, "measure", "Keep", "Margin"))
         finally:
@@ -2799,10 +2814,7 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         d = Path(project.mirror_report, "definition")
         shutil.rmtree(d)
-        try:
-            d.symlink_to(Path(tempfile.mkdtemp()), target_is_directory=True)
-        except OSError:
-            return  # Windows may not grant symlink creation.
+        self._symlink_or_skip(d, Path(tempfile.mkdtemp()), target_is_directory=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(project.mirror_report)
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
@@ -2812,13 +2824,51 @@ class RenameBindingsTests(unittest.TestCase):
         ws, project, mdef, path = self._report_project({"refs": []})
         rd = Path(project.mirror_report)
         shutil.rmtree(rd)
-        try:
-            rd.symlink_to(Path(tempfile.mkdtemp()) / "missing-target", target_is_directory=True)
-        except OSError:
-            return  # Windows may not grant symlink creation.
+        self._symlink_or_skip(rd, Path(tempfile.mkdtemp()) / "missing-target", target_is_directory=True)
         with self.assertRaises(PbzError) as ctx:
             rename._extension_entities(str(rd))
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+
+    def test_symlink_unavailability_is_explicit_skip_not_pass(self):
+        # Forced-error witness, recognized direction: a privilege failure during
+        # symlink creation must record a skip with the stable reason, never a pass.
+        names = ("test_extension_inventory_symlink_escape_refused",
+                 "test_extension_inventory_definition_link_refused",
+                 "test_extension_inventory_dangling_report_link_refused")
+        for name in names:
+            with self.subTest(name=name):
+                denied = OSError(errno.EPERM, "privilege not held")
+                denied.winerror = 1314
+                # Local result bypassing ci_suite's class-level addSkip patch,
+                # so forced skips never reach skip telemetry as real skips.
+                class LocalResult(unittest.TestResult):
+                    def addSkip(self, test, reason):
+                        self.skipped.append((test, reason))
+                result = LocalResult()
+                with patch.object(Path, "symlink_to", side_effect=denied):
+                    RenameBindingsTests(name).run(result)
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(len(result.skipped), 1)
+                self.assertEqual(result.skipped[0][1], "symlink creation is unavailable")
+                self.assertEqual(result.failures, [])
+                self.assertEqual(result.errors, [])
+
+    def test_symlink_unexpected_setup_error_still_fails(self):
+        # Forced-error witness, unexpected direction: a non-privilege setup
+        # error (ENOSPC) must remain a failure, not be swallowed as a skip.
+        names = ("test_extension_inventory_symlink_escape_refused",
+                 "test_extension_inventory_definition_link_refused",
+                 "test_extension_inventory_dangling_report_link_refused")
+        for name in names:
+            with self.subTest(name=name):
+                result = unittest.TestResult()
+                with patch.object(Path, "symlink_to",
+                                  side_effect=OSError(errno.ENOSPC, "no space left on device")):
+                    RenameBindingsTests(name).run(result)
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(result.skipped, [])
+                self.assertFalse(result.wasSuccessful())
+                self.assertEqual(len(result.errors), 1)
 
     def test_extension_inventory_report_dir_file_refused(self):
         import shutil

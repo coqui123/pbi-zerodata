@@ -310,6 +310,44 @@ def _main_body() -> int:
                 for f in class_page["files"] + class_visual["files"]}
     check(changed == expected, f"class-level valid pair changed {sorted(changed)} (want {sorted(expected)})")
 
+    # ---------------------------------------------------------------- A-author-2
+    # A page that exists but is missing from pageOrder is a known degraded
+    # state (PAGE_NOT_IN_ORDER). Anchoring add_page on it must not crash with
+    # a bare ValueError: the new page appends after the last existing
+    # pageOrder entry (the components.py copy-page semantics), the returned
+    # position is that append index, the anchor stays out of pageOrder, and
+    # every other entry is undisturbed. Runs last, after the final push, so
+    # the deliberately degraded pageOrder cannot pollute staged validation.
+    pages_p = os.path.join(project.mirror_report, "definition", "pages", "pages.json")
+    meta = json.load(open(pages_p, encoding="utf-8"))
+    order_before = list(meta["pageOrder"])
+    check(len(order_before) >= 2, f"A-author-2 setup: pageOrder too short: {order_before}")
+    anchor = order_before[0]
+    order_degraded = order_before[1:]
+    meta["pageOrder"] = list(order_degraded)
+    json.dump(meta, open(pages_p, "w", encoding="utf-8"), indent=2)
+    # Control: a genuinely missing anchor still refuses NOT_FOUND and writes
+    # nothing (the degraded order is byte-identical afterwards).
+    refused(author.add_page, ws, project, "A Author Missing Anchor",
+            after="No Such Anchor Page", code="NOT_FOUND")
+    check(json.load(open(pages_p, encoding="utf-8"))["pageOrder"] == order_degraded,
+          "A-author-2 control: NOT_FOUND refusal disturbed pageOrder")
+    try:
+        appended = author.add_page(ws, project, "A Author Appended", after=anchor)
+    except Exception as e:  # noqa: BLE001 - the type itself is the recorded outcome
+        check(False, f"A-author-2: add_page after unordered anchor raised "
+                     f"{type(e).__name__}: {e} (want success, appended at end)")
+    else:
+        order_after = json.load(open(pages_p, encoding="utf-8"))["pageOrder"]
+        check(appended["position"] == len(order_degraded),
+              f"A-author-2: position {appended['position']} (want append index "
+              f"{len(order_degraded)}, after the last existing pageOrder entry)")
+        check(order_after == order_degraded + [appended["id"]],
+              f"A-author-2: pageOrder {order_after} (want {order_degraded} + "
+              f"[{appended['id']!r}], other entries undisturbed)")
+        check(anchor not in order_after,
+              "A-author-2: anchor was inserted into pageOrder (want left out until repair)")
+
     shutil.rmtree(tmp, ignore_errors=True)
     return fails
 

@@ -28075,6 +28075,24 @@ with open(os.path.join(skill, "tests", "posix_tests.json"), encoding="utf-8") as
     declared = json.load(handle)["tests"]
 behaviors = {declared[int(index)]: kind for index, kind in config["behaviors"].items()}
 
+# Independently observed event ledger, written as activity actually occurs
+# (each event rewrites the JSON file atomically) when the config names an
+# events path. Other witness users pass no path and are unaffected.
+events_path = config.get("events")
+events = []
+
+
+def _emit(event):
+    if not events_path:
+        return
+    events.append(event)
+    tmp_path = events_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(events, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, events_path)
+
 
 def _passes(self):
     pass
@@ -28153,7 +28171,28 @@ KINDS = {
 def build(test_id, kind):
     module, class_name, method_name = test_id.split(".")
     body, setup, teardown = KINDS[kind]
-    namespace = {"__module__": module, method_name: body}
+
+    def wrapped(self, _body=body, _test_id=test_id):
+        _emit({"event": "test_started", "id": _test_id})
+        try:
+            result = _body(self)
+        except unittest.SkipTest:
+            _emit({"event": "test_completed", "id": _test_id,
+                   "outcome": "skipped"})
+            raise
+        except AssertionError:
+            _emit({"event": "test_completed", "id": _test_id,
+                   "outcome": "failure"})
+            raise
+        except BaseException:
+            _emit({"event": "test_completed", "id": _test_id,
+                   "outcome": "error"})
+            raise
+        _emit({"event": "test_completed", "id": _test_id,
+               "outcome": "passed"})
+        return result
+
+    namespace = {"__module__": module, method_name: wrapped}
     if setup is not None:
         namespace["setUpClass"] = _class_raise(setup)
     if teardown is not None:
@@ -28161,15 +28200,45 @@ def build(test_id, kind):
     return type(class_name, (unittest.TestCase,), namespace)(method_name)
 
 
+class RaisingSuite(unittest.TestSuite):
+    def __init__(self, tests=(), declared_id=None):
+        super().__init__(tests)
+        self._declared_id = declared_id
+
+    def run(self, result, debug=False):
+        try:
+            super().run(result, debug=debug)
+        except BaseException:
+            _emit({"event": "suite_raise", "id": self._declared_id})
+            raise
+        _emit({"event": "suite_raise", "id": self._declared_id})
+        raise RuntimeError("suite run exploded after recording")
+
+
 def load(self, name, module=None):
+    _emit({"event": "load_attempt", "id": name})
     kind = behaviors.get(name, "pass")
     if kind == "loader_error":
+        _emit({"event": "loader_error", "id": name, "raised": False})
         self.errors.append("synthetic loader failure for " + name)
         return unittest.TestSuite()
     if kind == "load_raise":
+        _emit({"event": "loader_error", "id": name, "raised": True})
         raise RuntimeError("load blew up")
     if kind == "duplicate":
         return unittest.TestSuite([build(name, "first"), build(name, "second")])
+    if kind == "duplicate_pass":
+        return unittest.TestSuite([build(name, "pass"), build(name, "pass")])
+    if kind == "missing":
+        return unittest.TestSuite()
+    if kind == "unexpected":
+        module_name, class_name, _method = name.split(".")
+        return unittest.TestSuite(
+            [build(module_name + "." + class_name + ".test_unexpected_synthetic", "pass")])
+    if kind == "record_then_raise":
+        return RaisingSuite([build(name, "pass")], declared_id=name)
+    if kind == "execution_raise":
+        return RaisingSuite(declared_id=name)
     return unittest.TestSuite([build(name, kind)])
 
 
@@ -28252,7 +28321,8 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         self.assertEqual(len(report['tests']), len(self.declared))
         for index, row in enumerate(report['tests']):
             if index not in designated:
-                self.assertEqual(row, {'id': self.declared[index], 'outcome': 'passed'})
+                self.assertEqual(row, {'id': self.declared[index], 'outcome': 'passed',
+                                       'execution_status': 'recorded'})
 
     def _assert_failed(self, code, report):
         self.assertEqual(code, 1)
@@ -28286,7 +28356,8 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         self._assert_failed(code, report)
         self.assertEqual(report.get('error'), self.FIXTURE)
         self._assert_ends(self._error_detail(report), 'RuntimeError: class fixture exploded')
-        self.assertEqual(self._row(report, 1), {'id': self.declared[1], 'outcome': 'error'})
+        self.assertEqual(self._row(report, 1), {'id': self.declared[1], 'outcome': 'error',
+                                                'execution_status': 'not_run'})
 
     def test_witness_03_fixture_overwritten_by_skip(self):
         code, report = self._witness({0: 'fixture', 1: 'skip'})
@@ -28300,6 +28371,9 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         self.assertIs(report['passed'], True)
         self.assertNotIn('error', report)
         self.assertNotIn('error_detail', report)
+        self.assertIn('recorded', report)
+        self.assertEqual(report['recorded'],
+                         [{'id': test_id, 'outcome': 'passed'} for test_id in self.declared])
         self._assert_others_passed(report)
 
     def test_witness_05_loader_only(self):
@@ -28307,6 +28381,7 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         self._assert_failed(code, report)
         row = self._row(report, 0)
         self.assertEqual(row['outcome'], 'error')
+        self.assertEqual(row.get('execution_status'), 'load_error')
         self.assertIn('synthetic loader failure', self._detail(row))
         self.assertNotIn('error', report)
         self.assertNotIn('error_detail', report)
@@ -28317,7 +28392,8 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         self._assert_failed(code, report)
         self.assertEqual(report.get('error'), self.SKIPPED)
         self.assertEqual(self._error_detail(report), 'fixture skip reason')
-        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'error'})
+        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'error',
+                                                'execution_status': 'not_run'})
 
     def test_witness_07_outer_except(self):
         message = 'tests must be a nonempty list of importable test IDs'
@@ -28331,6 +28407,7 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
         code, report = self._witness({0: 'load_raise'})
         self._assert_failed(code, report)
         self.assertEqual(self._row(report, 0)['outcome'], 'error')
+        self.assertEqual(self._row(report, 0).get('execution_status'), 'load_error')
         self.assertEqual(report.get('error'), 'test execution failed: load blew up')
         self._assert_ends(self._error_detail(report), 'RuntimeError: load blew up')
 
@@ -28368,7 +28445,8 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
     def test_witness_13_teardown_after_pass(self):
         code, report = self._witness({0: 'teardown_after_pass'})
         self._assert_failed(code, report)
-        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'passed'})
+        self.assertEqual(self._row(report, 0), {'id': self.declared[0], 'outcome': 'passed',
+                                                'execution_status': 'recorded'})
         self.assertEqual(report.get('error'), self.FIXTURE)
         self._assert_ends(self._error_detail(report), 'RuntimeError: teardown blew up')
 
@@ -28411,6 +28489,582 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
                          [{'id': test_id, 'outcome': 'failure'}, {'id': test_id, 'outcome': 'error'}])
         for entry in report['recorded']:
             self.assertEqual(set(entry), {'id', 'outcome'})
+
+
+def _offline_execute_with_fake_run(entries, behaviors, output):
+    """Drive run_offline.execute with a fake subprocess run.
+
+    behaviors maps entry id to 'success', 'fail', or 'raise'. Returns
+    (report, ledger) where ledger is the independently observed list of
+    (entry_id, event) with event in attempted/launched/launch_raised.
+    """
+    by_argv = {entry['argv'][-1]: entry['id'] for entry in entries}
+    ledger = []
+
+    def fake_run(argv, **kwargs):
+        entry_id = by_argv[argv[-1]]
+        ledger.append((entry_id, 'attempted'))
+        behavior = behaviors[entry_id]
+        if behavior == 'raise':
+            ledger.append((entry_id, 'launch_raised'))
+            raise OSError('synthetic launch failure for ' + entry_id)
+        ledger.append((entry_id, 'launched'))
+        handle = kwargs.get('stdout')
+        if handle is not None:
+            handle.write(b'synthetic suite output\n')
+        return types.SimpleNamespace(returncode=0 if behavior == 'success' else 3)
+
+    with patch.object(run_offline, 'identity', return_value={}), \
+            patch.object(run_offline.subprocess, 'check_output',
+                         return_value='fixture-sha'), \
+            contextlib.redirect_stdout(io.StringIO()):
+        report = run_offline.execute(
+            entries, output=output, run=fake_run,
+            scanner=lambda roots: {'completed': True, 'ok': True})
+    return report, ledger
+
+
+class R011DiagnosticTruthfulnessTests(unittest.TestCase):
+    """R01-1: attempted/executed/unexecuted must be separated truthfully.
+
+    Green seam contract (to be extracted in run_posix.py and used by main):
+        execute_declared(expected, loader_factory=None) -> report dict
+    expected is the declared ID list. loader_factory is a zero-argument
+    callable returning a loader with loadTestsFromName(test_id) -> suite
+    (suite.run(result)) and an .errors list, matching unittest.TestLoader;
+    the default is unittest.TestLoader. The returned report keeps schema 1
+    and the legacy fields (lane/python/os/seconds/tests/passed, plus
+    error/error_detail for fixture, skip, and raising-run cases) and adds:
+    every row carries execution_status in {recorded, load_error, not_run,
+    execution_error} partitioning the declared IDs; 'recorded' is always
+    present and lists only completed invocation records {id, outcome}
+    (including duplicate and unexpected IDs, excluding synthesized rows);
+    a raising loader or suite.run sets runner_error/runner_error_detail
+    (both _bound-redacted) without fabricating a duplicate row, preserves
+    records completed before the raise, and execution continues with the
+    next declared ID. Loader raising is load_error; suite.run raising
+    with no completed record is execution_error; a completed record from
+    a run that later raises stays recorded. passed is true only when the
+    recorded ID counter equals the declared counter exactly, every
+    outcome is passed, every execution_status is recorded, and no runner
+    or legacy error exists.
+    """
+
+    @staticmethod
+    def _case(test_id, kind='pass', message='synthetic case message'):
+        module, class_name, method = test_id.split('.')
+        if kind == 'pass':
+            def body(self):
+                pass
+        elif kind == 'fail':
+            def body(self):
+                self.fail(message)
+        elif kind == 'skip':
+            def body(self):
+                self.skipTest(message)
+        elif kind == 'fixture':
+            def body(self):
+                pass
+        else:
+            def body(self):
+                raise RuntimeError(message)
+        namespace = {'__module__': module, method: body}
+        if kind == 'fixture':
+            def set_up_class(cls):
+                raise RuntimeError(message)
+            namespace['setUpClass'] = classmethod(set_up_class)
+        return type(class_name, (unittest.TestCase,), namespace)(method)
+
+    @classmethod
+    def _suite(cls, cases, raise_message=None):
+        if raise_message is None:
+            return unittest.TestSuite(cases)
+
+        class RaisingSuite(unittest.TestSuite):
+            def run(self, result, debug=False):
+                super().run(result, debug=debug)
+                raise RuntimeError(raise_message)
+        return RaisingSuite(cases)
+
+    @classmethod
+    def _loader_factory(cls, behaviors):
+        class FakeLoader:
+            def __init__(self):
+                self.errors = []
+
+            def loadTestsFromName(self, test_id, module=None):
+                self.errors = []
+                kind, payload = behaviors.get(test_id, ('pass', None))
+                if kind == 'load_error':
+                    self.errors.append(payload)
+                    return unittest.TestSuite()
+                if kind == 'load_raise':
+                    raise RuntimeError(payload)
+                if kind == 'missing':
+                    return unittest.TestSuite()
+                if kind == 'duplicate':
+                    return unittest.TestSuite(
+                        [cls._case(test_id), cls._case(test_id)])
+                if kind == 'unexpected':
+                    return unittest.TestSuite([cls._case(payload)])
+                if kind == 'raise_after_pass':
+                    return cls._suite([cls._case(test_id)], payload)
+                if kind == 'raise_no_record':
+                    return cls._suite([], payload)
+                return unittest.TestSuite([cls._case(test_id, kind, payload or 'synthetic')])
+        return FakeLoader
+
+    def _execute(self, expected, behaviors):
+        import run_posix
+        self.assertTrue(
+            hasattr(run_posix, 'execute_declared'),
+            'run_posix must expose execute_declared(expected, '
+            'loader_factory=None) -> report dict (R01-1 seam)')
+        # Shield skip telemetry: ci_suite patches TestResult.addSkip at class
+        # level, so a synthetic nested skip would otherwise be recorded as a
+        # real skip of this suite. Restore plain recording for the call.
+        def plain_add_skip(result, test, reason):
+            result.skipped.append((test, reason))
+        with patch.object(unittest.TestResult, 'addSkip', plain_add_skip):
+            return run_posix.execute_declared(
+                list(expected), loader_factory=self._loader_factory(behaviors))
+
+    def _rows(self, report, expected):
+        self.assertEqual(report['schema'], 1)
+        self.assertEqual(report['lane'], 'posix')
+        self.assertEqual([row['id'] for row in report['tests']], list(expected))
+        return {row['id']: row for row in report['tests']}
+
+    def _assert_bounded_redacted(self, text, canary, tail):
+        self.assertIsInstance(text, str)
+        self.assertLessEqual(len(text), 2000)
+        self.assertNotIn(canary, text)
+        self.assertIn('<<REDACTED>>', text)
+        self.assertIn(tail, text)
+
+    def test_r01_1_execution_status_partition_all_categories(self):
+        expected = ['synthetic.Case.test_recorded_pass',
+                    'synthetic.Case.test_recorded_failure',
+                    'synthetic.Case.test_load_error',
+                    'synthetic.Case.test_not_run',
+                    'synthetic.Case.test_execution_error']
+        report = self._execute(expected, {
+            expected[1]: ('fail', 'synthetic failure'),
+            expected[2]: ('load_error', 'synthetic loader failure detail'),
+            expected[3]: ('missing', None),
+            expected[4]: ('raise_no_record', 'synthetic run explosion'),
+        })
+        rows = self._rows(report, expected)
+        self.assertEqual(
+            {test_id: (row['outcome'], row['execution_status'])
+             for test_id, row in rows.items()},
+            {expected[0]: ('passed', 'recorded'),
+             expected[1]: ('failure', 'recorded'),
+             expected[2]: ('error', 'load_error'),
+             expected[3]: ('error', 'not_run'),
+             expected[4]: ('error', 'execution_error')})
+        categories = {}
+        for row in report['tests']:
+            categories.setdefault(row['execution_status'], set()).add(row['id'])
+        self.assertEqual(set(categories),
+                         {'recorded', 'load_error', 'not_run', 'execution_error'})
+        self.assertEqual(sum(len(ids) for ids in categories.values()), len(expected))
+        self.assertEqual(set().union(*categories.values()), set(expected))
+        self.assertIn('synthetic loader failure detail', rows[expected[2]]['detail'])
+        self.assertIn('synthetic run explosion', rows[expected[4]]['detail'])
+        self.assertEqual(report['recorded'],
+                         [{'id': expected[0], 'outcome': 'passed'},
+                          {'id': expected[1], 'outcome': 'failure'}])
+        self.assertIn('synthetic run explosion', report['runner_error'])
+        self.assertIn('synthetic run explosion', report['runner_error_detail'])
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_all_recorded_pass_control_recorded_always_emitted(self):
+        expected = ['synthetic.Case.test_one', 'synthetic.Case.test_two']
+        report = self._execute(expected, {})
+        rows = self._rows(report, expected)
+        self.assertTrue(all(row['outcome'] == 'passed'
+                            and row['execution_status'] == 'recorded'
+                            for row in rows.values()))
+        self.assertEqual(report['recorded'],
+                         [{'id': test_id, 'outcome': 'passed'} for test_id in expected])
+        self.assertNotIn('runner_error', report)
+        self.assertNotIn('runner_error_detail', report)
+        self.assertIs(report['passed'], True)
+
+    def test_r01_1_preserved_record_raising_run_no_duplicate_row(self):
+        expected = ['synthetic.Case.test_raises_after_pass',
+                    'synthetic.Case.test_still_runs']
+        report = self._execute(expected, {
+            expected[0]: ('raise_after_pass', 'synthetic runner explosion'),
+        })
+        rows = self._rows(report, expected)
+        self.assertEqual(len(report['tests']), 2)
+        self.assertEqual(rows[expected[0]]['outcome'], 'passed')
+        self.assertEqual(rows[expected[0]]['execution_status'], 'recorded')
+        self.assertEqual(rows[expected[1]]['outcome'], 'passed')
+        self.assertEqual(rows[expected[1]]['execution_status'], 'recorded')
+        self.assertEqual(report['recorded'],
+                         [{'id': test_id, 'outcome': 'passed'} for test_id in expected])
+        self.assertIn('synthetic runner explosion', report['runner_error'])
+        self.assertIn('synthetic runner explosion', report['runner_error_detail'])
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_duplicate_control_not_absorbed_into_totals(self):
+        expected = ['synthetic.Case.test_duplicated', 'synthetic.Case.test_other']
+        report = self._execute(expected, {expected[0]: ('duplicate', None)})
+        rows = self._rows(report, expected)
+        self.assertTrue(all(row['outcome'] == 'passed'
+                            and row['execution_status'] == 'recorded'
+                            for row in rows.values()))
+        self.assertEqual(Counter(entry['id'] for entry in report['recorded']),
+                         Counter({expected[0]: 2, expected[1]: 1}))
+        self.assertEqual(sum(row['outcome'] == 'passed' for row in report['tests']), 2)
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_unexpected_control_not_absorbed_into_rows(self):
+        expected = ['synthetic.Case.test_declared', 'synthetic.Case.test_other']
+        unexpected = 'synthetic.Case.test_unexpected_synthetic'
+        report = self._execute(expected, {expected[0]: ('unexpected', unexpected)})
+        rows = self._rows(report, expected)
+        self.assertNotIn(unexpected, rows)
+        self.assertEqual(rows[expected[0]]['outcome'], 'error')
+        self.assertEqual(rows[expected[0]]['execution_status'], 'not_run')
+        self.assertEqual(Counter(entry['id'] for entry in report['recorded']),
+                         Counter({unexpected: 1, expected[1]: 1}))
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_loader_raise_is_load_error_with_runner_error(self):
+        expected = ['synthetic.Case.test_load_raises', 'synthetic.Case.test_other']
+        report = self._execute(expected, {
+            expected[0]: ('load_raise', 'synthetic load explosion')})
+        rows = self._rows(report, expected)
+        self.assertEqual(rows[expected[0]]['outcome'], 'error')
+        self.assertEqual(rows[expected[0]]['execution_status'], 'load_error')
+        self.assertIn('synthetic load explosion', rows[expected[0]]['detail'])
+        self.assertEqual(rows[expected[1]]['execution_status'], 'recorded')
+        self.assertEqual(report['recorded'],
+                         [{'id': expected[1], 'outcome': 'passed'}])
+        self.assertIn('synthetic load explosion', report['runner_error'])
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_bound_redaction_on_each_new_detail_field(self):
+        import canary_scan
+        canary = canary_scan.CAN['canary-strings'][0]
+
+        def payload(tail):
+            return 'x' * 3000 + ' ' + canary + ' ' + tail
+
+        expected = ['synthetic.Case.test_load_detail',
+                    'synthetic.Case.test_execution_detail']
+        report = self._execute(expected, {
+            expected[0]: ('load_error', payload('load-tail-marker')),
+            expected[1]: ('raise_no_record', payload('execution-tail-marker')),
+        })
+        rows = self._rows(report, expected)
+        self._assert_bounded_redacted(
+            rows[expected[0]]['detail'], canary, 'load-tail-marker')
+        self._assert_bounded_redacted(
+            rows[expected[1]]['detail'], canary, 'execution-tail-marker')
+        # runner_error_detail gets its own call so no aggregation rule for
+        # multiple runner errors is silently pinned.
+        runner_expected = ['synthetic.Case.test_runner_detail']
+        report = self._execute(runner_expected, {
+            runner_expected[0]: ('raise_after_pass', payload('runner-tail-marker')),
+        })
+        self._assert_bounded_redacted(
+            report['runner_error_detail'], canary, 'runner-tail-marker')
+        self.assertNotIn(canary, report['runner_error'])
+        self.assertLessEqual(len(report['runner_error']), 2000)
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_fixture_and_skip_legacy_errors_preserved(self):
+        expected = ['synthetic.Case.test_fixture', 'synthetic.Case.test_skip']
+        report = self._execute(expected, {
+            expected[0]: ('fixture', 'synthetic fixture explosion'),
+            expected[1]: ('skip', 'synthetic skip reason'),
+        })
+        rows = self._rows(report, expected)
+        self.assertEqual((rows[expected[0]]['outcome'],
+                          rows[expected[0]]['execution_status']),
+                         ('error', 'not_run'))
+        self.assertEqual((rows[expected[1]]['outcome'],
+                          rows[expected[1]]['execution_status']),
+                         ('skipped', 'recorded'))
+        self.assertEqual(report['recorded'],
+                         [{'id': expected[1], 'outcome': 'skipped'}])
+        self.assertIn(report.get('error'),
+                      ('test fixture error', 'test or fixture skipped'))
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_doctor_consumer_control_all_passed_plus_runner_error(self):
+        # Consumer control: existing doctor behavior must already refuse an
+        # all-passed-rows report whose verdict is false with a runner error.
+        skill = Path(__file__).resolve().parent.parent
+        if str(skill) not in sys.path:
+            sys.path.insert(0, str(skill))
+        from pbz import doctor
+        expected = ['synthetic.Case.test_one', 'synthetic.Case.test_two']
+        base = {'schema': 1, 'lane': 'posix', 'os': 'synthetic-os',
+                'tests': [{'id': test_id, 'outcome': 'passed',
+                           'execution_status': 'recorded'} for test_id in expected],
+                'recorded': [{'id': test_id, 'outcome': 'passed'}
+                             for test_id in expected]}
+        verified = doctor.posix_exemption_status(dict(base, passed=True), expected)
+        self.assertEqual(verified, {'status': 'verified', 'reason': None,
+                                    'lane': 'posix'})
+        refused = doctor.posix_exemption_status(
+            dict(base, passed=False, runner_error='synthetic runner explosion',
+                 runner_error_detail='synthetic runner explosion'), expected)
+        self.assertEqual(refused, {'status': 'mismatch', 'reason': 'SUITE_FAILED',
+                                   'lane': 'posix'})
+
+    def test_r01_1_doctor_refuses_seam_report_with_runner_error(self):
+        skill = Path(__file__).resolve().parent.parent
+        if str(skill) not in sys.path:
+            sys.path.insert(0, str(skill))
+        from pbz import doctor
+        expected = ['synthetic.Case.test_raises_after_pass',
+                    'synthetic.Case.test_other']
+        report = self._execute(expected, {
+            expected[0]: ('raise_after_pass', 'synthetic runner explosion')})
+        self.assertTrue(all(row['outcome'] == 'passed' for row in report['tests']))
+        self.assertIs(report['passed'], False)
+        self.assertEqual(doctor.posix_exemption_status(report, expected),
+                         {'status': 'mismatch', 'reason': 'SUITE_FAILED',
+                          'lane': 'posix'})
+
+    def test_r01_1_offline_launched_not_launched_partition(self):
+        entries = [{'id': 'suite_a', 'argv': ['tests/test_suite_a.py']},
+                   {'id': 'suite_b', 'argv': ['tests/test_suite_b.py']},
+                   {'id': 'suite_c', 'argv': ['tests/test_suite_c.py']}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, ledger = _offline_execute_with_fake_run(
+                entries, {'suite_a': 'success', 'suite_b': 'raise',
+                          'suite_c': 'fail'}, Path(tmp))
+        self.assertEqual([row['id'] for row in report['executed']],
+                         ['suite_a', 'suite_b', 'suite_c'])
+        self.assertIn('launched_ids', report)
+        self.assertIn('not_launched', report)
+        self.assertEqual(report['launched_ids'], ['suite_a', 'suite_c'])
+        self.assertEqual(report['not_launched'], ['suite_b'])
+        self.assertEqual(sorted(report['launched_ids'] + report['not_launched']),
+                         ['suite_a', 'suite_b', 'suite_c'])
+        self.assertEqual({row['id']: row['launched'] for row in report['executed']},
+                         {'suite_a': True, 'suite_b': False, 'suite_c': True})
+        self.assertEqual(report['executed'][1]['error'], 'OSError')
+        self.assertFalse(report['ok'])
+
+    def test_r01_1_offline_all_launched_partition_control(self):
+        entries = [{'id': 'suite_a', 'argv': ['tests/test_suite_a.py']},
+                   {'id': 'suite_b', 'argv': ['tests/test_suite_b.py']}]
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _ledger = _offline_execute_with_fake_run(
+                entries, {'suite_a': 'success', 'suite_b': 'success'}, Path(tmp))
+        self.assertIn('launched_ids', report)
+        self.assertIn('not_launched', report)
+        self.assertEqual(report['launched_ids'], ['suite_a', 'suite_b'])
+        self.assertEqual(report['not_launched'], [])
+        self.assertTrue(all(row['launched'] for row in report['executed']))
+        self.assertTrue(report['ok'])
+
+
+class DiagnosticReconciliationClassTests(unittest.TestCase):
+    """Class-level assertion: a diagnostic report must reconcile exactly
+    with an independently observed event ledger. Every declared ID is
+    accounted for exactly once, no undeclared ID is absorbed into a
+    passing total, duplicates cannot inflate the passed total, category
+    totals sum to the declared total, and the verdict is failure whenever
+    reconciliation is not exact or any category is not a recorded pass.
+    Listed apart from the R01-1 finding-specific cases above.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        tests_dir = Path(__file__).resolve().parent
+        cls.skill = tests_dir.parent
+        cls.declared = json.loads(
+            (tests_dir / 'posix_tests.json').read_text(encoding='utf-8'))['tests']
+
+    def _witness(self, behaviors):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            driver = tmp / 'posix_witness_driver.py'
+            driver.write_text(_POSIX_WITNESS_DRIVER, encoding='utf-8')
+            report_path = tmp / 'out' / 'posix.json'
+            events_path = tmp / 'events.json'
+            config = {'skill': str(self.skill), 'report': str(report_path),
+                      'behaviors': {str(i): kind for i, kind in behaviors.items()},
+                      'rmtree_fails': False, 'events': str(events_path)}
+            config_path = tmp / 'config.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ('PBZ_SKIP_SIDECAR', 'PBZ_SKIP_SUITE')}
+            proc = subprocess.run(
+                [sys.executable, str(driver), str(config_path)], cwd=str(tmp),
+                env=env, capture_output=True, text=True, encoding='utf-8',
+                errors='replace', timeout=600)
+            self.assertTrue(report_path.exists(), proc.stdout + proc.stderr)
+            self.assertTrue(events_path.exists(), proc.stdout + proc.stderr)
+            report = json.loads(report_path.read_text(encoding='utf-8'))
+            events = json.loads(events_path.read_text(encoding='utf-8'))
+        return proc.returncode, report, events
+
+    def test_class_level_diagnostic_reconciliation_posix_mixed_run(self):
+        declared = self.declared
+        # Mixed synthetic run: index 1 duplicate passing completions, 2
+        # unexpected ID, 3 declared with no completion, 4 loader failure,
+        # 5 preserved record from a raising run, 6 raising run with no
+        # record, rest pass. Every expectation below is derived from the
+        # independently observed driver events plus the declared IDs,
+        # never from these configured behaviors.
+        behaviors = {1: 'duplicate_pass', 2: 'unexpected', 3: 'missing',
+                     4: 'loader_error', 5: 'record_then_raise',
+                     6: 'execution_raise'}
+        code, report, events = self._witness(behaviors)
+        # Observed ledger: load attempts, loader errors, suite raises and
+        # per-test started/completed activity as it actually occurred.
+        load_attempts = [event['id'] for event in events
+                         if event.get('event') == 'load_attempt']
+        self.assertEqual(Counter(load_attempts), Counter(declared))
+        started = Counter(event['id'] for event in events
+                          if event.get('event') == 'test_started')
+        completed_events = [event for event in events
+                            if event.get('event') == 'test_completed']
+        completed = Counter(event['id'] for event in completed_events)
+        self.assertEqual(started, completed)
+        completed_outcomes = {}
+        for event in completed_events:
+            completed_outcomes.setdefault(event['id'], []).append(
+                event['outcome'])
+        loader_error_ids = {event['id'] for event in events
+                            if event.get('event') == 'loader_error'}
+        suite_raise_ids = {event['id'] for event in events
+                           if event.get('event') == 'suite_raise'}
+        # The mixed scenario really was observed: a duplicate passing
+        # completion, an unexpected completion, and every category.
+        duplicated = {test_id for test_id, count in completed.items()
+                      if count > 1}
+        self.assertTrue(duplicated, events)
+        self.assertTrue(all(
+            outcome == 'passed'
+            for test_id in duplicated
+            for outcome in completed_outcomes[test_id]), events)
+        unexpected = set(completed) - set(declared)
+        self.assertTrue(unexpected, events)
+        # Category partition from observed events: recorded is a declared
+        # ID with a completed event; load_error is a loader_error event;
+        # execution_error is a suite_raise with no completed event for
+        # that declared ID; not_run is every remaining declared ID.
+        remaining = set(declared)
+        recorded_ids = {test_id for test_id in remaining
+                        if test_id in completed}
+        remaining -= recorded_ids
+        load_error_ids = remaining & loader_error_ids
+        remaining -= load_error_ids
+        execution_error_ids = {test_id for test_id in remaining
+                               if test_id in suite_raise_ids}
+        remaining -= execution_error_ids
+        expected_categories = {
+            category: ids for category, ids in (
+                ('recorded', recorded_ids),
+                ('load_error', load_error_ids),
+                ('execution_error', execution_error_ids),
+                ('not_run', remaining),
+            ) if ids
+        }
+        self.assertEqual(set(expected_categories),
+                         {'recorded', 'load_error', 'execution_error',
+                          'not_run'})
+        # Passed rows: recorded declared IDs whose observed completions
+        # all passed, counted once however many completions they had, so
+        # the duplicate passing ID is in the passed-row set exactly once
+        # and the set equals the recorded category in this run.
+        expected_passed_rows = {
+            test_id for test_id in recorded_ids
+            if all(outcome == 'passed'
+                   for outcome in completed_outcomes[test_id])}
+        self.assertTrue(duplicated <= expected_passed_rows)
+        self.assertEqual(expected_passed_rows,
+                         expected_categories['recorded'])
+        # Verdict: true only on exact reconciliation, every observed
+        # outcome passed, and no loader or suite raise observed.
+        expected_passed = (
+            completed == Counter(declared)
+            and all(outcome == 'passed'
+                    for outcomes in completed_outcomes.values()
+                    for outcome in outcomes)
+            and not loader_error_ids
+            and not suite_raise_ids)
+        self.assertIs(expected_passed, False)
+        expected_runner_error = bool(
+            suite_raise_ids
+            or any(event.get('raised') for event in events
+                   if event.get('event') == 'loader_error'))
+        self.assertEqual(code, 0 if expected_passed else 1)
+        self.assertEqual([row['id'] for row in report['tests']], declared)
+        categories = {}
+        for row in report['tests']:
+            self.assertIn('execution_status', row, row)
+            categories.setdefault(row['execution_status'], set()).add(row['id'])
+        self.assertEqual(categories, expected_categories)
+        self.assertEqual(sum(len(ids) for ids in categories.values()),
+                         len(declared))
+        self.assertEqual(set().union(*categories.values()), set(declared))
+        # Recorded records reconcile with the observed completion ledger,
+        # duplicate and unexpected included, synthesized rows excluded.
+        self.assertIn('recorded', report)
+        self.assertEqual(Counter(entry['id'] for entry in report['recorded']),
+                         completed)
+        self.assertEqual(
+            Counter((entry['id'], entry['outcome'])
+                    for entry in report['recorded']),
+            Counter((event['id'], event['outcome'])
+                    for event in completed_events))
+        # Duplicate passing completions cannot inflate the passed-row
+        # total: the duplicated ID appears once among passed rows.
+        passed_rows = [row['id'] for row in report['tests']
+                       if row['outcome'] == 'passed']
+        self.assertEqual(len(passed_rows), len(set(passed_rows)))
+        self.assertEqual(set(passed_rows), expected_passed_rows)
+        self.assertTrue(unexpected.isdisjoint(
+            row['id'] for row in report['tests']))
+        self.assertEqual('runner_error' in report, expected_runner_error)
+        self.assertIs(report['passed'], expected_passed)
+
+    def test_class_level_diagnostic_reconciliation_offline_partition(self):
+        entries = [{'id': 'suite_a', 'argv': ['tests/test_suite_a.py']},
+                   {'id': 'suite_b', 'argv': ['tests/test_suite_b.py']},
+                   {'id': 'suite_c', 'argv': ['tests/test_suite_c.py']},
+                   {'id': 'suite_d', 'argv': ['tests/test_suite_d.py']}]
+        scenarios = [
+            ({'suite_a': 'success', 'suite_b': 'raise', 'suite_c': 'fail',
+              'suite_d': 'success'}, False),
+            ({entry['id']: 'success' for entry in entries}, True),
+        ]
+        for behaviors, expected_ok in scenarios:
+            with self.subTest(behaviors=behaviors), \
+                    tempfile.TemporaryDirectory() as tmp:
+                report, ledger = _offline_execute_with_fake_run(
+                    entries, behaviors, Path(tmp))
+                declared_ids = [entry['id'] for entry in entries]
+                launched = [entry_id for entry_id, event in ledger
+                            if event == 'launched']
+                not_launched = [entry_id for entry_id in declared_ids
+                                if entry_id not in launched]
+                self.assertIn('launched_ids', report)
+                self.assertIn('not_launched', report)
+                self.assertEqual(report['launched_ids'], launched)
+                self.assertEqual(report['not_launched'], not_launched)
+                self.assertEqual(len(report['launched_ids'])
+                                 + len(report['not_launched']), len(declared_ids))
+                self.assertEqual(
+                    {row['id']: row['launched'] for row in report['executed']},
+                    {entry_id: entry_id in launched
+                     for entry_id in declared_ids})
+                self.assertEqual([row['id'] for row in report['executed']],
+                                 declared_ids)
+                self.assertIs(report['ok'], expected_ok)
 
 
 class PkgT207LaneBTests(unittest.TestCase):

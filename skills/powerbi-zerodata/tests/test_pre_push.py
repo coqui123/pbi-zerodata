@@ -68,19 +68,23 @@ class PrePushHookTests(unittest.TestCase):
         cwd: Path | None = None,
         extra_env: dict[str, str] | None = None,
         hook_path: Path | None = None,
+        dotnet_exit_code: int | None = None,
     ) -> subprocess.CompletedProcess:
         stub_dir = Path(tempfile.mkdtemp(prefix="pbz-stub-bin-"))
-        exit_code = 0 if mock_dotnet_success else 1
+        exit_code = dotnet_exit_code if dotnet_exit_code is not None else (
+            0 if mock_dotnet_success else 1)
         # Create sh script stub for POSIX/Git bash
         stub_sh = stub_dir / "dotnet"
-        stub_sh.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="utf-8")
+        stub_sh.write_text(
+            f"#!/bin/sh\necho DOTNET_PUBLISH_RAN\nexit {exit_code}\n",
+            encoding="utf-8")
         try:
             os.chmod(stub_sh, 0o755)
         except OSError:
             pass
         # Also create cmd stub for Windows
         stub_cmd = stub_dir / "dotnet.cmd"
-        stub_cmd.write_text(f"@exit /b {exit_code}\n", encoding="utf-8")
+        stub_cmd.write_text(f"@echo DOTNET_PUBLISH_RAN\n@exit /b {exit_code}\n", encoding="utf-8")
 
         env = _clean_git_env(extra_env)
         env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
@@ -248,6 +252,99 @@ class PrePushHookTests(unittest.TestCase):
         proc = self._run_hook(mock_dotnet_success=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("MOCK_OFFLINE_RAN", proc.stdout)
+
+    # ---- R09-4: phase failure reporting ----
+    def _commit_readme(self):
+        readme = self.test_root / "README.md"
+        readme.write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.test_root), "add", "."],
+                       check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.test_root), "commit", "-m", "init"],
+                       check=True, env=self.env)
+
+    def test_r09_4_build_failure_names_publish_phase_and_preserves_exit_code(self):
+        import re
+        proc = self._run_hook(dotnet_exit_code=7)
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 7, combined)
+        self.assertIn("building the engine", proc.stdout)
+        self.assertIn("DOTNET_PUBLISH_RAN", proc.stdout)
+        self.assertNotIn("running the offline CI suites", combined)
+        self.assertNotIn("MOCK_OFFLINE_RAN", combined)
+        self.assertRegex(
+            combined,
+            r"(?i)(publish|building the engine)[^\n]*(fail|failed|failure)"
+            r"|(fail|failed|failure)[^\n]*(publish|building the engine)")
+
+    def test_r09_4_runner_starts_only_after_publish(self):
+        proc = self._run_hook()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for marker in ("building the engine", "DOTNET_PUBLISH_RAN",
+                       "running the offline CI suites", "MOCK_OFFLINE_RAN"):
+            self.assertIn(marker, proc.stdout)
+        self.assertLess(proc.stdout.index("building the engine"),
+                        proc.stdout.index("DOTNET_PUBLISH_RAN"))
+        self.assertLess(proc.stdout.index("DOTNET_PUBLISH_RAN"),
+                        proc.stdout.index("running the offline CI suites"))
+        self.assertLess(proc.stdout.index("running the offline CI suites"),
+                        proc.stdout.index("MOCK_OFFLINE_RAN"))
+
+    def test_r09_4_status_failure_distinguished_from_head_unavailable(self):
+        self._commit_readme()
+        (self.test_root / ".git" / "index").write_text("corrupted_junk",
+                                                      encoding="utf-8")
+        proc = self._run_hook()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
+        self.assertRegex(proc.stderr, r"HEAD tree: [0-9a-f]{40}")
+        self.assertIn("working tree: unknown", proc.stderr)
+        self.assertRegex(
+            proc.stderr,
+            r"(?i)(git )?status[^\n]*(fail|failed|failure)"
+            r"|(fail|failed|failure)[^\n]*(git )?status")
+        self.assertIn("protected hosted CI is the merge authority", proc.stderr)
+
+    def test_r09_4_unborn_head_unavailable_distinguished_from_status_failure(self):
+        proc = self._run_hook()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
+        self.assertIn("HEAD tree: unknown", proc.stderr)
+        self.assertIn("working tree: unknown", proc.stderr)
+        self.assertRegex(proc.stderr,
+                         r"(?i)HEAD[^\n]*unavailable|unavailable[^\n]*HEAD")
+        self.assertNotRegex(
+            proc.stderr,
+            r"(?i)(git )?status[^\n]*(fail|failed|failure)"
+            r"|(fail|failed|failure)[^\n]*(git )?status")
+        self.assertIn("protected hosted CI is the merge authority", proc.stderr)
+
+    def test_r09_4_missing_interpreter_after_publish_no_running_claim(self):
+        import shlex
+        stub_dir = Path(tempfile.mkdtemp(prefix="pbz-stub-bin-"))
+        self.addCleanup(lambda: shutil.rmtree(stub_dir, ignore_errors=True))
+        real_git = shutil.which("git")
+        self.assertTrue(real_git)
+        git_shim = stub_dir / "git"
+        git_shim.write_text(
+            "#!/bin/sh\nexec " + shlex.quote(real_git.replace(chr(92), "/"))
+            + ' "$@"\n', encoding="utf-8")
+        git_shim.chmod(0o755)
+        dotnet_shim = stub_dir / "dotnet"
+        dotnet_shim.write_text("#!/bin/sh\necho DOTNET_PUBLISH_RAN\nexit 0\n",
+                               encoding="utf-8")
+        dotnet_shim.chmod(0o755)
+        env = _clean_git_env()
+        env["PATH"] = str(stub_dir)
+        proc = subprocess.run([self.sh_exe, str(self.test_hook)],
+                              cwd=str(self.test_root), capture_output=True,
+                              text=True, env=env)
+        combined = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, combined)
+        self.assertIn("building the engine", proc.stdout)
+        self.assertIn("DOTNET_PUBLISH_RAN", proc.stdout)
+        self.assertNotIn("running the offline CI suites", combined)
+        self.assertNotIn("MOCK_OFFLINE_RAN", combined)
+        self.assertRegex(proc.stderr, r"(?i)python is required")
 
     def test_hook_header_contains_advisory_clarification(self):
         """Header documents CI-7 Option A advisory scope."""

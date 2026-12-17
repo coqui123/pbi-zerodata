@@ -4,6 +4,7 @@ Run: python tests/test_synthtest_state_paths.py
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -54,14 +55,45 @@ class SynthtestStatePathTests(unittest.TestCase):
              patch("pbz.synthtest._stale", return_value=False):
             return synthtest.save(self.ws, self.project, name, SPEC, replace=replace)
 
+    @contextlib.contextmanager
+    def _no_build_or_query(self):
+        """Fail-fast QUERY/build doubles: any build or query in the guarded
+        operation is a contract violation, not a counter checked afterwards."""
+        def forbidden_query(*_args, **_kwargs):
+            self.queries += 1
+            raise AssertionError("QUERY must not run before the state path refuses")
+
+        def forbidden_build(*_args, **_kwargs):
+            self.builds += 1
+            raise AssertionError("build_info must not run before the state path refuses")
+
+        with patch("pbz.synthtest.QUERY", forbidden_query), \
+                patch("pbz.synth.build_info", forbidden_build):
+            yield
+
+    @staticmethod
+    def _watcher(opened, *spellings):
+        """builtins.open watcher matching every spelling (alias and resolved)."""
+        real = open
+        wanted = {os.path.normcase(os.path.abspath(path)) for path in spellings}
+
+        def watch(path, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(str(path))) in wanted:
+                opened.append(path)
+            return real(path, *args, **kwargs)
+
+        return watch
+
     def test_absent_name_is_not_found(self):
-        with self.assertRaises(PbzError) as caught:
-            synthtest.run(self.ws, self.project, "missing")
-        self.assertEqual(caught.exception.code, "NOT_FOUND")
-        with self.assertRaises(PbzError) as removed:
-            synthtest.remove(self.ws, "missing")
-        self.assertEqual(removed.exception.code, "NOT_FOUND")
+        with self._no_build_or_query():
+            with self.assertRaises(PbzError) as caught:
+                synthtest.run(self.ws, self.project, "missing")
+            self.assertEqual(caught.exception.code, "NOT_FOUND")
+            with self.assertRaises(PbzError) as removed:
+                synthtest.remove(self.ws, "missing")
+            self.assertEqual(removed.exception.code, "NOT_FOUND")
         self.assertEqual(self.queries, 0)
+        self.assertEqual(self.builds, 0)
 
     def test_hardlink_refuses_before_build_and_is_unreadable(self):
         os.makedirs(os.path.join(self.ws.pbz_dir, "synth-tests"), exist_ok=True)
@@ -74,24 +106,19 @@ class SynthtestStatePathTests(unittest.TestCase):
         except OSError:
             self.skipTest("hardlink is unavailable")
         opened = []
-        real = open
-
-        def watch(path, *args, **kwargs):
-            if os.path.normcase(str(path)) == os.path.normcase(leaf):
-                opened.append(path)
-            return real(path, *args, **kwargs)
-
-        with patch("builtins.open", side_effect=watch):
+        # Watch the leaf alias and the external target spelling alike.
+        watch = self._watcher(opened, leaf, outside, os.path.realpath(leaf))
+        with patch("builtins.open", side_effect=watch), self._no_build_or_query():
             with self.assertRaises(PbzError) as caught:
-                self._save("golden")
+                synthtest.save(self.ws, self.project, "golden", SPEC)
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-            self.assertEqual(self.builds, 0)
-            self.assertEqual(self.queries, 0)
             listed = synthtest.list_(self.ws)
             with self.assertRaises(PbzError):
                 synthtest.run(self.ws, self.project, "golden")
             with self.assertRaises(PbzError):
                 synthtest.remove(self.ws, "golden")
+        self.assertEqual(self.builds, 0)
+        self.assertEqual(self.queries, 0)
         self.assertEqual(opened, [])
         self.assertEqual(listed["tests"], [{"name": "golden", "error": "unreadable"}])
         self.assertEqual(open(outside, "rb").read(), b"CANARY")
@@ -104,10 +131,12 @@ class SynthtestStatePathTests(unittest.TestCase):
         with open(canary, "wb") as handle:
             handle.write(b"OUT")
         make_junction(self, self.ws.pbz_dir, external)
-        with self.assertRaises(PbzError) as caught:
-            self._save()
+        with self._no_build_or_query():
+            with self.assertRaises(PbzError) as caught:
+                synthtest.save(self.ws, self.project, "golden", SPEC)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(self.builds, 0)
+        self.assertEqual(self.queries, 0)
         self.assertEqual(open(canary, "rb").read(), b"OUT")
 
     def test_dangling_alias_is_not_not_found(self):
@@ -117,12 +146,15 @@ class SynthtestStatePathTests(unittest.TestCase):
             os.symlink(os.path.join(self.outside.name, "missing.json"), leaf)
         except OSError:
             self.skipTest("symlink is unavailable")
-        for call in (lambda: synthtest.run(self.ws, self.project, "dangling"),
-                     lambda: synthtest.remove(self.ws, "dangling")):
-            with self.assertRaises(PbzError) as caught:
-                call()
-            self.assertNotEqual(caught.exception.code, "NOT_FOUND")
-            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        with self._no_build_or_query():
+            for call in (lambda: synthtest.run(self.ws, self.project, "dangling"),
+                         lambda: synthtest.remove(self.ws, "dangling")):
+                with self.assertRaises(PbzError) as caught:
+                    call()
+                self.assertNotEqual(caught.exception.code, "NOT_FOUND")
+                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(self.builds, 0)
+        self.assertEqual(self.queries, 0)
 
     def test_failed_replace_keeps_prior_bytes(self):
         self._save("golden")
@@ -152,17 +184,13 @@ class SynthtestStatePathTests(unittest.TestCase):
         except OSError:
             self.skipTest("symlink is unavailable")
         opened = []
-        real = open
-
-        def watch(path, *args, **kwargs):
-            if os.path.normcase(str(path)) == os.path.normcase(leaf):
-                opened.append(path)
-            return real(path, *args, **kwargs)
-
-        with patch("builtins.open", side_effect=watch):
+        watch = self._watcher(opened, leaf, outside, os.path.realpath(leaf))
+        with patch("builtins.open", side_effect=watch), self._no_build_or_query():
             listed = synthtest.list_(self.ws)
         self.assertEqual(listed["tests"][0]["error"], "unreadable")
         self.assertEqual(opened, [])
+        self.assertEqual(self.builds, 0)
+        self.assertEqual(self.queries, 0)
 
 
 if __name__ == "__main__":

@@ -99,22 +99,60 @@ class MirrorWriterTests(unittest.TestCase):
             handle.write(CANARY)
         shutil.rmtree(self.ws.mirror)
         self._junction(self.ws.mirror, outside)
-        opens = {"n": 0}
-        real_open = open
-        outside_norm = os.path.normcase(outside)
+        # Count traversal at the boundary under BOTH spellings of the same
+        # directory: the external target and the mirror alias. Opens of
+        # children count; opening/stat-ing the root itself is legitimate
+        # metadata (how the junction is detected) and does not. Enumerating
+        # the root or a child counts, since that lists the external tree.
+        touched = {"n": 0}
+        real_open, real_scandir, real_listdir = open, os.scandir, os.listdir
+        roots = [os.path.normcase(outside), os.path.normcase(self.ws.mirror)]
 
-        def counting(path, *args, **kwargs):
-            if os.path.normcase(str(path)).startswith(outside_norm + os.sep) or os.path.normcase(str(path)) == outside_norm:
-                opens["n"] += 1
+        def _norm(path):
+            if path is None or isinstance(path, int):
+                return None
+            return os.path.normcase(os.path.abspath(os.fsdecode(path)))
+
+        def counting_open(path, *args, **kwargs):
+            norm = _norm(path)
+            if norm is not None and any(norm.startswith(root + os.sep) for root in roots):
+                touched["n"] += 1
             return real_open(path, *args, **kwargs)
 
+        def counting_scandir(path=None):
+            norm = _norm(path if path is not None else ".")
+            if norm is not None and any(norm == root or norm.startswith(root + os.sep) for root in roots):
+                touched["n"] += 1
+            return real_scandir(path) if path is not None else real_scandir()
+
+        def counting_listdir(path=None):
+            norm = _norm(path if path is not None else ".")
+            if norm is not None and any(norm == root or norm.startswith(root + os.sep) for root in roots):
+                touched["n"] += 1
+            return real_listdir(path) if path is not None else real_listdir()
+
         external = self._map(outside)
-        with patch("builtins.open", counting):
+        with patch("builtins.open", counting_open), \
+                patch("os.scandir", counting_scandir), \
+                patch("os.listdir", counting_listdir):
+            # Positive control: deliberate alias/external access must trip the
+            # detector, so a zero count below is evidence, not a dead watcher.
+            with open(os.path.join(self.ws.mirror, "canary.txt"), "rb") as handle:
+                self.assertEqual(handle.read(), CANARY)
+            self.assertGreaterEqual(touched["n"], 1)
+            seen = touched["n"]
+            self.assertIn("canary.txt", os.listdir(self.ws.mirror))
+            self.assertGreater(touched["n"], seen)
+            seen = touched["n"]
+            with os.scandir(outside) as entries:
+                self.assertIn("canary.txt", [entry.name for entry in entries])
+            self.assertGreater(touched["n"], seen)
+            touched["n"] = 0
             for force in (False, True):
                 with self.assertRaises(PbzError) as caught:
                     mirror.pull(self.ws, self.project, force=force)
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(opens["n"], 0)
+        self.assertEqual(touched["n"], 0)
         self.assertEqual(self._map(outside), external)
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
 
