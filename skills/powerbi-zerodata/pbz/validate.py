@@ -9,7 +9,7 @@ from collections import Counter
 
 from . import daxcatalog, deps, lint, pbir, pbircheck, schemaversions, tmdl, tokens
 from .classify import PII_IN_TEXT
-from .common import TOOLS_BIN, definition_root, engine_call, open_mirror_file_readonly, walk_tree
+from .common import TOOLS_BIN, child_env, definition_root, engine_call, open_mirror_file_readonly, walk_tree
 from .tokens import ESC_TOKEN_RE, TOKEN_RE
 
 REPORT_AUTHOR = os.path.join(TOOLS_BIN, "powerbi-report-author.cmd")
@@ -166,7 +166,7 @@ def report_author(stage: str, project, scrub, *, schema_only=False) -> list[dict
         attempts.append([REPORT_AUTHOR, "validate", rdir, "--no-schema", "--format", "json"])
     for args in attempts:
         try:
-            p = subprocess.run(args, capture_output=True, timeout=600)
+            p = subprocess.run(args, capture_output=True, timeout=600, env=child_env())
         except (subprocess.SubprocessError, OSError):
             continue
         try:

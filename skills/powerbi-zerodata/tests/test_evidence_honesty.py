@@ -2529,8 +2529,377 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertTrue(args.migrate_legacy_evidence)
 
 
+class UnsafeEvidenceTests(unittest.TestCase):
+    """PKG-N-18 chunk 2: UNSAFE_ACCEPTED evidence variant and BOUND unsafe_waivers."""
 
+    SPEC_DIGEST = "s" + "a" * 12
 
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-unsafe-ev-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(self.root)
+        with open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        self.ws = Workspace(self.root)
+        self.project = Project(self.ws, "Canary")
+        os.makedirs(self.ws.mirror, exist_ok=True)
+        self.packets = []
+
+    def _active_path(self) -> str:
+        return os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+
+    def _read_records(self) -> list[dict]:
+        path = self._active_path()
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def _write_chained(self, records: list[dict]) -> None:
+        from pbz import dpapi
+        key = dpapi.load_key(self.ws.private)
+        prev = evidence._anchor(self.ws)
+        lines = []
+        for rec in records:
+            clean = evidence._nocr(dict(rec))
+            clean.pop("chain_mac", None)
+            clean["chain_prev"] = prev
+            clean["chain_mac"] = evidence._mac(key, prev, clean)
+            prev = clean["chain_mac"]
+            lines.append(json.dumps(clean, ensure_ascii=False))
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._active_path(), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + ("\n" if lines else ""))
+
+    def _seed_pending_handoff(self) -> str:
+        import hashlib
+        from pbz import handoff
+        body = "# Visual review checklist: Canary\n\n- [ ] Overview: check\n"
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:20]
+        rel = f"pbz-workspace/handoffs/{digest}.md"
+        hdir = os.path.join(self.ws.mirror, "handoffs")
+        os.makedirs(hdir, exist_ok=True)
+        with open(os.path.join(hdir, f"{digest}.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(body)
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        hstate = os.path.join(self.ws.pbz_dir, "handoff.json")
+        state = {
+            "version": 2,
+            "projects": {
+                "Canary": {
+                    "generated": "20260102_030405_aaaaaaaa",
+                    "packet": rel,
+                    "revision": {"mirror": M, "real": R},
+                }
+            },
+        }
+        with open(hstate, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(state))
+        return hstate
+
+    def _review_via_api(self, *, accept=False, unsafe=None, pending=False,
+                        edits_unknown=False, cur_m=M, cur_r=R):
+        import inspect
+        if unsafe is not None and "unsafe" not in inspect.signature(evidence.review).parameters:
+            self.fail("evidence.review() does not accept unsafe parameter yet")
+        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "NO_HISTORY"}
+        kwargs = {"accept": accept}
+        if unsafe is not None:
+            kwargs["unsafe"] = unsafe
+        with patch("pbz.evidence.mirror_rev", return_value=cur_m), \
+             patch("pbz.evidence.real_rev", return_value=cur_r), \
+             patch("pbz.changes.run", side_effect=PbzError("NO_HISTORY", "x") if edits_unknown else (lambda *a, **k: ch)), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.consent._human_terminal", return_value=True):
+            return evidence.review(self.ws, self.project, **kwargs)
+
+    def _run_cli_review(self, argv):
+        import contextlib
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.consent._human_terminal", return_value=True), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                self.fail(f"cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}")
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_review_output_omits_empty_unsafe_accepted_stage(self):
+        rev = self._review_via_api(accept=False)
+        stages = [e["stage"] for e in rev["evidence"]]
+        self.assertNotIn("UNSAFE_ACCEPTED", stages)
+        self.assertIn("HUMAN_ACCEPTED", stages)
+
+    def test_cli_review_accept_under_unsafe_and_plain_review_records_nothing(self):
+        with self.subTest(case="plain-review-safe"):
+            rc, data, _ = self._run_cli_review(["--workspace", self.root, "review"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("unsafe", data)
+            self.assertFalse(os.path.exists(self._active_path()))
+
+        with self.subTest(case="plain-review-unsafe"):
+            rc, data, err = self._run_cli_review(["--unsafe", "--workspace", self.root, "review"])
+            self.assertEqual(rc, 0)
+            self.assertIs(data.get("unsafe"), True)
+            self.assertIn("UNSAFE", err)
+            self.assertFalse(os.path.exists(self._active_path()))
+
+        with self.subTest(case="review-accept-unsafe"):
+            self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+            rc, data, err = self._run_cli_review(["--unsafe", "--workspace", self.root, "review", "--accept"])
+            self.assertEqual(rc, 0)
+            self.assertIs(data.get("unsafe"), True)
+            self.assertIn("UNSAFE", err)
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            rec = recs[0]
+            self.assertEqual(rec["stage"], "UNSAFE_ACCEPTED")
+            self.assertEqual(rec["verb"], "review --accept")
+            self.assertEqual(rec["summary"], {"accepted": True})
+            self.assertEqual(rec["scope"], "review:--accept")
+            self.assertEqual(rec["mirror_rev"], M)
+            self.assertEqual(rec["real_rev"], R)
+            self.assertEqual(rec["project"], "Canary")
+            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+            self.assertEqual(data["coverage"]["human_visual_review"], "NOT_RUN")
+
+        with self.subTest(case="safe-review-accept-control"):
+            if os.path.exists(self._active_path()):
+                os.remove(self._active_path())
+            rc, data, err = self._run_cli_review(["--workspace", self.root, "review", "--accept"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertNotIn("unsafe", data)
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["stage"], "HUMAN_ACCEPTED")
+            self.assertEqual(data["coverage"]["human_visual_review"], "CURRENT")
+
+    def test_unsafe_accepted_exclusions_staleness_non_displacement_and_review_md(self):
+        from pbz import handoff
+        self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+        hstate = self._seed_pending_handoff()
+        with patch("pbz.handoff.accept_generated", wraps=handoff.accept_generated) as accept_spy:
+            out = self._review_via_api(accept=True, unsafe=True)
+        with self.subTest(case="handoff-cursor-not-advanced"):
+            accept_spy.assert_not_called()
+            with open(hstate, encoding="utf-8") as handle:
+                saved_handoff = json.load(handle)
+            self.assertNotIn("accepted", saved_handoff["projects"]["Canary"])
+        with self.subTest(case="coverage-and-review-md-distinct"):
+            self.assertEqual(out["coverage"]["human_visual_review"], "NOT_RUN")
+            unsafe_stage = next(s for s in out["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+            self.assertEqual(unsafe_stage["status"], "CURRENT")
+            human_stage = next(s for s in out["evidence"] if s["stage"] == "HUMAN_ACCEPTED")
+            self.assertEqual(human_stage["status"], "NOT_RUN")
+            md = self.packets[-1]
+            self.assertIn("UNSAFE_ACCEPTED", md)
+            self.assertIn("Human visual review: NOT_RUN", md)
+            self.assertNotIn("Human visual review: CURRENT", md)
+
+        unsafe_entry = _line("review --accept", "UNSAFE_ACCEPTED", "review:--accept", {"accepted": True})
+        static_entry = json.loads(_line(
+            "interactions", "STATIC_CONTRACT", "interactions",
+            {"ids": ["i1"], "counts": {"MATCH": 1}, "spec_digest": self.SPEC_DIGEST,
+             "outcome": "INCOMPLETE", "executed": False, "native_executed": False},
+        ))
+        unsafe_dict = json.loads(unsafe_entry)
+        with self.subTest(case="static-proof-ok-exclusion"):
+            self.assertFalse(evidence.static_proof_ok([unsafe_dict], mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            self.assertTrue(evidence.static_proof_ok([static_entry, unsafe_dict],
+                                                     mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            consumed = evidence.consume_static([static_entry, unsafe_dict],
+                                               mirror_rev=M, spec_digest=self.SPEC_DIGEST)
+            self.assertFalse(consumed["human_accepted"])
+
+        for label, kw, expected_stage, expected_item in (
+            ("current", {}, "CURRENT", "CURRENT"),
+            ("stale-mirror", {"cur_m": "m" + "f" * 12}, "STALE", "STALE"),
+            ("stale-real", {"cur_r": "r" + "f" * 12}, "STALE", "STALE"),
+            ("stale-pending", {"pending": True}, "STALE", "STALE (pending edits not pushed)"),
+            ("stale-edits-unknown", {"edits_unknown": True}, "STALE", "STALE"),
+        ):
+            with self.subTest(staleness=label):
+                rev = self._review_via_api(accept=False, **kw)
+                st = next(s for s in rev["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+                self.assertEqual(st["status"], expected_stage)
+                self.assertEqual(len(st["items"]), 1)
+                self.assertEqual(st["items"][0]["status"], expected_item)
+
+        for label, human_m, expected_human in (
+            ("current-human-not-displaced", M, "CURRENT"),
+            ("stale-human-not-displaced", "m" + "0" * 12, "STALE"),
+        ):
+            with self.subTest(non_displacement=label):
+                human_rec = json.loads(_line(
+                    "review --accept", "HUMAN_ACCEPTED", "review:--accept", {"accepted": True},
+                ))
+                human_rec["mirror_rev"] = human_m
+                unsafe_rec = json.loads(unsafe_entry)
+                self._write_chained([human_rec, unsafe_rec])
+                rev = self._review_via_api(accept=False)
+                self.assertEqual(rev["coverage"]["human_visual_review"], expected_human)
+                u_stage = next(s for s in rev["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+                self.assertEqual(u_stage["status"], "CURRENT")
+
+    def test_unsafe_accepted_closed_shapes_and_legacy_exclusion(self):
+        self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+        base = {"ts": TS, "project": "Canary", "verb": "review --accept",
+                "mirror_rev": M, "real_rev": R, "stage": "UNSAFE_ACCEPTED",
+                "scope": "review:--accept", "summary": {"accepted": True}}
+        with self.subTest(case="valid-closed-shape"):
+            self.assertEqual(evidence._summary_scope("review --accept", "UNSAFE_ACCEPTED",
+                                                     "review:--accept", {"accepted": True}),
+                             "review:--accept")
+            self.assertEqual(evidence._summary_scope("review --accept", "UNSAFE_ACCEPTED",
+                                                     None, {"accepted": True}),
+                             "review:--accept")
+            self.assertIsNotNone(evidence._validate_payload(dict(base), "Canary"))
+
+        bad_cases = (
+            ("accepted-false", {"summary": {"accepted": False}}),
+            ("accepted-int", {"summary": {"accepted": 1}}),
+            ("accepted-str", {"summary": {"accepted": "true"}}),
+            ("empty-summary", {"summary": {}}),
+            ("extra-summary-key", {"summary": {"accepted": True, "unsafe": True}}),
+            ("extra-summary-note", {"summary": {"accepted": True, "note": "x"}}),
+            ("wrong-verb", {"verb": "review"}),
+            ("wrong-verb-unsafe", {"verb": "review --unsafe"}),
+            ("wrong-scope", {"scope": "review:--unsafe"}),
+            ("free-scope", {"scope": "review:notes"}),
+            ("empty-scope", {"scope": ""}),
+        )
+        for label, overrides in bad_cases:
+            with self.subTest(invalid=label):
+                cand = {**base, **overrides}
+                self.assertIsNone(evidence._summary_scope(cand["verb"], cand["stage"], cand["scope"], cand["summary"]))
+                self.assertIsNone(evidence._validate_payload(cand, "Canary"))
+
+        legacy_cases = (
+            ("legacy-review-verb", {**base, "verb": "review", "scope": None}),
+            ("legacy-review-prefix", {**base, "scope": "review:legacy"}),
+            ("exact-unsafe-in-legacy", dict(base)),
+        )
+        for label, cand in legacy_cases:
+            with self.subTest(legacy=label):
+                self.assertIsNone(evidence._legacy_payload(cand))
+
+        human_legacy = {**base, "stage": "HUMAN_ACCEPTED", "verb": "review", "scope": None}
+        migrated = evidence._legacy_payload(human_legacy)
+        self.assertIsNotNone(migrated)
+        self.assertEqual(migrated["stage"], "HUMAN_ACCEPTED")
+
+    def test_bound_unsafe_waivers_closed_shapes_summarize_and_review_rendering(self):
+        base_summary = {
+            "result": "PUSHED", "errors": 0, "tom": True,
+            "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS",
+        }
+        base_rec = {
+            "ts": TS, "project": "Canary", "verb": "push", "mirror_rev": M, "real_rev": R,
+            "stage": "BOUND", "scope": "push", "summary": base_summary,
+        }
+        for waivers in (["DESKTOP_OPEN"], ["scoped_extra_paths"], ["DESKTOP_OPEN", "scoped_extra_paths"]):
+            with self.subTest(valid_waivers=waivers):
+                s = {**base_summary, "unsafe_waivers": list(waivers)}
+                self.assertEqual(evidence._summary_scope("push", "BOUND", "push", s), "push")
+                self.assertIsNotNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        bad_waivers = (
+            ("empty-list", []),
+            ("duplicates", ["DESKTOP_OPEN", "DESKTOP_OPEN"]),
+            ("unsorted", ["scoped_extra_paths", "DESKTOP_OPEN"]),
+            ("unknown-dirty", ["DESKTOP_DIRTY"]),
+            ("unknown-pq", ["PENDING_PQ_CHANGES"]),
+            ("unknown-str", ["other"]),
+            ("non-list-str", "DESKTOP_OPEN"),
+            ("non-list-dict", {"DESKTOP_OPEN": True}),
+            ("non-list-int", 1),
+            ("none", None),
+            ("int-item", [1]),
+        )
+        for label, bad in bad_waivers:
+            with self.subTest(invalid_waivers=label):
+                s = {**base_summary, "unsafe_waivers": bad}
+                self.assertIsNone(evidence._summary_scope("push", "BOUND", "push", s))
+                self.assertIsNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        with self.subTest(invalid="extra-key-with-waivers"):
+            s = {**base_summary, "unsafe_waivers": ["DESKTOP_OPEN"], "extra": 1}
+            self.assertIsNone(evidence._summary_scope("push", "BOUND", "push", s))
+            self.assertIsNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        with self.subTest(case="summarize-safe-vs-waived"):
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            safe_stage, safe_sum = evidence.summarize("push", None, {"result": "PUSHED", "findings": findings})
+            self.assertEqual(safe_stage, "BOUND")
+            self.assertNotIn("unsafe_waivers", safe_sum)
+            w_stage, w_sum = evidence.summarize("push", None, {
+                "result": "PUSHED", "findings": findings, "unsafe_waivers": ["DESKTOP_OPEN"],
+            })
+            self.assertEqual(w_stage, "BOUND")
+            self.assertEqual(w_sum.get("unsafe_waivers"), ["DESKTOP_OPEN"])
+
+        with self.subTest(case="review-md-waived-and-not-clean-proof"):
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            with patch("pbz.evidence.mirror_rev", return_value=M), \
+                 patch("pbz.evidence.real_rev", return_value=R):
+                evidence.record(self.ws, self.project, "push", None, {
+                    "result": "PUSHED", "findings": findings, "unsafe_waivers": ["DESKTOP_OPEN"],
+                })
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["summary"].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+            rev = self._review_via_api(accept=False)
+            bound_stage = next(s for s in rev["evidence"] if s["stage"] == "BOUND")
+            self.assertEqual(bound_stage["status"], "CURRENT")
+            md = self.packets[-1]
+            self.assertIn("waived", md.lower())
+            self.assertIn("DESKTOP_OPEN", md)
+            self.assertFalse(evidence.static_proof_ok(recs, mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            self.assertIs(rev["coverage"]["static_contract"], False)
+            self.assertEqual(rev["coverage"]["human_visual_review"], "NOT_RUN")
+            self.assertIs(rev["coverage"]["runtime_from_static"], False)
+            self.assertIs(rev["coverage"]["human_from_static"], False)
+
+        with self.subTest(case="clean-bound-control-not-labeled-waived"):
+            os.remove(self._active_path())
+            self.packets.clear()
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            with patch("pbz.evidence.mirror_rev", return_value=M), \
+                 patch("pbz.evidence.real_rev", return_value=R):
+                evidence.record(self.ws, self.project, "push", None, {"result": "PUSHED", "findings": findings})
+            self._review_via_api(accept=False)
+            self.assertNotIn("waived", self.packets[-1].lower())
 
 
 class BoundRefreshTests(unittest.TestCase):

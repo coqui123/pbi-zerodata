@@ -8,7 +8,14 @@ import re
 import subprocess
 import time
 
-from .common import TOOLS_BIN, PbzError, Project, engine_call
+from .common import TOOLS_BIN, PbzError, Project, child_env, engine_call
+
+
+def _env_kwargs() -> dict[str, dict[str, str]]:
+    """Pass stripped child env when PBZ_UNSAFE is present, preserving default-off test doubles."""
+    if any(k == "PBZ_UNSAFE" or (os.name == "nt" and k.upper() == "PBZ_UNSAFE") for k in os.environ):
+        return {"env": child_env()}
+    return {}
 
 BRIDGE = os.path.join(TOOLS_BIN, "powerbi-desktop.cmd")
 
@@ -168,7 +175,8 @@ def _recover_ps(script: str, timeout: int, deadline: float | None) -> str | None
         try:
             proc = subprocess.Popen([exe, "-NoProfile", "-NonInteractive",
                                      "-Command", script],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    **_env_kwargs())
         except OSError as exc:
             if _is_launch_failure(exc) and time.monotonic() - start < effective:
                 continue
@@ -225,7 +233,7 @@ def _ps(script: str, timeout: int = 60, deadline: float | None = None) -> str | 
         start = time.monotonic()
         try:
             p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
-                               capture_output=True, timeout=effective)
+                               capture_output=True, timeout=effective, **_env_kwargs())
         except FileNotFoundError as exc:
             if exe == "pwsh":
                 continue
@@ -290,7 +298,7 @@ def bridge_status(deadline: float | None = None) -> list[dict]:
         return []
     effective, capped = _timeout_for(60, deadline)
     try:
-        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=effective)
+        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=effective, **_env_kwargs())
     except subprocess.TimeoutExpired:
         if capped:
             raise _DeadlineExceeded from None
@@ -556,7 +564,8 @@ def reload(project: Project) -> str:
     if inst.get("unsaved") is not False:
         return "DESKTOP_STATE_UNKNOWN"
     try:
-        p = subprocess.run([BRIDGE, "reload", "--pid", str(inst["pid"])], capture_output=True, timeout=180)
+        p = subprocess.run([BRIDGE, "reload", "--pid", str(inst["pid"])], capture_output=True, timeout=180,
+                           **_env_kwargs())
         data = json.loads(p.stdout.decode("utf-8", errors="replace") or "{}")
     except (ValueError, subprocess.SubprocessError, OSError):
         return "RELOAD_FAILED"

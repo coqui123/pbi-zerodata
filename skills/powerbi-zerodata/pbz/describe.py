@@ -130,7 +130,7 @@ def overview(ws, project) -> dict:
             "relationships": len(model.relationships), "roles": model.roles, "pages": pages}
 
 
-def describe(ws, project, target: str | None) -> dict:
+def describe(ws, project, target: str | None, unsafe: bool = False) -> dict:
     if not target:
         return overview(ws, project)
     mdef = os.path.join(project.mirror_model, "definition")
@@ -143,15 +143,27 @@ def describe(ws, project, target: str | None) -> dict:
     usage = field_usage(project, model)
     kind, table, name = _parse_target(target)
     if kind == "name" and name in model.tables:
-        return _table(model, clf, summ, usage, model.tables[name])
+        return _table(model, clf, summ, usage, model.tables[name],
+                      tm=tokens.TokenMap(ws.private) if unsafe else None)
     if kind == "name" and model.measure(name) or kind == "measure":
         m = model.measure(name)
         if not m:
             raise PbzError("NOT_FOUND", target)
         dependents = sorted(f"[{x.name}]" for x in model.all_measures()
                             if x.name != m.name and f"[{m.name}]" in _deps(x.expression, x.table, model))
-        return {"verb": "describe", "measure": m.name, "table": m.table, "format": m.format_string,
-                "folder": m.folder, "dax": m.expression.strip(), "depends_on": _deps(m.expression, m.table, model),
+        dax = m.expression.strip()
+        fmt = m.format_string
+        folder = m.folder
+        if unsafe:
+            from . import mirror
+            tm = tokens.TokenMap(ws.private)
+            dax = mirror.detokenize_render_text(dax, tm, is_tmdl=True)
+            if isinstance(fmt, str):
+                fmt = mirror.detokenize_render_text(fmt, tm, is_tmdl=True)
+            if isinstance(folder, str):
+                folder = mirror.detokenize_render_text(folder, tm, is_tmdl=True)
+        return {"verb": "describe", "measure": m.name, "table": m.table, "format": fmt,
+                "folder": folder, "dax": dax, "depends_on": _deps(m.expression, m.table, model),
                 "used_by_measures": dependents, "used_by_visuals": usage.get(("measure", m.table, m.name), [])}
     if kind == "column":
         col = model.column(table, name)
@@ -187,17 +199,24 @@ def _column(model, clf, summ, col) -> dict:
     return out
 
 
-def _table(model, clf, summ, usage, t) -> dict:
+def _table(model, clf, summ, usage, t, *, tm=None) -> dict:
     src = []
     for pname, pkind, expr in t.partitions:
         funcs = sorted(set(re.findall(r"\b((?:[A-Z][A-Za-z]+\.)+[A-Z][A-Za-z]+)\s*\(", expr)))
         src.append({"partition": pname, "kind": pkind, "functions": funcs[:12]})
+    if tm is not None:
+        from . import mirror
+        measures = [{"name": m.name,
+                     "folder": mirror.detokenize_render_text(m.folder, tm, is_tmdl=True) if isinstance(m.folder, str) else m.folder}
+                    for m in t.measures.values()]
+    else:
+        measures = [{"name": m.name, "folder": m.folder} for m in t.measures.values()]
     out = {"verb": "describe", "table": t.name, "file": t.file, "hidden": t.hidden, "calculated": t.calculated,
            "partitions": src,
            **({"rows_bucket": summ.get(t.name, {}).get("rows_bucket", "unknown (run pbz index)")}
               if clf.policy.get("disclosure", "shape") == "shape" else {}),
            "columns": [_column(model, clf, summ, c) for c in t.columns.values()],
-           "measures": [{"name": m.name, "folder": m.folder} for m in t.measures.values()],
+           "measures": measures,
            "hierarchies": t.hierarchies,
            "relationships": [f"{r.from_table}[{r.from_column}] -> {r.to_table}[{r.to_column}]"
                              + (" (both)" if r.both else "") + ("" if r.active else " (inactive)")
@@ -205,7 +224,7 @@ def _table(model, clf, summ, usage, t) -> dict:
     return out
 
 
-def values(ws, project, column: str) -> dict:
+def values(ws, project, column: str, unsafe: bool = False) -> dict:
     kind, table, name = _parse_target(column)
     if kind != "column":
         raise PbzError("BAD_REQUEST", "use 'Table'[Column]")
@@ -223,7 +242,17 @@ def values(ws, project, column: str) -> dict:
         if "card_bucket" in info:
             out["distinct_bucket"] = info["card_bucket"]
         tm = tokens.TokenMap(ws.private)
-        out["tokens_in_mirror"] = sorted(t for t, r in tm.data.get("tokens", {}).items() if r.get("label") == lab)
+        if unsafe:
+            from . import mirror
+            raw_vals = [mirror.render_token_value(t, r) for t, r in tm.data.get("tokens", {}).items()
+                        if r.get("label") == lab and r.get("kind") != "hmac"]
+            out["values_in_mirror"] = sorted(raw_vals, key=lambda v: (type(v).__name__, str(v)))
+            opaque_toks = sorted(t for t, r in tm.data.get("tokens", {}).items()
+                                 if r.get("kind") == "hmac" and (r.get("label") == f"{lab}@g" or r.get("column") == lab))
+            if opaque_toks:
+                out["opaque_tokens"] = opaque_toks
+        else:
+            out["tokens_in_mirror"] = sorted(t for t, r in tm.data.get("tokens", {}).items() if r.get("label") == lab)
         if cls == "category":
             out["note"] = "category column but no index yet: run `pbz index` with Desktop open"
     return out

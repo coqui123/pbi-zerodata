@@ -44,6 +44,8 @@ def security_values_ok(data) -> bool:
         return False
     if "literals" in data and data["literals"] != "strict":
         return False
+    if "unsafe" in data:
+        return False
     for key in _LIST_KEYS:
         if key in data:
             value = data[key]
@@ -116,9 +118,62 @@ def load(ws: Workspace) -> dict:
 
 
 def save(ws: Workspace, pol: dict) -> None:
+    if not security_values_ok(pol):
+        raise PbzError("REFUSED", MALFORMED)
     path = _guard_policy_paths(ws)
     body = json.dumps(pol, indent=2, ensure_ascii=False) + "\n"
     write_text(path, body, root=ws.root)
+
+
+def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key: {key}")
+        out[key] = value
+    return out
+
+
+def _read_raw_policy_for_repair(ws: Workspace) -> tuple[str, tuple[int, int, int, int], bytes, dict]:
+    path = _guard_policy_paths(ws)
+    try:
+        info = os.lstat(path)
+        raw = read_checked(path, root=ws.root)
+    except PbzError:
+        raise
+    except OSError:
+        raise PbzError("REFUSED", MALFORMED) from None
+    body = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+    except (UnicodeError, ValueError, RecursionError):
+        raise PbzError("REFUSED", MALFORMED) from None
+    if not isinstance(data, dict):
+        raise PbzError("REFUSED", MALFORMED)
+    stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    return path, stamp, raw, data
+
+
+def repair_unsafe(ws: Workspace) -> dict:
+    """Remove top-level `unsafe` key on an unambiguous, unchanged policy document."""
+    if _policy_missing(ws):
+        return {"verb": "admin", "action": "policy-repair-unsafe", "policy": "unchanged"}
+    path, before_stamp, raw, data = _read_raw_policy_for_repair(ws)
+    if "unsafe" not in data:
+        if not security_values_ok(data):
+            raise PbzError("REFUSED", MALFORMED)
+        return {"verb": "admin", "action": "policy-repair-unsafe", "policy": "unchanged"}
+    repaired = {k: v for k, v in data.items() if k != "unsafe"}
+    if not security_values_ok(repaired):
+        raise PbzError("REFUSED", MALFORMED)
+    with tokens.WorkspaceLock(ws.private):
+        if _policy_missing(ws):
+            raise PbzError("REFUSED", "policy changed concurrently; retry")
+        cur_path, cur_stamp, cur_raw, _cur_data = _read_raw_policy_for_repair(ws)
+        if cur_path != path or cur_stamp != before_stamp or cur_raw != raw:
+            raise PbzError("REFUSED", "policy changed concurrently; retry")
+        save(ws, repaired)
+    return {"verb": "admin", "action": "policy-repair-unsafe", "policy": "repaired"}
 
 
 def _pause_for_tighten_hold() -> None:
