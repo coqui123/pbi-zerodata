@@ -1606,10 +1606,73 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertTrue(all(i["status"] == "LEGACY_MIGRATED" for i in items))
         parsed = self._stage(review, "PARSED")
         self.assertTrue(any(i["status"] == "CURRENT" for i in parsed["items"]))
+        self.assertEqual(parsed["status"], "PARTIAL")
         packet = "\n".join(self.packets)
         self.assertRegex(packet, r"\b2 migrated legacy records\b")
         self.assertEqual(packet.count("2026-01-05T03:04:05"), 1)
         self.assertEqual(packet.count("2026-01-06T03:04:05"), 1)
+
+    def test_no_manifest_transient_key_error_looks_up_once(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self.assertFalse(os.path.lexists(self._manifest()))
+        for reader, locked in ((evidence._tip, False),
+                               (evidence._accepted_macs, True),
+                               (evidence.verify_chain, True)):
+            calls = []
+            def flaky(ws, _calls=calls):
+                _calls.append(1)
+                if len(_calls) == 1:
+                    raise OSError("unusable key")
+                return b"k" * 32
+            with patch("pbz.evidence._chain_key", side_effect=flaky):
+                if locked:
+                    # Locked readers convert the OSError to REFUSED, as on
+                    # the parent.
+                    with self.assertRaises(PbzError) as caught:
+                        reader(self.ws)
+                    self.assertEqual(caught.exception.code, "REFUSED", reader.__name__)
+                else:
+                    with self.assertRaises(OSError):
+                        reader(self.ws)
+            self.assertEqual(len(calls), 1, reader.__name__)
+
+    def test_legacy_beside_stale_and_distinct_scope_freshness(self):
+        from pbz import dpapi
+        legacy = self._legacy()
+        key = dpapi.load_key(self.ws.private)
+        stale = {"ts": TS, "project": "Canary", "verb": "validate",
+                 "mirror_rev": "m" + "b" * 12, "real_rev": R, "stage": "PARSED",
+                 "scope": "validate",
+                 "summary": {"errors": 0, "warnings": 0, "outcome": "PASS"}}
+        stale["chain_prev"] = evidence.GENESIS
+        stale["chain_mac"] = evidence._mac(key, stale["chain_prev"], stale)
+        body = (legacy + "\n" + json.dumps(stale) + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        review = self._review()
+        parsed = self._stage(review, "PARSED")
+        self.assertEqual(parsed["status"], "STALE")
+        # Same scope: the chained item supersedes the legacy item in the
+        # stage view; the migrated record is present in legacy history.
+        self.assertEqual({i["status"] for i in parsed["items"]}, {"STALE"})
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        self.assertEqual(review["legacy_evidence"]["items"][0]["status"],
+                         "LEGACY_MIGRATED")
+        # Distinct scope: legacy desktop:open beside current chained
+        # desktop:reload at the same LOADED stage.
+        legacy2 = self._legacy(verb="desktop open", stage="LOADED", scope="desktop:open",
+                               summary={"action": "open", "ready": True, "outcome": "PASS"})
+        chained = self._chained(verb="desktop reload", stage="LOADED", scope="desktop:reload",
+                                summary={"action": "reload", "ready": True, "outcome": "PASS"})
+        body = (legacy2 + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        os.remove(self._manifest())
+        self._migrate()
+        loaded = self._stage(self._review(), "LOADED")
+        self.assertEqual(loaded["status"], "PARTIAL")
+        self.assertEqual({(i["scope"], i["status"]) for i in loaded["items"]},
+                         {("desktop:open", "LEGACY_MIGRATED"),
+                          ("desktop:reload", "CURRENT")})
 
     def test_cli_flag_dispatches_migration_and_human_gate(self):
         body = (self._legacy() + "\n").encode()
