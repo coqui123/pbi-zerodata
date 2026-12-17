@@ -79,6 +79,8 @@ public sealed class Scrubber
         if (outText.Length > MaxLength)
         {
             outText = outText.Substring(0, MaxLength);
+            // prevents truncation from splitting a valid surrogate pair (not a general malformed-input sanitizer)
+            if (char.IsHighSurrogate(outText[^1])) outText = outText.Substring(0, MaxLength - 1);
             int open = outText.LastIndexOf('«');
             if (open >= 0 && outText.IndexOf('»', open) < 0) outText = outText.Substring(0, open);
         }
