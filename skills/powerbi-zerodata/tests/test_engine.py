@@ -1321,7 +1321,7 @@ if (seam != null)
     Check(!seam.Scrub("The measure [__pbz_c_] failed").Contains("pbz_c_"), "M2: the bare suffix form stays masked");
     Check(!seam.Scrub("The measure [__pbz_c_1a] failed").Contains("pbz_c_1a"), "M3: the extended suffix stays masked");
     Check(!seam.Scrub("The measure [__pbz_cx] failed").Contains("pbz_cx"), "M4: the lookalike name stays masked");
-    Check(!seam.Scrub("token __pbz_c here").Contains("__pbz_c"), "M5: unquoted default name stays masked under the suffixed scrubber");
+    Check(seam.Scrub("token __pbz_c here") == "token __pbz_c here", "M5: unquoted default engine name preserved under the suffixed scrubber (E07-4)");
     var defSeam = TryItemScrub(modelNames, "__pbz_c");
     var plain = new Scrubber(modelNames);
     Check(defSeam != null, "seam: ItemScrubber exists for the default branch");
@@ -1369,6 +1369,180 @@ Console.WriteLine("compiles probe acceptance passed");
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
         _expect_sources_unchanged(f"compiles probe build {attempt + 1}: source trees unchanged", source_manifests)
+
+
+def test_scrub_truncation_unicode(tmp: Path) -> None:
+    """Offline .NET acceptance: the scrubber's final truncation is Unicode-safe (E07-3).
+
+    Scrubber.Scrub caps its output at Scrubber.MaxLength (300) UTF-16 code
+    units. When the cut falls between the halves of a surrogate pair inside
+    a kept known name, the base keeps the lone high surrogate; the fix must
+    drop it, so the result is one unit shorter and stays well-formed. Cases
+    1-2 (R1 bracketed, R2 quoted: a known name whose pair straddles the cap)
+    fail on the base; controls 3-7 (a pair inside the cap, a pair beyond
+    the cap, exactly 300 units, the incomplete-marker repair, a short
+    message) pass on the base and after. Every case asserts the exact
+    output of the public Scrubber on synthetic inputs, and failing labels
+    are collected before reporting. Requires the Windows .NET SDK; no
+    Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-truncation-unicode"
+    helper.mkdir()
+    artifacts = tmp / "scrub-truncation-unicode-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubTruncation.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+// RED on the base, green after the fix: the 300-unit cut lands between the
+// halves of a surrogate pair inside a kept known name, so the 300th unit is a
+// lone high surrogate that must be dropped (299 units remain).
+string name = new string('x', 298) + "\U0001F600" + "yyyy";
+var known = new Scrubber(new[] { name });
+Check(known.Scrub("[" + name + "]") == "[" + new string('x', 298),
+    "E07-3 R1: a bracketed known name cut inside a surrogate pair drops the lone high surrogate");
+Check(known.Scrub("'" + name + "'") == "'" + new string('x', 298),
+    "E07-3 R2: a quoted known name cut inside a surrogate pair drops the lone high surrogate");
+
+// Controls (green on base and after).
+string name2 = new string('x', 290) + "\U0001F600" + "yy";
+Check(new Scrubber(new[] { name2 }).Scrub("[" + name2 + "]") == "[" + name2 + "]",
+    "E07-3 C3: a pair fully inside the cap is kept whole");
+string name3 = new string('x', 305) + "\U0001F600";
+Check(new Scrubber(new[] { name3 }).Scrub("[" + name3 + "]") == "[" + new string('x', 299),
+    "E07-3 C4: a pair fully beyond the cap leaves the exact 300-unit cut");
+string name4 = new string('x', 298);
+Check(new Scrubber(new[] { name4 }).Scrub("[" + name4 + "]") == "[" + name4 + "]",
+    "E07-3 C5: exactly 300 units are unchanged");
+string the73 = string.Concat(Enumerable.Repeat("the ", 73));
+Check(new Scrubber(Array.Empty<string>()).Scrub(the73 + "a zzz,zzz") == the73 + "a «w»,",
+    "E07-3 C6: the cap cuts the second marker and the repair removes the fragment");
+Check(new Scrubber(new[] { "Sales" }).Scrub("The measure [Sales] failed") == "The measure [Sales] failed",
+    "E07-3 C7: a short message is unchanged");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub truncation unicode acceptance passed");
+''', "utf-8")
+    label = "offline scrub truncation: surrogate-safe 300 cap"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubTruncation.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub truncation unicode build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub truncation unicode acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub truncation unicode build {attempt + 1}: source trees unchanged", source_manifests)
+
+
+def test_scrub_engine_names(tmp: Path) -> None:
+    """Offline .NET acceptance: fixed engine identifiers are preserved unquoted (E07-4).
+
+    The Scrubber keeps the five fixed engine identifiers (__pbz_c, __pbz_l,
+    __pbz_r, __pbz_v, __pbz_x) when quoted or bracketed but masks them
+    unquoted: the constructor adds them to the quoted/bracketed name set
+    only, while caller-supplied known names are also tokenized into the
+    unquoted allowlist. The approved fix adds the five identifiers to the
+    unquoted allowlist too. The five unquoted
+    cases and the case-insensitive case (original casing kept) fail on the
+    base, as does case M5 in test_compiles_probe, amended for E07-4 (the
+    unquoted default name under the suffixed scrubber). The controls pass
+    on the base and after: quoted and bracketed forms stay preserved,
+    unquoted lookalikes stay masked, and an independent witness name is
+    masked unquoted until it is supplied as a known name, to a plain
+    Scrubber or through Compiles.ItemScrubber (internal, reached by
+    reflection). Requires the Windows .NET SDK; no Desktop connection;
+    synthetic inputs only. Failing labels are collected before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-engine-names"
+    helper.mkdir()
+    artifacts = tmp / "scrub-engine-names-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubEngineNames.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+var itemScrubM = typeof(Compiles).GetMethod("ItemScrubber", BindingFlags.NonPublic | BindingFlags.Static);
+Scrubber? TryItemScrub(IEnumerable<string> names, string probe) =>
+    itemScrubM == null ? null : (Scrubber)itemScrubM.Invoke(null, new object[] { names, probe })!;
+
+var noNames = new Scrubber(new List<string>());
+// Fail on the base: the fixed engine identifiers are masked unquoted.
+foreach (var id in new[] { "__pbz_c", "__pbz_l", "__pbz_r", "__pbz_v", "__pbz_x" })
+    Check(noNames.Scrub("token " + id + " here") == "token " + id + " here", "E07-4: unquoted " + id + " preserved");
+Check(noNames.Scrub("token __PBZ_C here") == "token __PBZ_C here",
+    "E07-4: unquoted preservation is case-insensitive and keeps the original casing");
+
+// Controls (green on base and after).
+Check(noNames.Scrub("The measure '__pbz_c' failed") == "The measure '__pbz_c' failed",
+    "E07-4 control: quoted engine name preserved");
+Check(noNames.Scrub("The measure [__pbz_c] failed") == "The measure [__pbz_c] failed",
+    "E07-4 control: bracketed engine name preserved");
+foreach (var lookalike in new[] { "__pbz_c_1", "__pbz_cx", "__pbz_q" })
+    Check(noNames.Scrub("token " + lookalike + " here") == "token «w» here",
+        "E07-4 control: unquoted lookalike " + lookalike + " stays masked");
+// The witness is not an engine name, a lookalike, or an allowlist word.
+var witnessNames = new List<string> { "__model_only_731" };
+Check(noNames.Scrub("token __model_only_731 here") == "token «w» here",
+    "E07-4 control: unquoted witness masked without known names");
+Check(new Scrubber(witnessNames).Scrub("token __model_only_731 here") == "token __model_only_731 here",
+    "E07-4 control: unquoted witness preserved as a known name by a plain scrubber");
+var seam = TryItemScrub(witnessNames, "__pbz_c_1");
+Check(seam != null, "E07-4 seam: ItemScrubber exists");
+if (seam != null)
+    Check(seam.Scrub("token __model_only_731 here") == "token __model_only_731 here",
+        "E07-4 control: unquoted witness preserved as a known name through ItemScrubber");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub engine names acceptance passed");
+''', "utf-8")
+    label = "offline scrub engine names: fixed identifiers preserved unquoted"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubEngineNames.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub engine names build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub engine names acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub engine names build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_scrub_approved_names(tmp: Path) -> None:
@@ -4376,6 +4550,8 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_index_stamp_binding(tmp)
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
+    test_scrub_truncation_unicode(tmp)
+    test_scrub_engine_names(tmp)
     test_scrub_approved_names(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
@@ -5723,6 +5899,8 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
             (test_word_index_flags, "word index flags"),
             (test_emit_terminal, "emit terminal"),
             (test_compiles_probe, "compiles probe"),
+            (test_scrub_truncation_unicode, "scrub truncation unicode"),
+            (test_scrub_engine_names, "scrub engine names"),
             (test_scrub_approved_names, "scrub approved names"),
             (test_index_stamp_binding, "index stamp binding"),
             (test_snapshot_core, "snapshot core"),
