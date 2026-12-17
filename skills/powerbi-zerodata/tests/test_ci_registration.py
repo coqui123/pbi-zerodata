@@ -25842,11 +25842,12 @@ class EquivalenceTests(unittest.TestCase):
                             ast.unparse(decorator.func) == 'unittest.skipIf' and
                             len(decorator.args) == 2 and
                             ast.unparse(decorator.args[0]) == "os.name == 'nt'"):
-                        expected.append('PBZ_SKIP ' + json.dumps({
+                        expected.append({
                             'test': f'__main__.{cls.name}.{method.name}',
-                            'reason': ast.literal_eval(decorator.args[1])}))
+                            'reason': ast.literal_eval(decorator.args[1])})
         declared = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
-        self.assertEqual(sorted(declared), sorted(expected))
+        key = lambda record: (record['test'], record['reason'])
+        self.assertEqual(sorted(declared, key=key), sorted(expected, key=key))
 
     def test_run_identity_canonicalization(self):
         from ci_equivalence import run_id
@@ -25859,8 +25860,10 @@ class EquivalenceTests(unittest.TestCase):
                 run_id(value)
 
     def test_platform_scoped_mcp_skips(self):
-        allowed = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
-        self.assertEqual(len(allowed), 7)
+        approved = json.loads((BASELINE.parent / 'offline_skips.json').read_text())['windows']['mcp']
+        self.assertEqual(len(approved), 7)
+        # Observed skip_reasons keep the PBZ_SKIP string form.
+        allowed = ['PBZ_SKIP ' + json.dumps(record) for record in approved]
         for platform, extra, passes in [('Windows-2025', False, True), ('Windows-2025', True, False), ('Linux', False, False)]:
             ref, shards = self.reports()
             for report in [ref, *shards]:
@@ -27155,18 +27158,29 @@ ci_equivalence.main()
                         self.assertFalse(result.exists())
 
 
+# These R08 GitHookTests execute on both Windows and POSIX, so they are in
+# the POSIX inventory but are not approved Windows skips; subtract them
+# from the inventory before comparing it with approved Windows skips.
+CROSS_PLATFORM_POSIX_IDS = frozenset({
+    'test_mcp.GitHookTests.test_chain_reinstall_repairs_wrapper_exec_and_warns_disabled_host',
+    'test_mcp.GitHookTests.test_preflight_mutation_aborts_without_changes_and_cleans_lock',
+    'test_mcp.GitHookTests.test_preexisting_installer_lock_fails_closed_and_is_preserved',
+})
+
+
 def posix_skip_ownership_problems(windows, json_tests, json_exceptions, runner_ids):
     """Return problems with POSIX ownership of approved Windows platform skips."""
     problems = []
     windows_ids = []
     for suite, records in windows.items():
         for record in records:
-            payload = None
-            if isinstance(record, str) and record.startswith('PBZ_SKIP '):
-                try:
-                    payload = json.loads(record[len('PBZ_SKIP '):])
-                except (ValueError, RecursionError):
-                    pass
+            # R06-1: approvals are structured {test, reason} records.
+            payload = record if (
+                isinstance(record, dict)
+                and set(record) == {'test', 'reason'}
+                and isinstance(record['test'], str) and record['test']
+                and isinstance(record['reason'], str) and record['reason']
+            ) else None
             test = payload.get('test') if isinstance(payload, dict) else None
             if isinstance(test, str) and test.startswith('__main__.'):
                 remainder = test[len('__main__.'):]
@@ -27214,6 +27228,7 @@ def posix_skip_ownership_problems(windows, json_tests, json_exceptions, runner_i
         if exception_id in inventory:
             problems.append(f'exception also in the POSIX inventory: {exception_id}')
 
+    inventory = inventory - Counter(CROSS_PLATFORM_POSIX_IDS)
     if inventory + exceptions != approved:
         deficit = approved - (inventory + exceptions)
         surplus = (inventory + exceptions) - approved
@@ -27251,7 +27266,7 @@ class PosixSkipOwnershipTests(unittest.TestCase):
 
     def setUp(self):
         self.windows = {
-            'suite_a': ['PBZ_SKIP {"test": "__main__.SomeTests.test_one", "reason": "POSIX only"}'],
+            'suite_a': [{'test': '__main__.SomeTests.test_one', 'reason': 'POSIX only'}],
         }
         self.inventory = ['test_suite_a.SomeTests.test_one']
         self.exception = dict(id=self.inventory[0], rationale='POSIX only', owner='CI')
@@ -28093,7 +28108,9 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
                       'rmtree_fails': rmtree_fails}
             if tests is not None:
                 tests_path = tmp / 'declared.json'
-                tests_path.write_text(json.dumps({'tests': tests}), encoding='utf-8')
+                tests_path.write_text(
+                    json.dumps({'tests': tests, 'exceptions': []}),
+                    encoding='utf-8')
                 config['tests'] = str(tests_path)
             config_path = tmp / 'config.json'
             config_path.write_text(json.dumps(config), encoding='utf-8')
@@ -28286,6 +28303,512 @@ class RunPosixDiagnosticWitnessTests(unittest.TestCase):
                          [{'id': test_id, 'outcome': 'failure'}, {'id': test_id, 'outcome': 'error'}])
         for entry in report['recorded']:
             self.assertEqual(set(entry), {'id', 'outcome'})
+
+
+class PkgT207LaneBTests(unittest.TestCase):
+    """PKG-T2-07 red tests: R04-1/R04-3 hosted metrics, R05-3, R05-14 pin,
+    R06-1 equivalence consumer, R07-5, class matrix and two-document scenario."""
+
+    # ---- helpers ----
+    def _hosted(self):
+        run = dict(id='run', run_attempt=2, head_sha='same', status='completed',
+                   conclusion='success', created_at='2026-11-19T00:00:00Z')
+        jobs = [dict(status='completed', conclusion='success',
+                     started_at='2026-11-19T00:00:10Z', completed_at='2026-11-19T00:01:11Z'),
+                dict(status='completed', conclusion='success',
+                     started_at='2026-11-19T00:00:20Z', completed_at='2026-11-19T00:00:30Z')]
+        return run, jobs
+
+    def _canary_text(self, mutate=None):
+        sections = [
+            ('canary-strings', ['synthetic-string-alpha']),
+            ('canary-blob-strings', ['synthetic-blob-beta']),
+            ('canary-request-strings', ['synthetic-request-gamma']),
+            ('canary-stems', ['synthetic-stem-delta']),
+            ('canary-numbers', ['111111', '222222', '333333', '-12.5']),
+            ('canary-derived-numbers', ['12345.6']),
+        ]
+        if mutate:
+            sections = mutate(sections)
+        return '\n'.join(f'```{name}\n' + '\n'.join(lines) + '\n```'
+                         for name, lines in sections) + '\n'
+
+    def _suite_row(self, suite_id='suite_a', **overrides):
+        row = dict(id=suite_id, argv=[f'tests/test_{suite_id}.py'],
+                   windows=False, engine=False)
+        row.update(overrides)
+        return row
+
+    # ---- R04-1 hosted metrics ----
+    def test_r04_1_hosted_billed_minutes_matrix(self):
+        import math
+        run, jobs = self._hosted()
+        self.assertEqual(metrics(run, jobs, 3)['billed_minutes'], 3)
+        for bad in (math.nan, math.inf, -math.inf, True, False, 0, -1, '3', None):
+            with self.subTest(billed=repr(bad)), self.assertRaises(ValueError):
+                metrics(run, jobs, bad)
+
+    def test_r04_1_hosted_conclusion_must_be_string(self):
+        run, jobs = self._hosted()
+        for bad in (None, [], {}):
+            with self.subTest(run_conclusion=repr(bad)), self.assertRaises(ValueError):
+                metrics(dict(run, conclusion=bad), jobs, 3)
+            bad_jobs = copy.deepcopy(jobs)
+            bad_jobs[0]['conclusion'] = bad
+            with self.subTest(job_conclusion=repr(bad)), self.assertRaises(ValueError):
+                metrics(run, bad_jobs, 3)
+
+    def test_r04_1_hosted_timestamps_must_be_aware_and_ordered(self):
+        run, jobs = self._hosted()
+        variants = []
+        reversed_jobs = copy.deepcopy(jobs)
+        reversed_jobs[0]['started_at'], reversed_jobs[0]['completed_at'] = (
+            reversed_jobs[0]['completed_at'], reversed_jobs[0]['started_at'])
+        variants.append(('reversed job', run, reversed_jobs))
+        naive_job = copy.deepcopy(jobs)
+        naive_job[0]['started_at'] = '2026-11-19T00:00:10'
+        variants.append(('naive job stamp', run, naive_job))
+        naive_run = dict(run, created_at='2026-11-19T00:00:00')
+        variants.append(('naive created stamp', naive_run, jobs))
+        late_run = dict(run, created_at='2026-11-19T00:05:00Z')
+        variants.append(('created after completion', late_run, jobs))
+        for name, run_doc, job_docs in variants:
+            with self.subTest(variant=name), self.assertRaises(ValueError):
+                metrics(run_doc, job_docs, 3)
+
+    # ---- R04-3 hosted metrics api/main ----
+    def _run_hosted_main(self, check_output):
+        import ci_hosted_metrics
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with patch.object(sys, 'argv', ['ci_hosted_metrics.py', 'owner/repo', '42',
+                                        '--observed-billed-minutes', '3']), \
+                patch.object(ci_hosted_metrics.subprocess, 'check_output',
+                             side_effect=check_output), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                ci_hosted_metrics.main()
+            except SystemExit as exc:
+                code = exc.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_r04_3_hosted_api_failure_names_endpoint_page_and_exit(self):
+        run, jobs = self._hosted()
+        calls = []
+
+        def fail_on_jobs(argv, text=True):
+            calls.append(argv[-1])
+            if '/jobs' in argv[-1]:
+                raise subprocess.CalledProcessError(7, argv)
+            return json.dumps(run)
+
+        code, stdout, stderr = self._run_hosted_main(fail_on_jobs)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(stdout, '')
+        self.assertIn('repos/owner/repo/actions/runs/42/jobs', stderr)
+        self.assertIn('page=1', stderr)
+        self.assertIn('7', stderr)
+
+    def test_r04_3_hosted_api_malformed_jobs_payload_named(self):
+        run, _jobs = self._hosted()
+        for payload in ('[]', '{}', '{"jobs": {}}', '{not json'):
+            def respond(argv, text=True, payload=payload):
+                return payload if '/jobs' in argv[-1] else json.dumps(run)
+            with self.subTest(payload=payload):
+                code, stdout, stderr = self._run_hosted_main(respond)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(stdout, '')
+                self.assertIn('jobs', stderr)
+                self.assertIn('page=1', stderr)
+
+    # ---- R05-3 canary scanner ----
+    def test_r05_3_canary_valid_synthetic_text_loads(self):
+        from canary_scan import load_canaries
+        loaded = load_canaries(self._canary_text())
+        self.assertEqual(sorted(loaded), ['canary-blob-strings', 'canary-derived-numbers',
+                                          'canary-numbers', 'canary-request-strings',
+                                          'canary-stems', 'canary-strings'])
+
+    def test_r05_3_canary_structure_matrix(self):
+        from canary_scan import load_canaries
+        secret = 'synthetic-secret-value-zz'
+        cases = [
+            ('duplicate section', lambda s: s + [('canary-strings', [secret])], 'canary-strings'),
+            ('empty section', lambda s: [(n, [] if n == 'canary-stems' else v) for n, v in s],
+             'canary-stems'),
+            ('missing section', lambda s: [(n, v) for n, v in s if n != 'canary-stems'],
+             'canary-stems'),
+            ('unknown section', lambda s: s + [('canary-mystery', [secret])], 'canary-mystery'),
+            ('unknown underscore section', lambda s: s + [('canary-extra_section', [secret])], 'canary-extra_section'),
+            ('duplicate line', lambda s: [(n, v + [v[0]] if n == 'canary-strings' else v)
+                                          for n, v in s], 'canary-strings'),
+        ]
+        for name, mutate, section in cases:
+            with self.subTest(variant=name):
+                with self.assertRaises(ValueError) as caught:
+                    load_canaries(self._canary_text(mutate))
+                self.assertIn(section, str(caught.exception))
+                self.assertNotIn(secret, str(caught.exception))
+                self.assertNotIn('synthetic-string-alpha', str(caught.exception))
+
+    def test_r05_3_canary_eof_header_refused(self):
+        from canary_scan import load_canaries
+        valid = self._canary_text()
+        for suffix in ('```canary-strings', '```canary-extra_section'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                load_canaries(valid + suffix)
+
+    def test_r05_3_canary_number_formats(self):
+        from canary_scan import load_canaries
+        cases = [
+            ('bad number', 'canary-numbers', ['111111', '222222', '333333', '12a34']),
+            ('too few six digit', 'canary-numbers', ['111111', '222222', '12.5']),
+            ('bad derived', 'canary-derived-numbers', ['123.45']),
+            ('bad derived text', 'canary-derived-numbers', ['synthetic-derived-zz']),
+        ]
+        for name, section, lines in cases:
+            text = self._canary_text(
+                lambda s, section=section, lines=lines:
+                [(n, lines if n == section else v) for n, v in s])
+            with self.subTest(variant=name):
+                with self.assertRaises(ValueError) as caught:
+                    load_canaries(text)
+                self.assertIn(section, str(caught.exception))
+                for line in lines:
+                    self.assertNotIn(line, str(caught.exception))
+
+    # ---- R05-14 pin: non-Windows junction guard skips and never spawns ----
+    def test_r05_14_junction_non_windows_skips_and_never_spawns(self):
+        import _junction
+
+        class FakeCase:
+            def skipTest(self, reason):
+                raise unittest.SkipTest(reason)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            link = str(Path(tmp, 'link'))
+            target = str(Path(tmp, 'target'))
+            with patch.object(os, 'name', 'posix'), \
+                    patch.object(subprocess, 'run') as spawn:
+                with self.assertRaises(unittest.SkipTest):
+                    _junction.make_junction(FakeCase(), link, target)
+            spawn.assert_not_called()
+
+    # ---- R06-1 equivalence consumer: structured approvals, observed unchanged ----
+    def test_r06_1_skip_tuples_accept_structured_records(self):
+        from ci_equivalence import _skip_tuples
+        result = _skip_tuples('suite_a', [dict(test='case_one', reason='because'),
+                                          dict(test='case_two', reason='other')])
+        self.assertEqual(result, Counter({('suite_a', 'case_one', 'because'): 1,
+                                          ('suite_a', 'case_two', 'other'): 1}))
+
+    def test_r06_1_skip_tuples_reject_malformed_structured_records(self):
+        from ci_equivalence import _skip_tuples
+        variants = [
+            [dict(test='case_one', reason='because', extra='x')],
+            [dict(test='case_one', reason='because', suite='other_suite')],
+            [dict(test='', reason='because')],
+            [dict(test='case_one', reason='')],
+            [dict(test=1, reason='because')],
+            [dict(test='case_one', reason=None)],
+            [dict(test='case_one')],
+            [dict(reason='because')],
+            [dict(test='case_one', reason='because'),
+             dict(test='case_one', reason='because')],
+            ['PBZ_SKIP {"test": "case_one", "reason": "because"}'],
+            ['case_one'],
+            [None],
+        ]
+        for records in variants:
+            with self.subTest(records=repr(records)[:70]), self.assertRaises(ValueError):
+                _skip_tuples('suite_a', records)
+
+    def test_r06_1_exact_matching_and_observed_format_unchanged(self):
+        from ci_equivalence import _row_skips, _skip_tuples
+        approved = _skip_tuples('suite_a', [dict(test='case_one', reason='because')])
+        observed = _row_skips('suite_a', {'skip_reasons': [
+            'PBZ_SKIP {"test": "case_one", "reason": "because"}']})
+        self.assertEqual(approved, observed)
+        for changed in ('PBZ_SKIP {"test": "case_one", "reason": "because more"}',
+                        'PBZ_SKIP {"test": "case_one_extra", "reason": "because"}',
+                        'PBZ_SKIP {"test": "case_on", "reason": "because"}',
+                        'PBZ_SKIP {"test": "case_one", "reason": "becaus"}'):
+            with self.subTest(changed=changed):
+                self.assertNotEqual(
+                    approved, _row_skips('suite_a', {'skip_reasons': [changed]}))
+        duplicated = _row_skips('suite_a', {'skip_reasons': [
+            'PBZ_SKIP {"test": "case_one", "reason": "because"}'] * 2})
+        self.assertEqual(duplicated[('suite_a', 'case_one', 'because')], 2)
+
+    # ---- R07-5 frozen contracts, direct validators ----
+    def test_r07_5_validate_inventory_doc_matrix(self):
+        from ci_manifest import validate_inventory_doc
+        additions = {'suites': [dict(id='suite_a', argv=['tests/test_suite_a.py'])]}
+        baseline = {'description': 'frozen', 'suites': additions['suites']}
+        self.assertEqual(validate_inventory_doc(additions, 'offline_additions.json'), additions)
+        self.assertEqual(validate_inventory_doc(baseline, 'offline_baseline.json'), baseline)
+        variants = [
+            ('offline_additions.json', dict(additions, extra=1)),
+            ('offline_additions.json', {}),
+            ('offline_additions.json', {'suites': {}}),
+            ('offline_additions.json', []),
+            ('offline_additions.json', {'suites': [dict(id='suite_a', argv=['x'], extra=1)]}),
+            ('offline_additions.json', {'suites': [dict(id='suite_a', argv=['x']),
+                                                   dict(id='suite_a', argv=['y'])]}),
+            ('offline_additions.json', {'suites': [dict(id='', argv=['x'])]}),
+            ('offline_additions.json', {'suites': [dict(id=1, argv=['x'])]}),
+            ('offline_additions.json', {'suites': [dict(id='suite_a', argv=[])]}),
+            ('offline_additions.json', {'suites': [dict(id='suite_a', argv=[1])]}),
+            ('offline_additions.json', {'suites': [dict(id='suite_a', argv=[''])]}),
+            ('offline_baseline.json', dict(baseline, extra=1)),
+            ('offline_baseline.json', {'description': 1, 'suites': []}),
+            ('offline_baseline.json', {'suites': []}),
+        ]
+        for label, doc in variants:
+            with self.subTest(label=label, doc=repr(doc)[:70]):
+                with self.assertRaises(ValueError) as caught:
+                    validate_inventory_doc(doc, label)
+                self.assertIn(label, str(caught.exception))
+
+    def test_r07_5_validate_suites_doc_matrix(self):
+        import math
+        from ci_manifest import validate_suites_doc
+        valid = [self._suite_row(), self._suite_row('suite_b', weight=2.5)]
+        self.assertEqual(validate_suites_doc(valid), valid)
+        variants = [
+            [dict(self._suite_row(), extra=1)],
+            [self._suite_row(), self._suite_row()],
+            [self._suite_row(windows='yes')],
+            [self._suite_row(engine=1)],
+            [self._suite_row(argv=[])],
+            [self._suite_row(argv=[1])],
+            [self._suite_row(argv=[''])],
+            [self._suite_row(id='')],
+            [dict(id='suite_a', argv=['x'], windows=False)],
+            {'suites': valid},
+            'not-a-list',
+        ]
+        for bad_weight in (True, math.nan, math.inf, '2', -1, 0):
+            variants.append([self._suite_row(weight=bad_weight)])
+        for doc in variants:
+            with self.subTest(doc=repr(doc)[:70]):
+                with self.assertRaises(ValueError) as caught:
+                    validate_suites_doc(doc)
+                self.assertIn('offline_suites', str(caught.exception))
+
+    def test_r07_5_validate_posix_doc_matrix(self):
+        from ci_manifest import validate_posix_doc
+        valid = {'tests': ['test_a.Case.test_one'],
+                 'exceptions': [dict(id='test_b.Case.test_two', owner='CI',
+                                     rationale='POSIX only')]}
+        self.assertEqual(validate_posix_doc(valid), valid)
+        variants = [
+            dict(valid, extra=1),
+            {'tests': valid['tests']},
+            {'tests': 'test_a.Case.test_one', 'exceptions': []},
+            {'tests': ['test_a.Case.test_one', 'test_a.Case.test_one'], 'exceptions': []},
+            {'tests': [''], 'exceptions': []},
+            {'tests': [1], 'exceptions': []},
+            {'tests': [], 'exceptions': [dict(id='x', owner='CI', rationale='r', extra=1)]},
+            {'tests': [], 'exceptions': [dict(id='x', owner='', rationale='r')]},
+            {'tests': [], 'exceptions': [dict(id='x', owner='CI')]},
+            {'tests': [], 'exceptions': [dict(id='x', owner='CI', rationale='r'),
+                                         dict(id='x', owner='CI', rationale='r')]},
+            {'tests': ['x'], 'exceptions': [dict(id='x', owner='CI', rationale='r')]},
+            [],
+        ]
+        for doc in variants:
+            with self.subTest(doc=repr(doc)[:70]):
+                with self.assertRaises(ValueError) as caught:
+                    validate_posix_doc(doc)
+                self.assertIn('posix_tests', str(caught.exception))
+
+    # ---- R07-5 controls exact keys and path boundary ----
+    def test_r07_5_controls_unknown_key_and_path_boundary(self):
+        entries = [self._suite_row()]
+        record = dict(id='injected-fixture', purpose='injected', reason='fixture',
+                      exit_code=91, argv=['tests/test_ci_registration.py'])
+        result, expected = controls(entries, [record], check_scripts=False)
+        self.assertIn('injected-fixture', expected)
+        with self.assertRaises(ValueError) as caught:
+            controls(entries, [dict(record, surprise=1)], check_scripts=False)
+        self.assertIn('surprise', str(caught.exception))
+        for path in (False, 0):
+            with self.subTest(path=repr(path)), self.assertRaises(ValueError):
+                controls(entries, path, check_scripts=False)
+        for path in (None, '', []):
+            with self.subTest(path=repr(path)):
+                result, expected = controls(entries, path, check_scripts=False)
+                self.assertEqual(result, entries)
+                self.assertEqual(expected, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'ci_controls.json')
+            path.write_text(json.dumps([record]), encoding='utf-8')
+            for supplied in (path, str(path)):
+                with self.subTest(supplied=type(supplied).__name__):
+                    _result, expected = controls(entries, supplied, check_scripts=False)
+                    self.assertIn('injected-fixture', expected)
+
+    # ---- R07-5 ingestion points ----
+    def test_r07_5_inventory_files_ingestion_rejects_malformed_docs(self):
+        import ci_equivalence
+        additions = {'suites': [dict(id='added_a', argv=['tests/test_added_a.py'])]}
+        baseline = {'description': 'frozen',
+                    'suites': [dict(id='base_a', argv=['tests/test_base_a.py'])]}
+        variants = [
+            ('additions extra key', dict(additions, extra=1), baseline),
+            ('additions row extra key',
+             {'suites': [dict(id='added_a', argv=['x'], extra=1)]}, baseline),
+            ('baseline extra key', additions, dict(baseline, extra=1)),
+            ('baseline duplicate id', additions,
+             {'description': 'frozen', 'suites': baseline['suites'] * 2}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'offline_additions.json').write_text(json.dumps(additions), encoding='utf-8')
+            (root / 'offline_baseline.json').write_text(json.dumps(baseline), encoding='utf-8')
+            with patch.object(ci_equivalence, 'BASELINE', root / 'offline_baseline.json'):
+                frozen, added = ci_equivalence._inventory_files()
+                self.assertEqual([row['id'] for row in frozen], ['base_a'])
+                self.assertEqual([row['id'] for row in added], ['added_a'])
+                for name, additions_doc, baseline_doc in variants:
+                    (root / 'offline_additions.json').write_text(
+                        json.dumps(additions_doc), encoding='utf-8')
+                    (root / 'offline_baseline.json').write_text(
+                        json.dumps(baseline_doc), encoding='utf-8')
+                    with self.subTest(variant=name), self.assertRaises(ValueError):
+                        ci_equivalence._inventory_files()
+
+    def test_r07_5_ci_manifest_load_rejects_extra_row_key(self):
+        rows = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        self.assertEqual(len(load()), len(rows))
+        rows[0] = dict(rows[0], surprise=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'offline_suites.json')
+            path.write_text(json.dumps(rows), encoding='utf-8')
+            with self.assertRaises(ValueError) as caught:
+                load(path)
+            self.assertIn('surprise', str(caught.exception))
+
+    def test_r07_5_run_posix_ingestion_rejects_malformed_posix_doc(self):
+        variants = [
+            dict(tests=['test_a.Case.test_one'], exceptions=[], extra=1),
+            dict(tests=['test_a.Case.test_one'],
+                 exceptions=[dict(id='test_a.Case.test_one', owner='CI', rationale='r')]),
+            dict(tests=['test_a.Case.test_one', 'test_a.Case.test_one'], exceptions=[]),
+        ]
+        for doc in variants:
+            with self.subTest(doc=repr(doc)[:70]), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tests_path = root / 'posix_tests.json'
+                report_path = root / 'posix.json'
+                tests_path.write_text(json.dumps(doc), encoding='utf-8')
+                proc = subprocess.run(
+                    [sys.executable, str(BASELINE.parent / 'run_posix.py'),
+                     '--tests', str(tests_path), '--report', str(report_path)],
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                report = json.loads(report_path.read_text(encoding='utf-8'))
+                self.assertIn('posix_tests', report.get('error', ''))
+
+    # ---- class-level matrix: exactly the proposal cells ----
+    def test_class_level_persisted_structure_matrix(self):
+        import math
+        from ci_weights import compute_weights
+
+        def validate_suites_doc(doc):
+            from ci_manifest import validate_suites_doc as validator
+            return validator(doc)
+
+        def load_canaries(text):
+            from canary_scan import load_canaries as loader
+            return loader(text)
+
+        def report(run, shard, seconds):
+            return dict(schema=1, run=dict(id=run, attempt='1'), shard=shard,
+                        sha='a' * 40,
+                        identity=dict(os='Linux-fixture', python='3.12', image='fixture'),
+                        executed=[dict(id='suite_a', seconds=seconds,
+                                       launched=True, exit_code=0)])
+
+        # ci_manifest validate/allocate weight cells.
+        self.assertTrue(allocate([self._suite_row(weight=2)], 1))
+        for bad in (True, math.nan, math.inf, '2', -1):
+            with self.subTest(cell='weight', value=repr(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    allocate([self._suite_row(weight=bad)], 1)
+                self.assertIn('suite_a', str(caught.exception))
+        for bad in (True, math.nan, math.inf, '2', -1):
+            with self.subTest(cell='validate weight', value=repr(bad)):
+                with self.assertRaises(ValueError):
+                    validate_suites_doc([self._suite_row(weight=bad)])
+        # ci_manifest suites doc cells.
+        with self.subTest(cell='suites doc valid control'):
+            self.assertEqual(validate_suites_doc([self._suite_row()]), [self._suite_row()])
+        for doc in ([dict(self._suite_row(), extra=1)],
+                    [self._suite_row(), self._suite_row()]):
+            with self.subTest(cell='suites doc', doc=repr(doc)[:50]), \
+                    self.assertRaises(ValueError):
+                validate_suites_doc(doc)
+        # ci_weights seconds cells.
+        valid_reports = [report(f'run-{i}', str(i % 2), 2) for i in range(3)]
+        self.assertEqual(compute_weights(valid_reports), {'suite_a': 2.0})
+        for bad in (True, math.nan, math.inf, '2', -1, 'missing'):
+            reports = [report(f'run-good-{i}', str(i % 2), value)
+                       for i, value in enumerate((1, 2))]
+            reports.append(report('run-cell', '0', 3))
+            if bad == 'missing':
+                del reports[-1]['executed'][0]['seconds']
+            else:
+                reports[-1]['executed'][0]['seconds'] = bad
+            with self.subTest(cell='seconds', value=repr(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    compute_weights(reports)
+                for named in ('run-cell', '1', 'suite_a'):
+                    self.assertIn(named, str(caught.exception))
+        # canary load_canaries cells.
+        with self.subTest(cell='canary valid control'):
+            self.assertEqual(len(load_canaries(self._canary_text())), 6)
+        canary_cases = [
+            (lambda s: s + [('canary-strings', ['synthetic-duplicate-zz'])], 'canary-strings'),
+            (lambda s: [(n, [] if n == 'canary-stems' else v) for n, v in s], 'canary-stems'),
+            (lambda s: [(n, v) for n, v in s if n != 'canary-stems'], 'canary-stems'),
+            (lambda s: s + [('canary-mystery', ['synthetic-unknown-zz'])], 'canary-mystery'),
+        ]
+        for mutate, section in canary_cases:
+            with self.subTest(cell='canary', section=section):
+                with self.assertRaises(ValueError) as caught:
+                    load_canaries(self._canary_text(mutate))
+                self.assertIn(section, str(caught.exception))
+                self.assertNotIn('synthetic-duplicate-zz', str(caught.exception))
+                self.assertNotIn('synthetic-unknown-zz', str(caught.exception))
+
+    def test_class_two_document_late_invalid_baseline_refused_before_downstream(self):
+        import ci_equivalence
+        additions = {'suites': [dict(id='added_a', argv=['tests/test_added_a.py'])]}
+        valid_rows = [dict(id=f'base_{i}', argv=[f'tests/test_base_{i}.py'])
+                      for i in range(98)]
+        baseline = {'description': 'frozen', 'suites': valid_rows}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'offline_additions.json').write_text(json.dumps(additions), encoding='utf-8')
+            (root / 'offline_baseline.json').write_text(json.dumps(baseline), encoding='utf-8')
+            with patch.object(ci_equivalence, 'BASELINE', root / 'offline_baseline.json'), \
+                    patch.object(ci_equivalence, 'controls',
+                                 wraps=ci_equivalence.controls) as downstream:
+                snapshot = ci_equivalence.Snapshot()
+                snapshot.declared(None)
+                downstream.assert_called()
+                downstream.reset_mock()
+                late = {'description': 'frozen',
+                        'suites': valid_rows + [dict(id='base_late', argv=[])]}
+                (root / 'offline_baseline.json').write_text(json.dumps(late), encoding='utf-8')
+                with self.assertRaises(ValueError) as caught:
+                    ci_equivalence.Snapshot().declared(None)
+                message = str(caught.exception)
+                self.assertIn('offline_baseline', message)
+                self.assertIn('98', message)
+                downstream.assert_not_called()
 
 
 if __name__ == '__main__':

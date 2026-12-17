@@ -1002,8 +1002,9 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         plat = "windows" if sys.platform == "win32" else "posix"
         manifest_data = json.loads((SKILL / "tests" / "offline_skips.json").read_text(encoding="utf-8"))
         
-        for suite_id, lines in manifest_data.get(plat, {}).items():
-            (sidecars_dir / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for suite_id, records in manifest_data.get(plat, {}).items():
+            lines = ['PBZ_SKIP ' + json.dumps(record) for record in records]
+            (sidecars_dir / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
         (sidecars_dir / "provenance.json").write_text(
             json.dumps({"sha": "1" * 40, "platform": plat, "exit_code": 0, "status": "passed"}),
@@ -1024,7 +1025,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         # Construct synthetic manifest
         custom_skill = self.test_root / "skill"
         (custom_skill / "tests").mkdir(parents=True)
-        manifest_data = {"windows": {"mcp": [f'PBZ_SKIP {{"test": "{test_a}", "reason": "reason"}}']}}
+        manifest_data = {"windows": {"mcp": [{"test": test_a, "reason": "reason"}]}}
         (custom_skill / "tests" / "offline_skips.json").write_text(json.dumps(manifest_data), encoding="utf-8")
 
         # Sidecar with test_b
@@ -1051,8 +1052,9 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         plat = "windows" if sys.platform == "win32" else "posix"
         manifest_data = json.loads((SKILL / "tests" / "offline_skips.json").read_text(encoding="utf-8"))
 
-        for suite_id, lines in manifest_data.get(plat, {}).items():
-            (sidecars_dir / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for suite_id, records in manifest_data.get(plat, {}).items():
+            lines = ['PBZ_SKIP ' + json.dumps(record) for record in records]
+            (sidecars_dir / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
         # 1. Stale run SHA in provenance.json
         (sidecars_dir / "provenance.json").write_text(json.dumps({"sha": "0" * 40, "platform": plat}), encoding="utf-8")
@@ -1165,8 +1167,9 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         # 4. Unexpected extra suite (including unauthorized suite and 'all.skips.jsonl')
         sidecars_extra = self.test_root / "sidecars_extra"
         sidecars_extra.mkdir()
-        for suite_id, lines in manifest_data.get(plat, {}).items():
-            (sidecars_extra / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for suite_id, records in manifest_data.get(plat, {}).items():
+            lines = ['PBZ_SKIP ' + json.dumps(record) for record in records]
+            (sidecars_extra / f"{suite_id}.skips.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         (sidecars_extra / "unauthorized_suite.skips.jsonl").write_text('PBZ_SKIP {"test": "x", "reason": "y"}\n', encoding="utf-8")
         (sidecars_extra / "provenance.json").write_text(
             json.dumps({"sha": "1" * 40, "platform": plat, "exit_code": 0, "status": "passed"}),
@@ -3981,7 +3984,8 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
 
     def test_serial_artifact_multiset_matches(self):
         line = 'PBZ_SKIP {"reason": "because", "test": "case_one"}'
-        skill = self._skip_skill({"windows": {"suite_a": [line]}, "posix": {}})
+        record = {"test": "case_one", "reason": "because"}
+        skill = self._skip_skill({"windows": {"suite_a": [record]}, "posix": {}})
         sha = "a" * 40
         body = {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,
@@ -4046,7 +4050,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         wrong = self.test_root / "serial-wrong-os"
         self._write_serial(wrong, {"schema": 1, "shard": "serial", "sha": sha, "ok": True, "identity": {"os": "Windows-10"}, "executed": [{"id": "s", "exit_code": 0, "error": None, "skip_reasons": []}]}, "posix")
         self.assertEqual(doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=wrong, expected_sha=sha, platform="posix")["reason"], "PLATFORM_MISMATCH")
-        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s"}, {"id": "other"}]), encoding="utf-8")
+        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s", "argv": ["tests/test_s.py"], "windows": False, "engine": False}, {"id": "other", "argv": ["tests/test_other.py"], "windows": False, "engine": False}]), encoding="utf-8")
         missing = self.test_root / "serial-missing-suite"
         self._write_serial(missing, {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,
@@ -4122,7 +4126,9 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             suite_id = entry["id"]
             executed.append({
                 "id": suite_id, "exit_code": 0, "error": None,
-                "skip_reasons": list(skip_map.get(suite_id, [])), "launched": True,
+                "skip_reasons": ['PBZ_SKIP ' + json.dumps(record)
+                                 for record in skip_map.get(suite_id, [])],
+                "launched": True,
             })
         return {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,
@@ -4199,7 +4205,8 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
     def test_sidecar_duplicate_skip_cannot_pass(self):
         """Legacy sidecars compare as multisets: duplicating one approved skip record is a mismatch."""
         line = 'PBZ_SKIP {"test": "case_one", "reason": "because"}'
-        skill = self._skip_skill({"windows": {"suite_a": [line]}, "posix": {"suite_a": [line]}})
+        record = {"test": "case_one", "reason": "because"}
+        skill = self._skip_skill({"windows": {"suite_a": [record]}, "posix": {"suite_a": [record]}})
         exact = self.test_root / "sidecar-exact"
         exact.mkdir()
         (exact / "suite_a.skips.jsonl").write_text(line + "\n", encoding="utf-8")
@@ -4213,12 +4220,20 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertEqual(dup_sk["reason"], "UNEXPECTED_SKIPS")
 
     def test_sidecar_dropped_duplicate_cannot_pass(self):
-        """Legacy sidecars compare as multisets: dropping one copy of a twice-approved skip record is a mismatch."""
+        """Legacy sidecars compare as multisets: dropping the approved skip record is a mismatch.
+
+        A twice-approved record is refused as a malformed manifest under
+        R06-1 duplicate-approval rejection, so the dropped copy is the
+        single approved record.
+        """
         line = 'PBZ_SKIP {"test": "case_one", "reason": "because"}'
-        skill = self._skip_skill({"windows": {"suite_a": [line, line]}, "posix": {"suite_a": [line, line]}})
+        line2 = 'PBZ_SKIP {"test": "case_two", "reason": "because"}'
+        record = {"test": "case_one", "reason": "because"}
+        record2 = {"test": "case_two", "reason": "because"}
+        skill = self._skip_skill({"windows": {"suite_a": [record, record2]}, "posix": {"suite_a": [record, record2]}})
         exact = self.test_root / "sidecar-exact-twice"
         exact.mkdir()
-        (exact / "suite_a.skips.jsonl").write_text(line + "\n" + line + "\n", encoding="utf-8")
+        (exact / "suite_a.skips.jsonl").write_text(line + "\n" + line2 + "\n", encoding="utf-8")
         ok = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=exact, platform="windows")
         self.assertEqual(ok["status"], "match")
         dropped = self.test_root / "sidecar-dropped"
@@ -4253,8 +4268,9 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
     def test_legacy_sidecars_without_lane_fail_closed(self):
         """Helper-level: legacy sidecars with no lane source return unknown PRODUCER_PLATFORM_UNKNOWN, not a reviewer-OS match."""
         line = 'PBZ_SKIP {"test": "case_one", "reason": "because"}'
+        record = {"test": "case_one", "reason": "because"}
         plat = "windows" if sys.platform == "win32" else "posix"
-        skill = self._skip_skill({plat: {"suite_a": [line]}})
+        skill = self._skip_skill({plat: {"suite_a": [record]}})
         sidecars = self.test_root / "sidecar-laneless"
         sidecars.mkdir()
         (sidecars / "suite_a.skips.jsonl").write_text(line + "\n", encoding="utf-8")
@@ -4624,6 +4640,149 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
              patch.object(doctor.os, "access", return_value=True), \
              patch.object(doctor, "_run_git", side_effect=[(0, ".git/hooks/pre-push"), (1, "")]):
             self.assertEqual(doctor.get_hook_mode(self.test_root), "full")
+
+    # PKG-T2-07 R06-1/R07-5 doctor consumers. Synthetic skill trees only.
+    def _t207_skill(self, name, manifest):
+        skill = self.test_root / name
+        (skill / "tests").mkdir(parents=True)
+        (skill / "tests" / "offline_skips.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        return skill
+
+    def _t207_sidecars(self, name, lines=None):
+        sidecars = self.test_root / name
+        sidecars.mkdir()
+        (sidecars / "suite_a.skips.jsonl").write_text(
+            "\n".join(lines or []) + ("\n" if lines else ""), encoding="utf-8")
+        (sidecars / "provenance.json").write_text(json.dumps(
+            {"sha": "1" * 40, "platform": "windows", "exit_code": 0,
+             "status": "passed"}), encoding="utf-8")
+        return sidecars
+
+    def test_r06_1_doctor_structured_manifest_matches_observed_sidecar(self):
+        skill = self._t207_skill("t207-structured", {"windows": {"suite_a": [
+            {"test": "case_one", "reason": "because"}]}, "posix": {}})
+        sidecars = self._t207_sidecars(
+            "t207-structured-sidecars",
+            ['PBZ_SKIP {"test": "case_one", "reason": "because"}'])
+        sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=sidecars,
+                                     platform="windows")
+        self.assertEqual(sk["status"], "match")
+        self.assertIsNone(sk["reason"])
+        self.assertEqual(sk["approved_count"], 1)
+        self.assertEqual(sk["observed_count"], 1)
+
+    def test_r06_1_doctor_rejects_malformed_structured_manifest(self):
+        variants = [
+            [{"test": "case_one", "reason": "because", "extra": "x"}],
+            [{"test": "case_one", "reason": "because", "suite": "other_suite"}],
+            [{"test": "", "reason": "because"}],
+            [{"test": "case_one", "reason": ""}],
+            [{"test": 1, "reason": "because"}],
+            [{"test": "case_one", "reason": None}],
+            [{"test": "case_one"}],
+            [{"reason": "because"}],
+            [{"test": "case_one", "reason": "because"},
+             {"test": "case_one", "reason": "because"}],
+            ['PBZ_SKIP {"test": "case_one", "reason": "because"}'],
+            ["case_one"],
+            [None],
+        ]
+        for index, records in enumerate(variants):
+            skill = self._t207_skill(f"t207-bad-{index}",
+                                     {"windows": {"suite_a": records}, "posix": {}})
+            sidecars = self._t207_sidecars(
+                f"t207-bad-sidecars-{index}",
+                ['PBZ_SKIP {"test": "case_one", "reason": "because"}'])
+            with self.subTest(records=repr(records)[:70]):
+                sk = doctor.get_skips_status(
+                    skill_dir=skill, observed_sidecars_dir=sidecars, platform="windows")
+                self.assertEqual(sk["status"], "unknown")
+                self.assertEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r06_1_doctor_exact_matching_changed_and_substring(self):
+        skill = self._t207_skill("t207-exact", {"windows": {"suite_a": [
+            {"test": "case_one", "reason": "because"}]}, "posix": {}})
+        for index, line in enumerate((
+                'PBZ_SKIP {"test": "case_one", "reason": "because more"}',
+                'PBZ_SKIP {"test": "case_one_extra", "reason": "because"}',
+                'PBZ_SKIP {"test": "case_on", "reason": "because"}',
+                'PBZ_SKIP {"test": "case_one", "reason": "becaus"}')):
+            sidecars = self._t207_sidecars(f"t207-exact-sidecars-{index}", [line])
+            with self.subTest(line=line):
+                sk = doctor.get_skips_status(
+                    skill_dir=skill, observed_sidecars_dir=sidecars, platform="windows")
+                self.assertEqual(sk["status"], "mismatch")
+                self.assertNotEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r07_5_doctor_suites_reader_rejects_malformed_suites_doc(self):
+        sha = "a" * 40
+        valid_row = {"id": "s", "argv": ["tests/test_s.py"],
+                     "windows": False, "engine": False}
+        variants = [
+            [dict(valid_row, surprise=1)],
+            [valid_row, dict(valid_row)],
+            [dict(valid_row, windows="yes")],
+            [dict(valid_row, engine=1)],
+            [dict(valid_row, argv=[])],
+            [dict(valid_row, argv=[1])],
+            [{"id": "s"}],
+            {"suites": [valid_row]},
+        ]
+        for index, doc in enumerate([ [valid_row], *variants]):
+            skill = self._t207_skill(f"t207-suites-{index}",
+                                     {"windows": {}, "posix": {}})
+            (skill / "tests" / "offline_suites.json").write_text(
+                json.dumps(doc), encoding="utf-8")
+            folder = self.test_root / f"t207-suites-evidence-{index}"
+            self._write_serial(folder, {
+                "schema": 1, "shard": "serial", "sha": sha, "ok": True,
+                "scan": {"completed": True, "ok": True},
+                "run": {"id": "9", "attempt": "1", "workflow": "tests"},
+                "executed": [{"id": "s", "exit_code": 0, "error": None,
+                              "skip_reasons": [], "launched": True}],
+            }, "posix")
+            sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder,
+                                         expected_sha=sha, platform="posix")
+            with self.subTest(doc=repr(doc)[:70]):
+                if index == 0:
+                    self.assertEqual(sk["status"], "match")
+                else:
+                    self.assertEqual(sk["status"], "unknown")
+                    self.assertEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r07_5_doctor_posix_reader_rejects_malformed_posix_doc(self):
+        valid = {"tests": ["test_a.Case.test_one"], "exceptions": []}
+        variants = [
+            dict(valid, extra=1),
+            {"tests": ["test_a.Case.test_one"],
+             "exceptions": [{"id": "test_a.Case.test_one", "owner": "CI",
+                             "rationale": "r"}]},
+            {"tests": ["test_a.Case.test_one", "test_a.Case.test_one"],
+             "exceptions": []},
+            {"tests": ["test_a.Case.test_one"],
+             "exceptions": [{"id": "test_b.Case.test_two", "owner": "CI",
+                             "rationale": "r", "extra": 1}]},
+            {"tests": ["test_a.Case.test_one"]},
+        ]
+        for index, doc in enumerate([valid, *variants]):
+            skill = self.test_root / f"t207-posix-skill-{index}"
+            (skill / "tests").mkdir(parents=True)
+            (skill / "tests" / "posix_tests.json").write_text(
+                json.dumps(doc), encoding="utf-8")
+            candidate = self.test_root / f"t207-posix-evidence-{index}"
+            candidate.mkdir()
+            (candidate / "posix.json").write_text(json.dumps({
+                "schema": 1, "lane": "posix", "os": "Linux-6", "passed": True,
+                "tests": [{"id": "test_a.Case.test_one", "outcome": "passed"}],
+            }), encoding="utf-8")
+            result = doctor._posix_lane_report(candidate, skill_dir=skill)
+            with self.subTest(doc=repr(doc)[:70]):
+                if index == 0:
+                    self.assertEqual(result["status"], "verified")
+                else:
+                    self.assertEqual(result["status"], "unknown")
+                    self.assertEqual(result["reason"], "PARSE_ERROR")
 
 
 if __name__ == "__main__":

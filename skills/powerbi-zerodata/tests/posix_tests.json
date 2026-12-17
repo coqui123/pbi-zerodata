@@ -2,6 +2,9 @@
   "tests": [
     "test_mcp.GitHookTests.test_chain_bytes_args_stdin_and_status",
     "test_mcp.GitHookTests.test_non_executable_host_is_ignored",
+    "test_mcp.GitHookTests.test_chain_reinstall_repairs_wrapper_exec_and_warns_disabled_host",
+    "test_mcp.GitHookTests.test_preflight_mutation_aborts_without_changes_and_cleans_lock",
+    "test_mcp.GitHookTests.test_preexisting_installer_lock_fails_closed_and_is_preserved",
     "test_mcp.InstallerTransactionTests.test_atomic_text_preserves_mode_and_symlink",
     "test_mcp.InstallerTransactionTests.test_posix_lock_timeout_is_named_conflict",
     "test_mcp.InstallerTransactionTests.test_absent_noop_holder_removes_parents_before_waiter_retries",

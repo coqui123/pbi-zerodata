@@ -7,7 +7,8 @@ from collections import Counter
 import json
 from pathlib import Path
 import statistics
-from ci_manifest import BASELINE, controls, allocate, MANIFEST
+from ci_manifest import (BASELINE, controls, allocate, MANIFEST,
+                         validate_inventory_doc)
 
 # Stage vocabulary of compare() and serial_inventory(). The ValueError collecting their violations carries the stages
 # that completed as `checks` and those skipped behind a failed prerequisite as `checks_blocked`.
@@ -17,16 +18,62 @@ _SKIP_INVENTORIES = {}
 
 
 def _skip_inventory():
-    """The approved skip baseline beside BASELINE, read on first use (never at import) and cached by resolved path."""
+    """The approved skip baseline beside BASELINE, read on first use (never at import) and cached by resolved path.
+
+    The whole document is validated on first read (R06-1): platform mapping
+    of suite to structured approval records, each suite's records strict.
+    """
     path = (BASELINE.parent / 'offline_skips.json').resolve()
     if path not in _SKIP_INVENTORIES:
-        _SKIP_INVENTORIES[path] = json.loads(path.read_text(encoding='utf-8'))
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(doc, dict):
+            raise ValueError('offline_skips.json: document must be an object')
+        for platform, suites in doc.items():
+            if not isinstance(suites, dict):
+                raise ValueError(
+                    f'offline_skips.json: platform {platform!r} must map '
+                    'suite IDs to approval records')
+            for suite, records in suites.items():
+                _skip_tuples(suite, records)
+        _SKIP_INVENTORIES[path] = doc
     return _SKIP_INVENTORIES[path]
 
 
-# The PBZ_SKIP prefix is retained only in the checked-in allowlist for compatibility
-# with the source-inventory test; observed skips come from the JSONL sidecar, never from stdout.
-def _skip_tuples(name, reasons):
+def _skip_tuples(name, records):
+    """Approved skips for one suite as exact (suite, test, reason) tuples.
+
+    R06-1: approvals are structured {"test": ..., "reason": ...} records
+    with exactly those keys and non-empty string values; a record-supplied
+    suite override, a duplicate approval, or a legacy serialized
+    "PBZ_SKIP {...}" string is refused. Observed skips keep their
+    PBZ_SKIP string form and go through _observed_skip_tuples instead.
+    """
+    if not isinstance(records, list):
+        raise ValueError(
+            f'offline_skips.json: approvals for suite {name!r} must be a list')
+    result = Counter()
+    for index, record in enumerate(records):
+        if (not isinstance(record, dict)
+                or set(record) != {'test', 'reason'}
+                or not isinstance(record['test'], str)
+                or not record['test'].strip()
+                or not isinstance(record['reason'], str)
+                or not record['reason'].strip()):
+            raise ValueError(
+                f'offline_skips.json: approval {index} for suite {name!r} '
+                'must be an object with exactly non-empty string test '
+                'and reason')
+        key = (name, record['test'], record['reason'])
+        if key in result:
+            raise ValueError(
+                f'offline_skips.json: duplicate approval for suite '
+                f'{name!r} test {record["test"]!r}')
+        result[key] += 1
+    return result
+
+
+def _observed_skip_tuples(name, reasons):
+    """Observed skip_reasons in their unchanged PBZ_SKIP string form."""
     result = Counter()
     for entry in reasons:
         record = entry
@@ -48,12 +95,18 @@ def _row_skips(name, row):
     value = row['skip_reasons']
     if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
         raise ValueError(name + ': invalid skip_reasons')
-    return _skip_tuples(name, value)
+    return _observed_skip_tuples(name, value)
 
 
 def _inventory_files():
-    frozen = json.loads(BASELINE.read_text(encoding='utf-8'))['suites']
-    additions = json.loads((BASELINE.parent / 'offline_additions.json').read_text(encoding='utf-8'))['suites']
+    # R07-5: both inventory documents are shape-validated at ingestion,
+    # before any allocation or downstream comparison consumes them.
+    additions = validate_inventory_doc(
+        json.loads((BASELINE.parent / 'offline_additions.json').read_text(encoding='utf-8')),
+        'offline_additions.json')['suites']
+    frozen = validate_inventory_doc(
+        json.loads(BASELINE.read_text(encoding='utf-8')),
+        'offline_baseline.json')['suites']
     rows = frozen + additions
     if len({e['id'] for e in rows}) != len(rows):
         raise ValueError('duplicate baseline/addition suite')

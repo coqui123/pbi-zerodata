@@ -37,35 +37,319 @@ def _matches(value, schema, defs):
         return False
 
 
-def _closed(value, schema, defs):
-    """Project unknown keys recursively; reject wrong types on known keys."""
+# S01-6: response-independent schema-support check. The contract schema is
+# validated as a whole (document root and every $defs node, referenced or
+# not) before any projection, against the context-transition table below.
+# Anything outside the supported subset is refused (ENGINE_UNAVAILABLE)
+# instead of being silently ignored by the evaluator.
+#
+# Contexts: PROJECTION (root, $defs values, properties values in projection,
+# additionalProperties schema, items, prefixItems elements, union options in
+# projection), CONDITION (if and not subtrees), BRANCH (then, else, union
+# rest). Transitions: if/not enter CONDITION from any context; then/else
+# enter BRANCH from any context; union options inherit the current context
+# (BRANCH anyOf options stay BRANCH, BRANCH oneOf is rejected); properties
+# values, additionalProperties schema, items and prefixItems enter
+# PROJECTION and are only accepted in PROJECTION, except properties in
+# CONDITION whose values are CONDITION matchers.
+_PROJECTION = "PROJECTION"
+_CONDITION = "CONDITION"
+_BRANCH = "BRANCH"
+_ANNOTATIONS = {"description", "title"}
+_ROOT_META = {"$schema", "$id", "$defs"}
+_ALLOWED = {
+    _PROJECTION: {"$ref", "anyOf", "oneOf", "not", "if", "then", "else", "type",
+                  "const", "enum", "minLength", "maxLength", "pattern", "minimum",
+                  "maximum", "minProperties", "maxProperties", "required",
+                  "properties", "additionalProperties", "minItems", "maxItems",
+                  "prefixItems", "items"},
+    _CONDITION: {"properties", "required", "const", "enum", "type", "not",
+                 "anyOf", "oneOf", "if", "then", "else", "minProperties",
+                 "maxProperties"},
+    _BRANCH: {"not", "required", "minProperties", "maxProperties", "if",
+              "then", "else", "anyOf"},
+}
+_SCHEMA_TYPES = {"object", "array", "string", "integer", "boolean", "null", "number"}
+_REF_RX = re.compile(r"\A#/\$defs/([^/]+)\Z")
+
+
+def _unsupported():
+    raise ValueError("unsupported")
+
+
+def _json_equal(a, b) -> bool:
+    """Recursive JSON equality: numeric equivalence without lossy float
+    conversion (Python int/float comparison is exact), bool distinct from
+    number at any depth."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if type(a) in (int, float) and type(b) in (int, float):
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def _valid_json_value(value) -> bool:
+    if value is None or isinstance(value, (bool, str, int)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_valid_json_value(v) for v in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _valid_json_value(v)
+                   for k, v in value.items())
+    return False
+
+
+def _ref_name(ref, defs) -> str:
+    if not isinstance(ref, str):
+        _unsupported()
+    m = _REF_RX.match(ref)
+    if not m or m.group(1) not in defs:
+        _unsupported()
+    return m.group(1)
+
+
+def _check_schema(schema, context, defs, visited, root=False):
+    if not isinstance(schema, dict):
+        _unsupported()
+    # Retain strong references: synthesized union-rest dicts are temporaries,
+    # and id() reuse after freeing would let a later rest skip validation.
+    if any(s is schema and c == context and r == root for s, c, r in visited):
+        return
+    visited.append((schema, context, root))
+    allowed = _ALLOWED[context] | _ANNOTATIONS | (_ROOT_META if root else set())
+    if any(k not in allowed for k in schema):
+        _unsupported()
+    if "anyOf" in schema and "oneOf" in schema:
+        _unsupported()
+    if ("then" in schema or "else" in schema) and "if" not in schema:
+        _unsupported()
+    meta = _ROOT_META if root else set()
     if "$ref" in schema:
-        return _closed(value, defs[schema["$ref"].rsplit("/", 1)[-1]], defs)
-    if "anyOf" in schema or "oneOf" in schema:
-        key = "anyOf" if "anyOf" in schema else "oneOf"
-        rest = {k: v for k, v in schema.items() if k != key}
+        if set(schema) - {"$ref"} - _ANNOTATIONS - meta:
+            _unsupported()
+        _check_schema(defs[_ref_name(schema["$ref"], defs)], _PROJECTION,
+                      defs, visited)
+        return
+    union = "anyOf" if "anyOf" in schema else "oneOf" if "oneOf" in schema else None
+    if union is not None:
+        options = schema[union]
+        if not isinstance(options, list) or not options:
+            _unsupported()
+        for option in options:
+            _check_schema(option, context, defs, visited)
+        # Union rest (siblings other than the union key, annotations and, at
+        # the document root, metadata) is a BRANCH matcher against the
+        # original value; projection-bearing rest is refused here.
+        rest = {k: v for k, v in schema.items()
+                if k != union and k not in _ANNOTATIONS and k not in meta}
+        if rest:
+            _check_schema(rest, _BRANCH, defs, visited)
+        return
+    for kw, val in schema.items():
+        if kw in _ANNOTATIONS or kw in meta:
+            continue
+        if kw == "type":
+            types = [val] if isinstance(val, str) else val
+            if (not isinstance(types, list) or not types
+                    or any(not isinstance(t, str) or t not in _SCHEMA_TYPES for t in types)
+                    or len(set(types)) != len(types)):
+                _unsupported()
+        elif kw == "required":
+            if (not isinstance(val, list)
+                    or any(not isinstance(r, str) for r in val)
+                    or len(set(val)) != len(val)):
+                _unsupported()
+        elif kw == "const":
+            if not _valid_json_value(val):
+                _unsupported()
+        elif kw == "enum":
+            if not isinstance(val, list) or not val:
+                _unsupported()
+            if any(not _valid_json_value(v) for v in val):
+                _unsupported()
+            for i in range(len(val)):
+                if any(_json_equal(val[i], val[j]) for j in range(i + 1, len(val))):
+                    _unsupported()
+        elif kw in ("minimum", "maximum"):
+            if isinstance(val, bool) or type(val) not in (int, float):
+                _unsupported()
+            if isinstance(val, float) and not math.isfinite(val):
+                _unsupported()
+        elif kw in ("minLength", "maxLength", "minItems", "maxItems",
+                    "minProperties", "maxProperties"):
+            if type(val) is not int or val < 0:
+                _unsupported()
+        elif kw == "pattern":
+            if not isinstance(val, str):
+                _unsupported()
+            try:
+                re.compile(val)
+            except (re.error, OverflowError):
+                _unsupported()
+        elif kw == "properties":
+            if not isinstance(val, dict):
+                _unsupported()
+            child = _CONDITION if context == _CONDITION else _PROJECTION
+            for sub in val.values():
+                _check_schema(sub, child, defs, visited)
+        elif kw == "additionalProperties":
+            if isinstance(val, bool):
+                pass
+            elif isinstance(val, dict):
+                _check_schema(val, _PROJECTION, defs, visited)
+            else:
+                _unsupported()
+        elif kw == "items":
+            _check_schema(val, _PROJECTION, defs, visited)
+        elif kw == "prefixItems":
+            if not isinstance(val, list) or not val:
+                _unsupported()
+            for sub in val:
+                _check_schema(sub, _PROJECTION, defs, visited)
+        elif kw in ("if", "not"):
+            _check_schema(val, _CONDITION, defs, visited)
+        elif kw in ("then", "else"):
+            _check_schema(val, _BRANCH, defs, visited)
+        else:  # pragma: no cover - allowed-key check above is exhaustive
+            _unsupported()
+
+
+def _ref_targets(schema, context, defs, out):
+    """$ref targets reachable without passing a consuming location
+    (properties value in PROJECTION, additionalProperties schema, items,
+    prefixItems). Non-consuming locations are $ref itself, if/not/then/else,
+    union options and union rest."""
+    if not isinstance(schema, dict):
+        return
+    if "$ref" in schema:
+        out.add(_ref_name(schema["$ref"], defs))
+        return
+    union = "anyOf" if "anyOf" in schema else "oneOf" if "oneOf" in schema else None
+    if union is not None:
+        for option in schema.get(union) or []:
+            _ref_targets(option, context, defs, out)
+        rest = {k: v for k, v in schema.items()
+                if k != union and k not in _ANNOTATIONS and k not in _ROOT_META}
+        if rest:
+            _ref_targets(rest, _BRANCH, defs, out)
+        return
+    for kw, val in schema.items():
+        if kw in ("if", "not"):
+            _ref_targets(val, _CONDITION, defs, out)
+        elif kw in ("then", "else"):
+            _ref_targets(val, _BRANCH, defs, out)
+        elif kw == "properties" and context == _CONDITION and isinstance(val, dict):
+            for sub in val.values():
+                _ref_targets(sub, _CONDITION, defs, out)
+        # properties in PROJECTION, additionalProperties, items and
+        # prefixItems consume a level of the value: cycles through them
+        # terminate on finite responses and are accepted.
+
+
+def _check_document(schema):
+    if not isinstance(schema, dict):
+        _unsupported()
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or any(not isinstance(n, dict) for n in defs.values()):
+        _unsupported()
+    for kw in ("$schema", "$id"):
+        if kw in schema and not isinstance(schema[kw], str):
+            _unsupported()
+    visited = []
+    _check_schema(schema, _PROJECTION, defs, visited, root=True)
+    for node in defs.values():
+        _check_schema(node, _PROJECTION, defs, visited)
+    # A $ref cycle that never passes a consuming location can never
+    # terminate; reject it with a 3-colour DFS over the def graph, separate
+    # from the memoized structure check so a def first reached through a
+    # consuming edge cannot mask a non-consuming cycle.
+    edges = {}
+    for name, node in defs.items():
+        targets = set()
+        _ref_targets(node, _PROJECTION, defs, targets)
+        edges[name] = targets
+    color = {}  # absent white, 1 grey (on stack), 2 black (done)
+    for start in edges:
+        if color.get(start):
+            continue
+        stack = [(start, iter(sorted(edges[start])))]
+        color[start] = 1
+        while stack:
+            node, it = stack[-1]
+            advanced = False
+            for nxt in it:
+                if color.get(nxt) == 1:
+                    _unsupported()
+                if not color.get(nxt):
+                    color[nxt] = 1
+                    stack.append((nxt, iter(sorted(edges.get(nxt, ())))))
+                    advanced = True
+                    break
+            if not advanced:
+                color[node] = 2
+                stack.pop()
+    return defs
+
+
+def _resolve(schema, defs):
+    seen = set()
+    while isinstance(schema, dict) and "$ref" in schema:
+        if id(schema) in seen:
+            raise ValueError("union")
+        seen.add(id(schema))
+        schema = defs[_ref_name(schema["$ref"], defs)]
+    return schema
+
+
+def _closed(value, schema, defs):
+    """Project unknown keys recursively; reject wrong types on known keys.
+    The schema has passed _check_document; anything unexpected still
+    refuses closed."""
+    if not isinstance(schema, dict):
+        raise ValueError("unsupported")
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("number")
+    if any(k not in _ALLOWED[_PROJECTION] | _ANNOTATIONS | _ROOT_META for k in schema):
+        raise ValueError("unsupported")
+    if "$ref" in schema:
+        return _closed(value, defs[_ref_name(schema["$ref"], defs)], defs)
+    if "anyOf" in schema and "oneOf" in schema:
+        raise ValueError("unsupported")
+    union = "anyOf" if "anyOf" in schema else "oneOf" if "oneOf" in schema else None
+    if union is not None:
+        rest = {k: v for k, v in schema.items()
+                if k != union and k not in _ANNOTATIONS and k not in _ROOT_META}
+        if rest:
+            _closed(value, rest, defs)  # BRANCH matcher on the original value
         matched = []
-        for option in schema.get(key, []):
-            if not isinstance(option, dict):
-                continue
-            if key == "oneOf" and isinstance(value, dict):
-                if (option.get("additionalProperties") is False and "properties" in option
-                        and any(k not in option["properties"] for k in value)):
-                    continue
-                if any(k not in value for k in option.get("required", [])):
-                    continue
+        for option in schema[union]:
+            if union == "oneOf" and isinstance(value, dict):
+                # Exactness sees through $ref options: a closed option does
+                # not match a value carrying keys it does not declare.
+                resolved = _resolve(option, defs)
+                if isinstance(resolved, dict):
+                    if (resolved.get("additionalProperties") is False
+                            and "properties" in resolved
+                            and any(k not in resolved["properties"] for k in value)):
+                        continue
+                    if any(k not in value for k in resolved.get("required", [])):
+                        continue
             try:
                 matched.append(_closed(value, option, defs))
             except ValueError:
                 pass
-            if key == "anyOf" and matched:
+            if union == "anyOf" and matched:
                 break  # anyOf keeps first-success evaluation, as before
-        if key == "oneOf" and len(matched) != 1:
+        if union == "oneOf" and len(matched) != 1:
             raise ValueError("union")
         if not matched:
             raise ValueError("union")
-        if rest:
-            _closed(value, rest, defs)
         return matched[0]
     if "not" in schema and _matches(value, schema["not"], defs):
         raise ValueError("not")
@@ -73,31 +357,37 @@ def _closed(value, schema, defs):
         branch = "then" if _matches(value, schema["if"], defs) else "else"
         if branch in schema:
             _closed(value, schema[branch], defs)
+    elif "then" in schema or "else" in schema:
+        raise ValueError("unsupported")
     typ = schema.get("type")
-    if isinstance(typ, list):
-        return _closed(value, {"anyOf": [{**schema, "type": t} for t in typ]}, defs)
-    types = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool, "null": type(None)}
-    if typ == "number":
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError("number")
-    elif typ and type(value) is not types.get(typ):
-        raise ValueError("type")
-    if "const" in schema and (type(value) is not type(schema["const"]) or value != schema["const"]):
+    if typ is not None:
+        types = [typ] if isinstance(typ, str) else typ
+        if not any(_type_matches(value, t) for t in types):
+            raise ValueError("type")
+    if "const" in schema and not _json_equal(value, schema["const"]):
         raise ValueError("const")
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_json_equal(value, v) for v in schema["enum"]):
         raise ValueError("enum")
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", len(value)):
             raise ValueError("length")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            raise ValueError("pattern")
+        if "pattern" in schema:
+            try:
+                matched = re.fullmatch(schema["pattern"], value)
+            except (re.error, OverflowError):
+                raise ValueError("pattern") from None
+            if not matched:
+                raise ValueError("pattern")
     if type(value) in (int, float):
-        if value < schema.get("minimum", value) or value > schema.get("maximum", value):
+        # Integer-safe: int bounds and values compare exactly, never via float.
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ValueError("range")
+        if "maximum" in schema and value > schema["maximum"]:
             raise ValueError("range")
     if isinstance(value, dict):
-        known = schema.get("properties")
-        size = len(value) if known is None else sum(k in known for k in value)
-        if size < schema.get("minProperties", 0) or size > schema.get("maxProperties", size):
+        # Cardinality counts every key of the original value, declared or not.
+        if len(value) < schema.get("minProperties", 0) \
+                or len(value) > schema.get("maxProperties", len(value)):
             raise ValueError("properties")
         if any(k not in value for k in schema.get("required", [])):
             raise ValueError("required")
@@ -114,17 +404,37 @@ def _closed(value, schema, defs):
     return value
 
 
+def _type_matches(value, typ) -> bool:
+    if typ == "object":
+        return isinstance(value, dict)
+    if typ == "array":
+        return isinstance(value, list)
+    if typ == "string":
+        return isinstance(value, str)
+    if typ == "integer":
+        return type(value) is int
+    if typ == "boolean":
+        return type(value) is bool
+    if typ == "null":
+        return value is None
+    if typ == "number":
+        return type(value) in (int, float) and (
+            type(value) is int or math.isfinite(value))
+    raise ValueError("unsupported")
+
+
 def _contract_project(verb, response):
     schema = json.loads((Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").read_text())
-    if not isinstance(schema, dict) or not isinstance(schema.get("$defs"), dict):
-        raise ValueError("definitions")
-    defs = schema["$defs"]
-    if any(not isinstance(node, dict) for node in defs.values()):
-        raise ValueError("definition")
+    defs = _check_document(schema)
+    if not isinstance(response, dict):
+        raise ValueError("response")
     if response.get("ok") is False:
         if isinstance(response.get("verb"), str) and response["verb"] != verb:
             raise ValueError("verb")
-        return _closed(response, defs["failure"], defs)
+        failure = defs.get("failure")
+        if failure is None:
+            raise ValueError("definitions")
+        return _closed(response, failure, defs)
     for node in defs.values():
         if node.get("properties", {}).get("verb", {}).get("const") == verb:
             return _closed(response, node, defs)
@@ -140,7 +450,10 @@ def _probe(response, request):
     """Project probe fields. The effective tier arrives in request.disclosure,
     supplied by checks.probe from the workspace policy.
     """
-    request = request or {}
+    if request is None:
+        request = {}
+    if not isinstance(request, dict) or not isinstance(response, dict):
+        return _fail("probe", "ENGINE_UNAVAILABLE")
     strict = request.get("disclosure", "strict") != "shape"
     if response.get("verb") != "probe":
         return _fail("probe", "ENGINE_UNAVAILABLE")
@@ -170,7 +483,7 @@ def _probe(response, request):
             out["rows_bucket"] = response["rows_bucket"]
     for col in response["columns"]:
         if not isinstance(col, dict):
-            continue
+            return _fail("probe", "ENGINE_UNAVAILABLE")
         if type(col.get("column")) is not str or col["column"].casefold() not in allowed:
             continue
         if type(col.get("type")) is not str or col["type"] not in _TYPES:
@@ -195,11 +508,13 @@ def _probe(response, request):
 
 def _project(verb: str, response: dict, request: dict | None = None) -> dict:
     """Select the requested verb schema, drop unknown keys, and reject malformed known values."""
-    if verb == "probe" and response.get("ok") is True:
-        return _probe(response, request)
     try:
+        if verb == "probe" and isinstance(response, dict) and response.get("ok") is True:
+            schema = json.loads((Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").read_text())
+            _check_document(schema)
+            return _probe(response, request)
         return _contract_project(verb, response)
-    except (ValueError, TypeError, RecursionError, OSError, KeyError):
+    except (ValueError, TypeError, RecursionError, OSError, KeyError, AttributeError):
         return _fail(verb, "ENGINE_UNAVAILABLE")
 
 
@@ -354,12 +669,20 @@ def call(verb: str, request: dict, timeout: float = 120, *,
             result["payload_state"] = state
         return result
 
+    # S01-7: request shape precedes exe availability. None is {} (supported);
+    # any other non-dict is BAD_REQUEST before the exe check and any launch.
+    if request is None:
+        request = {}
+    elif not isinstance(request, dict):
+        return finish(_fail(verb, "BAD_REQUEST"))
     exe = Path(ENGINE_EXE)
     if not exe.is_file():
         return finish(_fail(verb, "ENGINE_UNAVAILABLE"))
     try:
         payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # S01-2: deeply nested requests raise RecursionError from dumps.
+        # Serialization stays after the exe check, as before.
         return finish(_fail(verb, "BAD_REQUEST"))
     argv = [str(exe), verb]
     options = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

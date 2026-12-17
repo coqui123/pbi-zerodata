@@ -6,6 +6,7 @@ ratio the engine uses when it decides FASTER, SAME, SLOWER or NOISY. Python neve
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 
 from . import checks, desktop, policy as policy_mod
@@ -23,7 +24,8 @@ VERDICT = ("FASTER", "SAME", "SLOWER", "NOISY")
 
 def verdict(old: float, new: float, spread: float) -> str:
     """Same rule as engine/Perf.cs. Used by tests; live runs trust the engine's verdict."""
-    if old <= 0:
+    if (not math.isfinite(old) or old <= 0 or not math.isfinite(new) or new < 0
+            or not math.isfinite(spread) or spread < 0):
         return "NOISY"
     ratio = new / old
     delta = abs(new - old)

@@ -20,6 +20,8 @@ public static class DepsCollect
         IEnumerable<object?[]> rawRows, int cap,
         Func<object?, string> name, Func<object?, string> type)
     {
+        // E16-2: a negative cap is a caller error, refused before enumeration.
+        if (cap < 0) throw new ArgumentOutOfRangeException(nameof(cap));
         var edges = new JsonArray();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int taken = 0;

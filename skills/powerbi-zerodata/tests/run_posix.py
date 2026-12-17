@@ -20,11 +20,15 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from canary_scan import redact  # noqa: E402
+from ci_manifest import validate_posix_doc  # noqa: E402
 
 
 REQUIRED_IDS = (
     'test_mcp.GitHookTests.test_chain_bytes_args_stdin_and_status',
     'test_mcp.GitHookTests.test_non_executable_host_is_ignored',
+    'test_mcp.GitHookTests.test_chain_reinstall_repairs_wrapper_exec_and_warns_disabled_host',
+    'test_mcp.GitHookTests.test_preflight_mutation_aborts_without_changes_and_cleans_lock',
+    'test_mcp.GitHookTests.test_preexisting_installer_lock_fails_closed_and_is_preserved',
     'test_mcp.InstallerTransactionTests.test_atomic_text_preserves_mode_and_symlink',
     'test_mcp.InstallerTransactionTests.test_posix_lock_timeout_is_named_conflict',
     'test_mcp.InstallerTransactionTests.test_absent_noop_holder_removes_parents_before_waiter_retries',
@@ -198,8 +202,12 @@ def main(argv=None):
             import pbz.cli  # noqa: F401
         except Exception as exc:
             raise RuntimeError(f"pbz.cli import failed: {exc}") from exc
-        declared = json.loads(Path(args.tests).read_text(encoding="utf-8"))["tests"]
-        if not isinstance(declared, list) or not declared or not all(isinstance(i, str) for i in declared):
+        # R07-5: the whole posix_tests.json document is shape-validated at
+        # ingestion (exact keys, unique IDs, well-formed exceptions that
+        # do not also appear in tests) before any test runs.
+        declared = validate_posix_doc(
+            json.loads(Path(args.tests).read_text(encoding="utf-8")))["tests"]
+        if not declared:
             raise ValueError("tests must be a nonempty list of importable test IDs")
         expected = declared
         if Counter(expected) != Counter(REQUIRED_IDS):
@@ -274,3 +282,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+

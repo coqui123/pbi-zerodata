@@ -3720,6 +3720,431 @@ return 0;
            {"body_found": bool(run_body)})
 
 
+def test_fail_closed_engine_seams(tmp: Path) -> None:
+    """Offline .NET acceptance: PKG-T2-07 engine fail-closed seams.
+
+    E01-5 Ctx.Ok envelope-key collisions throw; E01-6 Program.IsSafeVerb seam
+    (internal static bool IsSafeVerb(string)); E03-4 Memory relationship
+    attribution via reflection on the existing private Attribute; E06-2
+    TryReadBaseline spread strictness with DPAPI-protected synthetic
+    baselines; E06-3 Perf.Verdict non-finite/negative matrix; E12-2
+    Dax.ParseColRef/ResultName expression-character denylist; E13-1 refresh
+    decision seam (internal static Refresh.DecideRefreshTables over
+    IReadOnlyList<(string Name, bool Exists, IReadOnlyList<int>
+    PartitionSourceTypes)>, result stringified as UnknownObject /
+    Unsupported / Execute); E15-4 Smoke.ValidateBatch seam (internal static,
+    JsonArray -> list of (Id, Dax)) plus Smoke.Run ordering with no server.
+    Requires the Windows .NET SDK; no Desktop connection. Every matrix row is
+    collected so one hosted run reports all failing labels.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "fail-closed-seams"
+    helper.mkdir()
+    artifacts = tmp / "fail-closed-seams-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "FailClosedSeams.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Collections;
+using System.Reflection;
+using System.Text;
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) failures.Add(label); }
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+const BindingFlags IF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+MethodInfo? Seam(Type type, string name) =>
+    type.GetMethods(SF).FirstOrDefault(m => m.Name == name && !m.IsGenericMethodDefinition);
+
+// ---- E01-5: Ctx.Ok refuses ok/verb payload keys, control unchanged.
+foreach (var (label, fields) in new (string, JsonObject)[]
+{
+    ("ok alone", new JsonObject { ["ok"] = false }),
+    ("verb alone", new JsonObject { ["verb"] = "other" }),
+    ("both", new JsonObject { ["ok"] = false, ["verb"] = "other", ["x"] = 1 }),
+})
+{
+    bool threw = false;
+    try { Ctx.Ok("ping", fields); }
+    catch (InvalidOperationException) { threw = true; }
+    T(threw, "E01-5 Ctx.Ok throws on " + label);
+}
+var okControl = Ctx.Ok("ping", new JsonObject { ["version"] = "1" });
+T(okControl["ok"]!.GetValue<bool>() && okControl["verb"]!.GetValue<string>() == "ping"
+    && okControl["version"]!.GetValue<string>() == "1", "E01-5 Ctx.Ok nonconflicting control unchanged");
+
+// ---- E01-6: IsSafeVerb seam; trailing newline is not safe (base regex $ matched it).
+// typeof(Program) would be this helper's own top-level Program, not the engine's.
+var programType = typeof(Ctx).Assembly.GetType("PbzEngine.Program", throwOnError: true)!;
+var isSafeVerb = Seam(programType, "IsSafeVerb");
+T(isSafeVerb != null, "E01-6 Program.IsSafeVerb seam present");
+bool Safe(string v) => isSafeVerb != null && isSafeVerb.Invoke(null, new object[] { v }) is true;
+foreach (var (verb, want) in new (string, bool)[]
+{
+    ("ping", true), ("snapshot-save", true), ("a_b-C9", true), ("", true),
+    (new string('a', 64), true), (new string('a', 65), false),
+    ("ping\n", false), ("ping\r\n", false), ("ping ", false), (" ping", false),
+    ("bad!", false), ("a/b", false), ("a.b", false), ("a\tb", false),
+})
+    T(Safe(verb) == want, $"E01-6 IsSafeVerb({verb.Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t")}) == {want}");
+
+// ---- E06-3 (C# half): Verdict refuses non-finite/negative inputs as NOISY.
+foreach (var (oldMs, newMs, spread, want) in new (double, double, double, string)[]
+{
+    (double.PositiveInfinity, 100, 0, "NOISY"),
+    (100, -50, 0, "NOISY"),
+    (100, 200, -1, "NOISY"),
+    (100, 200, double.NaN, "NOISY"),
+    (double.NaN, 100, 0, "NOISY"),
+    (100, double.NaN, 0, "NOISY"),
+    (100, double.PositiveInfinity, 0, "NOISY"),
+    (100, 200, double.PositiveInfinity, "NOISY"),
+    (double.NegativeInfinity, 100, 0, "NOISY"),
+    (0, 100, 0, "NOISY"),
+    (-5, 100, 0, "NOISY"),
+    (100, 0, 0, "FASTER"),       // newMs == 0 stays valid
+    (100, 100, 0, "SAME"),
+    (100, 200, 0, "SLOWER"),
+    (200, 100, 0, "FASTER"),
+    (100, 110, 0, "SAME"),
+    (100, 200, 150, "NOISY"),    // spread covering the delta
+})
+    T(Perf.Verdict(oldMs, newMs, spread) == want,
+        $"E06-3 Verdict({oldMs},{newMs},{spread}) == {want}");
+
+// ---- E12-2: unquoted table expression characters rejected; quoted permissive.
+foreach (char ch in "+-*/=<>(){},;&|!%^~\"`")
+{
+    string text = "A" + ch + "B[Amount]";
+    T(Dax.ParseColRef(text) == null, $"E12-2 ParseColRef rejects unquoted '{ch}'");
+    T(Dax.ResultName(text) == text, $"E12-2 ResultName leaves rejected '{ch}' raw");
+}
+foreach (string text in new[] { "A\u0001B[Amount]", "A\u001fB[Amount]", "A\nB[Amount]", "A\tB[Amount]",
+                                "1 + Sales[Amount]", "P&L[Amount]", "Sales-2024[Amount]" })
+{
+    T(Dax.ParseColRef(text) == null, "E12-2 ParseColRef rejects " + text.Replace("\n", "\\n").Replace("\t", "\\t"));
+    T(Dax.ResultName(text) == text.Trim(), "E12-2 ResultName raw for " + text.Replace("\n", "\\n").Replace("\t", "\\t"));
+}
+foreach (var (text, table) in new (string, string)[]
+{
+    ("Sales[Amount]", "Sales"), ("My Table[Amount]", "My Table"),
+    ("Sales.Data[Amount]", "Sales.Data"), ("Sales_Data[Amount]", "Sales_Data"),
+    ("T2[Amount]", "T2"), ("Sales Data Mart[Amount]", "Sales Data Mart"),
+})
+{
+    var parsed = Dax.ParseColRef(text);
+    T(parsed != null && parsed.Value.Table == table && parsed.Value.Column == "Amount",
+        "E12-2 ParseColRef accepts " + text);
+    T(Dax.ResultName(text) == table + "[Amount]", "E12-2 ResultName accepts " + text);
+}
+foreach (var (text, table) in new (string, string)[]
+{
+    ("'P&L'[Amount]", "P&L"), ("'1 + Sales'[Amount]", "1 + Sales"),
+    ("'O''Brien'[Amount]", "O'Brien"), ("'A-B'[Amount]", "A-B"), ("'A/B'[Amount]", "A/B"),
+})
+{
+    var parsed = Dax.ParseColRef(text);
+    T(parsed != null && parsed.Value.Table == table && parsed.Value.Column == "Amount",
+        "E12-2 ParseColRef quoted permissive " + text);
+    T(Dax.ResultName(text) == table + "[Amount]", "E12-2 ResultName quoted " + text);
+}
+T(Dax.ResultName("[Amount]") == "Amount", "E12-2 ResultName bare column control");
+
+// ---- E13-1: refresh decision seam; UNKNOWN_OBJECT wins in both orderings.
+var decide = Seam(typeof(Refresh), "DecideRefreshTables");
+T(decide != null, "E13-1 Refresh.DecideRefreshTables seam present");
+string Decide(params (string, bool, int[])[] rows)
+{
+    if (decide == null) return "<missing seam>";
+    var input = rows.Select(r => (r.Item1, r.Item2, (IReadOnlyList<int>)r.Item3)).ToList();
+    try { return decide.Invoke(null, new object[] { input })?.ToString() ?? "<null>"; }
+    catch (Exception ex) { return "<" + ex.GetBaseException().GetType().Name + ">"; }
+}
+var validCalc = ("Calc", true, new[] { 2 });
+var validGroup = ("Group", true, new[] { 7, 2 });
+var unsupported = ("Data", true, new[] { 1 });
+var zeroParts = ("Empty", true, Array.Empty<int>());
+var missing = ("Gone", false, Array.Empty<int>());
+T(Decide(unsupported, missing) == "UnknownObject", "E13-1 unsupported-then-missing is UnknownObject");
+T(Decide(missing, unsupported) == "UnknownObject", "E13-1 missing-then-unsupported is UnknownObject");
+T(Decide(zeroParts, missing) == "UnknownObject", "E13-1 zero-partitions-then-missing is UnknownObject");
+T(Decide(unsupported, validCalc) == "Unsupported", "E13-1 unsupported-then-valid is Unsupported");
+T(Decide(validCalc, unsupported) == "Unsupported", "E13-1 valid-then-unsupported is Unsupported");
+T(Decide(zeroParts, validCalc) == "Unsupported", "E13-1 zero partitions is Unsupported");
+T(Decide(validCalc, validGroup) == "Execute", "E13-1 all calculated/group executes");
+T(Decide(missing) == "UnknownObject", "E13-1 missing alone is UnknownObject");
+
+// ---- E15-4: ValidateBatch seam + Smoke.Run validates before Conn.Open.
+var validateBatch = Seam(typeof(Smoke), "ValidateBatch");
+T(validateBatch != null, "E15-4 Smoke.ValidateBatch seam present");
+List<(string?, string?)>? Batch(string json)
+{
+    if (validateBatch == null) return null;
+    var visuals = JsonNode.Parse(json)!.AsArray();
+    object? result;
+    try { result = validateBatch.Invoke(null, new object[] { visuals }); }
+    catch (TargetInvocationException) { return null; }
+    if (result is not IEnumerable items) return null;
+    var rows = new List<(string?, string?)>();
+    foreach (var item in items)
+    {
+        if (item == null) { rows.Add((null, null)); continue; }
+        var t = item.GetType();
+        object? id = t.GetField("Item1")?.GetValue(item) ?? t.GetProperty("Id")?.GetValue(item);
+        object? dax = t.GetField("Item2")?.GetValue(item) ?? t.GetProperty("Dax")?.GetValue(item);
+        rows.Add((id as string, dax as string));
+    }
+    return rows;
+}
+bool BatchThrows(string json)
+{
+    if (validateBatch == null) return false;
+    var visuals = JsonNode.Parse(json)!.AsArray();
+    try { validateBatch.Invoke(null, new object[] { visuals }); return false; }
+    catch (TargetInvocationException ex) { return ex.InnerException is BadRequestException; }
+}
+T(BatchThrows("[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},{\"id\":123}]"),
+    "E15-4 ValidateBatch rejects later numeric id");
+T(BatchThrows("[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},\"x\"]"),
+    "E15-4 ValidateBatch rejects later non-object element");
+T(BatchThrows("[{\"dax\":\"EVALUATE {1}\"}]"), "E15-4 ValidateBatch rejects missing id");
+T(BatchThrows("[{\"id\":\"a\",\"dax\":123}]"), "E15-4 ValidateBatch rejects numeric dax");
+var goodBatch = Batch("[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},{\"id\":\"b\",\"dax\":\"\"},{\"id\":\"c\"}]");
+T(goodBatch != null && goodBatch.Count == 3 && goodBatch[0] == ("a", "EVALUATE {1}")
+    && goodBatch[1].Item1 == "b" && string.IsNullOrWhiteSpace(goodBatch[1].Item2)
+    && goodBatch[2].Item1 == "c" && string.IsNullOrWhiteSpace(goodBatch[2].Item2),
+    "E15-4 ValidateBatch valid batch order and empty-dax preserved");
+string SmokeRun(string json)
+{
+    try { Smoke.Run(Req.Parse(json), new Ctx("smoke")); return "<returned>"; }
+    catch (BadRequestException) { return "BAD_REQUEST"; }
+    catch (EngineException ex) { return ex.Class.ToString(); }
+    catch (Exception ex) { return "<" + ex.GetType().Name + ">"; }
+}
+T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},{\"id\":123}]}") == "BAD_REQUEST",
+    "E15-4 Smoke.Run malformed later element is BAD_REQUEST before open");
+T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},\"x\"]}") == "BAD_REQUEST",
+    "E15-4 Smoke.Run non-object element is BAD_REQUEST before open");
+T(SmokeRun("{\"port\":1}") == "BAD_REQUEST", "E15-4 Smoke.Run missing visuals is BAD_REQUEST before open");
+T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"\"}]}") == "ENGINE_UNAVAILABLE",
+    "E15-4 Smoke.Run valid empty-dax batch reaches connection (UNSUPPORTED path preserved)");
+
+// ---- E06-2: TryReadBaseline spread strictness over DPAPI synthetic baselines.
+var tryRead = Seam(typeof(Perf), "TryReadBaseline");
+var baselinePath = Seam(typeof(Perf), "BaselinePath");
+T(tryRead != null && baselinePath != null, "E06-2 TryReadBaseline/BaselinePath present");
+string baselineDir = Path.Combine(Path.GetTempPath(), "pbz-t207-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(baselineDir);
+try
+{
+    (bool Ok, double Median, double Spread) ReadBaseline(string json, string workload = "w1")
+    {
+        if (tryRead == null || baselinePath == null) return (false, -1, -1);
+        string path = (string)baselinePath.Invoke(null, new object[] { baselineDir, "check" })!;
+        File.WriteAllBytes(path, Dpapi.Protect(Encoding.UTF8.GetBytes(json)));
+        var args = new object?[] { baselineDir, "check", workload, 0.0, 0.0 };
+        bool ok = (bool)tryRead.Invoke(null, args)!;
+        return (ok, (double)args[3]!, (double)args[4]!);
+    }
+    string Body(string spreadField) =>
+        "{\"version\":2,\"workload\":\"w1\",\"median\":100" + spreadField + "}";
+    T(!ReadBaseline(Body("")).Ok, "E06-2 missing spread refused");
+    T(!ReadBaseline(Body(",\"spread\":\"x\"")).Ok, "E06-2 string spread refused");
+    T(!ReadBaseline(Body(",\"spread\":-1")).Ok, "E06-2 negative spread refused");
+    T(!ReadBaseline(Body(",\"spread\":null")).Ok, "E06-2 null spread refused");
+    T(!ReadBaseline(Body(",\"spread\":true")).Ok, "E06-2 boolean spread refused");
+    T(!ReadBaseline(Body(",\"spread\":NaN")).Ok, "E06-2 NaN literal spread refused (parse control)");
+    T(!ReadBaseline(Body(",\"spread\":Infinity")).Ok, "E06-2 Infinity literal spread refused (parse control)");
+    var valid = ReadBaseline(Body(",\"spread\":5"));
+    T(valid.Ok && valid.Median == 100 && valid.Spread == 5, "E06-2 valid version-2 baseline accepted");
+    var zeroSpread = ReadBaseline(Body(",\"spread\":0"));
+    T(zeroSpread.Ok && zeroSpread.Spread == 0, "E06-2 zero spread accepted");
+    T(!ReadBaseline("{\"version\":1,\"workload\":\"w1\",\"median\":100,\"spread\":5}").Ok,
+        "E06-2 version check preserved");
+    T(!ReadBaseline(Body(",\"spread\":5"), "other").Ok, "E06-2 workload check preserved");
+    T(!ReadBaseline("{\"version\":2,\"workload\":\"w1\",\"median\":0,\"spread\":5}").Ok,
+        "E06-2 zero median refused");
+    T(!ReadBaseline("{\"version\":2,\"workload\":\"w1\",\"spread\":5}").Ok,
+        "E06-2 missing median refused");
+    T(!ReadBaseline("{\"version\":2,\"workload\":\"w1\",\"median\":\"x\",\"spread\":5}").Ok,
+        "E06-2 string median refused");
+}
+finally { try { Directory.Delete(baselineDir, true); } catch { } }
+
+// ---- E03-4: relationship attribution requires the storage table to match From.
+var idsType = typeof(Memory).GetNestedType("Ids", BindingFlags.NonPublic)!;
+var relType = typeof(Memory).GetNestedType("RelInfo", BindingFlags.NonPublic)!;
+var storageType = typeof(Memory).GetNestedType("Storage", BindingFlags.Public | BindingFlags.NonPublic)!;
+var attribute = Seam(typeof(Memory), "Attribute");
+T(attribute != null, "E03-4 Memory.Attribute present");
+object Field(object o, string name) => o.GetType().GetField(name, IF)!.GetValue(o)!;
+long LongField(object o, string name) => (long)Field(o, name);
+IDictionary DictField(object o, string name) => (IDictionary)Field(o, name);
+
+(TableMeta Sales, TableMeta Other, TableMeta Dim, ColumnMeta SalesAmt, ColumnMeta OtherAmt,
+ ColumnMeta DimKey, object Ids, object Storage) Setup()
+{
+    var sales = new TableMeta { Id = 1, Name = "Sales" };
+    var other = new TableMeta { Id = 2, Name = "Other" };
+    var dim = new TableMeta { Id = 3, Name = "Dim" };
+    var salesAmt = new ColumnMeta { Id = 10, Table = sales, Name = "Amount" };
+    var otherAmt = new ColumnMeta { Id = 20, Table = other, Name = "Amount" };
+    var dimKey = new ColumnMeta { Id = 30, Table = dim, Name = "Key" };
+    sales.Columns.Add(salesAmt); other.Columns.Add(otherAmt); dim.Columns.Add(dimKey);
+    var meta = new Meta();
+    meta.Tables.Add(sales); meta.Tables.Add(other); meta.Tables.Add(dim);
+    object ids = Activator.CreateInstance(idsType, true)!;
+    idsType.GetField("Meta", IF)!.SetValue(ids, meta);
+    var tables = (IDictionary)idsType.GetField("Tables", IF)!.GetValue(ids)!;
+    tables[1UL] = sales; tables[2UL] = other; tables[3UL] = dim;
+    var columns = (IDictionary)idsType.GetField("Columns", IF)!.GetValue(ids)!;
+    columns[10UL] = salesAmt; columns[20UL] = otherAmt; columns[30UL] = dimKey;
+    object storage = Activator.CreateInstance(storageType, true)!;
+    return (sales, other, dim, salesAmt, otherAmt, dimKey, ids, storage);
+}
+void AddRel(object ids, ulong id, string name, ColumnMeta? from, ColumnMeta? to)
+{
+    object rel = Activator.CreateInstance(relType, IF, null,
+        new object?[] { id, name, from, to, true }, null)!;
+    ((IDictionary)idsType.GetField("Relationships", IF)!.GetValue(ids)!)[id] = rel;
+}
+void Attribute(object storage, object ids, string dimension, string tableId, long bytes)
+{
+    if (attribute == null) return;
+    attribute.Invoke(null, new object[] { storage, ids, dimension, tableId, "ignored (1)", bytes, false });
+}
+bool Credited(object storage, ulong relId, long bytes) =>
+    DictField(storage, "Relationships").Contains(relId)
+    && (long)DictField(storage, "Relationships")[relId]! == bytes;
+bool HomeIs(object storage, ulong relId, TableMeta table) =>
+    DictField(storage, "RelationshipHome").Contains(relId)
+    && ReferenceEquals(DictField(storage, "RelationshipHome")[relId], table);
+
+{   // ID match, From table matches storage table: credited (control).
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$RelA (100)", 1000);
+    T(Credited(s.Storage, 100, 1000) && HomeIs(s.Storage, 100, s.Sales)
+        && LongField(s.Storage, "Total") == 1000 && LongField(s.Storage, "Other") == 0
+        && (int)Field(s.Storage, "Unattributed") == 0,
+        "E03-4 ID match matching From credited");
+}
+{   // ID match, From table mismatches storage table: Unattributed, no credit/home.
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Other", "R$Other (2)$RelA (100)", 1000);
+    T(!DictField(s.Storage, "Relationships").Contains(100UL)
+        && !DictField(s.Storage, "RelationshipHome").Contains(100UL)
+        && LongField(s.Storage, "Total") == 1000 && LongField(s.Storage, "Other") == 1000
+        && (int)Field(s.Storage, "Unattributed") == 1
+        && DictField(s.Storage, "TableRest").Contains(s.Other)
+        && (long)DictField(s.Storage, "TableRest")[s.Other]! == 1000,
+        "E03-4 ID match mismatching From unattributed");
+}
+{   // Name fallback, matching From: credited (control).
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$RelA (999)", 1000);
+    T(Credited(s.Storage, 100, 1000) && HomeIs(s.Storage, 100, s.Sales),
+        "E03-4 name fallback matching From credited");
+}
+{   // Name fallback, mismatching From: unattributed.
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Other", "R$Other (2)$RelA (999)", 1000);
+    T(!DictField(s.Storage, "Relationships").Contains(100UL)
+        && !DictField(s.Storage, "RelationshipHome").Contains(100UL)
+        && LongField(s.Storage, "Other") == 1000 && (int)Field(s.Storage, "Unattributed") == 1,
+        "E03-4 name fallback mismatching From unattributed");
+}
+{   // Name fallback ambiguous across tables resolves by From-table filter.
+    var s = Setup();
+    AddRel(s.Ids, 103, "Dup", s.SalesAmt, s.DimKey);
+    AddRel(s.Ids, 104, "Dup", s.OtherAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$Dup (999)", 1000);
+    T(Credited(s.Storage, 103, 1000) && !DictField(s.Storage, "Relationships").Contains(104UL)
+        && HomeIs(s.Storage, 103, s.Sales),
+        "E03-4 name fallback ambiguous names filtered by From table");
+}
+{   // Name fallback still ambiguous within the storage table: unattributed.
+    var s = Setup();
+    AddRel(s.Ids, 103, "Dup", s.SalesAmt, s.DimKey);
+    AddRel(s.Ids, 105, "Dup", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$Dup (999)", 1000);
+    T(DictField(s.Storage, "Relationships").Count == 0
+        && LongField(s.Storage, "Other") == 1000 && (int)Field(s.Storage, "Unattributed") == 1,
+        "E03-4 name fallback ambiguous within table unattributed");
+}
+{   // Missing From, ID match: storage table is the only evidence, credited.
+    var s = Setup(); AddRel(s.Ids, 102, "RelC", null, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$RelC (102)", 1000);
+    T(Credited(s.Storage, 102, 1000) && HomeIs(s.Storage, 102, s.Sales),
+        "E03-4 missing From ID match credited via storage table");
+}
+{   // Missing From, name fallback: credited via storage table.
+    var s = Setup(); AddRel(s.Ids, 102, "RelC", null, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Other", "R$Other (2)$RelC (999)", 1000);
+    T(Credited(s.Storage, 102, 1000) && HomeIs(s.Storage, 102, s.Other),
+        "E03-4 missing From name fallback credited via storage table");
+}
+{   // Conservation: matching + mismatching rows, no double credit, home from match only.
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    Attribute(s.Storage, s.Ids, "Other", "R$Other (2)$RelA (100)", 2000);
+    Attribute(s.Storage, s.Ids, "Sales", "R$Sales (1)$RelA (100)", 1000);
+    T(LongField(s.Storage, "Total") == 3000 && Credited(s.Storage, 100, 1000)
+        && LongField(s.Storage, "Other") == 2000 && HomeIs(s.Storage, 100, s.Sales)
+        && (int)Field(s.Storage, "Unattributed") == 1,
+        "E03-4 byte conservation across rejected and accepted rows");
+}
+{   // Rejected attribution never updates a pre-existing RelationshipHome.
+    var s = Setup(); AddRel(s.Ids, 100, "RelA", s.SalesAmt, s.DimKey);
+    DictField(s.Storage, "RelationshipHome")[100UL] = s.Dim;
+    Attribute(s.Storage, s.Ids, "Other", "R$Other (2)$RelA (100)", 1000);
+    T(HomeIs(s.Storage, 100, s.Dim) && !DictField(s.Storage, "Relationships").Contains(100UL),
+        "E03-4 rejected attribution leaves RelationshipHome untouched");
+}
+
+if (failures.Count > 0)
+{
+    foreach (var f in failures) Console.WriteLine("fail closed seams failure: " + f);
+    Console.WriteLine("fail closed seams failures: " + failures.Count);
+    return 1;
+}
+Console.WriteLine("fail closed seams acceptance passed");
+return 0;
+''', "utf-8")
+    label = "offline fail-closed seams: envelope, verb, verdict, dax, refresh, smoke, baseline, memory"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    last_labels: list[str] = []
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "FailClosedSeams.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"fail-closed seams build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            break
+        out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
+        last_labels = [line[len("fail closed seams failure: "):] for line in out_lines
+                       if line.startswith("fail closed seams failure: ")]
+        failure_count = next((int(line.rsplit(" ", 1)[1]) for line in out_lines
+                              if line.startswith("fail closed seams failures: ")), None)
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"fail closed seams acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "failures": failure_count,
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"fail-closed seams build {attempt + 1}: source trees unchanged",
+                                  source_manifests)
+    for lab in last_labels:
+        expect(f"fail-closed seams check: {lab}", False)
+
+
 def test_ci_controls() -> None:
     # T115-R03: controls() validates every record before it runs any git command or creates any
     # temporary directory, and names the offending record in a ValueError.
@@ -3836,13 +4261,14 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
     test_trace_bands_refresh_names(tmp)
+    test_fail_closed_engine_seams(tmp)
     test_ci_controls()
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
     r = engine("ping", {"private_dir": str(env.pd)}, "ping")
     expect("ping creates private_dir/logs/snapshots", r and r["ok"] and (env.pd / "logs").is_dir() and (env.pd / "snapshots").is_dir(), r)
     r = engine("no-such-verb", {"private_dir": str(env.pd)}, "unknown-verb")
-    expect("unknown verb -> BAD_REQUEST + log_id", r and r["ok"] is False and r["class"] == "BAD_REQUEST" and "log_id" in r, r)
+    expect("unknown verb -> BAD_REQUEST without log_id (E01-1)", r and r["ok"] is False and r["class"] == "BAD_REQUEST" and "log_id" not in r, r)
     r = engine("health", None, "bad-json", raw=b"{not json")
     expect("invalid JSON -> BAD_REQUEST", r and r["ok"] is False and r["class"] == "BAD_REQUEST", r)
     r = engine("health", {"port": 1}, "no-private-dir")
@@ -3855,6 +4281,126 @@ def test_offline(env: Env, tmp: Path) -> None:
     expect("missing port -> BAD_REQUEST", r and r["class"] == "BAD_REQUEST", r)
     r = engine("connect", {"private_dir": str(env.pd), "port": 1}, "closed-port")
     expect("closed port -> ENGINE_UNAVAILABLE", r and r["ok"] is False and r["class"] == "ENGINE_UNAVAILABLE", r)
+
+    # E01-1: validate before creating anything. Rejected requests create no
+    # directories and carry no log_id. Precedence: (1) unsafe verb charset
+    # (verb replaced "invalid"), (2) unknown verb, (3) missing/relative
+    # private_dir, (4) LinkGuard on logs/snapshots/results, (5) timeout_s,
+    # (6) disclosure. Pairs whose classes coincide are pinned by verb echo,
+    # log_id absence and directory absence; LinkGuard pairs are pinned by
+    # OTHER beating BAD_REQUEST. The Fail envelope carries a "reason" only
+    # for closed synth reasons (Ctx.Fail), never for private_dir/timeout_s/
+    # disclosure, so pairs (3)>(5), (3)>(6) and (5)>(6) share one observable:
+    # BAD_REQUEST, verb echo, no log_id, no reason, no directories created.
+    # The combined cases below pin that observable for each pair; they cannot
+    # (and do not claim to) distinguish which same-class check fired first.
+    def fresh_pd(name: str) -> Path:
+        return tmp / f"e011-{name}"
+
+    def expect_rejected_no_dirs(label: str, verb: str, req: dict, want_verb: str,
+                                pd: Path | None) -> None:
+        r = engine(verb, req, label)
+        expect(f"E01-1 {label}: BAD_REQUEST, verb {want_verb!r}, no log_id, no directories",
+               r and r["ok"] is False and r["verb"] == want_verb and r["class"] == "BAD_REQUEST"
+               and "log_id" not in r and "reason" not in r
+               and (pd is None or not pd.exists()), r)
+
+    pd = fresh_pd("unknown")
+    expect_rejected_no_dirs("unknown-verb-fresh", "no-such-verb", {"private_dir": str(pd)},
+                            "no-such-verb", pd)
+    pd = fresh_pd("unsafe")
+    expect_rejected_no_dirs("unsafe-verb-fresh", "bad verb!", {"private_dir": str(pd)},
+                            "invalid", pd)
+    expect_rejected_no_dirs("unsafe-verb-relative-pd", "bad verb!",
+                            {"private_dir": "relative\\dir"}, "invalid", None)
+    pd = fresh_pd("unknown-timeout-disclosure")
+    expect_rejected_no_dirs("unknown-verb-beats-timeout-disclosure", "no-such-verb",
+                            {"private_dir": str(pd), "timeout_s": 0, "disclosure": "bogus"},
+                            "no-such-verb", pd)
+    pd = fresh_pd("timeout-zero")
+    expect_rejected_no_dirs("timeout-zero", "health",
+                            {"private_dir": str(pd), "port": 1, "timeout_s": 0}, "health", pd)
+    pd = fresh_pd("timeout-high")
+    expect_rejected_no_dirs("timeout-too-high", "health",
+                            {"private_dir": str(pd), "port": 1, "timeout_s": 3601}, "health", pd)
+    pd = fresh_pd("disclosure")
+    expect_rejected_no_dirs("bad-disclosure-fresh", "health",
+                            {"private_dir": str(pd), "port": 1, "disclosure": "bogus"}, "health", pd)
+    pd = fresh_pd("ping-timeout")
+    expect_rejected_no_dirs("ping-timeout-zero", "ping",
+                            {"private_dir": str(pd), "timeout_s": 0}, "ping", pd)
+    pd = fresh_pd("ping-disclosure")
+    expect_rejected_no_dirs("ping-bad-disclosure", "ping",
+                            {"private_dir": str(pd), "disclosure": "bogus"}, "ping", pd)
+    expect_rejected_no_dirs("missing-pd-beats-timeout", "health",
+                            {"port": 1, "timeout_s": 0}, "health", None)
+    expect_rejected_no_dirs("relative-pd-beats-disclosure", "health",
+                            {"private_dir": "relative\\dir", "port": 1, "disclosure": "bogus"},
+                            "health", None)
+    pd = fresh_pd("timeout-disclosure")
+    expect_rejected_no_dirs("timeout-and-disclosure-both-invalid", "health",
+                            {"private_dir": str(pd), "port": 1, "timeout_s": 0,
+                             "disclosure": "bogus"}, "health", pd)
+    expect_rejected_no_dirs("missing-pd-beats-timeout-and-disclosure", "health",
+                            {"port": 1, "timeout_s": 0, "disclosure": "bogus"},
+                            "health", None)
+    pd = fresh_pd("valid-ping")
+    r = engine("ping", {"private_dir": str(pd)}, "e011-valid-ping")
+    expect("E01-1 valid ping creates private_dir/logs/snapshots/results",
+           r and r["ok"] is True and (pd / "logs").is_dir() and (pd / "snapshots").is_dir()
+           and (pd / "snapshots" / "results").is_dir(), r)
+    from _junction import make_junction as _make_junction_e011
+    link_pd = tmp / "e011-link-pd"
+    link_pd.mkdir()
+    link_target = tmp / "e011-link-target"
+    link_target.mkdir()
+    if _make_junction_e011(None, str(link_pd / "logs"), str(link_target)):
+        r = engine("no-such-verb", {"private_dir": str(link_pd)}, "e011-unknown-beats-linkguard")
+        expect("E01-1 unknown verb beats LinkGuard: BAD_REQUEST, no log_id",
+               r and r["ok"] is False and r["verb"] == "no-such-verb"
+               and r["class"] == "BAD_REQUEST" and "log_id" not in r, r)
+        r = engine("bad verb!", {"private_dir": str(link_pd)}, "e011-unsafe-beats-linkguard")
+        expect("E01-1 unsafe verb beats LinkGuard: BAD_REQUEST, verb invalid, no log_id",
+               r and r["ok"] is False and r["verb"] == "invalid"
+               and r["class"] == "BAD_REQUEST" and "log_id" not in r, r)
+        r = engine("health", {"private_dir": str(link_pd), "port": 1, "timeout_s": 0},
+                   "e011-linkguard-beats-timeout")
+        expect("E01-1 LinkGuard beats timeout_s: OTHER, no log_id, no snapshots/results",
+               r and r["ok"] is False and r["class"] == "OTHER" and "log_id" not in r
+               and not (link_pd / "snapshots").exists(), r)
+        r = engine("health", {"private_dir": str(link_pd), "port": 1, "disclosure": "bogus"},
+                   "e011-linkguard-beats-disclosure")
+        expect("E01-1 LinkGuard beats disclosure: OTHER, no log_id, no snapshots/results",
+               r and r["ok"] is False and r["class"] == "OTHER" and "log_id" not in r
+               and not (link_pd / "snapshots").exists()
+               and not any(link_target.iterdir()), r)
+    elif os.name == "nt":
+        # Hosted Windows must be able to create a junction; unavailability
+        # (e.g. cmd missing) is a failure here, never a silent skip.
+        expect("E01-1 LinkGuard precedence: junction available on Windows", False,
+               {"os_name": os.name})
+    else:
+        print("SKIP E01-1 LinkGuard precedence: creating a junction is unavailable")
+
+    # E15-4 (exe ordering): malformed smoke batch is BAD_REQUEST before any
+    # connection attempt; a valid empty-dax batch reaches the connection.
+    pd = fresh_pd("smoke")
+    r = engine("smoke", {"private_dir": str(pd), "port": 1, "visuals": [
+        {"id": "a", "dax": "EVALUATE {1}"}, {"id": 123}]}, "e154-smoke-numeric-id")
+    expect("E15-4 smoke malformed later element -> BAD_REQUEST before open",
+           r and r["ok"] is False and r["class"] == "BAD_REQUEST", r)
+    r = engine("smoke", {"private_dir": str(pd), "port": 1, "visuals": [
+        {"id": "a", "dax": "EVALUATE {1}"}, "x"]}, "e154-smoke-non-object")
+    expect("E15-4 smoke non-object element -> BAD_REQUEST before open",
+           r and r["ok"] is False and r["class"] == "BAD_REQUEST", r)
+    r = engine("smoke", {"private_dir": str(pd), "port": 1}, "e154-smoke-missing-visuals")
+    expect("E15-4 smoke missing visuals -> BAD_REQUEST before open",
+           r and r["ok"] is False and r["class"] == "BAD_REQUEST", r)
+    r = engine("smoke", {"private_dir": str(pd), "port": 1, "visuals": [
+        {"id": "a", "dax": ""}]}, "e154-smoke-empty-dax")
+    expect("E15-4 smoke valid empty-dax batch reaches connection -> ENGINE_UNAVAILABLE",
+           r and r["ok"] is False and r["class"] == "ENGINE_UNAVAILABLE", r)
+
 
     # tmdl-validate: the fixture itself
     r = engine("tmdl-validate", {"private_dir": str(env.pd), "folder": str(MODEL_DEF)}, "tmdl-fixture")
@@ -5367,6 +5913,719 @@ class ProjectionTests(unittest.TestCase):
         with patch.object(Path, "read_text", return_value=json.dumps(contract)):
             self.assertEqual(self.engine._project("check", response),
                              {"ok": False, "verb": "check", "class": "ENGINE_UNAVAILABLE"})
+
+
+    # ---- PKG-T2-07 S01-6 / S01-7 / E06-3 (python half) ----
+    _FAILURE_DEF = {"type": "object", "additionalProperties": False,
+                    "required": ["ok", "verb", "class"],
+                    "properties": {"ok": {"const": False}, "verb": {"type": "string"},
+                                   "class": {"type": "string"}}}
+    _PING_VALID = {"type": "object", "additionalProperties": False,
+                   "required": ["ok", "verb", "version"],
+                   "properties": {"ok": {"const": True}, "verb": {"const": "ping"},
+                                  "version": {"const": "1"}}}
+    _PING_RESP = {"ok": True, "verb": "ping", "version": "1"}
+    _PING_FAIL = {"ok": False, "verb": "ping", "class": "ENGINE_UNAVAILABLE"}
+
+    def _project_doc(self, doc, response=None, verb="ping", request=None):
+        with patch.object(Path, "read_text", return_value=json.dumps(doc)):
+            return self.engine._project(verb, self._PING_RESP if response is None else response,
+                                        request)
+
+    def _doc(self, ping_schema, defs=None, root=None):
+        doc = {"$defs": {"failure": self._FAILURE_DEF, "ping": ping_schema, **(defs or {})}}
+        if root:
+            doc.update(root)
+        return doc
+
+    def _assert_support(self, schema, ok, defs=None):
+        # Pure support check: the schema sits in an anyOf option beside a
+        # string option that the value matches, so only the
+        # response-independent support check can refuse it.
+        ping = {"type": "object", "additionalProperties": False, "required": ["ok", "verb"],
+                "properties": {"ok": {"const": True}, "verb": {"const": "ping"},
+                               "x": {"anyOf": [schema, {"type": "string"}]}}}
+        result = self._project_doc(self._doc(ping, defs),
+                                   {"ok": True, "verb": "ping", "x": "s"})
+        with self.subTest(schema=str(schema)[:100], ok=ok):
+            if ok:
+                self.assertIs(result.get("ok"), True, (schema, result))
+            else:
+                self.assertEqual(result, self._PING_FAIL, schema)
+
+    @staticmethod
+    def _value_label(value):
+        # Short label only: repr() of a deeply nested value recurses (and
+        # can raise RecursionError), so measure depth iteratively first.
+        depth, stack = 0, [(value, 0)]
+        while stack:
+            node, level = stack.pop()
+            depth = max(depth, level)
+            if depth > 8:
+                return f"<{type(value).__name__} depth>8>"
+            if isinstance(node, dict):
+                stack.extend((child, level + 1) for child in node.values())
+            elif isinstance(node, list):
+                stack.extend((child, level + 1) for child in node)
+        return repr(value)[:60]
+
+    def _assert_x(self, schema, value, ok, defs=None):
+        ping = {"type": "object", "additionalProperties": False, "required": ["ok", "verb"],
+                "properties": {"ok": {"const": True}, "verb": {"const": "ping"}, "x": schema}}
+        result = self._project_doc(self._doc(ping, defs),
+                                   {"ok": True, "verb": "ping", "x": value})
+        label = self._value_label(value)
+        with self.subTest(schema=str(schema)[:100], value=label, ok=ok):
+            if ok:
+                self.assertIs(result.get("ok"), True, (schema, label, result))
+            else:
+                self.assertEqual(result, self._PING_FAIL, (schema, label, result))
+
+    def test_s016_exhaustive_real_contract_support(self):
+        import copy
+        contract = json.loads((S / "engine" / "contract.schema.json").read_text())
+        self.assertEqual(self._project_doc(contract), self._PING_RESP)
+        for name, node in contract["$defs"].items():
+            with self.subTest(definition=name):
+                doc = copy.deepcopy(contract)
+                doc["$defs"]["ping"] = {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["ok", "verb"],
+                    "properties": {"ok": {"const": True}, "verb": {"const": "ping"},
+                                   "x": {"anyOf": [copy.deepcopy(node),
+                                                   {"type": "string"}]}}}
+                result = self._project_doc(
+                    doc, {"ok": True, "verb": "ping", "x": "s"})
+                self.assertIs(result.get("ok"), True, (name, result))
+
+    def test_s016_audit_self_test_cases(self):
+        # contract_audit.py --self-test cases as production tests: the audit
+        # document's defs ride along, ping references def a from an anyOf.
+        cases = [
+            ({"a": {"type": "object", "properties": {"x": {"$ref": "#/$defs/a"}}}}, True),
+            ({"a": {"type": "array", "items": {"$ref": "#/$defs/a"}}}, True),
+            ({"a": {"$ref": "#/$defs/a"}}, False),
+            ({"a": {"properties": []}}, False),
+            ({"a": {"items": False}}, False),
+            ({"a": {"additionalProperties": 123}}, False),
+            ({"a": {"type": None}}, False),
+            ({"a": {"required": None}}, False),
+            ({"a": {"enum": [1, 1.0]}}, False),
+            ({"a": {"enum": [1, True]}}, True),
+            ({"a": {"$ref": "#/$defs/a/b"}}, False),
+            ({"a": {"enum": [9007199254740992, 9007199254740993]}}, True),
+            ({"a": {"enum": [{"x": 1}, {"x": 1.0}]}}, False),
+            ({"a": {"enum": [{"x": 1}, {"x": True}]}}, True),
+            ({"a": {"oneOf": [{"type": "object",
+                               "properties": {"x": {"$ref": "#/$defs/b"}}},
+                              {"$ref": "#/$defs/b"}]},
+              "b": {"$ref": "#/$defs/a"}}, False),
+            # Mixed consuming + non-consuming cycle, branch order swapped.
+            ({"a": {"oneOf": [{"$ref": "#/$defs/b"},
+                              {"type": "object",
+                               "properties": {"x": {"$ref": "#/$defs/b"}}}]},
+              "b": {"$ref": "#/$defs/a"}}, False),
+            ({"a": {"required": [[1]]}}, False),
+            ({"a": {"type": [{}]}}, False),
+            ({"a": {"const": float("nan")}}, False),
+            ({"a": {"enum": [[float("inf")]]}}, False),
+            ({"a": {"minimum": 10 ** 400, "maximum": -(10 ** 400)}}, True),
+        ]
+        for defs, ok in cases:
+            with self.subTest(defs=str(defs)[:80], ok=ok):
+                self._assert_support({"$ref": "#/$defs/a"}, ok, defs)
+        # Document-level shape cases from the audit self-tests.
+        for doc in ({"$defs": []}, {"$defs": {"a": 5}}):
+            with self.subTest(doc=str(doc)):
+                self.assertEqual(self._project_doc(doc), self._PING_FAIL)
+
+    def test_s016_unsupported_keywords_every_context(self):
+        for kw in ("allOf", "contains", "dependentRequired", "propertyNames",
+                   "unevaluatedProperties", "multipleOf", "uniqueItems", "format",
+                   "default", "examples", "readOnly", "contentEncoding", "$schema",
+                   "$id", "$defs", "$anchor", "bogusKeyword"):
+            with self.subTest(context="PROJECTION", keyword=kw):
+                self._assert_support({kw: []}, False)
+        for kw, val in (("additionalProperties", False), ("items", {}),
+                        ("prefixItems", [{}]), ("$ref", "#/$defs/failure"),
+                        ("minLength", 1), ("maxLength", 2), ("pattern", "a"),
+                        ("minimum", 1), ("maximum", 2), ("minItems", 1),
+                        ("maxItems", 2), ("allOf", [{}])):
+            with self.subTest(context="CONDITION", keyword=kw):
+                self._assert_support({"if": {kw: val}, "then": {"required": ["a"]}}, False)
+        for kw, val in (("type", "object"), ("const", 1), ("enum", [1]),
+                        ("properties", {}), ("additionalProperties", False),
+                        ("items", {}), ("prefixItems", [{}]), ("oneOf", [{}]),
+                        ("$ref", "#/$defs/failure"), ("minLength", 1),
+                        ("pattern", "a"), ("minimum", 1), ("allOf", [{}])):
+            with self.subTest(context="BRANCH", keyword=kw):
+                self._assert_support({"if": {"required": ["f"]}, "then": {kw: val}}, False)
+
+    def test_s016_supported_keywords_every_context(self):
+        # PROJECTION keywords are accepted (support) and enforced below.
+        for schema in ({"type": "string"}, {"const": 1}, {"enum": [1]},
+                       {"minLength": 1}, {"maxLength": 2}, {"pattern": "a"},
+                       {"minimum": 1}, {"maximum": 2}, {"minProperties": 1},
+                       {"maxProperties": 2}, {"required": ["a"]},
+                       {"properties": {"a": {}}}, {"additionalProperties": False},
+                       {"additionalProperties": {"type": "string"}},
+                       {"minItems": 1}, {"maxItems": 2}, {"prefixItems": [{}]},
+                       {"items": {}}, {"anyOf": [{}]}, {"oneOf": [{}]},
+                       {"not": {}}, {"if": {}, "then": {}, "else": {}},
+                       {"description": "d", "title": "t"}):
+            with self.subTest(context="PROJECTION", schema=str(schema)):
+                self._assert_support(schema, True)
+        # CONDITION keywords.
+        for cond in ({"properties": {"a": {"const": 1}}}, {"required": ["a"]},
+                     {"const": {"a": 1}}, {"enum": [{"a": 1}]}, {"type": "object"},
+                     {"not": {"required": ["a"]}}, {"anyOf": [{"required": ["a"]}]},
+                     {"oneOf": [{"required": ["a"]}]},
+                     {"if": {"required": ["a"]}, "then": {"required": ["b"]},
+                      "else": {"required": ["c"]}},
+                     {"minProperties": 1}, {"maxProperties": 2},
+                     {"description": "d", "title": "t"}):
+            with self.subTest(context="CONDITION", schema=str(cond)):
+                self._assert_support({"if": cond, "then": {"required": ["a"]}}, True)
+        # BRANCH keywords.
+        for branch in ({"required": ["a"]}, {"minProperties": 1}, {"maxProperties": 2},
+                       {"not": {"required": ["a"]}}, {"anyOf": [{"required": ["a"]}]},
+                       {"if": {"required": ["a"]}, "then": {"required": ["b"]},
+                        "else": {"required": ["c"]}},
+                       {"description": "d", "title": "t"}):
+            with self.subTest(context="BRANCH", schema=str(branch)):
+                self._assert_support({"if": {"required": ["f"]}, "then": branch}, True)
+
+    def test_s016_context_transitions(self):
+        # properties values in CONDITION are CONDITION matchers.
+        self._assert_support({"if": {"properties": {"k": {"minLength": 2}}},
+                              "then": {"required": ["a"]}}, False)
+        self._assert_support({"if": {"properties": {"k": {"const": "m"}}},
+                              "then": {"required": ["a"]}}, True)
+        # additionalProperties / items / prefixItems enter PROJECTION.
+        self._assert_support({"additionalProperties": {"minLength": 2}}, True)
+        self._assert_support({"items": {"minLength": 2}}, True)
+        self._assert_support({"prefixItems": [{"minLength": 2}]}, True)
+        # Union options inherit context: CONDITION anyOf option stays CONDITION,
+        # BRANCH anyOf options stay BRANCH (oneOf and type rejected there).
+        self._assert_support({"if": {"anyOf": [{"minLength": 1}]},
+                              "then": {"required": ["a"]}}, False)
+        self._assert_support({"if": {"required": ["f"]},
+                              "then": {"anyOf": [{"type": "object"}]}}, False)
+        self._assert_support({"if": {"required": ["f"]},
+                              "then": {"anyOf": [{"oneOf": [{"required": ["a"]}]}]}}, False)
+        self._assert_support({"if": {"oneOf": [{"required": ["a"]}]},
+                              "then": {"required": ["b"]}}, True)
+        # Paired branch-direct-rejected vs nested-condition-accepted.
+        self._assert_support({"if": {"required": ["f"]}, "then": {"type": "object"}}, False)
+        self._assert_support({"if": {"required": ["f"]},
+                              "then": {"not": {"type": "string"}}}, True)
+        self._assert_support({"if": {"required": ["f"]},
+                              "then": {"properties": {"a": {}}}}, False)
+        self._assert_support({"if": {"required": ["f"]},
+                              "then": {"not": {"properties": {"a": {"const": 1}}}}}, True)
+        # Branch anyOf accepted, branch oneOf rejected (also in else and rest).
+        self._assert_support({"if": {"required": ["f"]},
+                              "else": {"oneOf": [{"required": ["a"]}]}}, False)
+        self._assert_support({"anyOf": [{}], "oneOf": [{}]}, False)
+        self._assert_support({"then": {"required": ["a"]}}, False)
+        self._assert_support({"else": {"required": ["a"]}}, False)
+        self._assert_support({"if": {"required": ["f"]}}, True)
+        # Annotations accepted, contents never traversed; property names are
+        # not keywords.
+        self._assert_x({"type": "string", "description": {"allOf": [1]},
+                        "title": {"bogus": 1}}, "s", True)
+        self._assert_x({"type": "object", "properties": {"allOf": {"type": "string"}}},
+                       {"allOf": "x"}, True)
+        self._assert_x({"type": "object", "properties": {"allOf": {"type": "string"}}},
+                       {"allOf": 123}, False)
+
+    def test_s016_value_shapes(self):
+        bad = [
+            {"type": "bogus"}, {"type": []}, {"type": ["string", "string"]},
+            {"type": [123]}, {"type": 123}, {"required": "a"}, {"required": [1]},
+            {"required": ["a", "a"]}, {"properties": []}, {"properties": {"a": 5}},
+            {"items": 5}, {"additionalProperties": "x"}, {"prefixItems": []},
+            {"prefixItems": {}}, {"prefixItems": [5]}, {"anyOf": []},
+            {"oneOf": []}, {"anyOf": {}}, {"anyOf": [5]}, {"oneOf": [None]},
+            {"if": 5, "then": {}}, {"if": {}, "then": []}, {"if": {}, "else": "x"},
+            {"not": 5}, {"minimum": True}, {"minimum": float("nan")},
+            {"maximum": float("inf")}, {"maximum": "5"},
+            {"minLength": True}, {"minLength": -1}, {"minLength": 1.5},
+            {"maxItems": -1}, {"minProperties": "1"}, {"pattern": "["},
+            {"pattern": 5}, {"enum": []}, {"enum": "x"}, {"enum": [1, 1]},
+            {"const": float("inf")}, {"$ref": "#/defs/a"},
+            {"$ref": "#/$defs/missing"}, {"$ref": 5},
+            {"$ref": "https://example.invalid/schema"},
+        ]
+        for schema in bad:
+            with self.subTest(schema=str(schema)):
+                self._assert_support(schema, False)
+        for schema in ({"type": ["string", "null"]}, {"minimum": 10 ** 400},
+                       {"pattern": "^a+$"}, {"enum": [1, True, "x", None]},
+                       {"minLength": 0}, {"required": []}):
+            with self.subTest(schema=str(schema)):
+                self._assert_support(schema, True)
+
+    def test_s016_ref_rules_and_cycles(self):
+        defs = {"a": {"type": "string"}}
+        self._assert_x({"$ref": "#/$defs/a"}, "s", True, defs)
+        self._assert_x({"$ref": "#/$defs/a"}, 1, False, defs)
+        self._assert_support({"$ref": "#/$defs/a", "type": "string"}, False, defs)
+        self._assert_support({"$ref": "#/$defs/a", "required": ["x"]}, False, defs)
+        self._assert_x({"$ref": "#/$defs/a", "description": "d", "title": "t"},
+                       "s", True, defs)
+        # Non-consuming cycles through if/not/then/anyOf/rest are rejected.
+        self._assert_support({"$ref": "#/$defs/a"}, False,
+                             {"a": {"if": {"$ref": "#/$defs/a"}, "then": {}}})
+        self._assert_support({"$ref": "#/$defs/a"}, False,
+                             {"a": {"not": {"$ref": "#/$defs/a"}}})
+        self._assert_support({"$ref": "#/$defs/a"}, False,
+                             {"a": {"anyOf": [{"$ref": "#/$defs/a"}]}})
+        # Consuming cycles accepted and evaluate (properties and items forms).
+        deep = {}
+        cursor = deep
+        for _ in range(50):
+            cursor["x"] = {}
+            cursor = cursor["x"]
+        self._assert_x({"$ref": "#/$defs/a"}, deep, True,
+                       {"a": {"type": "object",
+                              "properties": {"x": {"$ref": "#/$defs/a"}}}})
+        nested = []
+        cursor = nested
+        for _ in range(50):
+            child = []
+            cursor.append(child)
+            cursor = child
+        self._assert_x({"$ref": "#/$defs/a"}, nested, True,
+                       {"a": {"type": "array", "items": {"$ref": "#/$defs/a"}}})
+        # Deep response against a consuming cycle: envelope, never an escape.
+        too_deep = {}
+        cursor = too_deep
+        for _ in range(3000):
+            cursor["x"] = {}
+            cursor = cursor["x"]
+        self._assert_x({"$ref": "#/$defs/a"}, too_deep, False,
+                       {"a": {"type": "object",
+                              "properties": {"x": {"$ref": "#/$defs/a"}}}})
+
+    def test_s016_unsupported_anywhere_refused(self):
+        # Unselected union option, unselected branches, nested conditional,
+        # referenced def, unreferenced def, union rest.
+        self._assert_x({"anyOf": [{"type": "string"}, {"allOf": [{}]}]}, "s", False)
+        self._assert_x({"if": {"required": ["f"]}, "then": {"required": ["a"]},
+                        "else": {"allOf": [{}]}}, {"f": 1, "a": 1}, False)
+        self._assert_x({"if": {"required": ["f"]}, "then": {"allOf": [{}]},
+                        "else": {"required": ["a"]}}, {"a": 1}, False)
+        self._assert_x({"if": {"required": ["f"]},
+                        "then": {"if": {"required": ["g"]},
+                                 "then": {"required": ["a"]},
+                                 "else": {"allOf": [{}]}}},
+                       {"f": 1, "g": 1, "a": 1}, False)
+        self._assert_x({"$ref": "#/$defs/a"}, "s", False,
+                       {"a": {"type": "string", "allOf": [{}]}})
+        self._assert_x({"type": "string"}, "s", False,
+                       {"unused": {"allOf": [{}]}})
+        self._assert_x({"anyOf": [{"type": "string"}], "allOf": [{}]}, "s", False)
+
+    def test_s016_union_rest(self):
+        # Permitted rest (BRANCH matcher) accepted and enforced; projection
+        # is the matched option's.
+        schema = {"anyOf": [{"type": "object", "additionalProperties": False,
+                             "properties": {"a": {"type": "integer"}}}],
+                  "required": ["a"]}
+        self._assert_x(schema, {"a": 1}, True)
+        self._assert_x(schema, {}, False)
+        schema = {"oneOf": [{"type": "object", "additionalProperties": False,
+                             "properties": {"a": {"type": "integer"}}}],
+                  "maxProperties": 1}
+        self._assert_x(schema, {"a": 1}, True)
+        self._assert_x(schema, {"a": 1, "b": 2}, False)
+        # Projection-bearing rest refused as unsupported.
+        for rest in ({"properties": {"a": {}}}, {"type": "object"},
+                     {"additionalProperties": False}, {"items": {}},
+                     {"oneOf": [{"required": ["a"]}]}, {"minLength": 1}):
+            with self.subTest(rest=str(rest)):
+                self._assert_support({"anyOf": [{}], **rest}, False)
+        # Annotation rest is not rest at all.
+        self._assert_x({"anyOf": [{"type": "string"}], "description": "d",
+                        "title": "t"}, "s", True)
+        # Root rest: metadata excluded, required accepted, properties refused.
+        root = {"$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "synthetic", "title": "t", "description": "d",
+                "oneOf": [{"$ref": "#/$defs/ping"}], "required": ["ok"]}
+        self.assertEqual(self._project_doc(self._doc(self._PING_VALID, root=root)),
+                         self._PING_RESP)
+        root_bad = {**root, "properties": {"ok": {}}}
+        self.assertEqual(self._project_doc(self._doc(self._PING_VALID, root=root_bad)),
+                         self._PING_FAIL)
+
+    def test_s016_projection_enforcement(self):
+        cases = [
+            ({"type": "string"}, "s", True), ({"type": "string"}, 1, False),
+            ({"type": ["string", "null"]}, None, True),
+            ({"type": ["string", "null"]}, 1, False),
+            ({"type": "integer"}, 1, True), ({"type": "integer"}, True, False),
+            ({"type": "integer"}, 1.0, False), ({"type": "number"}, 1.5, True),
+            ({"type": "number"}, True, False), ({"type": "boolean"}, True, True),
+            ({"type": "boolean"}, 1, False), ({"type": "null"}, None, True),
+            ({"type": "null"}, False, False),
+            ({"minLength": 2}, "ab", True), ({"minLength": 2}, "a", False),
+            ({"maxLength": 2}, "ab", True), ({"maxLength": 2}, "abc", False),
+            ({"pattern": "b"}, "b", True), ({"pattern": "b"}, "abc", False),
+            ({"pattern": "^a+$"}, "aa", True), ({"pattern": "^a+$"}, "a\n", False),
+            ({"minimum": 5}, 5, True), ({"minimum": 5}, 4, False),
+            ({"maximum": 5}, 5, True), ({"maximum": 5}, 6, False),
+            ({"minimum": 10 ** 400}, 10 ** 400, True),
+            ({"minimum": 10 ** 400}, 10 ** 400 - 1, False),
+            ({"maximum": -(10 ** 400)}, -(10 ** 400), True),
+            ({"maximum": -(10 ** 400)}, -(10 ** 400) + 1, False),
+            ({"type": "number"}, 10 ** 400, True),
+            ({"type": "number"}, -(10 ** 400), True),
+            ({"minItems": 1}, [1], True), ({"minItems": 1}, [], False),
+            ({"maxItems": 1}, [1], True), ({"maxItems": 1}, [1, 2], False),
+            ({"items": {"type": "string"}}, ["a"], True),
+            ({"items": {"type": "string"}}, ["a", 1], False),
+            ({"prefixItems": [{"type": "string"}], "items": {"type": "integer"}},
+             ["a", 1], True),
+            ({"prefixItems": [{"type": "string"}], "items": {"type": "integer"}},
+             ["a", "b"], False),
+            ({"prefixItems": [{"type": "string"}]}, [1], False),
+            ({"required": ["a"]}, {"a": 1}, True), ({"required": ["a"]}, {}, False),
+            ({"properties": {"a": {"type": "string"}}}, {"a": "s"}, True),
+            ({"properties": {"a": {"type": "string"}}}, {"a": 1}, False),
+            ({"additionalProperties": {"type": "string"}}, {"a": "s"}, True),
+            ({"additionalProperties": {"type": "string"}}, {"a": 1}, False),
+            ({"not": {"type": "string"}}, 1, True),
+            ({"not": {"type": "string"}}, "s", False),
+        ]
+        for schema, value, ok in cases:
+            with self.subTest(schema=str(schema), value=repr(value)[:40], ok=ok):
+                self._assert_x(schema, value, ok)
+
+    def test_s016_union_rest_memoization_no_id_reuse_skip(self):
+        # Valid-rest union first must not let a later projection-bearing
+        # rest skip support validation via id() reuse of temporaries.
+        from pbz.engine import _check_document
+        good = {"anyOf": [{"type": "string"}], "required": ["a"]}
+        for bad in ({"anyOf": [{"type": "string"}],
+                     "properties": {"a": {"type": "string"}}},
+                    {"anyOf": [{}], "required": 123},
+                    {"anyOf": [{}], "type": "string"}):
+            with self.subTest(bad=repr(bad)[:60]):
+                with self.assertRaises(ValueError):
+                    _check_document({"$defs": {"a": good, "b": bad}})
+                with self.assertRaises(ValueError):
+                    _check_document({"$defs": {"b": bad, "a": good}})
+
+    def test_s016_cardinality_counts_all_keys(self):
+        # PROJECTION incl. properties + additionalProperties-schema combination.
+        # additionalProperties is a schema (not False), so "junk" is allowed by
+        # it and only maxProperties counting every key can refuse the pair.
+        schema = {"type": "object", "properties": {"a": {}},
+                  "additionalProperties": {"type": "integer"}, "maxProperties": 1}
+        self._assert_x(schema, {"a": 1}, True)
+        self._assert_x(schema, {"a": 1, "junk": 2}, False)
+        schema = {"type": "object", "properties": {"a": {}},
+                  "additionalProperties": {"type": "integer"}, "minProperties": 2}
+        self._assert_x(schema, {"a": 1, "junk": 2}, True)
+        self._assert_x(schema, {"a": 1}, False)
+        # CONDITION cardinality sees undeclared keys.
+        schema = {"if": {"properties": {"a": {}}, "minProperties": 2},
+                  "then": {"required": ["b"]}, "else": {"required": ["c"]}}
+        self._assert_x(schema, {"a": 1, "junk": 2, "c": 3}, False)
+        self._assert_x(schema, {"a": 1, "junk": 2, "b": 3}, True)
+        # One key: condition (minProperties 2) unmet, else branch wants "c".
+        self._assert_x(schema, {"c": 3}, True)
+        # Two keys count toward the condition even though "c" is undeclared:
+        # condition met, then branch wants "b", so this refuses.
+        self._assert_x(schema, {"a": 1, "c": 3}, False)
+        # CONDITION maxProperties determines the branch, counting every
+        # original key: "b" and "junk" are undeclared in the condition, so
+        # three original keys exceed maxProperties 2 and the else branch
+        # wants "c". Ignoring the condition maximum (or counting only the
+        # declared "a") would select the then branch, whose "b" is present,
+        # and incorrectly succeed.
+        schema = {"if": {"properties": {"a": {}}, "maxProperties": 2},
+                  "then": {"required": ["b"]}, "else": {"required": ["c"]}}
+        self._assert_x(schema, {"a": 1, "b": 2, "junk": 3}, False)
+        # Valid control at the maximum: two original keys ("b" undeclared)
+        # meet the condition and the then branch's "b" is present.
+        self._assert_x(schema, {"a": 1, "b": 2}, True)
+        # BRANCH cardinality.
+        schema = {"if": {"required": ["f"]}, "then": {"maxProperties": 2}}
+        self._assert_x(schema, {"f": 1, "a": 1}, True)
+        self._assert_x(schema, {"f": 1, "a": 1, "junk": 2}, False)
+        # BRANCH minProperties, then and else: the branch minimum is the
+        # only constraint that can refuse the below-minimum values (no
+        # properties/required/type constraint is present), and undeclared
+        # original keys count toward reaching the minimum at success.
+        schema = {"if": {"required": ["f"]}, "then": {"minProperties": 3}}
+        self._assert_x(schema, {"f": 1, "junk": 2}, False)
+        self._assert_x(schema, {"f": 1, "junk": 2, "extra": 3}, True)
+        schema = {"if": {"required": ["f"]}, "else": {"minProperties": 3}}
+        self._assert_x(schema, {"junk": 1, "extra": 2}, False)
+        self._assert_x(schema, {"junk": 1, "extra": 2, "more": 3}, True)
+
+    def test_s016_conditional_and_union_enforcement(self):
+        # Nested conditional selection.
+        schema = {"if": {"properties": {"kind": {"not": {"const": "measure"}}}},
+                  "then": {"not": {"required": ["message"]}}}
+        self._assert_x(schema, {"kind": "column"}, True)
+        self._assert_x(schema, {"kind": "column", "message": "m"}, False)
+        self._assert_x(schema, {"kind": "measure", "message": "m"}, True)
+        schema = {"if": {"properties": {"status": {"const": "ERROR"}}},
+                  "then": {"required": ["class"]}, "else": {"maxProperties": 2}}
+        self._assert_x(schema, {"status": "ERROR", "class": "OTHER"}, True)
+        self._assert_x(schema, {"status": "ERROR"}, False)
+        self._assert_x(schema, {"status": "PASS", "id": "a"}, True)
+        self._assert_x(schema, {"status": "PASS", "id": "a", "class": "OTHER"}, False)
+        # Nested if inside else (snapshotCompare shape).
+        schema = {"if": {"properties": {"result": {"const": "ERROR"}}},
+                  "then": {"required": ["class"]},
+                  "else": {"if": {"properties": {"result": {"not": {"const": "DIFF"}}}},
+                           "then": {"not": {"anyOf": [{"required": ["columns"]}]}}}}
+        self._assert_x(schema, {"result": "SAME"}, True)
+        self._assert_x(schema, {"result": "SAME", "columns": []}, False)
+        self._assert_x(schema, {"result": "DIFF", "columns": []}, True)
+        self._assert_x(schema, {"result": "ERROR"}, False)
+        # Branch anyOf-of-required enforcement.
+        schema = {"if": {"properties": {"status": {"const": "ERROR"}}},
+                  "then": {"not": {"anyOf": [{"required": ["sign"]},
+                                             {"required": ["groups"]}]}}}
+        self._assert_x(schema, {"status": "ERROR", "class": "OTHER"}, True)
+        self._assert_x(schema, {"status": "ERROR", "sign": "POS"}, False)
+        self._assert_x(schema, {"status": "FAIL", "sign": "POS"}, True)
+        # CONDITION matcher enforcement: const/enum/type/required/not/oneOf.
+        schema = {"if": {"enum": [{"a": 1}]}, "then": {"required": ["b"]},
+                  "else": {"required": ["c"]}}
+        self._assert_x(schema, {"a": 1, "b": 2}, False)  # enum object no longer equal
+        self._assert_x(schema, {"a": 1}, False)
+        self._assert_x(schema, {"c": 1}, True)
+        schema = {"if": {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
+                  "then": {"required": ["c"]}, "else": {"required": ["d"]}}
+        self._assert_x(schema, {"a": 1, "c": 1}, True)
+        self._assert_x(schema, {"a": 1, "b": 1, "d": 1}, True)
+        self._assert_x(schema, {"a": 1, "b": 1, "c": 1}, False)
+        # Union matching: zero/one/multiple oneOf; anyOf projection is first match.
+        one = {"oneOf": [{"type": "object", "additionalProperties": False,
+                          "required": ["a"], "properties": {"a": {"type": "integer"}}},
+                         {"type": "object", "additionalProperties": False,
+                          "required": ["b"], "properties": {"b": {"type": "integer"}}}]}
+        self._assert_x(one, {"a": 1}, True)
+        self._assert_x(one, {"b": 1}, True)
+        self._assert_x(one, {}, False)
+        self._assert_x(one, {"a": 1, "b": 1}, False)
+        # Genuine multiple match in PROJECTION: 1 matches both overlapping
+        # options, so oneOf refuses it even though each option matches on
+        # its own (the closed-object {"a": 1, "b": 1} case above matches
+        # neither option). 1.5 matches only the number option.
+        overlapping = {"oneOf": [{"type": "integer"}, {"type": "number"}]}
+        self._assert_x(overlapping, 1, False)
+        self._assert_x(overlapping, 1.5, True)
+        any_schema = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+        self._assert_x(any_schema, "s", True)
+        self._assert_x(any_schema, 1, True)
+        self._assert_x(any_schema, 1.5, False)
+        # oneOf exactness sees through $ref options (closed objects).
+        defs = {"optReveal": {"type": "object", "additionalProperties": False,
+                              "required": ["reveal"],
+                              "properties": {"reveal": {"type": "string"}}},
+                "optHmac": {"type": "object", "additionalProperties": False,
+                            "required": ["hmac"],
+                            "properties": {"hmac": {"type": "string"}}}}
+        ref_one = {"oneOf": [{"$ref": "#/$defs/optReveal"}, {"$ref": "#/$defs/optHmac"}]}
+        self._assert_x(ref_one, {"reveal": "x"}, True, defs)
+        self._assert_x(ref_one, {"reveal": "x", "junk": 1}, False, defs)
+        self._assert_x(ref_one, {"hmac": "x", "junk": 1}, False, defs)
+
+    def test_s016_enum_const_equality(self):
+        cases = [
+            ({"enum": [1]}, 1, True), ({"enum": [1]}, 1.0, True),
+            ({"enum": [1]}, True, False),
+            ({"const": 1}, 1.0, True), ({"const": 1}, True, False),
+            ({"const": {"x": 1}}, {"x": 1.0}, True),
+            ({"const": {"x": 1}}, {"x": True}, False),
+            ({"enum": [{"x": 1}]}, {"x": 1.0}, True),
+            ({"enum": [{"x": 1}]}, {"x": True}, False),
+            ({"enum": [9007199254740992]}, 9007199254740992, True),
+            ({"enum": [9007199254740992]}, 9007199254740993, False),
+            ({"const": [1, [2]]}, [1.0, [2.0]], True),
+            ({"const": [1, [2]]}, [True, [2]], False),
+        ]
+        for schema, value, ok in cases:
+            with self.subTest(schema=str(schema), value=repr(value), ok=ok):
+                self._assert_x(schema, value, ok)
+
+    def test_s016_real_contract_conditional_outcomes(self):
+        counts = {"tables": 1, "columns": 1, "measures": 1, "relationships": 1}
+
+        def health(errors, unprocessed=None):
+            return {"ok": True, "verb": "health", "objects": counts,
+                    "errors": errors, "unprocessed_tables": unprocessed or []}
+
+        err = {"kind": "column", "table": "Sales", "name": "Amount", "class": "OTHER"}
+        self.assertTrue(self.engine._project("health", health([err]))["ok"])
+        self.assertEqual(self.engine._project(
+            "health", health([{**err, "message": "boom"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertTrue(self.engine._project(
+            "health", health([{**err, "kind": "measure", "message": "boom"}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "health", health([{**err, "kind": "measure", "message": "boom\n"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertEqual(self.engine._project(
+            "health", health([], ["Sales\n"])).get("class"), "ENGINE_UNAVAILABLE")
+
+        def compiles(items):
+            return {"ok": True, "verb": "compiles", "items": items}
+
+        self.assertTrue(self.engine._project(
+            "compiles", compiles([{"id": "a", "status": "PASS"}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "compiles", compiles([{"id": "a", "status": "ERROR"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertTrue(self.engine._project(
+            "compiles", compiles([{"id": "a", "status": "ERROR", "class": "OTHER",
+                                   "message": "boom"}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "compiles", compiles([{"id": "a", "status": "PASS", "class": "OTHER"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+
+        def check(items):
+            return {"ok": True, "verb": "check", "checks": items}
+
+        self.assertTrue(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL"}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "check", check([{"id": "a", "status": "ERROR"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertEqual(self.engine._project(
+            "check", check([{"id": "a", "status": "ERROR", "class": "OTHER",
+                             "sign": "POS"}])).get("class"), "ENGINE_UNAVAILABLE")
+        self.assertEqual(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL", "class": "OTHER"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertTrue(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL",
+                             "groups": [{"Region": {"reveal": "public"}}]}]))["ok"])
+        self.assertTrue(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL",
+                             "groups": [{"Region": {"blank": True}}]}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL",
+                             "groups": [{"Region": {"reveal": "x", "junk": 1}}]}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertEqual(self.engine._project(
+            "check", check([{"id": "a", "status": "FAIL",
+                             "groups": [{"Region": {}}]}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+
+        def compare(queries):
+            return {"ok": True, "verb": "snapshot-compare", "name": "snap",
+                    "project_id": "123e4567-e89b-12d3-a456-426614174000",
+                    "snapshot_layout": "project-v1", "queries": queries}
+
+        self.assertTrue(self.engine._project(
+            "snapshot-compare", compare([{"id": "a", "result": "SAME"}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "snapshot-compare", compare([{"id": "a", "result": "ERROR"}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertEqual(self.engine._project(
+            "snapshot-compare", compare([{"id": "a", "result": "ERROR",
+                                          "class": "OTHER",
+                                          "columns": ["Sales[Amount]"]}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+        self.assertTrue(self.engine._project(
+            "snapshot-compare", compare([{"id": "a", "result": "DIFF",
+                                          "columns": ["Sales[Amount]"]}]))["ok"])
+        self.assertEqual(self.engine._project(
+            "snapshot-compare", compare([{"id": "a", "result": "SAME",
+                                          "columns": ["Sales[Amount]"]}])).get("class"),
+            "ENGINE_UNAVAILABLE")
+
+        # Pattern full-match on failure envelope fields (trailing newline).
+        self.assertEqual(self.engine._project(
+            "ping\n", {"ok": False, "verb": "ping\n", "class": "TIMEOUT"}),
+            {"ok": False, "verb": "ping\n", "class": "ENGINE_UNAVAILABLE"})
+        self.assertEqual(self.engine._project(
+            "ping", {"ok": False, "verb": "ping", "class": "TIMEOUT",
+                     "log_id": "e-12345678-1234\n"}), self._PING_FAIL)
+        self.assertEqual(self.engine._project(
+            "ping", {"ok": False, "verb": "ping", "class": "TIMEOUT",
+                     "log_id": "e-12345678-1234"})["class"], "TIMEOUT")
+
+    def test_s017_non_dict_request_shapes(self):
+        import tempfile as _tempfile
+        missing = Path(_tempfile.gettempdir()) / "pbz-engine-definitely-missing.exe"
+        for request in ("x", 123, ["a"], [], "", 0, False):
+            with self.subTest(request=repr(request)):
+                # Request-shape validation precedes exe availability.
+                with patch.object(self.engine, "ENGINE_EXE", missing):
+                    self.assertEqual(self.engine.call("probe", request),
+                                     {"ok": False, "verb": "probe", "class": "BAD_REQUEST"})
+                with patch.object(self.engine.subprocess, "run",
+                                  side_effect=AssertionError("engine ran")):
+                    self.assertEqual(self.engine.call("probe", request),
+                                     {"ok": False, "verb": "probe", "class": "BAD_REQUEST"})
+        # None is treated as {}: missing exe wins, valid run sends {}.
+        with patch.object(self.engine, "ENGINE_EXE", missing):
+            self.assertEqual(self.engine.call("ping", None),
+                             {"ok": False, "verb": "ping", "class": "ENGINE_UNAVAILABLE"})
+        handle = _tempfile.NamedTemporaryFile(prefix="pbz-engine-", delete=False)
+        handle.close()
+        self.addCleanup(os.remove, handle.name)
+        seen = {}
+
+        def fake_run(args, input=None, **_kwargs):
+            seen["input"] = input
+            return subprocess.CompletedProcess(
+                args, 0, stdout=b'{"ok": true, "verb": "ping", "version": "1"}')
+
+        with patch.object(self.engine, "ENGINE_EXE", Path(handle.name)), \
+                patch.object(self.engine.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(self.engine.call("ping", None)["ok"])
+        self.assertEqual(json.loads(seen["input"].decode("utf-8")), {})
+
+    def test_s017_probe_projection_shapes(self):
+        request = {"table": "Sales", "columns": ["Amount"], "disclosure": "shape"}
+        response = {"ok": True, "verb": "probe", "table": "Sales",
+                    "columns": [{"column": "Amount", "type": "double"}]}
+        self.assertTrue(self.engine._project("probe", response, request)["ok"])
+        fail = {"ok": False, "verb": "probe", "class": "ENGINE_UNAVAILABLE"}
+        for bad_request in ("x", 123, ["a"], [], "", 0, False, None):
+            with self.subTest(request=repr(bad_request)):
+                self.assertEqual(self.engine._project("probe", response, bad_request), fail)
+        # Malformed successful probe responses return the envelope, never raise.
+        for bad_response in ("x", ["x"], 123,
+                             {"ok": True, "verb": "probe", "table": "Sales",
+                              "columns": "nope"},
+                             {"ok": True, "verb": "probe", "table": "Sales",
+                              "columns": ["Amount"]},
+                             {"ok": True, "verb": "probe", "table": "Sales",
+                              "columns": [123]},
+                             {"ok": True, "verb": "probe", "table": "Sales",
+                              "columns": [None]},
+                             {"ok": True, "verb": "probe", "table": 123, "columns": []}):
+            with self.subTest(response=repr(bad_response)[:60]):
+                self.assertEqual(self.engine._project("probe", bad_response, request), fail)
+
+    def test_e063_python_verdict_matrix(self):
+        import math
+        from pbz import perf
+        cases = [
+            (math.inf, 100, 0, "NOISY"), (100, -50, 0, "NOISY"),
+            (100, 200, -1, "NOISY"), (100, 200, math.nan, "NOISY"),
+            (math.nan, 100, 0, "NOISY"), (100, math.nan, 0, "NOISY"),
+            (100, math.inf, 0, "NOISY"), (100, 200, math.inf, "NOISY"),
+            (-math.inf, 100, 0, "NOISY"), (0, 100, 0, "NOISY"),
+            (-5, 100, 0, "NOISY"), (100, 0, 0, "FASTER"),
+            (100, 100, 0, "SAME"), (100, 200, 0, "SLOWER"),
+            (200, 100, 0, "FASTER"), (100, 110, 0, "SAME"),
+            (100, 200, 150, "NOISY"),
+        ]
+        for old, new, spread, want in cases:
+            with self.subTest(old=old, new=new, spread=spread):
+                self.assertEqual(perf.verdict(old, new, spread), want)
 
 
 class CanaryScanTests(unittest.TestCase):

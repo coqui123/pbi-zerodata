@@ -21,9 +21,15 @@ public static class Dax
     {
         var m = ColRefRx.Match(text);
         if (!m.Success) return null;
-        string table = m.Groups["qt"].Success ? m.Groups["qt"].Value.Replace("''", "'") : m.Groups["t"].Value.Trim();
+        bool quoted = m.Groups["qt"].Success;
+        string table = quoted ? m.Groups["qt"].Value.Replace("''", "'") : m.Groups["t"].Value.Trim();
         string column = m.Groups["c"].Value.Replace("]]", "]");
         if (table.Length == 0 || column.Length == 0) return null;
+        // E12-2: an unquoted table carrying expression characters is expression
+        // text, not a column reference ("1 + Sales[Amount]"). The quoted form
+        // stays fully permissive. Bounded denylist, not a DAX grammar.
+        if (!quoted && table.Any(ch => char.IsControl(ch) || "+-*/=<>(){},;&|!%^~\"`".Contains(ch)))
+            return null;
         return (table, column);
     }
 
