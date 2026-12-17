@@ -116,6 +116,65 @@ class ImageAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
         self.assertIs(real, common.write_text)
 
+    def test_mid_commit_one_shot_failure_on_second_target_restores(self):
+        # Path-aware one-shot companion to the persistent-failure test above:
+        # the commit's intended targets are the staged pending image (written
+        # via write_bytes) and report.json (via write_text). Unrelated writes
+        # do not consume the fault, the first intended mutation lands, and the
+        # fault fires exactly once on the second distinct intended target so
+        # rollback must undo a real change; later and rollback calls proceed.
+        ws, project, png = self._project()
+        pend = images._pending_dir(ws, project)
+        orphan = os.path.join(pend, "left-behind.png")
+        _write(orphan, b"ORPHAN-BYTES")
+        before = self._maps(ws, project)
+        report = images._report_json(project.mirror_report)
+
+        def intended(path):
+            path = str(path)
+            return path == report or (
+                os.path.dirname(path) == pend and path != orphan)
+
+        real_text = common.write_text
+        real_bytes = common.write_bytes
+        attempted, successful, at_fault = [], [], {}
+
+        def gate(path):
+            attempted.append(str(path))
+            distinct = list(dict.fromkeys(p for p in attempted if intended(p)))
+            if len(distinct) == 2 and "target" not in at_fault:
+                at_fault["target"] = str(path)
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
+                raise OSError("disk")
+
+        def boom_text(path, text, bom=b"", *, root=None, **_kw):
+            gate(path)
+            result = real_text(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
+
+        def boom_bytes(path, data, *, root=None, **_kw):
+            gate(path)
+            result = real_bytes(path, data, root=root)
+            successful.append(str(path))
+            return result
+
+        with patch("pbz.common.write_text", boom_text), \
+                patch("pbz.common.write_bytes", boom_bytes):
+            with self.assertRaises(PbzError) as caught:
+                images.add(ws, project, png)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertIn("target", at_fault, "second intended target was never attempted")
+        self.assertTrue(intended(at_fault["target"]), at_fault)
+        self.assertIn(at_fault["target"], at_fault["attempted"])
+        landed = [p for p in at_fault["successful"] if intended(p)]
+        self.assertGreaterEqual(len(landed), 1, at_fault)
+        self.assertNotIn(at_fault["target"], landed)
+        self.assertEqual(self._maps(ws, project), before)
+        self.assertEqual(Path(orphan).read_bytes(), b"ORPHAN-BYTES")
+        self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
+
     def test_recovery_output_has_no_paths_bytes_or_exception_text(self):
         for via_mcp in (False, True):
             with self.subTest(via_mcp=via_mcp):

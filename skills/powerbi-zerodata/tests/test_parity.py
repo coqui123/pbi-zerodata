@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -461,6 +462,42 @@ def build(root):
                "explorationState": {"version": "1.3", "activeSection": "p1"}})
 
 
+def canary_blocks(text: str) -> dict[str, list[str]]:
+    # T54-6 twin of test_e2e.blocks(): extracted unchanged so the witness below
+    # can feed it synthetic text; the guard/CRLF fix lands in green, not here.
+    return {m.group(1): [x.strip() for x in m.group(2).splitlines() if x.strip()]
+            for m in re.finditer(r"```([\w-]+)\n(.*?)```", text, re.S)}
+
+
+def canary_blocks_witness(check) -> None:
+    """T54-6 witness (red): synthetic CANARIES text only, for the blocks the
+    parity scan consumes. An empty or renamed consumed block must fail closed
+    naming the block, and a CRLF variant must parse. On the base the empty
+    block returns [] vacuously, the renamed block raises a bare KeyError at
+    access, and CRLF parses to {}."""
+    names = ["canary-strings", "canary-blob-strings", "canary-numbers", "canary-derived-numbers"]
+
+    def synth(empty=None, rename=None, eol="\n"):
+        parts = []
+        for n in names:
+            label = rename[1] if rename and n == rename[0] else n
+            body = "" if n == empty else f"synthetic-{n}-value{eol}"
+            parts.append(f"```{label}{eol}{body}```{eol}")
+        return eol.join(parts)
+
+    for label, text in (("empty canary-strings", synth(empty="canary-strings")),
+                        ("renamed canary-strings", synth(rename=("canary-strings", "canary-string")))):
+        try:
+            got = canary_blocks(text)["canary-strings"]
+            check(False, f"T54-6 witness (parity): {label} block must fail naming canary-strings, got {got!r}")
+        except Exception as e:  # a bare KeyError does not name the failure closed
+            check(not isinstance(e, KeyError) and "canary-strings" in str(e),
+                  f"T54-6 witness (parity): {label} block must fail naming canary-strings, got {type(e).__name__}: {e}")
+    got = canary_blocks(synth(eol="\r\n"))
+    check(got == {n: [f"synthetic-{n}-value"] for n in names},
+          f"T54-6 witness (parity): CRLF CANARIES variant must parse all consumed blocks, got {sorted(got)}")
+
+
 def heuristic_canary_scan(check) -> None:
     """Every metadata verb on a copy of the Canary fixture WITHOUT an engine index (heuristic tokenization):
     no canary may appear in any verb output or mirror file."""
@@ -468,8 +505,7 @@ def heuristic_canary_scan(check) -> None:
     import subprocess
     fixture = os.path.join(SKILL, "tests", "fixture")
     text = open(os.path.join(fixture, "CANARIES.md"), encoding="utf-8").read()
-    blocks = {m.group(1): [x.strip() for x in m.group(2).splitlines() if x.strip()]
-              for m in re.finditer(r"```([\w-]+)\n(.*?)```", text, re.S)}
+    blocks = canary_blocks(text)
     strings = blocks["canary-strings"] + blocks["canary-blob-strings"]
     numbers = blocks["canary-numbers"] + blocks["canary-derived-numbers"]
     exempt = {s for s in strings if "_NOCOL_" in s or "DT-LABEL" in s}  # DAX identifier / category labels (e2e rule)
@@ -503,6 +539,7 @@ def main() -> int:
         if not cond:
             fails.append(msg)
 
+    canary_blocks_witness(check)
     heuristic_canary_scan(check)
 
     # ---------------------------------------------------------------- deps resolver units

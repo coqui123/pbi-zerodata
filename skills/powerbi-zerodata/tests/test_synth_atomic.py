@@ -178,6 +178,94 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
         self.assertEqual(self._tmps(), [])
 
+    def test_mid_build_failure_after_first_write_restores_previous_tree(self):
+        # T24-3: counted failure after at least one successful candidate write,
+        # delegating to the real write_text so the first write really lands.
+        with patch("pbz.synth.engine_call", _ok):
+            built = synth.build(self.ws, self.project, rows=20, seed=1)
+        self.assertTrue(built["valid"])
+        before = _files(self.dest)
+        real = synth.write_text
+        successes, faults = [], []
+
+        def counted(path, text, bom=b"", *, root=None, **_kw):
+            if successes and not faults:
+                faults.append(path)
+                raise OSError("mid-build second write")
+            result = real(path, text, bom, root=root)
+            with open(path, "rb") as f:
+                successes.append((path, f.read()))
+            return result
+
+        with patch("pbz.synth.engine_call", _ok), patch("pbz.synth.write_text", counted):
+            with self.assertRaises(OSError):
+                synth.build(self.ws, self.project, rows=20, seed=2)
+        self.assertEqual(len(faults), 1)
+        self.assertGreaterEqual(len(successes), 1)
+        self.assertTrue(successes[0][1])
+        self.assertNotEqual(faults[0], successes[0][0])
+        self.assertEqual(_files(self.dest), before)
+        self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
+        self.assertEqual(self._tmps(), [])
+        with patch("pbz.synth.engine_call", _ok):
+            retried = synth.build(self.ws, self.project, rows=20, seed=2)
+        self.assertTrue(retried["valid"])
+
+    def test_publication_failure_after_partial_mutation_restores_owned_build(self):
+        # T24-3: existing owned build, replacement with a different seed, and a
+        # counted failure inside the real commit (pbz.common.write_bytes, which
+        # commit_bytes calls per staged op) after a distinguishable destination
+        # change has already landed. Staging writes go through
+        # pbz.synth.write_bytes and are not counted here.
+        with patch("pbz.synth.engine_call", _ok):
+            built = synth.build(self.ws, self.project, rows=20, seed=1)
+        self.assertTrue(built["valid"])
+        before = _files(self.dest)
+        real = common.write_bytes
+        dest_prefix = os.path.abspath(self.dest) + os.sep
+        events, changed, faults = [], [], []
+
+        def counted(path, data, *, root=None):
+            if not os.path.abspath(path).startswith(dest_prefix):
+                return real(path, data, root=root)
+            if changed and not faults:
+                events.append(("fault", path))
+                faults.append(path)
+                raise OSError("publication failure after partial mutation")
+            try:
+                with open(path, "rb") as f:
+                    prior = f.read()
+            except FileNotFoundError:
+                prior = None
+            result = real(path, data, root=root)
+            with open(path, "rb") as f:
+                landed = f.read()
+            self.assertEqual(landed, bytes(data))
+            events.append(("write", path))
+            if prior != bytes(data):
+                changed.append(path)
+                events.append(("changed", path))
+            return result
+
+        with patch("pbz.synth.engine_call", _ok), patch("pbz.common.write_bytes", counted):
+            with self.assertRaises(PbzError) as caught:
+                synth.build(self.ws, self.project, rows=20, seed=2)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(faults), 1)
+        self.assertGreaterEqual(len(changed), 1)
+        kinds = [kind for kind, _path in events]
+        self.assertLess(kinds.index("changed"), kinds.index("fault"))
+        self.assertEqual(_files(self.dest), before)
+        self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
+        self.assertEqual(self._tmps(), [])
+        with patch("pbz.synth.engine_call", _ok):
+            retried = synth.build(self.ws, self.project, rows=20, seed=2)
+        self.assertTrue(retried["valid"])
+        after = _files(self.dest)
+        self.assertNotEqual(after, before)
+        synth_json = next(data for rel, data in after.items() if rel.endswith(".pbz/synth.json"))
+        self.assertIn(b'"seed": 2', synth_json)
+
     def test_unavailable_then_success_can_retry(self):
         def missing(verb, request, timeout=120):
             return {"ok": False, "class": "ENGINE_UNAVAILABLE"}

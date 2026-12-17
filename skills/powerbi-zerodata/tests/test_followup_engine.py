@@ -192,14 +192,21 @@ class CalendarTests(unittest.TestCase):
         self.assertNotIn(b"calendarColumnGroup", self._bytes(project, "Date.tmdl"))
 
     def test_readback_failure_restores_previous_bytes(self):
+        # T34-3: trigger on state, not call count. The wrapper delegates to the
+        # real load_model until the on-disk Date.tmdl already contains the
+        # inserted calendar block (the readback after the real commit), then
+        # records that committed state and raises.
         ws, project = self._project({"Date.tmdl": DATE})
         before = self._bytes(project, "Date.tmdl")
         real = tmdl.load_model
-        calls = {"n": 0}
+        inserted = b"\tcalendar Order\n\t\tcalendarColumnGroup\n"
+        self.assertNotIn(inserted, before)
+        committed = []
 
         def blow(mdef, texts=None, root=None):
-            calls["n"] += 1
-            if calls["n"] > 1:
+            on_disk = self._bytes(project, "Date.tmdl")
+            if inserted in on_disk:
+                committed.append(on_disk)
                 raise RuntimeError("unreadable")
             return real(mdef, texts, root=root)
 
@@ -207,6 +214,10 @@ class CalendarTests(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 calendars.add_calendar(ws, project, "Date", "Order", "Date")
         self.assertEqual(caught.exception.detail, "calendar block did not parse")
+        self.assertEqual(len(committed), 1)
+        self.assertIn(inserted, committed[0])
+        self.assertNotEqual(committed[0], before)
+        self.assertTrue(committed[0].startswith(before))
         self.assertEqual(self._bytes(project, "Date.tmdl"), before)
 
     def test_new_calendar_parses(self):

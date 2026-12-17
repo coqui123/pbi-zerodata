@@ -372,12 +372,18 @@ def test_offline(tmp: Path) -> None:
     r = engine({"private_dir": pd, "port": 1}, "closed-port")
     expect("engine: closed port -> ENGINE_UNAVAILABLE, class and log id only",
            r and r.get("ok") is False and r.get("class") == "ENGINE_UNAVAILABLE" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
+    # T45-10: the key-set bound's marginal value over schema validation is excluding
+    # "reason" on these cases (none is synth-provenance, so no reason may be echoed);
+    # equality cannot be asserted because log_id is optional.
     r = engine({"private_dir": pd}, "no-port")
-    expect("engine: missing port -> BAD_REQUEST", r and r.get("class") == "BAD_REQUEST", r)
+    expect("engine: missing port -> BAD_REQUEST, ok false, class and log id only",
+           r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
     r = engine({"private_dir": pd, "port": 1, "predicates": "yes"}, "bad-predicates")
-    expect("engine: non-boolean predicates -> BAD_REQUEST (before connecting)", r and r.get("class") == "BAD_REQUEST", r)
+    expect("engine: non-boolean predicates -> BAD_REQUEST (before connecting), ok false, class and log id only",
+           r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
     r = engine({"private_dir": pd, "port": 1, "disclosure": "loose"}, "bad-disclosure")
-    expect("engine: unknown disclosure -> BAD_REQUEST", r and r.get("class") == "BAD_REQUEST", r)
+    expect("engine: unknown disclosure -> BAD_REQUEST, ok false, class and log id only",
+           r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
 
     # closed(): only names, fixed bands, booleans and enums survive; lists sorted by name
     got = memory.closed(copy.deepcopy(FAKE))

@@ -179,6 +179,8 @@ class MirrorReaderLinks(unittest.TestCase):
                     common.read_checked(path, root=tmp)
             self.assertTrue(swapped)
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("POST_OPEN_SWAP", str(caught.exception))
+            self.assertNotIn("POST_OPEN_SWAP", caught.exception.detail)
 
     def test_gated_sources_do_not_raw_open_mirror_json(self):
         root = os.path.join(SKILL, "pbz")
@@ -340,9 +342,13 @@ class MirrorReaderLinks(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 _contained(trap, root)
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_SECRET", str(caught.exception))
+            self.assertNotIn("PBZ_CANARY_SECRET", caught.exception.detail)
             with self.assertRaises(PbzError) as caught:
                 read_checked(trap, root=root)
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_SECRET", str(caught.exception))
+            self.assertNotIn("PBZ_CANARY_SECRET", caught.exception.detail)
 
     def test_definition_reader_refuses_symlink(self):
         from pbz import layout
@@ -650,6 +656,8 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
                 tmdl.load_model(self.project.mirror_model, root=self.ws.mirror)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, os.path.basename(self.project.mirror_model))
+        self.assertNotIn("INERT_ERROR_PAYLOAD", str(caught.exception))
+        self.assertNotIn("INERT_ERROR_PAYLOAD", caught.exception.detail)
 
     def test_directory_model_loads_are_rooted_or_explicitly_allowed(self):
         import ast

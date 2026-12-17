@@ -238,6 +238,78 @@ def _main_body() -> int:
     check(not [f for f in validate.run_mirror(ws, project) if f["code"] == "DUPLICATE_LINEAGE_TAG"], "lineage still duplicated")
     check("10000000-0000-0000-0000-000000000002" in open(sp, encoding="utf-8").read(), "the first object lost its tag")
     pushed("repair")
+
+    # ---------------------------------------------------------------- geometry (A-author-1)
+    # Runs last, after the final push, so invalid geometry accepted on the base
+    # cannot pollute earlier staged validation.
+    def refused_geo(fn, *args, code, **kw):
+        # refused() records acceptance and wrong PbzError codes; a non-PbzError
+        # (base add_visual int(nan)/int(inf)) is recorded here instead of aborting.
+        try:
+            refused(fn, *args, code=code, **kw)
+        except Exception as e:  # noqa: BLE001 - the type itself is the recorded outcome
+            check(False, f"{fn.__name__}{args[2:]} raised {type(e).__name__} (want {code})")
+
+    bad_dims = [("zero", 0), ("negative", -1), ("nan", float("nan")), ("posinf", float("inf")),
+                ("neginf", float("-inf")), ("true", True), ("false", False)]
+    for label, value in bad_dims:
+        refused_geo(author.add_page, ws, project, f"Geo Width {label}", width=value, code="BAD_REQUEST")
+        refused_geo(author.add_page, ws, project, f"Geo Height {label}", height=value, code="BAD_REQUEST")
+    # Controls: omitted geometry keeps the defaults; positive fractions stay accepted.
+    for name, kw, want in (("Geo Default", {}, (1280, 720)),
+                           ("Geo Tooltip", {"tooltip": True}, (320, 240)),
+                           ("Geo Fractional", {"width": 1000.5, "height": 700.25}, (1000.5, 700.25))):
+        made_page = author.add_page(ws, project, name, **kw)
+        doc = json.load(open(os.path.join(ws.mirror, made_page["files"][0]), encoding="utf-8"))
+        check((doc["width"], doc["height"]) == want, f"{name} size: {(doc['width'], doc['height'])} (want {want})")
+    base_pos = [10, 10, 220, 120]
+    for idx, axis in enumerate(("x", "y", "w", "h")):
+        for label in ("nan", "inf", "-inf"):
+            pos = list(base_pos)
+            pos[idx] = label
+            refused_geo(author.add_visual, ws, project, "card", "Sales Review", ["[Total Sales]"],
+                        ",".join(str(v) for v in pos), code="BAD_REQUEST")
+    for pos in ("10,10,0,120", "10,10,-1,120", "10,10,220,0", "10,10,220,-1"):
+        refused_geo(author.add_visual, ws, project, "card", "Sales Review", ["[Total Sales]"], pos,
+                    code="BAD_REQUEST")
+    # Control: negative x/y (off-canvas placement) stays accepted.
+    neg = author.add_visual(ws, project, "card", "Sales Review", ["[Total Sales]"], "-50,-25,220,120")
+    neg_doc = json.load(open(os.path.join(ws.mirror, neg["files"][0]), encoding="utf-8"))
+    check((neg_doc["position"]["x"], neg_doc["position"]["y"]) == (-50, -25),
+          f"negative x/y control: {neg_doc['position']}")
+
+    # Class-level: a geometry refusal leaves the whole report tree byte-identical;
+    # a valid page+visual pair changes exactly the expected files (control).
+    def report_tree():
+        snap = {}
+        for dirpath, _dirs, names in os.walk(project.mirror_report):
+            for fname in names:
+                full = os.path.join(dirpath, fname)
+                snap[os.path.relpath(full, project.mirror_report)] = open(full, "rb").read()
+        return snap
+
+    for label, attempt in (
+            ("add_page zero width", lambda: author.add_page(ws, project, "Geo Class Zero", width=0)),
+            ("add_visual nan width", lambda: author.add_visual(
+                ws, project, "card", "Sales Review", ["[Total Sales]"], "10,10,nan,120"))):
+        before = report_tree()
+        try:
+            attempt()
+            check(False, f"class-level {label} should fail with BAD_REQUEST")
+        except PbzError as e:
+            check(e.code == "BAD_REQUEST", f"class-level {label}: {e.code} (want BAD_REQUEST)")
+        except Exception as e:  # noqa: BLE001
+            check(False, f"class-level {label} raised {type(e).__name__} (want BAD_REQUEST)")
+        check(report_tree() == before, f"class-level {label} mutated the report tree")
+    before = report_tree()
+    class_page = author.add_page(ws, project, "Geo Class Valid")
+    class_visual = author.add_visual(ws, project, "card", "Geo Class Valid", ["[Total Sales]"], "10,10,220,120")
+    after = report_tree()
+    changed = {p for p in set(before) | set(after) if before.get(p) != after.get(p)}
+    expected = {os.path.relpath(os.path.join(ws.mirror, f), project.mirror_report)
+                for f in class_page["files"] + class_visual["files"]}
+    check(changed == expected, f"class-level valid pair changed {sorted(changed)} (want {sorted(expected)})")
+
     shutil.rmtree(tmp, ignore_errors=True)
     return fails
 

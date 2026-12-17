@@ -55,6 +55,73 @@ def setup(prefix: str):
     return tmp, ws, project
 
 
+# T41-1 witness (red): main() must restore validate.report_author and remove
+# every allocated temp workspace even when it raises after allocation. The
+# lifecycle fix (scoped patch + cleanup registered at allocation) is the
+# green commit; this witness only observes. It records the pre-cleanup state
+# first, then cleans up in finally so a failing (base) run strands nothing:
+# surviving temp dirs are removed and report_author is put back only after
+# both facts have been recorded.
+_WITNESS_ACTIVE = False
+_WITNESS_FAULT = "synthetic T41-1 fault after workspace allocation"
+
+
+def _lifecycle_witness() -> list[str]:
+    global _WITNESS_ACTIVE
+    if _WITNESS_ACTIVE:  # the faulted inner main() must not recurse
+        return []
+    original = validate.report_author
+    allocated: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def recording_mkdtemp(*args, **kwargs):
+        tmp = real_mkdtemp(*args, **kwargs)
+        prefix = kwargs.get("prefix", args[1] if len(args) > 1 else None)
+        if prefix and prefix.startswith("pbzcons"):
+            allocated.append(tmp)
+        return tmp
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(_WITNESS_FAULT)
+
+    fault_seen = False
+    survivors: list[str] = []
+    restored = False
+    _WITNESS_ACTIVE = True
+    try:
+        try:
+            # Recording at mkdtemp catches the workspace even if setup()
+            # itself were to raise after allocating it; md.function_add is
+            # main()'s first call after the first allocation, so the fault
+            # lands inside main() with a live temp dir and the reassigned
+            # validate.report_author in place.
+            with patch.object(tempfile, "mkdtemp", recording_mkdtemp), \
+                    patch.object(md, "function_add", boom):
+                main()
+        except RuntimeError as exc:
+            if str(exc) != _WITNESS_FAULT:
+                raise
+            fault_seen = True
+        # Record the pre-cleanup state before finally removes anything.
+        survivors = [tmp for tmp in allocated if os.path.exists(tmp)]
+        restored = validate.report_author is original
+    finally:
+        _WITNESS_ACTIVE = False
+        for tmp in allocated:
+            shutil.rmtree(tmp, ignore_errors=True)
+        validate.report_author = original
+    problems: list[str] = []
+    if not fault_seen:
+        problems.append("T41-1 witness: injected fault never reached main() after workspace allocation")
+    if len(allocated) != 1:
+        problems.append(f"T41-1 witness: expected exactly 1 workspace allocated before the fault, got {len(allocated)}")
+    if survivors:
+        problems.append(f"T41-1 witness: temp workspace(s) survived a fault in main(): {survivors}")
+    if not restored:
+        problems.append("T41-1 witness: validate.report_author identity was not restored after a fault in main()")
+    return problems
+
+
 def tom_evidence_ok(findings) -> bool:
     return any(f.get("code") == "TOM_PASSED" for f in findings)
 
@@ -79,6 +146,9 @@ def main() -> int:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    for problem in _lifecycle_witness():
+        check(False, problem)
 
     check(_push_problems({"result": "PUSHED", "findings": []}),
           "TOM witness: push accepted without TOM evidence")

@@ -364,25 +364,45 @@ class EditRefusalTests(unittest.TestCase):
             self.assertEqual([child.kind for child in node.children], ["annotation"])
 
     def test_top_n_and_ranking_refuse(self):
+        # T39-9: pin code and exact detail for every case; each substring ban
+        # stays only on the case that already carried it, so a failure shows
+        # whether the input was echoed or the wording changed.
         err = self._refuse(lambda: filters.add(
             self.ws, self.project, "'Sales'[Region]", report=True, top=0, by="[Amount]"))
         self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "--top needs a positive count and --by [Measure]")
         self.assertNotIn("0", err.detail)
         err = self._refuse(lambda: filters.build(self.model, "'Sales'[Region]", top=-3, by="[Amount]"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "--top needs a positive count and --by [Measure]")
         self.assertNotIn("-3", err.detail)
         err = self._refuse(lambda: filters.build(self.model, "'Sales'[Region]", by="[Amount]"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "ranking modifiers need --top")
         self.assertIn("ranking", err.detail)
         err = self._refuse(lambda: filters.build(self.model, "'Sales'[Region]", bottom=True))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "ranking modifiers need --top")
         self.assertIn("ranking", err.detail)
 
     def test_non_finite_and_bad_datetime_refuse(self):
+        # T39-9: as above. The operator case's exact detail contains
+        # ">= 100", so no digit ban from the top-N cases applies to it.
         err = self._refuse(lambda: filters.literal("nan", "double"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is not a finite number (double column)")
         self.assertNotIn("nan", err.detail.lower())
         err = self._refuse(lambda: filters.literal("inf", "decimal"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "value is not a finite number (decimal column)")
         self.assertNotIn("inf", err.detail.lower())
         err = self._refuse(lambda: filters.literal("2020-02-31", "datetime"))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, "use a real calendar date as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")
         self.assertNotIn("2020-02-31", err.detail)
         err = self._refuse(lambda: filters.build(self.model, "'Sales'[Region]", where=["nope"]))
+        self.assertEqual(err.code, "BAD_REQUEST")
+        self.assertEqual(err.detail, 'use an operator and a value, for example ">= 100"')
         self.assertNotIn("nope", err.detail)
 
     def test_valid_values_still_work(self):

@@ -366,6 +366,37 @@ def _probe_containment() -> bool:
              fake(out_bytes=b'{"hookSpecificOutput": {"permissionDecision": "deny"}}'),
              lambda: eval_case("probe reason", event, None, "claude"),
              "probe reason [claude]", "fail", False, want_diag=("infrastructure", "malformed", "probe reason", "[claude]"))
+    # T14-1 witnesses: only empty stdout (allow) and the exact PreToolUse deny
+    # envelope are valid shapes; every other parsed response is malformed.
+    scenario("empty object response", eval_case, fake(out_bytes=b"{}"),
+             lambda: eval_case("probe empty object", event, None, "claude"),
+             "probe empty object [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe empty object", "[claude]"))
+    scenario("missing permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse"}}'),
+             lambda: eval_case("probe missing decision", event, None, "claude"),
+             "probe missing decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe missing decision", "[claude]"))
+    scenario("allow permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'),
+             lambda: eval_case("probe allow decision", event, None, "claude"),
+             "probe allow decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe allow decision", "[claude]"))
+    scenario("ask permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}'),
+             lambda: eval_case("probe ask decision", event, None, "claude"),
+             "probe ask decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe ask decision", "[claude]"))
+    scenario("deny in the wrong envelope", eval_case,
+             fake(out_bytes=b'{"permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}'),
+             lambda: eval_case("probe wrong envelope", event, None, "claude"),
+             "probe wrong envelope [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe wrong envelope", "[claude]"))
+    scenario("deny with wrong hook event name", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PostToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}}'),
+             lambda: eval_case("probe wrong hook event", event, None, "claude"),
+             "probe wrong hook event [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe wrong hook event", "[claude]"))
     scenario("empty stdout is a valid allow", eval_case, fake(out_bytes=b""),
              lambda: eval_case("probe empty", event, None, "claude"),
              "probe empty [claude]", "pass", True, forbid_diag=("infrastructure",))
