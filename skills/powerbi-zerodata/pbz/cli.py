@@ -428,6 +428,9 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                                       "coverage (writes pbz-workspace/REVIEW.md)")
     p.add_argument("--accept", action="store_true", help="the reviewer accepts the current revision (terminal only)")
     p.add_argument("--interactions-spec", help="bind a static interaction contract to this spec's digest")
+    p.add_argument("--migrate-legacy-evidence", action="store_true",
+                   help="bind legacy unchained evidence in this workspace with a migration manifest, then review "
+                        "(terminal only; back up .pbz first; see reference/workflow.md)")
     p = sub.add_parser("handoff")
     p.add_argument("--all", action="store_true")
     p = sub.add_parser("zip", help="write a zip archive of the mirror clone (a faithful copy of the current mirror tree), or of the real dashboard, or both; main and both contain real dashboard data")
@@ -982,12 +985,26 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             out = zipdash.run(ws, project, a.target, a.out, a.force)
         elif a.cmd == "review":
             from pbz import evidence
+            if a.migrate_legacy_evidence and a.accept:
+                raise PbzError("BAD_REQUEST", "--migrate-legacy-evidence and --accept are separate steps: "
+                               "migrate, read the packet, then accept")
+            if a.migrate_legacy_evidence and not _is_human():
+                raise PbzError("HUMAN_ONLY", "legacy evidence migration is the human's: run "
+                               "`pbz review --migrate-legacy-evidence` yourself in a terminal")
             digest = None
             if a.interactions_spec:
                 from pbz import interactiontest
                 loaded = _spec(a.interactions_spec, ws)
                 digest = interactiontest._spec_digest(loaded)
-            out = evidence.review(ws, project, a.accept, current_spec_digest=digest)
+            migration = evidence.migrate_legacy(ws) if a.migrate_legacy_evidence else None
+            # The migration covers the whole workspace ledger, not only the
+            # selected project; metadata reaches JSON and packet alike.
+            mig = {**migration, "scope": "workspace"} if migration else None
+            if digest is None:
+                out = evidence.review(ws, project, a.accept, legacy_migration=mig)
+            else:
+                out = evidence.review(ws, project, a.accept, current_spec_digest=digest,
+                                      legacy_migration=mig)
         elif a.cmd == "memscrub":
             out = memscrub.run(ws, project, a.dir, apply=a.apply, show=a.show, human=_is_human())
         elif a.cmd == "unused":

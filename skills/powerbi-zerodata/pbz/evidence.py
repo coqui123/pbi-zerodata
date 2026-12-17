@@ -53,6 +53,19 @@ _RREV = re.compile(r"^r[0-9a-f]{12}$")
 _SYNTH_RESULTS = {"SAME", "DIFF", "ERROR", "NOT_COMPARABLE"}
 _VALIDATION = {"PASS", "FAIL", "NOT_RUN"}
 _LOOSE = 256
+MIGRATION = "evidence.legacy-migration.json"
+_MIGRATION_TAG = b"pbz-evidence-legacy-migration-v1\n"
+_MIGRATION_CAP = 256 * 1024
+_MIGRATION_FIELDS = {"version", "migrated_at", "anchor", "files", "legacy_records",
+                     "chained_records_at_migration", "chained_tip_at_migration", "manifest_mac"}
+MIGRATION_MISMATCH = "the legacy evidence migration record does not match the ledger"
+MIGRATION_REFUSED = ("legacy evidence cannot be migrated as it stands; see reference/workflow.md "
+                     "(Legacy evidence migration)")
+LEGACY_INTEGRITY = ("Evidence integrity: the legacy evidence migration record does not match the ledger. "
+                    "No evidence from this workspace counts until it is restored or recovered by hand.")
+_REDACTED = "[redacted]"
+_FIXED_SCOPES = {"validate", "push", "desktop:open", "desktop:reload", "health", "check", "snapshot:compare",
+                 "snapshot:save", "smoke", "handoff", "review:--accept", "interactions"}
 
 
 @contextmanager
@@ -252,16 +265,334 @@ def _chain_key(ws):
         return None
 
 
+def _manifest_path(ws) -> str:
+    return pbz_state_path(ws, MIGRATION)
+
+
+def _manifest_present(ws) -> bool:
+    # lexists on the plain joined path: a dangling link is present-and-invalid,
+    # never absent, and pbz_state_path would refuse it before we could tell.
+    return os.path.lexists(os.path.join(_workspace_root(ws), ".pbz", MIGRATION))
+
+
+def _migration_key(ws):
+    """(key, usable). A present but unusable key is invalid state, never replaced."""
+    try:
+        return _chain_key(ws), True
+    except (OSError, ValueError, PbzError):
+        return None, False
+
+
+def _reader_state(ws):
+    """(key, state, manifest, view) for chain readers.
+
+    Without a manifest the key lookup is the parent behavior exactly: one
+    _chain_key call whose error propagates. With a manifest an unusable
+    key is invalid state, never retried or replaced.
+    """
+    if not _manifest_present(ws):
+        return _chain_key(ws), "absent", None, None
+    key, usable = _migration_key(ws)
+    if not usable:
+        return None, "invalid", None, None
+    state, man, view = _migration(ws, key)
+    return key, state, man, view
+
+
+def _manifest_mac(key: bytes, doc: dict) -> str:
+    body = {k: v for k, v in doc.items() if k != "manifest_mac"}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hmac.new(key, _MIGRATION_TAG + canon.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _no_dupes(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate key")
+        out[k] = v
+    return out
+
+
+def _read_manifest(ws, key) -> dict | None:
+    """The manifest when its shape and MAC hold under the existing key, else None. Never creates a key."""
+    if key is None:
+        return None
+    raw = read_checked(_manifest_path(ws), root=_workspace_root(ws), max_bytes=_MIGRATION_CAP)
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes)
+    if not isinstance(doc, dict) or set(doc) != _MIGRATION_FIELDS:
+        return None
+    files = doc["files"]
+    if (type(doc["version"]) is not int or doc["version"] != 1 or _canonical_ts(doc["migrated_at"]) is None
+            or not all(isinstance(doc[k], str) and _CHAIN_RE.fullmatch(doc[k])
+                       for k in ("anchor", "chained_tip_at_migration", "manifest_mac"))
+            or not _nn(doc["legacy_records"]) or not _nn(doc["chained_records_at_migration"])
+            or not isinstance(files, list) or not files):
+        return None
+    for entry in files:
+        if (not isinstance(entry, dict) or set(entry) != {"prefix_bytes", "prefix_sha256", "records"}
+                or not _nn(entry["prefix_bytes"]) or not 1 <= entry["prefix_bytes"] <= LOG_CAP
+                or not _nn(entry["records"]) or entry["records"] < 1
+                or not isinstance(entry["prefix_sha256"], str) or not _CHAIN_RE.fullmatch(entry["prefix_sha256"])):
+            return None
+    if doc["legacy_records"] < 1 or doc["legacy_records"] != sum(e["records"] for e in files):
+        return None
+    if not hmac.compare_digest(doc["manifest_mac"], _manifest_mac(key, doc)):
+        return None
+    return doc
+
+
+def _migration(ws, key):
+    """Manifest-bound view of the ledger.
+
+    ("absent", None, None) without a manifest. ("invalid", None, None) when the manifest, a bound legacy
+    prefix, the separator after a prefix without a final LF, the index anchor or the migration-time
+    chained checkpoint does not hold. Otherwise ("valid", manifest, view) where view lists
+    (path, legacy_lines, chained_text) per ledger file, in ledger order. Bound files are matched by
+    content in order, so rotation renaming the active log does not matter.
+    """
+    if not _manifest_present(ws):
+        return "absent", None, None
+    try:
+        files = _log_files(ws)
+        datas = [(_read_log(ws, path) or "").encode("utf-8") for path in files]
+        man = _read_manifest(ws, key)
+        if man is None:
+            return "invalid", None, None
+        anchor = _prune_index(ws)["anchor"] if os.path.lexists(_index_path(ws)) else GENESIS
+        bound = man["files"]
+        if anchor != man["anchor"]:
+            return "invalid", None, None
+        # Phase 1: consume bound entries in order, skipping blank-only files.
+        # Phase 2: everything after the final bound prefix is chained suffix.
+        view = []
+        entry_i = 0
+        for file_i, (path, data) in enumerate(zip(files, datas)):
+            if entry_i >= len(bound):
+                view.append((path, [], data.decode("utf-8")))
+                continue
+            if not data.decode("utf-8").strip():
+                view.append((path, [], data.decode("utf-8")))
+                continue
+            entry = bound[entry_i]
+            size = entry["prefix_bytes"]
+            final = entry_i == len(bound) - 1
+            if len(data) < size or (not final and len(data) != size):
+                return "invalid", None, None
+            prefix, rest = data[:size], data[size:]
+            if not hmac.compare_digest(hashlib.sha256(prefix).hexdigest(), entry["prefix_sha256"]):
+                return "invalid", None, None
+            if rest and prefix and not prefix.endswith(b"\n") and not rest.startswith(b"\n"):
+                return "invalid", None, None
+            if rest and not rest.decode("utf-8").strip() \
+                    and path != _log_path(ws) and not (
+                    final and rest == b"\n" and prefix
+                    and not prefix.endswith(b"\n")):
+                # A fully bound segment is immutable; only the active log
+                # grows. Blankness is decoded-string blankness, matching
+                # the suffix scan. The one exception is the separator LF
+                # after an unterminated final bound prefix, which an
+                # interrupted append may leave behind before rotation.
+                return "invalid", None, None
+            legacy = [line for line in prefix.decode("utf-8").split("\n") if line.strip()]
+            if len(legacy) != entry["records"]:
+                return "invalid", None, None
+            for line in legacy:
+                obj = json.loads(line, object_pairs_hook=_no_dupes)
+                if _legacy_payload(obj) is None or not _utf8_ok(obj):
+                    return "invalid", None, None
+            view.append((path, legacy, rest.decode("utf-8")))
+            entry_i += 1
+        if entry_i != len(bound):
+            return "invalid", None, None
+        prev, count, need = anchor, 0, man["chained_records_at_migration"]
+        checkpoint = prev if need == 0 else None
+        for _path, _legacy, rest in view:
+            for line in rest.split("\n"):
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict) or not _chain_ok(key, prev, obj):
+                    return "invalid", None, None
+                prev = obj["chain_mac"]
+                count += 1
+                if count == need:
+                    checkpoint = prev
+        # Every chained record currently present must authenticate, not
+        # only those up to the migration-time checkpoint.
+        if checkpoint is None or count < need or checkpoint != man["chained_tip_at_migration"]:
+            return "invalid", None, None
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OSError, PbzError):
+        return "invalid", None, None
+    return "valid", man, view
+
+
+def _texts(ws, files, view):
+    """Text each chain reader walks per file: the whole file, or what follows its migrated legacy prefix."""
+    for i, path in enumerate(files):
+        yield path, (view[i][2] if view is not None else _read_log(ws, path))
+
+
+@_locked
+def _require_migration(ws) -> None:
+    key, usable = _migration_key(ws)
+    if not usable or _migration(ws, key)[0] == "invalid":
+        raise PbzError("REFUSED", MIGRATION_MISMATCH)
+
+
+def _chained_syntax(line: str) -> bool:
+    try:
+        obj = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(obj, dict) and all(
+        isinstance(obj.get(f), str) and _CHAIN_RE.fullmatch(obj[f]) for f in ("chain_prev", "chain_mac"))
+
+
+def _utf8_ok(value) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            return False
+        return True
+    if isinstance(value, dict):
+        return all(_utf8_ok(k) and _utf8_ok(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_utf8_ok(v) for v in value)
+    return True
+
+
+def _legacy_payload(obj) -> dict | None:
+    """Closed legacy payload shape: the shared validator, plus two older spellings.
+
+    An acceptance written with verb "review" is read as "review --accept". A scope of the form
+    "<closed prefix>:<text>" beside a summary that validates under that prefix's fixed scope is kept;
+    review never displays the text after the prefix. Both spellings compose in one record.
+    """
+    if not isinstance(obj, dict):
+        return None
+    candidates = [obj]
+    if obj.get("stage") == "HUMAN_ACCEPTED" and obj.get("verb") == "review":
+        candidates.append({**obj, "verb": "review --accept"})
+    for cand in candidates:
+        clean = _validate_payload(cand, None)
+        if clean is not None:
+            return clean
+        scope = cand.get("scope")
+        if not _loose(scope) or ":" not in scope:
+            continue
+        for fixed in sorted(_FIXED_SCOPES):
+            # The complete closed scope must match before its suffix is
+            # allowed, so desktop:reload:<text> never validates as
+            # desktop:open. The disclosed acceptance spelling
+            # review:<text> maps to the fixed review:--accept scope.
+            matched = scope.startswith(fixed + ":") or (
+                fixed == "review:--accept" and cand.get("verb") == "review --accept"
+                and scope.startswith("review:"))
+            if matched and fixed != scope:
+                clean = _validate_payload({**cand, "scope": fixed}, None)
+                if clean is not None:
+                    return {**clean, "scope": scope}
+    return None
+
+def migrate_legacy(ws) -> dict:
+    """Bind the legacy unchained prefix of the ledger with a MAC'd manifest. Human only. Never rewrites the ledger."""
+    from .cli import _is_human
+    if not _is_human():
+        raise PbzError("HUMAN_ONLY", "legacy evidence migration is the human's: run "
+                       "`pbz review --migrate-legacy-evidence` yourself in a terminal")
+    with _workspace_lock(ws):
+        return _migrate_legacy(ws)
+
+
+def _migrate_legacy(ws) -> dict:
+    path = _manifest_path(ws)
+    if _manifest_present(ws):
+        key, usable = _migration_key(ws)
+        state, man, _view = _migration(ws, key) if usable else ("invalid", None, None)
+        if state != "valid":
+            raise PbzError("REFUSED", MIGRATION_MISMATCH)
+        return {"verb": "evidence", "result": "ALREADY_MIGRATED", "legacy_records": man["legacy_records"],
+                "files": len(man["files"])}
+    files = _log_files(ws)
+    datas = [(_read_log(ws, p) or "").encode("utf-8") for p in files]
+    plan, legacy, seen_chained, misplaced = [], [], False, False
+    suffix: list[str] = []
+    for data in datas:
+        pos, end, records = 0, None, 0
+        for raw in data.split(b"\n"):
+            start = pos
+            pos += len(raw) + 1
+            line = raw.decode("utf-8")
+            if not line.strip():
+                continue
+            if _chained_syntax(line):
+                seen_chained = True
+                suffix.append(line)
+                if end is None:
+                    end = start
+                continue
+            misplaced = misplaced or seen_chained
+            legacy.append(line)
+            records += 1
+        plan.append((len(data) if end is None else end, records))
+    if not legacy:
+        return {"verb": "evidence", "result": "NOTHING_TO_MIGRATE", "legacy_records": 0, "files": 0}
+    try:
+        index = _prune_index(ws) if os.path.lexists(_index_path(ws)) else {"anchor": GENESIS}
+    except (ValueError, TypeError, UnicodeError, RecursionError, OSError, PbzError):
+        raise PbzError("REFUSED", MIGRATION_REFUSED) from None
+    if index["anchor"] != GENESIS or index.get("pending") or misplaced:
+        raise PbzError("REFUSED", MIGRATION_REFUSED)
+    for line in legacy:
+        try:
+            obj = json.loads(line, object_pairs_hook=_no_dupes)
+            ok = _legacy_payload(obj) is not None and _utf8_ok(obj)
+        except (ValueError, TypeError, RecursionError):
+            ok = False
+        if not ok:
+            raise PbzError("REFUSED", MIGRATION_REFUSED)
+    key, usable = _migration_key(ws)
+    if not usable:
+        raise PbzError("REFUSED", MIGRATION_REFUSED)
+    prev = GENESIS
+    for line in suffix:
+        obj = json.loads(line)
+        if not _chain_ok(key, prev, obj):
+            raise PbzError("REFUSED", MIGRATION_REFUSED)
+        prev = obj["chain_mac"]
+    bearing = [i for i, (_end, records) in enumerate(plan) if records]
+    bound = []
+    for j, i in enumerate(bearing):
+        size = plan[i][0] if j == len(bearing) - 1 else len(datas[i])
+        bound.append({"prefix_bytes": size, "prefix_sha256": hashlib.sha256(datas[i][:size]).hexdigest(),
+                      "records": plan[i][1]})
+    doc = {"version": 1, "migrated_at": dt.datetime.now().replace(microsecond=0).isoformat(),
+           "anchor": GENESIS, "files": bound, "legacy_records": len(legacy),
+           "chained_records_at_migration": len(suffix), "chained_tip_at_migration": prev,
+           "manifest_mac": "0" * 64}
+    if len((json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")) > _MIGRATION_CAP:
+        raise PbzError("REFUSED", MIGRATION_REFUSED)
+    if key is None:
+        key = dpapi.load_key(ws.private)
+    doc["manifest_mac"] = _manifest_mac(key, doc)
+    write_text(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n", root=_workspace_root(ws))
+    return {"verb": "evidence", "result": "MIGRATED", "legacy_records": len(legacy), "files": len(bound)}
+
+
 @_locked
 def _accepted_macs(ws) -> set[str]:
     """chain_mac values the fallback reader accepts before the first break,
     seeded from _anchor; beside an invalid index the GENESIS fallback can
-    accept values verify_chain does not count."""
-    key = _chain_key(ws)
+    accept values verify_chain does not count. An invalid legacy migration accepts nothing."""
+    key, state, _man, view = _reader_state(ws)
+    if state == "invalid":
+        return set()
     prev = _anchor(ws)
     found = set()
-    for path in _log_files(ws):
-        text = _read_log(ws, path)
+    files = [v[0] for v in view] if view is not None else _log_files(ws)
+    for _path, text in _texts(ws, files, view):
         stopped = False
         for line in (text or "").split("\n"):
             if not line.strip():
@@ -335,8 +666,26 @@ def _tip(ws) -> str:
 
     Legacy unchained lines stay on disk and remain visibly BROKEN to readers.
     They cannot supply a tip; any invalid authenticated link refuses further writes.
+    Beside a legacy migration manifest the migration must hold and every line after the bound
+    prefixes must be a valid chained link.
     """
-    key = _chain_key(ws)
+    key, state, man, view = _reader_state(ws)
+    if state != "absent":
+        if state != "valid":
+            raise PbzError("REFUSED", MIGRATION_MISMATCH)
+        prev = man["anchor"]
+        for _path, _legacy, rest in view:
+            for line in rest.split("\n"):
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (ValueError, RecursionError):
+                    raise PbzError("REFUSED", UNUSABLE) from None
+                if not isinstance(obj, dict) or not _chain_ok(key, prev, obj):
+                    raise PbzError("REFUSED", UNUSABLE)
+                prev = obj["chain_mac"]
+        return prev
     if os.path.lexists(_index_path(ws)):
         try:
             _prune_index(ws)
@@ -363,8 +712,13 @@ def _tip(ws) -> str:
 
 
 def _stamp(ws, entries: list[dict]) -> None:
-    key = dpapi.load_key(ws.private)
-    prev = _tip(ws)
+    if _manifest_present(ws):
+        # Validate with the existing key first: an invalid migration must not create a key.
+        prev = _tip(ws)
+        key = dpapi.load_key(ws.private)
+    else:
+        key = dpapi.load_key(ws.private)
+        prev = _tip(ws)
     for i, entry in enumerate(entries):
         clean = _nocr(entry)
         clean.pop("chain_mac", None)
@@ -462,16 +816,20 @@ def prune(ws, today: dt.date | None = None) -> dict:
 
 @_locked
 def verify_chain(ws) -> dict:
-    """Recompute the HMAC chain across rotated segments and the active log."""
-    key = _chain_key(ws)
+    """Recompute the HMAC chain across rotated segments and the active log.
+
+    Beside a valid legacy migration manifest the bound legacy prefixes are skipped and reported.
+    """
+    key, state, man, view = _reader_state(ws)
+    if state == "invalid":
+        return {"verb": "evidence", "chain": "BROKEN", "reason": "LEGACY_MIGRATION_MISMATCH", "records": 0}
     try:
         prev = _prune_index(ws)["anchor"] if os.path.lexists(_index_path(ws)) else GENESIS
     except (ValueError, TypeError, UnicodeError, RecursionError, OSError, PbzError):
         return {"verb": "evidence", "chain": "BROKEN", "reason": "MISMATCH", "records": 0}
     chained = 0
-    files = _log_files(ws)
-    for path in files:
-        text = _read_log(ws, path)
+    files = [v[0] for v in view] if view is not None else _log_files(ws)
+    for _path, text in _texts(ws, files, view):
         for line in (text or "").split("\n"):
             if not line.strip():
                 continue
@@ -486,6 +844,9 @@ def verify_chain(ws) -> dict:
                 return {"verb": "evidence", "chain": "BROKEN", "reason": reason, "records": chained}
             prev = obj["chain_mac"]
             chained += 1
+    if state == "valid":
+        return {"verb": "evidence", "chain": "OK", "records": chained, "files": len(files),
+                "legacy_records": man["legacy_records"], "legacy_migrated": True}
     return {"verb": "evidence", "chain": "OK", "records": chained, "files": len(files)}
 
 
@@ -504,8 +865,15 @@ def _append_lines(ws, entries: list[dict]) -> None:
         raise PbzError("REFUSED", OVER_CAP)
     path = _log_path(ws)
     root = _workspace_root(ws)
+    # _stamp proved any migration valid. A migrated legacy prefix without a final LF gets one
+    # separator, counted in the cap; a rotated new active log never gets it.
+    sep = ""
+    if _manifest_present(ws):
+        active = _read_log(ws) or ""
+        if active and not active.endswith("\n"):
+            sep = "\n"
     try:
-        append_checked(path, text, root=root, max_bytes=LOG_CAP)
+        append_checked(path, sep + text, root=root, max_bytes=LOG_CAP)
     except PbzError as err:
         if not (err.code == "REFUSED" and err.detail == SIZE_CAP and os.path.lexists(path)):
             raise _io_error(err) from None
@@ -739,15 +1107,13 @@ def _summary_scope(verb: str, stage: str, scope, summary: dict) -> str | None:
     return None
 
 
-def _validate_record(obj: dict, project_name: str) -> dict | None:
-    """Whole-record closed shape. Unknown fields are not copied. None means skip."""
-    if not isinstance(obj, dict):
-        return None
-    mac, prev = obj.get("chain_mac"), obj.get("chain_prev")
-    if not (isinstance(mac, str) and _CHAIN_RE.fullmatch(mac)
-            and isinstance(prev, str) and _CHAIN_RE.fullmatch(prev)):
-        return None
-    obj = {k: v for k, v in obj.items() if k not in ("chain_mac", "chain_prev")}
+def _validate_payload(obj: dict, project_name: str | None) -> dict | None:
+    """Closed payload shape shared by chained and legacy records.
+
+    project_name None means any project satisfying the loose bound with a
+    non-empty stripped value (migration is workspace-wide); otherwise the
+    project must match exactly. Unknown fields are not copied.
+    """
     try:
         extras = set(obj) - _TOP
     except TypeError:
@@ -755,7 +1121,13 @@ def _validate_record(obj: dict, project_name: str) -> dict | None:
     if extras or any(key not in obj for key in _TOP - {"scope"}):
         return None
     verb, stage = obj.get("verb"), obj.get("stage")
-    if (obj.get("project") != project_name or not isinstance(verb, str) or verb not in _VERBS
+    project = obj.get("project")
+    if project_name is None:
+        if not _loose(project) or not project.strip():
+            return None
+    elif project != project_name:
+        return None
+    if (not isinstance(verb, str) or verb not in _VERBS
             or not isinstance(stage, str) or stage not in STAGES):
         return None
     ts = _canonical_ts(obj.get("ts"))
@@ -767,23 +1139,69 @@ def _validate_record(obj: dict, project_name: str) -> dict | None:
     scope = _summary_scope(verb, stage, obj.get("scope"), summary)
     if scope is None:
         return None
-    return {"ts": ts, "project": project_name, "verb": verb, "mirror_rev": obj["mirror_rev"],
+    return {"ts": ts, "project": obj["project"], "verb": verb, "mirror_rev": obj["mirror_rev"],
             "real_rev": obj["real_rev"], "stage": stage, "scope": scope, "summary": summary}
+
+
+def _validate_record(obj: dict, project_name: str) -> dict | None:
+    """Whole-record closed shape. Unknown fields are not copied. None means skip."""
+    if not isinstance(obj, dict):
+        return None
+    mac, prev = obj.get("chain_mac"), obj.get("chain_prev")
+    if not (isinstance(mac, str) and _CHAIN_RE.fullmatch(mac)
+            and isinstance(prev, str) and _CHAIN_RE.fullmatch(prev)):
+        return None
+    obj = {k: v for k, v in obj.items() if k not in ("chain_mac", "chain_prev")}
+    return _validate_payload(obj, project_name)
 
 
 @_locked
 def _load_entries(ws, project) -> tuple[list[dict], int]:
-    files = _log_files(ws)
-    if not files:
-        return [], 0
+    """Validated chained records for this project. Migrated legacy records are never included."""
+    entries, skipped, _state = _scan_entries(ws, project)
+    return [e for e in entries if not e.get("_legacy_migrated")], skipped
+
+
+@_locked
+def _review_entries(ws, project) -> tuple[list[dict], int, str]:
+    return _scan_entries(ws, project)
+
+
+def _scan_entries(ws, project) -> tuple[list[dict], int, str]:
+    """(entries, skipped, state) with state absent, unmigrated, valid or invalid.
+
+    Migrated legacy records come first, marked with "_legacy_migrated": True after validation. The
+    marker is not a payload field, so no ledger line can carry it through validation.
+    """
     entries: list[dict] = []
     skipped = 0
-    key = _chain_key(ws)
-    prev = _anchor(ws)
+    if _manifest_present(ws):
+        key, usable = _migration_key(ws)
+        state, man, view = _migration(ws, key) if usable else ("invalid", None, None)
+        if state == "invalid":
+            return [], 1, "invalid"
+        files = [v[0] for v in view]
+        prev = man["anchor"]
+        for _path, lines, _rest in view:
+            for line in lines:
+                try:
+                    clean = _legacy_payload(json.loads(line, object_pairs_hook=_no_dupes))
+                except (ValueError, TypeError, RecursionError):
+                    clean = None
+                if clean is None:
+                    skipped += 1
+                elif clean["project"] == project.name:
+                    entries.append({**clean, "_legacy_migrated": True})
+    else:
+        state, view = "unmigrated", None
+        files = _log_files(ws)
+        if not files:
+            return [], 0, "absent"
+        key = _chain_key(ws)
+        prev = _anchor(ws)
     broken = False
     # JSONL delimiter is LF only — do not use splitlines() (it splits on U+2028/U+2029).
-    for path in files:
-        text = _read_log(ws, path)
+    for _path, text in _texts(ws, files, view):
         if text is None:
             continue
         for line in text.split("\n"):
@@ -825,7 +1243,7 @@ def _load_entries(ws, project) -> tuple[list[dict], int]:
                 skipped += 1
                 continue
             entries.append(clean)
-    return entries, skipped
+    return entries, skipped, state
 
 
 # ---------------------------------------------------------------- recording
@@ -1027,6 +1445,9 @@ def record(ws, project, verb: str, action: str | None, out: dict) -> None:
     events = _scoped_summaries(verb, action, out)
     if not events or project is None:
         return
+    if _manifest_present(ws):
+        # An invalid migration refuses here, before any fingerprint failure could swallow it.
+        _require_migration(ws)
     try:
         shared = {"ts": dt.datetime.now().replace(microsecond=0).isoformat(), "project": project.name,
                   "verb": verb + (f" {action}" if action else ""), "mirror_rev": mirror_rev(ws, project),
@@ -1218,6 +1639,8 @@ def static_proof_ok(entries: list[dict], *, mirror_rev: str, spec_digest: str) -
         return False
     chosen: dict[str, dict] = {}
     for entry in entries:
+        if entry.get("_legacy_migrated"):
+            continue
         if entry.get("stage") != "STATIC_CONTRACT":
             continue
         if entry.get("stage") == "HUMAN_ACCEPTED":
@@ -1261,14 +1684,104 @@ def consume_static(entries: list[dict], *, mirror_rev: str, spec_digest: str | N
     return {"static_contract": ok, "runtime_satisfied": False, "human_accepted": False}
 
 
-def review(ws, project, accept: bool = False, current_spec_digest: str | None = None) -> dict:
+def _freshness(statuses: list[str]) -> str:
+    chained = set(statuses) - {"LEGACY_MIGRATED"}
+    if not statuses:
+        return "NOT_RUN"
+    if not chained:
+        return "LEGACY_MIGRATED"
+    if set(statuses) == {"CURRENT"}:
+        return "CURRENT"
+    return "PARTIAL" if "CURRENT" in chained else "STALE"
+
+
+def _legacy_scope(scope: str) -> str:
+    """Closed scope prefix only: free text after it is never shown.
+
+    Anything outside the closed prefixes the validator can produce fails
+    closed to the fixed redaction token; no scope component is echoed.
+    """
+    if scope in _FIXED_SCOPES:
+        return scope
+    for fixed in sorted(_FIXED_SCOPES, key=len, reverse=True):
+        if scope.startswith(fixed + ":"):
+            return fixed + ":" + _REDACTED
+    for fixed in ("synth-test", "review"):
+        if scope.startswith(fixed + ":"):
+            return fixed + ":" + _REDACTED
+    return _REDACTED
+
+
+_LEGACY_KEEP = {"outcome", "result", "status", "action", "coverage", "file"}
+_COUNT_MAPS = {"checks", "queries", "smoke", "counts"}
+_SUMMARY_KEYS = {"errors", "warnings", "outcome", "result", "tom", "validation",
+                 "action", "ready", "status", "executed", "health_errors",
+                 "unprocessed_tables", "checks", "ids", "id", "snapshot",
+                 "queries", "smoke", "partial_filters", "page", "coverage",
+                 "test", "file", "accepted", "counts", "spec_digest",
+                 "native_executed", "report_schema"}
+
+
+def _scrub(value):
+    if isinstance(value, str):
+        return _REDACTED
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {(k if k in _SUMMARY_KEYS else _REDACTED): _scrub(v)
+                for k, v in value.items()}
+    return value
+
+
+def _legacy_keep_value(key, value) -> bool:
+    """True only for the closed values the summary validator admits."""
+    if not isinstance(value, str):
+        return False
+    if key in ("outcome", "result", "status"):
+        return _verdict(value) == value
+    if key == "action":
+        return value in ("open", "reload")
+    if key == "coverage":
+        return value == "QUERY_ONLY"
+    if key == "file":
+        return value == "HANDOFF.md"
+    return False
+
+
+def _redact_summary(summary: dict) -> dict:
+    """Legacy summary for display: closed-vocabulary strings stay, every other string is a fixed token."""
+    out = {}
+    for k, v in summary.items():
+        if k not in _SUMMARY_KEYS:
+            out[_REDACTED] = _scrub(v)
+        elif k == "validation" and isinstance(v, dict):
+            out[k] = {vk: (v[vk] if _closed_str(v[vk], _VALIDATION) else _REDACTED)
+                      for vk in ("tom", "report_schema") if vk in v}
+        elif k in _COUNT_MAPS and _count_map(v):
+            out[k] = dict(v)
+        elif k in _LEGACY_KEEP and _legacy_keep_value(k, v):
+            out[k] = v
+        else:
+            out[k] = _scrub(v)
+    return out
+
+
+def _md(text: str) -> str:
+    """Markdown-escape legacy-derived text for a table cell."""
+    for raw, safe in (("\\", "\\\\"), ("|", "\\|"), ("`", "\\`"), ("<", "&lt;"), (">", "&gt;")):
+        text = text.replace(raw, safe)
+    return text
+
+
+def review(ws, project, accept: bool = False, current_spec_digest: str | None = None,
+           legacy_migration: dict | None = None) -> dict:
     from . import changes, consumers
     cur_m, cur_r = mirror_rev(ws, project), real_rev(ws, project)
     if accept:
         from .cli import _is_human
         if not _is_human():
             raise PbzError("HUMAN_ONLY", "acceptance is the reviewer's: run `pbz review --accept` yourself in a terminal")
-    entries, skipped = _load_entries(ws, project)
+    entries, skipped, ledger_state = _review_entries(ws, project)
     edits_unknown = False
     try:
         ch = changes.run(ws, project, "last", "mirror")
@@ -1322,12 +1835,18 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     evidence = []
     for stage in STAGES:
         scoped = [e for (st, _scope), e in latest.items() if st == stage]
-        items = [{"scope": e.get("scope") or e.get("verb"),
+        items = [{"scope": _legacy_scope(e["scope"]), "status": "LEGACY_MIGRATED", "verb": e["verb"],
+                  "when": e["ts"], "summary": _redact_summary(e["summary"])} if e.get("_legacy_migrated") else
+                 {"scope": e.get("scope") or e.get("verb"),
                   "status": _status(e, cur_m, cur_r, pending, stage, edits_unknown=edits_unknown), "verb": e["verb"],
                   "when": e["ts"], "summary": e.get("summary", {})} for e in scoped]
-        statuses = {i["status"] for i in items}
-        freshness = ("NOT_RUN" if not items else "CURRENT" if statuses == {"CURRENT"} else
-                     "PARTIAL" if "CURRENT" in statuses else "STALE")
+        statuses = [i["status"] for i in items]
+        if any(e.get("_legacy_migrated") and e["stage"] == stage for e in entries):
+            # Migrated history beside current is PARTIAL and beside stale is
+            # STALE, even when a chained record supersedes it at the same
+            # scope; it never supplies proof.
+            statuses.append("LEGACY_MIGRATED")
+        freshness = _freshness(statuses)
         newest = scoped[-1] if scoped else None
         current = [i for i in items if i["status"] == "CURRENT"]
         summary = (dict(items[0]["summary"]) if len(items) == 1 else
@@ -1341,8 +1860,11 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
         reg = []
     # The stored digest is not the current spec. Callers pass the digest of the spec they just loaded.
     static_view = consume_static(entries, mirror_rev=cur_m, spec_digest=current_spec_digest)
+    # Human review comes from chained acceptances only; legacy alone is shown as LEGACY_MIGRATED.
+    accepted = next(x for x in evidence if x["stage"] == "HUMAN_ACCEPTED")
+    chained_accepts = [i["status"] for i in accepted["items"] if i["status"] != "LEGACY_MIGRATED"]
     coverage = {"external_consumers": "registered" if reg else "none registered",
-                "human_visual_review": next((x["status"] for x in evidence if x["stage"] == "HUMAN_ACCEPTED"), "NOT_RUN"),
+                "human_visual_review": _freshness(chained_accepts) if chained_accepts else accepted["status"],
                 "static_contract": static_view["static_contract"],
                 "runtime_from_static": static_view["runtime_satisfied"],
                 "human_from_static": static_view["human_accepted"]}
@@ -1356,6 +1878,18 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     if skipped:
         out["result"] = "INCOMPLETE"
         out["skipped"] = skipped
+    if ledger_state == "invalid":
+        out["result"] = "INCOMPLETE"
+        out["evidence_integrity"] = LEGACY_INTEGRITY
+    elif ledger_state == "valid":
+        history = [{"stage": e["stage"], "scope": _legacy_scope(e["scope"]),
+                    "status": "LEGACY_MIGRATED", "verb": e["verb"], "when": e["ts"],
+                    "summary": _redact_summary(e["summary"])}
+                   for e in entries if e.get("_legacy_migrated")]
+        out["legacy_evidence"] = {"migrated": True, "records": len(history), "items": history,
+                                  "note": "Migrated legacy records are shown redacted and never count as proof."}
+    if legacy_migration is not None:
+        out["legacy_migration"] = legacy_migration
     from . import handoff
     out["packet"] = handoff.write_packet(ws, "REVIEW.md", _markdown(out, ws, project, rows), "reviews")
     out["file"] = "pbz-workspace/REVIEW.md"
@@ -1370,6 +1904,23 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
         L += ["## Incomplete evidence", "", "The evidence is INCOMPLETE."]
         if "skipped" in out:
             L.append(f"Skipped {out['skipped']} evidence log entries.")
+        if "evidence_integrity" in out:
+            L.append(out["evidence_integrity"])
+        L.append("")
+    if out.get("legacy_migration"):
+        mig = out["legacy_migration"]
+        L += ["## Legacy migration", "",
+              f"Migration result: {mig['result']}",
+              f"Migration scope: {mig['scope']}",
+              f"Legacy records: {mig['legacy_records']}", ""]
+    if out.get("legacy_evidence"):
+        L += ["## Legacy evidence", "",
+              f"{out['legacy_evidence']['records']} migrated legacy records for this project are listed as "
+              "LEGACY_MIGRATED, redacted. They never count as proof or acceptance.", "",
+              "| Stage | Scope | Status | Verb | When |", "|---|---|---|---|---|"]
+        for item in out["legacy_evidence"].get("items", []):
+            L.append(f"| {item['stage']} | {_md(item['scope'])} | {item['status']} | "
+                     f"{_md(item['verb'])} | {item['when']} |")
         L.append("")
     if rows:
         L += ["## Changes by release class", "", "| Class | Kind | Object | Change | Impact |", "|---|---|---|---|---|"]
@@ -1388,11 +1939,19 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
         L += ["## Suggested verification", ""] + [f"- `{t}`" if t.startswith("pbz ") else f"- {t}" for t in out["suggested_tests"]] + [""]
     L += ["## Evidence", "", "| Stage | Status | Verb | When | Summary |", "|---|---|---|---|---|"]
     for e in out["evidence"]:
-        L.append(f"| {e['stage']} | {e['status']} | {e.get('verb', '')} | {e.get('when', '')} | "
-                 f"{json.dumps(e.get('summary'), ensure_ascii=False) if e.get('summary') else ''} |")
+        cell = json.dumps(e.get('summary'), ensure_ascii=False) if e.get('summary') else ''
+        if e["status"] == "LEGACY_MIGRATED" or any(
+                item.get("status") == "LEGACY_MIGRATED"
+                for item in (e.get("items") or [])):
+            cell = _md(cell)
+        L.append(f"| {e['stage']} | {e['status']} | {e.get('verb', '')} | {e.get('when', '')} | {cell} |")
     L += ["", "### Evidence by scope", "", "| Stage | Scope | Freshness | Outcome |", "|---|---|---|---|"]
     for e in out["evidence"]:
         for item in e.get("items", []):
+            if item["status"] == "LEGACY_MIGRATED":
+                L.append(f"| {e['stage']} | {_md(item['scope'])} | {item['status']} | "
+                         f"{_md(str(item['summary'].get('outcome', 'UNKNOWN')))} |")
+                continue
             L.append(f"| {e['stage']} | {item['scope']} | {item['status']} | {item['summary'].get('outcome', 'UNKNOWN')} |")
     L += ["", "## Coverage", "", f"- External consumers: {out['coverage']['external_consumers']}",
           f"- Human visual review: {out['coverage']['human_visual_review']} (`pbz review --accept` in a terminal)", ""]
