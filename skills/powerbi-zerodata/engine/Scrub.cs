@@ -29,7 +29,7 @@ public sealed class Scrubber
     public Scrubber(IEnumerable<string> knownNames)
     {
         foreach (var w in Allowlist.Words) _words.Add(w);
-        foreach (var n in EngineNames) _names.Add(n);
+        foreach (var n in EngineNames) { _names.Add(n); _words.Add(n); }
         foreach (var n in knownNames)
         {
             if (string.IsNullOrEmpty(n)) continue;
