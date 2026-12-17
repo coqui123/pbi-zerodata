@@ -619,6 +619,15 @@ def main() -> int:
         ("commit msg heredoc is text", pre("Bash", {"command": "git commit -F - <<'EOF'\nPrivate store moved to ~/.pbz-private\nmentions EVALUATE and data.xlsx\nEOF"}, ws), None),
         ("python heredoc is code", pre("Bash", {"command": "python - <<'PY'\nimport pandas as pd\npd.read_csv('a.csv')\nPY"}, ws), "Script blocked"),
         ("python heredoc engine anywhere", pre("Bash", {"command": "python - <<'PY'\nimport pyadomd\nPY"}, other), "engine"),
+        ("pbz unsafe push", pre("Bash", {"command": "pbz --unsafe push"}, ws), "unsafe"),
+        ("pbz unsaf push", pre("Bash", {"command": "pbz --unsaf push"}, ws), "unsafe"),
+        ("pbz env unsafe push", pre("Bash", {"command": "PBZ_UNSAFE=1 pbz push"}, ws), "unsafe"),
+        ("pbz unsafe=x push", pre("Bash", {"command": "pbz --unsafe=x push"}, ws), "unsafe"),
+        ("unsafe baseline allow pbz pull", pre("Bash", {"command": "pbz pull"}, ws), None),
+        ("unsafe baseline allow python ok", pre("Bash", {"command": "python scripts/ok.py"}, ws), None),
+        ("unsafe baseline deny gc xlsx", pre("PowerShell", {"command": "Get-Content .\\data.xlsx"}, ws), "Data-bearing"),
+        ("echo unsafe string allowed", pre("Bash", {"command": "echo unsafe mode note"}, ws), None),
+        ("cat unsafe filename allowed", pre("Bash", {"command": "cat unsafe-notes.md"}, ws), None),
     ]
 
     _loop_mark = len(_RECORDS)
