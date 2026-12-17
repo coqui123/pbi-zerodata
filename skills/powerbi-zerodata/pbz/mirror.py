@@ -1620,8 +1620,38 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
     return None
 
 
+def _pending_resources(ws, project, report_json_text: str):
+    """(custom visual packages, staged images) registered by this report.json.
+
+    One detection path shared by push staging and bound-evidence refresh, so
+    the two cannot diverge on what counts as pending.
+    """
+    from . import images, visuals
+    if not report_json_text:
+        return {}, {}
+    return visuals.pending_for(ws, report_json_text), images.staged(ws, project, report_json_text)
+
+
+def _staged_inventory(stage: str, project: Project) -> dict:
+    """Mirrored inventory of the staged copy: {rel: raw-byte sha256}.
+
+    _scope runs directly on the staged dirs; the stage lives under
+    ws.private, outside the ws.root filter project_files applies.
+    """
+    out = {}
+    for top, kind in ((project.name + ".SemanticModel", "model"),
+                      (project.name + ".Report", "report")):
+        base = os.path.join(stage, top)
+        if not os.path.isdir(base):
+            continue
+        for rel in _scope(base, kind):
+            out[f"{top}/{rel}"] = file_sha(os.path.join(base, *rel.split("/")))
+    return out
+
+
 def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = False,
-         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False) -> dict:
+         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False,
+         expected_inventory: dict | None = None) -> dict:
     # The push log is checked before any project mutation. A later append failure stays a warning.
     preflight_push_log(ws)
     pending = pending_recovery(ws, project)
@@ -1734,15 +1764,26 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
         from . import images, visuals  # private custom visuals and images staged since the last push travel with it
         srj = os.path.join(stage, project.name + ".Report", "definition", "report.json")
         new_rj = read_text(srj)[0] if os.path.exists(srj) else ""
-        pkgs = visuals.pending_for(ws, new_rj) if new_rj else {}
+        pkgs, imgs_new = _pending_resources(ws, project, new_rj)
+        real_rj = os.path.join(project.report_dir, "definition", "report.json")
+        imgs_drop = images.dropped(read_text(real_rj)[0], new_rj) if new_rj and os.path.exists(real_rj) else []
+        if expected_inventory is not None and (pkgs or imgs_new or imgs_drop):
+            # Bound refresh validates saved files only. Pending resources live
+            # outside the mirrored inventory, so the staged hash check cannot
+            # see them; refuse explicitly before installing or deleting.
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "pending staged visuals or images; push before refreshing bound evidence"}
         if pkgs:
             visuals.install(pkgs, os.path.join(stage, project.name + ".Report"))
-        real_rj = os.path.join(project.report_dir, "definition", "report.json")
-        imgs_new = images.staged(ws, project, new_rj) if new_rj else {}
-        imgs_drop = images.dropped(read_text(real_rj)[0], new_rj) if new_rj and os.path.exists(real_rj) else []
         images.install(imgs_new, os.path.join(stage, project.name + ".Report"), root=ws.private)
         images.delete(imgs_drop, os.path.join(stage, project.name + ".Report"), root=ws.private)
+        if expected_inventory is not None and _staged_inventory(stage, project) != expected_inventory:
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "staged files differ from the captured inventory; pull and retry"}
         findings = validate.run_stage(ws, project, stage, tm)
+        if expected_inventory is not None and _staged_inventory(stage, project) != expected_inventory:
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "staged files changed during validation; pull and retry"}
         if any(file_sha(_real_path(ws, rel)) != pre_real[rel] for rel in pre_real) or \
                 any(_post_mirror_hash(ws, rel) != pre_mirror[rel] for rel in pre_mirror):
             return {"verb": "push", "project": project.name, "result": "CONFLICT",
@@ -1924,10 +1965,12 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
 
 
 def push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = False,
-         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False) -> dict:
+         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False,
+         expected_inventory: dict | None = None) -> dict:
     preflight_push_log(ws)
     if dry_run or preflight_only:
-        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe)
+        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe,
+                     expected_inventory=expected_inventory)
     directory = _transaction_dir(ws, project)
     lock = os.path.join(directory, ".commit-lock")
     if _reparse_link(ws.private) or _reparse_link(lock):
@@ -1945,12 +1988,14 @@ def push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = 
     try:
         with os.fdopen(fd, "w") as f:
             f.write(str(os.getpid()))
-        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe)
+        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe,
+                     expected_inventory=expected_inventory)
     finally:
         remove_file(lock, root=ws.private)
 
 
-def preflight(ws: Workspace, project: Project, only: list[str] | None = None, unsafe: bool = False) -> dict:
+def preflight(ws: Workspace, project: Project, only: list[str] | None = None, unsafe: bool = False,
+              expected_inventory: dict | None = None) -> dict:
     """Run the same private staged validators as push, without changing files or Desktop.
 
     Safe preflight is unchanged while Desktop is open or dirty. Unsafe preflight applies
@@ -1958,7 +2003,8 @@ def preflight(ws: Workspace, project: Project, only: list[str] | None = None, un
     PENDING_PQ_CHANGES) for the state observed at preflight time. It validates the saved
     files plus mirror changes, not unsaved UI state. Conflict/token checks still apply.
     """
-    result = push(ws, project, dry_run=True, only=only, preflight_only=True, unsafe=unsafe)
+    result = push(ws, project, dry_run=True, only=only, preflight_only=True, unsafe=unsafe,
+                  expected_inventory=expected_inventory)
     result["verb"] = "preflight"
     if result.get("result") == "DRY_RUN_OK":
         result["result"] = "PREFLIGHT_OK"

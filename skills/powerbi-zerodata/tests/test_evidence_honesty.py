@@ -2902,5 +2902,945 @@ class UnsafeEvidenceTests(unittest.TestCase):
             self.assertNotIn("waived", self.packets[-1].lower())
 
 
+class BoundRefreshTests(unittest.TestCase):
+    """PKG-N-11: refresh BOUND evidence after external rewrites."""
+
+    PASS_FINDINGS = [{"severity": "info", "code": "TOM_PASSED"},
+                     {"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]
+
+    def setUp(self):
+        from test_mirror_writers_root import _tiny
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
+        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(self.root)
+        _tiny(self.root)
+        self.ws = Workspace(self.root)
+        self.project = self.ws.project()
+        self.packets = []
+
+    # -- helpers ---------------------------------------------------------
+    def _pull(self):
+        from pbz import mirror
+        return mirror.pull(self.ws, self.project)
+
+    def _revs(self):
+        return evidence.mirror_rev(self.ws, self.project), evidence.real_rev(self.ws, self.project)
+
+    def _ledger_path(self):
+        return os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+
+    def _ledger_bytes(self):
+        path = self._ledger_path()
+        return open(path, "rb").read() if os.path.exists(path) else b""
+
+    def _entries(self):
+        return [json.loads(line) for line in self._ledger_bytes().decode("utf-8").splitlines() if line.strip()]
+
+    def _seed(self, entries):
+        """Append chained entries (dicts without chain fields) via _append_lines."""
+        evidence._append_lines(self.ws, [dict(e) for e in entries])
+
+    def _bound(self, revs, outcome="PASS", result="PUSHED", verb="push", errors=0,
+               tom="PASS", schema="PASS"):
+        return {"ts": TS, "project": "Canary", "verb": verb, "stage": "BOUND", "scope": "push",
+                "mirror_rev": revs[0], "real_rev": revs[1],
+                "summary": {"result": result, "errors": errors,
+                            "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+                            "validation": {"tom": tom, "report_schema": schema},
+                            "outcome": outcome}}
+
+    def _accept(self, revs):
+        return {"ts": TS, "project": "Canary", "stage": "HUMAN_ACCEPTED",
+                "verb": "review --accept", "mirror_rev": revs[0], "real_rev": revs[1],
+                "summary": {"accepted": True}}
+
+    def _rewrite_and_pull(self):
+        """Simulate a Desktop rewrite: change a real file, then pull."""
+        path = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "T.tmdl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("table T\n\tmeasure M = 2\n")
+        self._pull()
+        return self._revs()
+
+    def _preflight_stub(self, result="PREFLIGHT_OK", findings=None):
+        return patch("pbz.mirror.preflight",
+                     return_value={"verb": "preflight", "project": "Canary", "result": result,
+                                   "findings": list(self.PASS_FINDINGS if findings is None else findings)})
+
+    def _review_out(self, **kwargs):
+        def packet(ws, alias, text, folder):
+            self.packets.append(text)
+            return "pbz-workspace/REVIEW.md"
+        with patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet", side_effect=packet):
+            return evidence.review(self.ws, self.project, **kwargs)
+
+    def _packet_spy(self):
+        return patch("pbz.handoff.write_packet",
+                     side_effect=lambda ws, alias, text, folder:
+                     self.packets.append(text) or "pbz-workspace/REVIEW.md")
+
+    def _tree_bytes(self, base):
+        out = {}
+        for cur, _dirs, files in os.walk(base):
+            for name in files:
+                path = os.path.join(cur, name)
+                out[os.path.relpath(path, base)] = open(path, "rb").read()
+        return out
+
+    def _state_snapshot(self):
+        from pbz import mirror
+        manifest = mirror.manifest_path(self.ws, self.project)
+        # .pbz/evidence.lock is a coordination file any evidence read creates;
+        # it is not project state and is excluded from the snapshot.
+        real = {rel: data for rel, data in self._tree_bytes(self.root).items()
+                if rel != os.path.join(".pbz", "evidence.lock")}
+        return {
+            "ledger": self._ledger_bytes(),
+            "real": real,
+            "mirror": self._tree_bytes(self.ws.mirror) if os.path.isdir(self.ws.mirror) else {},
+            "manifest": open(manifest, "rb").read() if os.path.exists(manifest) else None,
+            "packets": len(self.packets),
+        }
+
+    def _assert_state(self, snapshot):
+        self.assertEqual(self._state_snapshot(), snapshot)
+
+    def _stage_item(self, out, stage):
+        return next(e for e in out["evidence"] if e["stage"] == stage)
+
+    def _real_report_json(self):
+        return os.path.join(self.root, "Canary.Report", "definition", "report.json")
+
+    def _register_image_and_pull(self, item="pic123456.png"):
+        data = {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                      "items": [{"name": item, "path": item, "type": "Image"}]}]}
+        with open(self._real_report_json(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data) + "\n")
+        self._pull()
+        return item
+
+    def _stage_pending_image(self, item):
+        pending = os.path.join(self.ws.private, "pending-images", "Canary")
+        os.makedirs(pending, exist_ok=True)
+        with open(os.path.join(pending, item), "wb") as handle:
+            handle.write(b"\x89PNG synthetic")
+
+    def _register_visual_and_pull(self, guid="SyntheticVisual1"):
+        data = {"resourcePackages": [{"name": guid, "type": "CustomVisual", "items": []}]}
+        with open(self._real_report_json(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data) + "\n")
+        self._pull()
+        return guid
+
+    def _stage_pending_visual(self, guid):
+        pending = os.path.join(self.ws.private, "visual-packages", guid)
+        os.makedirs(pending, exist_ok=True)
+        with open(os.path.join(pending, "package.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+
+    # -- fixture 1 and 13 -------------------------------------------------
+    def test_refresh_appends_bound_at_new_revision_acceptance_stays_stale(self):
+        self._pull()
+        revs_a = self._revs()
+        self._seed([self._bound(revs_a), self._accept(revs_a)])
+        revs_b = self._rewrite_and_pull()
+        self.assertNotEqual(revs_a, revs_b)
+        coverage_before = self._review_out()["coverage"]["human_visual_review"]
+        before = self._ledger_bytes()
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta, {"result": "REFRESHED",
+                                "previous": {"mirror": revs_a[0], "real": revs_a[1]},
+                                "revision": {"mirror": revs_b[0], "real": revs_b[1]},
+                                "errors": 0,
+                                "validation": {"tom": "PASS", "report_schema": "PASS"},
+                                "outcome": "PASS"})
+        entries = self._entries()
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(self._ledger_bytes().startswith(before))
+        new = entries[-1]
+        self.assertEqual((new["verb"], new["stage"], new["scope"]),
+                         ("review --refresh-bound", "BOUND", "push"))
+        self.assertEqual((new["mirror_rev"], new["real_rev"]), revs_b)
+        self.assertEqual(new["summary"], {"result": "REFRESHED", "errors": 0, "tom": True,
+                                          "validation": {"tom": "PASS", "report_schema": "PASS"},
+                                          "outcome": "PASS"})
+        out = self._review_out(bound_refresh=meta)
+        self.assertEqual(out["bound_refresh"], meta)
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "CURRENT")
+        self.assertEqual(bound["items"][0]["status"], "CURRENT")
+        accepted = self._stage_item(out, "HUMAN_ACCEPTED")
+        self.assertEqual(accepted["status"], "STALE")
+        self.assertEqual(out["coverage"]["human_visual_review"], coverage_before)
+        packet = "\n".join(self.packets)
+        self.assertIn("Bound refresh: REFRESHED", packet)
+        self.assertIn(revs_b[0], packet)
+        self.assertIn(revs_b[1], packet)
+        after_first = self._ledger_bytes()
+        # Fixture 13: refresh again; exactly one acceptance, ledger grew by one line total.
+        with self._preflight_stub() as stub:
+            meta2 = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(meta2["result"], "UNCHANGED")
+        self.assertEqual(meta2["outcome"], "PASS")
+        self.assertEqual(meta2["errors"], 0)
+        self.assertEqual(meta2["validation"], {"tom": "PASS", "report_schema": "PASS"})
+        self.assertEqual(self._ledger_bytes(), after_first)
+        out2 = self._review_out(bound_refresh=meta2)
+        self.assertEqual(self._stage_item(out2, "BOUND")["status"], "CURRENT")
+        self.assertEqual(self._stage_item(out2, "HUMAN_ACCEPTED")["status"], "STALE")
+        entries = self._entries()
+        self.assertEqual(len(entries), 3)
+        accepts = [e for e in entries if e["stage"] == "HUMAN_ACCEPTED"]
+        self.assertEqual(len(accepts), 1)
+        self.assertEqual((accepts[0]["mirror_rev"], accepts[0]["real_rev"]), revs_a)
+
+    # -- fixture 2 and 3 --------------------------------------------------
+    def test_unchanged_pass_and_fail_echo_without_append(self):
+        self._pull()
+        revs = self._revs()
+        for outcome, result, errors in (("PASS", "PUSHED", 0), ("FAIL", "INVALID", 2)):
+            with self.subTest(outcome=outcome):
+                path = self._ledger_path()
+                if os.path.exists(path):
+                    os.remove(path)
+                self._seed([self._bound(revs, outcome=outcome, result=result, errors=errors)])
+                before = self._ledger_bytes()
+                with self._preflight_stub() as stub:
+                    meta = evidence.refresh_bound(self.ws, self.project)
+                    stub.assert_not_called()
+                self.assertEqual(meta["result"], "UNCHANGED")
+                self.assertEqual(meta["outcome"], outcome)
+                self.assertEqual(meta["errors"], errors)
+                self.assertEqual(meta["previous"], {"mirror": revs[0], "real": revs[1]})
+                self.assertEqual(self._ledger_bytes(), before)
+
+    def test_incomplete_reruns_and_appends_only_on_changed_summary(self):
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs, outcome="INCOMPLETE", tom="NOT_RUN", schema="PASS")])
+        before = self._ledger_bytes()
+        with self._preflight_stub(findings=[{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]) as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_called_once()
+        self.assertEqual(meta["result"], "UNCHANGED")
+        self.assertEqual(meta["outcome"], "INCOMPLETE")
+        self.assertEqual(self._ledger_bytes(), before)
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_called_once()
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertEqual(meta["outcome"], "PASS")
+        self.assertEqual(len(self._entries()), 2)
+
+    # -- fixture 4 --------------------------------------------------------
+    def test_first_bound_and_latest_chained_governs(self):
+        self._pull()
+        revs = self._revs()
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertIsNone(meta["previous"])
+        self.assertEqual(len(self._entries()), 1)
+        # Historical entries: latest chained governs the UNCHANGED decision.
+        path = self._ledger_path()
+        os.remove(path)
+        stale = ("m" + "c" * 12, "r" + "d" * 12)
+        self._seed([self._bound(stale), self._bound(revs, outcome="FAIL", result="INVALID", errors=1)])
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual((meta["result"], meta["outcome"]), ("UNCHANGED", "FAIL"))
+
+    def test_migrated_legacy_bound_never_governs_and_aggregate_partial(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            migration = evidence.migrate_legacy(self.ws)
+        self.assertEqual(migration["result"], "MIGRATED")
+        # Legacy PASS at the current revision must not produce UNCHANGED.
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertIsNone(meta["previous"])
+        out = self._review_out(bound_refresh=meta)
+        bound = self._stage_item(out, "BOUND")
+        chained = [i for i in bound["items"] if i["status"] != "LEGACY_MIGRATED"]
+        self.assertEqual([i["status"] for i in chained], ["CURRENT"])
+        self.assertEqual(bound["status"], "PARTIAL")
+
+    def test_migrated_plus_multiple_chained_latest_governs(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
+        stale = ("m" + "c" * 12, "r" + "d" * 12)
+        self._seed([self._bound(stale),
+                    self._bound(revs, outcome="FAIL", result="INVALID", errors=1)])
+        before = self._ledger_bytes()
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual((meta["result"], meta["outcome"]), ("UNCHANGED", "FAIL"))
+        self.assertEqual(self._ledger_bytes(), before)
+        out = self._review_out(bound_refresh=meta)
+        bound = self._stage_item(out, "BOUND")
+        chained = [i for i in bound["items"] if i["status"] != "LEGACY_MIGRATED"]
+        self.assertEqual([i["status"] for i in chained], ["CURRENT"])
+        self.assertEqual(bound["status"], "PARTIAL")
+
+    # -- fixture 5 --------------------------------------------------------
+    def test_invalid_recorded_fail_and_not_run_incomplete(self):
+        self._pull()
+        cases = [
+            ("INVALID", [{"severity": "error", "code": "PBIR"},
+                         {"severity": "info", "code": "TOM_PASSED"}], "INVALID", "FAIL", 1),
+            ("INVALID", list(self.PASS_FINDINGS), "INVALID", "FAIL", 0),
+            ("PREFLIGHT_OK", [{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}],
+             "REFRESHED", "INCOMPLETE", 0),
+            ("PREFLIGHT_OK", [{"severity": "info", "code": "TOM_PASSED"}],
+             "REFRESHED", "INCOMPLETE", 0),
+        ]
+        for result, findings, want_result, want_outcome, want_errors in cases:
+            with self.subTest(result=result, outcome=want_outcome, errors=want_errors):
+                path = self._ledger_path()
+                if os.path.exists(path):
+                    os.remove(path)
+                with self._preflight_stub(result=result, findings=findings):
+                    meta = evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(meta["result"], want_result)
+                self.assertEqual(meta["outcome"], want_outcome)
+                self.assertEqual(meta["errors"], want_errors)
+                entry = self._entries()[-1]
+                self.assertEqual(entry["summary"]["result"], want_result)
+                self.assertEqual(entry["summary"]["outcome"], want_outcome)
+
+    # -- fixture 6 --------------------------------------------------------
+    def test_preflight_refusals_append_nothing(self):
+        self._pull()
+        for result in ("REFUSED", "CONFLICT", "UNKNOWN_TOKEN", "RECOVERY_REQUIRED",
+                       "UNSUPPORTED", "DESKTOP_BUSY", "SOMETHING_ELSE"):
+            with self.subTest(result=result):
+                before = self._ledger_bytes()
+                packets_before = len(self.packets)
+                with self._preflight_stub(result=result, findings=[]), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(self._ledger_bytes(), before)
+                self.assertEqual(len(self.packets), packets_before)
+        for malformed in (None, {}, {"result": 123}, {"result": "PREFLIGHT_OK", "findings": "x"}):
+            with self.subTest(malformed=repr(malformed)):
+                snapshot = self._state_snapshot()
+                with patch("pbz.mirror.preflight", return_value=malformed), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self._assert_state(snapshot)
+
+    # -- fixture 7 --------------------------------------------------------
+    def test_preconditions_refuse(self):
+        # Missing manifest.
+        snapshot = self._state_snapshot()
+        with self._preflight_stub() as stub, self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(caught.exception.code, "NO_MIRROR")
+        self._assert_state(snapshot)
+        self._pull()
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original_mirror = open(mirror_file, encoding="utf-8").read()
+        original_real = open(real_file, encoding="utf-8").read()
+        added = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "U.tmdl")
+
+        def arrange_pending_edit():
+            with open(mirror_file, "w", encoding="utf-8") as handle:
+                handle.write(original_mirror.replace("M = 1", "M = 9"))
+
+        def restore_pending_edit():
+            with open(mirror_file, "w", encoding="utf-8") as handle:
+                handle.write(original_mirror)
+
+        def arrange_drift_modify():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real.replace("M = 1", "M = 3"))
+
+        def restore_drift_modify():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real)
+
+        def arrange_drift_add():
+            with open(added, "w", encoding="utf-8") as handle:
+                handle.write("table U\n")
+
+        def restore_drift_add():
+            os.remove(added)
+
+        def arrange_drift_delete():
+            os.remove(real_file)
+
+        def restore_drift_delete():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real)
+
+        cases = [
+            ("pending mirror edit", arrange_pending_edit, restore_pending_edit),
+            ("real drift modify", arrange_drift_modify, restore_drift_modify),
+            ("real drift add", arrange_drift_add, restore_drift_add),
+            ("real drift delete", arrange_drift_delete, restore_drift_delete),
+        ]
+        for name, arrange, restore in cases:
+            with self.subTest(case=name):
+                arrange()
+                try:
+                    snapshot = self._state_snapshot()
+                    with self._preflight_stub() as stub, self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            evidence.refresh_bound(self.ws, self.project)
+                        stub.assert_not_called()
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    self._assert_state(snapshot)
+                finally:
+                    restore()
+        self.assertEqual(self._ledger_bytes(), b"")
+
+    def test_invalid_migration_state_refuses(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
+        # Tamper with the bound legacy prefix: migration state becomes invalid.
+        tampered = json.dumps({**legacy, "ts": "2026-01-02T03:04:06"}) + "\n"
+        with open(self._ledger_path(), "wb") as handle:
+            handle.write(tampered.encode("utf-8"))
+        real_before = self._tree_bytes(self.root)
+        mirror_before = self._tree_bytes(self.ws.mirror)
+        with self._preflight_stub() as stub, self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._ledger_bytes(), tampered.encode("utf-8"))
+        self.assertEqual(self.packets, [])
+        self.assertEqual(self._tree_bytes(self.root), real_before)
+        self.assertEqual(self._tree_bytes(self.ws.mirror), mirror_before)
+
+    def test_unchanged_fast_path_guards(self):
+        import shutil
+        self._pull()
+        for outcome, result, errors in (("PASS", "PUSHED", 0), ("FAIL", "INVALID", 1)):
+            for guard in ("visual", "image", "recovery", "excluded"):
+                with self.subTest(outcome=outcome, guard=guard):
+                    shutil.rmtree(os.path.join(self.ws.private, "visual-packages"),
+                                  ignore_errors=True)
+                    shutil.rmtree(os.path.join(self.ws.private, "pending-images"),
+                                  ignore_errors=True)
+                    patches = []
+                    if guard == "visual":
+                        guid = self._register_visual_and_pull()
+                        self._stage_pending_visual(guid)
+                    elif guard == "image":
+                        item = self._register_image_and_pull()
+                        self._stage_pending_image(item)
+                    elif guard == "recovery":
+                        patches.append(patch(
+                            "pbz.mirror.pending_recovery",
+                            return_value=[{"id": "x", "state": "PENDING"}]))
+                    else:
+                        patches.append(patch(
+                            "pbz.mirror.excluded_mirror_additions",
+                            return_value=["Canary.Report/.pbi/x.json"]))
+                    revs = self._revs()
+                    if os.path.exists(self._ledger_path()):
+                        os.remove(self._ledger_path())
+                    self._seed([self._bound(revs, outcome=outcome, result=result,
+                                            errors=errors)])
+                    before = self._ledger_bytes()
+                    packets_before = len(self.packets)
+                    for item in patches:
+                        item.start()
+                        self.addCleanup(item.stop)
+                    with self._preflight_stub() as stub, self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            evidence.refresh_bound(self.ws, self.project)
+                        stub.assert_not_called()
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    self.assertEqual(self._ledger_bytes(), before)
+                    self.assertEqual(len(self.packets), packets_before)
+                    for item in patches:
+                        item.stop()
+
+    # -- fixture 8 --------------------------------------------------------
+    def _unstubbed_refresh(self, **patches):
+        stack = [patch("pbz.mirror.desktop.processes", return_value=[])]
+        for target, kwargs in patches.items():
+            stack.append(patch(target, **kwargs))
+        for item in stack:
+            item.start()
+            self.addCleanup(item.stop)
+        return evidence.refresh_bound(self.ws, self.project)
+
+    def _copy_boundary_case(self, inject, restore):
+        import shutil
+        real_copytree = shutil.copytree
+        state = {"fired": False}
+
+        def wrapper(src, dst, *args, **kwargs):
+            if not state["fired"] and isinstance(src, str) and src.endswith(".SemanticModel"):
+                state["fired"] = True
+                inject()
+                try:
+                    return real_copytree(src, dst, *args, **kwargs)
+                finally:
+                    restore()
+            return real_copytree(src, dst, *args, **kwargs)
+
+        snapshot = self._state_snapshot()
+        from pbz import validate
+        with patch("pbz.mirror.shutil.copytree", side_effect=wrapper), \
+             patch("pbz.mirror.validate.run_stage", wraps=validate.run_stage) as run_stage, \
+             self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self.assertTrue(state["fired"])
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self._assert_state(snapshot)
+
+    def test_transient_real_rewrite_at_copy_boundary_refuses(self):
+        self._pull()
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original = open(real_file, "rb").read()
+        self._copy_boundary_case(
+            lambda: open(real_file, "wb").write(b"table T\n\tmeasure M = 99\n"),
+            lambda: open(real_file, "wb").write(original))
+        self.assertEqual(open(real_file, "rb").read(), original)
+
+    def test_transient_real_addition_at_copy_boundary_refuses(self):
+        self._pull()
+        added = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "U.tmdl")
+        self._copy_boundary_case(
+            lambda: open(added, "w", encoding="utf-8").write("table U\n"),
+            lambda: os.remove(added))
+        self.assertFalse(os.path.exists(added))
+
+    def test_transient_real_deletion_at_copy_boundary_refuses(self):
+        self._pull()
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original = open(real_file, "rb").read()
+        self._copy_boundary_case(
+            lambda: os.remove(real_file),
+            lambda: open(real_file, "wb").write(original))
+        self.assertEqual(open(real_file, "rb").read(), original)
+
+    def test_post_validation_staged_mutation_refuses(self):
+        from pbz import validate
+        self._pull()
+        real_run_stage = validate.run_stage
+        for mode in ("modify", "add", "delete"):
+            with self.subTest(mode=mode):
+                state = {"fired": False}
+
+                def mutating_run_stage(ws, project, stage, tm, mode=mode, state=state):
+                    findings = real_run_stage(ws, project, stage, tm)
+                    state["fired"] = True
+                    target = os.path.join(stage, "Canary.SemanticModel", "definition",
+                                          "tables", "T.tmdl")
+                    if mode == "modify":
+                        with open(target, "w", encoding="utf-8") as handle:
+                            handle.write("table T\n\tmeasure M = 42\n")
+                    elif mode == "add":
+                        added = os.path.join(stage, "Canary.SemanticModel", "definition",
+                                             "tables", "U.tmdl")
+                        with open(added, "w", encoding="utf-8") as handle:
+                            handle.write("table U\n")
+                    else:
+                        os.remove(target)
+                    return findings
+
+                snapshot = self._state_snapshot()
+                revs = self._revs()
+                with patch("pbz.mirror.validate.run_stage",
+                           side_effect=mutating_run_stage), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        self._unstubbed_refresh()
+                self.assertTrue(state["fired"])
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self._assert_state(snapshot)
+                self.assertEqual(self._revs(), revs)
+
+    def test_pending_resources_refuse_before_validation_unstubbed(self):
+        import hashlib
+        import shutil
+        from pbz import mirror
+        # Pending binary image: refresh precondition and in-_push guard both refuse.
+        item = self._register_image_and_pull()
+        self._stage_pending_image(item)
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+        with patch("pbz.mirror.validate.run_stage") as run_stage, self._packet_spy():
+            with self.assertRaises(PbzError):
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self._assert_state(snapshot)
+        # Pending custom visual: same pair of witnesses.
+        shutil.rmtree(os.path.join(self.ws.private, "pending-images"), ignore_errors=True)
+        guid = self._register_visual_and_pull()
+        self._stage_pending_visual(guid)
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+        with patch("pbz.mirror.validate.run_stage") as run_stage, self._packet_spy():
+            with self.assertRaises(PbzError):
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self._assert_state(snapshot)
+        # Pending image deletion via direct preflight: mirror edit unregisters
+        # the image, so _push would delete it in stage. Expected inventory
+        # reflects the staged report.json, isolating the deletion guard.
+        shutil.rmtree(os.path.join(self.ws.private, "visual-packages"), ignore_errors=True)
+        item = self._register_image_and_pull()
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        expected["Canary.Report/definition/report.json"] = hashlib.sha256(b"{}\n").hexdigest()
+        mirror_rj = os.path.join(self.ws.mirror, "Canary.Report", "definition", "report.json")
+        with open(mirror_rj, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+
+    def test_live_mutation_during_validation_refuses(self):
+        from pbz import validate
+        self._pull()
+        real_run_stage = validate.run_stage
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        for target in (real_file, mirror_file):
+            with self.subTest(target="real" if target == real_file else "mirror"):
+                original = open(target, "rb").read()
+                mutated = original.replace(b"M = 1", b"M = 7")
+                snapshot = self._state_snapshot()
+                revs_before = self._revs()
+                state = {"fired": False}
+
+                def mutating_run_stage(ws, project, stage, tm, target=target,
+                                       mutated=mutated, state=state):
+                    findings = real_run_stage(ws, project, stage, tm)
+                    state["fired"] = True
+                    with open(target, "wb") as handle:
+                        handle.write(mutated)
+                    return findings
+
+                try:
+                    with patch("pbz.mirror.validate.run_stage",
+                               side_effect=mutating_run_stage), self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            self._unstubbed_refresh()
+                    self.assertTrue(state["fired"])
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    # Expected state: only the injected target mutation differs.
+                    expected = self._state_snapshot()
+                    rel = os.path.relpath(target, self.root)
+                    self.assertEqual(expected["real"][rel], mutated)
+                    expected["real"][rel] = snapshot["real"][rel]
+                    if target == mirror_file:
+                        mrel = os.path.relpath(target, self.ws.mirror)
+                        self.assertEqual(expected["mirror"][mrel], mutated)
+                        expected["mirror"][mrel] = snapshot["mirror"][mrel]
+                    self.assertEqual(expected, snapshot)
+                    revs_after = self._revs()
+                    if target == real_file:
+                        # Manifest-derived real revision is unchanged by live drift.
+                        self.assertEqual(revs_after, revs_before)
+                    else:
+                        self.assertNotEqual(revs_after[0], revs_before[0])
+                        self.assertEqual(revs_after[1], revs_before[1])
+                finally:
+                    with open(target, "wb") as handle:
+                        handle.write(original)
+
+    # -- fixture 9 and CLI -------------------------------------------------
+    def test_cli_flag_combinations_and_agent_refresh(self):
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs), self._accept(revs)])
+        revs_b = self._rewrite_and_pull()
+        args = cli.main(parser_only=True).parse_args(["review", "--refresh-bound"])
+        self.assertTrue(args.refresh_bound)
+        for argv in (["--workspace", self.root, "review", "--refresh-bound", "--accept"],
+                     ["--workspace", self.root, "review", "--refresh-bound",
+                      "--migrate-legacy-evidence"]):
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                import contextlib
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("BAD_REQUEST", buf.getvalue())
+        self.assertEqual(len(self._entries()), 2)
+        # Agent (non-human) refresh is permitted through the CLI.
+        import contextlib
+        buf = io.StringIO()
+        with self._preflight_stub(), \
+             patch("pbz.cli._is_human", return_value=False), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--refresh-bound"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["bound_refresh"]["result"], "REFRESHED")
+        self.assertEqual(out["bound_refresh"]["revision"],
+                         {"mirror": revs_b[0], "real": revs_b[1]})
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "CURRENT")
+        accepted = self._stage_item(out, "HUMAN_ACCEPTED")
+        self.assertEqual(accepted["status"], "STALE")
+        self.assertIn("Bound refresh: REFRESHED", "\n".join(self.packets))
+        # CLI refusal: pending mirror edit prevents review rendering and packet.
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        original_mirror = open(mirror_file, encoding="utf-8").read()
+        with open(mirror_file, "w", encoding="utf-8") as handle:
+            handle.write(original_mirror.replace("M = 2", "M = 9"))
+        ledger_before = self._ledger_bytes()
+        packets_before = len(self.packets)
+        buf = io.StringIO()
+        with self._packet_spy(), contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--refresh-bound"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("REFUSED", buf.getvalue())
+        self.assertEqual(len(self.packets), packets_before)
+        self.assertEqual(self._ledger_bytes(), ledger_before)
+        with open(mirror_file, "w", encoding="utf-8") as handle:
+            handle.write(original_mirror)
+        # Agent accept still HUMAN_ONLY.
+        buf = io.StringIO()
+        with patch("pbz.cli._is_human", return_value=False), contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--accept"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HUMAN_ONLY", buf.getvalue())
+
+    # -- fixture 10 --------------------------------------------------------
+    def test_unflagged_review_has_no_bound_refresh(self):
+        # Byte-identical pin against output captured on the approved parent.
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs)])
+        before = self._ledger_bytes()
+        out = self._review_out()
+        self.assertNotIn("bound_refresh", out)
+        # Revision fingerprints differ by platform line endings in the
+        # synthetic fixture; normalize them, everything else is byte-exact.
+        rendered = json.dumps(out, sort_keys=True).replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        packet = self.packets[-1].replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        self.assertEqual(rendered, '{"changes": [], "changes_total": 0, "changes_truncated": false, "classes": {}, "coverage": {"external_consumers": "none registered", "human_from_static": false, "human_visual_review": "NOT_RUN", "runtime_from_static": false, "static_contract": false}, "edits_unknown": false, "evidence": [{"items": [], "stage": "PARSED", "status": "NOT_RUN"}, {"items": [{"scope": "push", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}], "stage": "BOUND", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}, {"items": [], "stage": "LOADED", "status": "NOT_RUN"}, {"items": [], "stage": "EXECUTED", "status": "NOT_RUN"}, {"items": [], "stage": "STATIC_CONTRACT", "status": "NOT_RUN"}, {"items": [], "stage": "SYNTHETIC", "status": "NOT_RUN"}, {"items": [], "stage": "HANDOFF", "status": "NOT_RUN"}, {"items": [], "stage": "HUMAN_ACCEPTED", "status": "NOT_RUN"}], "file": "pbz-workspace/REVIEW.md", "next": [], "packet": "pbz-workspace/REVIEW.md", "pending_edits": false, "project": "Canary", "revision": {"mirror": "m25cff153894b", "real": "rd4171d314513"}, "suggested_tests": [], "verb": "review"}')
+        self.assertEqual(packet, '# Review packet: Canary\n\nRevision: mirror `m25cff153894b`, real files `rd4171d314513`. Pending edits: no.\n\nNo pending edits since the last pull or push.\n\n## Evidence\n\n| Stage | Status | Verb | When | Summary |\n|---|---|---|---|---|\n| PARSED | NOT_RUN |  |  |  |\n| BOUND | CURRENT | push | 2026-01-02T03:04:05 | {"result": "PUSHED", "errors": 0, "tom": true, "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"} |\n| LOADED | NOT_RUN |  |  |  |\n| EXECUTED | NOT_RUN |  |  |  |\n| STATIC_CONTRACT | NOT_RUN |  |  |  |\n| SYNTHETIC | NOT_RUN |  |  |  |\n| HANDOFF | NOT_RUN |  |  |  |\n| HUMAN_ACCEPTED | NOT_RUN |  |  |  |\n\n### Evidence by scope\n\n| Stage | Scope | Freshness | Outcome |\n|---|---|---|---|\n| BOUND | push | CURRENT | PASS |\n\n## Coverage\n\n- External consumers: none registered\n- Human visual review: NOT_RUN (`pbz review --accept` in a terminal)\n\nReal-data evidence above is verdicts only (counts and ids); values never enter this packet.\n')
+        self.assertEqual(self._ledger_bytes(), before)
+
+    # -- fixture 11 --------------------------------------------------------
+    def test_unstubbed_zero_change_validation_on_fixture_project(self):
+        import shutil
+        fixture = os.path.join(SKILL, "tests", "fixture")
+        root = os.path.join(self.tmp.name, "fixture-ws")
+        shutil.copytree(fixture, root)
+
+        def write(rel, data):
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+        write("Canary.SemanticModel/.pbi/localSettings.json", "{}")
+        write("Canary.SemanticModel/DAXQueries/q.dax", "EVALUATE 1")
+        write("Canary.Report/TMDLScripts/s.tmdls", "x")
+        write("Canary.Report/StaticResources/RegisteredResources/pic.png", b"\x89PNG")
+        write("Canary.Report/definition/odd.json", "{}")
+        ws = Workspace(root)
+        project = ws.project()
+        from pbz import mirror, validate
+        mirror.pull(ws, project)
+        self.assertEqual(mirror.mirror_changes(ws, project, mirror.load_manifest(ws, project)), {"changed": [], "added": [], "deleted": []})
+        revs = (evidence.mirror_rev(ws, project), evidence.real_rev(ws, project))
+        captured = {}
+        real_run_stage = validate.run_stage
+
+        def capturing_run_stage(ws_, project_, stage, tm):
+            findings = real_run_stage(ws_, project_, stage, tm)
+            captured["findings"] = findings
+            return findings
+
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage", side_effect=capturing_run_stage):
+            meta = evidence.refresh_bound(ws, project)
+        self.assertIn("findings", captured)
+        findings = captured["findings"]
+        errors = sum(1 for f in findings if f.get("severity") == "error")
+        codes = {str(f.get("code", "")) for f in findings}
+        tom_failed = any(str(f.get("code", "")).startswith(("TOM_", "TMDL_"))
+                         and f.get("severity") == "error" for f in findings)
+        tom = "FAIL" if tom_failed else "PASS" if "TOM_PASSED" in codes else "NOT_RUN"
+        schema = "PASS" if "REPORT_SCHEMA_PASSED" in codes else "FAIL" if any(
+            f.get("code") == "PBIR" and f.get("severity") == "error" for f in findings) else "NOT_RUN"
+        self.assertIn(tom, ("PASS", "FAIL"))
+        want_result = "INVALID" if errors else "REFRESHED"
+        want_outcome = ("FAIL" if errors else
+                        "PASS" if tom == schema == "PASS" else "INCOMPLETE")
+        self.assertEqual(meta["result"], want_result)
+        self.assertEqual(meta["outcome"], want_outcome)
+        self.assertEqual(meta["errors"], errors)
+        self.assertEqual(meta["validation"], {"tom": tom, "report_schema": schema})
+        self.assertEqual(meta["revision"], {"mirror": revs[0], "real": revs[1]})
+        self.assertIsNone(meta["previous"])
+        ledger = os.path.join(ws.pbz_dir, "evidence.jsonl")
+        lines = [json.loads(line) for line in open(ledger, encoding="utf-8") if line.strip()]
+        self.assertEqual(len(lines), 1)
+        entry = lines[0]
+        self.assertEqual((entry["verb"], entry["stage"], entry["scope"]),
+                         ("review --refresh-bound", "BOUND", "push"))
+        self.assertEqual((entry["mirror_rev"], entry["real_rev"]), revs)
+        self.assertEqual(entry["summary"],
+                         {"result": want_result, "errors": errors,
+                          "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+                          "validation": {"tom": tom, "report_schema": schema},
+                          "outcome": want_outcome})
+
+    # -- fixture 12 --------------------------------------------------------
+    def test_forged_refresh_entries_skipped_and_canary_absent(self):
+        self._pull()
+        revs = self._revs()
+        good_summary = {"result": "REFRESHED", "errors": 0, "tom": True,
+                        "validation": {"tom": "PASS", "report_schema": "PASS"},
+                        "outcome": "PASS"}
+        forged = [
+            # REFRESHED under verb push.
+            {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+             "mirror_rev": revs[0], "real_rev": revs[1], "summary": dict(good_summary)},
+            # Refresh verb with wrong scope.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "other", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": dict(good_summary)},
+            # Refresh verb with PUSHED result.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "result": "PUSHED"}},
+            # Malformed summary: missing outcome.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {k: v for k, v in good_summary.items() if k != "outcome"}},
+            # Malformed validation shape.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "validation": {"tom": "MAYBE",
+                                                        "report_schema": "PASS"}}},
+            # Malformed field type.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "errors": "0"}},
+        ]
+        self._seed(forged)
+        out = self._review_out()
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "NOT_RUN")
+        # Canary findings text never enters ledger or packet.
+        findings = [{"severity": "error", "code": "PBIR", "where": SENTINEL,
+                     "message": SENTINEL},
+                    {"severity": "info", "code": "TOM_PASSED"}]
+        with self._preflight_stub(result="INVALID", findings=findings):
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "INVALID")
+        self.assertNotIn(SENTINEL, self._ledger_bytes().decode("utf-8"))
+        out = self._review_out(bound_refresh=meta)
+        self.assertNotIn(SENTINEL, json.dumps(out))
+        self.assertNotIn(SENTINEL, "\n".join(self.packets))
+
+    # -- fixture 14 --------------------------------------------------------
+    def test_push_summaries_pinned(self):
+        cases = [
+            ({"result": "PUSHED", "findings": list(self.PASS_FINDINGS)},
+             {"result": "PUSHED", "errors": 0, "tom": True,
+              "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"}),
+            ({"result": "INVALID", "findings": list(self.PASS_FINDINGS)},
+             {"result": "INVALID", "errors": 0, "tom": True,
+              "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "FAIL"}),
+            ({"result": "DRY_RUN_OK",
+              "findings": [{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]},
+             {"result": "DRY_RUN_OK", "errors": 0, "tom": None,
+              "validation": {"tom": "NOT_RUN", "report_schema": "PASS"},
+              "outcome": "INCOMPLETE"}),
+        ]
+        for out, want in cases:
+            with self.subTest(result=out["result"]):
+                self.assertEqual(evidence.summarize("push", None, out), ("BOUND", want))
+        self._pull()
+        evidence.record(self.ws, self.project, "push", None,
+                        {"result": "PUSHED", "findings": list(self.PASS_FINDINGS)})
+        entry = self._entries()[-1]
+        self.assertEqual((entry["stage"], entry["scope"], entry["verb"]),
+                         ("BOUND", "push", "push"))
+        self.assertEqual(entry["summary"], cases[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()

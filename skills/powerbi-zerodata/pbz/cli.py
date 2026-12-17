@@ -520,6 +520,10 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                                       "coverage (writes pbz-workspace/REVIEW.md)")
     p.add_argument("--accept", action="store_true", help="the reviewer accepts the current revision (terminal only)")
     p.add_argument("--interactions-spec", help="bind a static interaction contract to this spec's digest")
+    p.add_argument("--refresh-bound", action="store_true",
+                   help="revalidate the saved files and record BOUND at the current revision "
+                        "(after a Desktop rewrite and pull; never carries acceptance; "
+                        "see reference/workflow.md)")
     p.add_argument("--migrate-legacy-evidence", action="store_true",
                    help="bind legacy unchained evidence in this workspace with a migration manifest, then review "
                         "(terminal only; back up .pbz first; see reference/workflow.md)")
@@ -1142,6 +1146,9 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
             if a.migrate_legacy_evidence and a.accept:
                 raise PbzError("BAD_REQUEST", "--migrate-legacy-evidence and --accept are separate steps: "
                                "migrate, read the packet, then accept")
+            if a.refresh_bound and (a.accept or a.migrate_legacy_evidence):
+                raise PbzError("BAD_REQUEST", "--refresh-bound is a separate step from --accept and "
+                               "--migrate-legacy-evidence: refresh, read the packet, then accept")
             if a.migrate_legacy_evidence and not _is_human():
                 raise PbzError("HUMAN_ONLY", "legacy evidence migration is the human's: run "
                                "`pbz review --migrate-legacy-evidence` yourself in a terminal")
@@ -1154,11 +1161,12 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
             # The migration covers the whole workspace ledger, not only the
             # selected project; metadata reaches JSON and packet alike.
             mig = {**migration, "scope": "workspace"} if migration else None
-            if digest is None:
-                out = _call_with_unsafe(evidence.review, ws, project, a.accept, legacy_migration=mig, unsafe=unsafe)
-            else:
-                out = _call_with_unsafe(evidence.review, ws, project, a.accept, current_spec_digest=digest,
-                                        legacy_migration=mig, unsafe=unsafe)
+            review_kwargs = {"legacy_migration": mig}
+            if digest is not None:
+                review_kwargs["current_spec_digest"] = digest
+            if a.refresh_bound:
+                review_kwargs["bound_refresh"] = evidence.refresh_bound(ws, project)
+            out = _call_with_unsafe(evidence.review, ws, project, a.accept, unsafe=unsafe, **review_kwargs)
         elif a.cmd == "memscrub":
             out = memscrub.run(ws, project, a.dir, apply=a.apply, show=a.show, human=_is_human())
         elif a.cmd == "unused":
