@@ -4313,8 +4313,9 @@ class PersistedLoaderShapeTests(unittest.TestCase):
             ("string-root", '"x"'),
             ("files-list", '{"files": []}'),
             ("entry-non-dict", '{"files": {"sample.tmdl": 42}}'),
-            ("real-missing", '{"files": {"sample.tmdl": {}}}'),
-            ("real-wrong-type", '{"files": {"sample.tmdl": {"real": 42}}}'),
+            ("empty-entry", '{"files": {"sample.tmdl": {}}}'),
+            ("mirror-missing", json.dumps({"files": {"sample.tmdl": {"real": common.sha(b"sample")}}})),
+            ("real-wrong-type", '{"files": {"sample.tmdl": {"real": 42, "mirror": null}}}'),
         ):
             with self.subTest(case=case):
                 write(self.manifest, text)
@@ -4327,6 +4328,15 @@ class PersistedLoaderShapeTests(unittest.TestCase):
         self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
         write(self.manifest, "{}")
         self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+
+    def test_load_manifest_accepts_mirror_only_entries(self):
+        digest = common.sha(b"table Sample\n")
+        for case, entry in (("real-absent", {"mirror": digest}),
+                            ("real-null", {"real": None, "mirror": digest})):
+            with self.subTest(case=case):
+                manifest = {"files": {"sample.tmdl": entry}}
+                write(self.manifest, json.dumps(manifest))
+                self.assertEqual(mirror.load_manifest(self.ws, self.project), manifest)
 
     def test_load_manifest_refuses_excessive_json_nesting(self):
         depth = max(10_000, sys.getrecursionlimit() + 1)
@@ -4348,9 +4358,10 @@ class PersistedLoaderShapeTests(unittest.TestCase):
         write(path, "table Sample\n")
         before = path.read_bytes()
         for case, entry in (
-            ("real-missing", {}),
-            ("real-wrong-type", {"real": 42}),
-            ("lossy-wrong-type", {"real": common.sha(before), "lossy": "shape-probe"}),
+            ("empty-entry", {}),
+            ("mirror-missing", {"real": common.sha(before)}),
+            ("real-wrong-type", {"real": 42, "mirror": common.sha(before)}),
+            ("lossy-wrong-type", {"mirror": common.sha(before), "lossy": "shape-probe"}),
         ):
             with self.subTest(case=case):
                 manifest = {"files": {rel: entry}}
@@ -4373,6 +4384,32 @@ class PersistedLoaderShapeTests(unittest.TestCase):
         self.assertEqual(changes, {"changed": [], "added": [rel], "deleted": []})
         self.assertEqual(manifest, {})
         self.assertEqual(path.read_bytes(), before)
+
+    def test_push_preview_accepts_changed_and_deleted_mirror_only_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        original = "table Sample\n"
+        manifest = {"files": {rel: {"mirror": common.sha(original.encode("utf-8"))}}}
+        write(self.manifest, json.dumps(manifest))
+        for change in ("changed", "deleted"):
+            with self.subTest(change=change):
+                write(path, original)
+                if change == "changed":
+                    write(path, original + "\n\tmeasure Amount = 1\n")
+                else:
+                    path.unlink()
+                for verb, result, preview in (
+                    ("preflight", "PREFLIGHT_OK", preflight_visual),
+                    ("push", "DRY_RUN_OK", lambda ws, project: push_visual(ws, project, dry_run=True)),
+                ):
+                    with self.subTest(verb=verb):
+                        out = preview(self.ws, self.project)
+                        self.assertEqual((out["verb"], out["project"], out["result"]),
+                                         (verb, self.project.name, result))
+                        self.assertIsInstance(out["objects"], list)
+                        self.assertEqual(out["findings"], [])
+                        if verb == "preflight":
+                            self.assertEqual(out["scope"], "saved files plus selected mirror changes")
 
     def test_persisted_loaders_refuse_array_roots_and_nested_strings(self):
         from pbz import requirements, synthtest, unused

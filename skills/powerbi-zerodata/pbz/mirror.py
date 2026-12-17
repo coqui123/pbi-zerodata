@@ -193,8 +193,9 @@ def load_manifest(ws: Workspace, project: Project) -> dict:
 def _manifest_files_ok(files) -> bool:
     return isinstance(files, dict) and all(
         isinstance(info, dict)
-        and isinstance(info.get("real"), str)
-        and (info.get("mirror") is None or isinstance(info["mirror"], str))
+        and "mirror" in info
+        and (info["mirror"] is None or isinstance(info["mirror"], str))
+        and (info.get("real") is None or isinstance(info["real"], str))
         and ("lossy" not in info or isinstance(info["lossy"], bool))
         and ("classification" not in info or isinstance(info["classification"], str))
         for info in files.values()
@@ -1773,7 +1774,7 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
         return refused
     # Candidate bytes and the preconditions they were read against, before validation.
     # Added paths were authorized as absent. Do not hash a file that appears later.
-    pre_real = {rel: files[rel]["real"] for rel in ch["changed"] + ch["deleted"]}
+    pre_real = {rel: files[rel].get("real") for rel in ch["changed"] + ch["deleted"]}
     pre_real.update({rel: None for rel in ch["added"]})
     pre_mirror = {rel: hashlib.sha256(bom + mtext.encode("utf-8")).hexdigest()
                   for rel, (mtext, bom) in captured_mirror.items()}
