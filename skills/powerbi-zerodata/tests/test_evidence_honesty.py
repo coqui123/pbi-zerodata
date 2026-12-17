@@ -1506,6 +1506,67 @@ class LegacyMigrationTests(unittest.TestCase):
         self._write_active(data.replace(b'"errors": 0', b'"errors": 1', 1))
         self.assertEqual(evidence._accepted_macs(self.ws), set())
 
+    def test_combined_legacy_spellings_migrate_and_never_accept(self):
+        accept = self._legacy(verb="review", stage="HUMAN_ACCEPTED",
+                              scope="review:historical note",
+                              summary={"accepted": True})
+        self._write_active((accept + "\n").encode())
+        out = self._migrate()
+        self.assertEqual(out["result"], "MIGRATED")
+        review = self._review()
+        self.assertEqual(review["coverage"]["human_visual_review"], "LEGACY_MIGRATED")
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn("historical note", rendered)
+
+    def test_tip_no_manifest_key_error_propagates(self):
+        self._write_active((self._legacy() + "\n").encode())
+        with patch("pbz.evidence._chain_key", side_effect=OSError("unusable key")):
+            with self.assertRaises(OSError):
+                evidence._tip(self.ws)
+
+    def test_duplicate_legacy_keys_refuse_before_writes(self):
+        line = self._legacy()
+        dup = line.replace('"verb": "validate"', '"verb": "validate", "verb": "validate"', 1)
+        self.assertNotEqual(dup, line)
+        body = (dup + "\n").encode()
+        self._write_active(body)
+        before = sorted(os.listdir(self.ws.pbz_dir))
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(sorted(os.listdir(self.ws.pbz_dir)), before)
+        with open(self._active(), "rb") as handle:
+            self.assertEqual(handle.read(), body)
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "key.bin")))
+
+    def test_blank_remainder_in_bound_segment_is_mismatch(self):
+        seg = self._write_segment("0001.jsonl", (self._legacy() + "\n").encode())
+        chained = self._chained()
+        self._write_active((json.dumps(chained) + "\n").encode())
+        self._migrate()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(seg, "ab") as handle:
+            handle.write(b"\n")
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+
+    def test_manifest_whitespace_reformat_keeps_mac_valid(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(self._manifest(), "rb") as handle:
+            original = handle.read()
+        doc = json.loads(original)
+        reformatted = (json.dumps(doc, indent=4, sort_keys=True) + "\n").encode("utf-8")
+        self.assertNotEqual(reformatted, original)
+        self.assertEqual(json.loads(reformatted), doc)
+        with open(self._manifest(), "wb") as handle:
+            handle.write(reformatted)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
     def test_cli_flag_dispatches_migration_and_human_gate(self):
         body = (self._legacy() + "\n").encode()
         self._write_active(body)
