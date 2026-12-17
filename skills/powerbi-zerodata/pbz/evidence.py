@@ -24,8 +24,8 @@ from types import SimpleNamespace
 
 from . import dpapi
 from .common import (
-    PbzError, SIZE_CAP, append_checked, is_snapshot_result_doc, pbz_state_path, read_checked, write_text, _reparse_link,
-    _workspace_root, list_names)
+    PbzError, SIZE_CAP, append_checked, file_sha, is_snapshot_result_doc, pbz_state_path, read_checked, read_text,
+    write_text, _reparse_link, _workspace_root, list_names)
 
 STAGES = ("PARSED", "BOUND", "LOADED", "EXECUTED", "STATIC_CONTRACT", "SYNTHETIC", "HANDOFF", "HUMAN_ACCEPTED")
 LOG = "evidence.jsonl"
@@ -40,7 +40,7 @@ CLASS_ORDER = ["SECURITY_REVIEW", "REFRESH_REQUIRED", "RECALC_REQUIRED", "LOGIC"
 _VERBS = {
     "validate", "push", "desktop open", "desktop reload", "health", "check",
     "snapshot compare", "snapshot save", "smoke", "interactions", "synth-test run",
-    "handoff", "review --accept",
+    "handoff", "review --accept", "review --refresh-bound",
 }
 _STATIC_RESULTS = {
     "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY",
@@ -990,14 +990,17 @@ def _summary_scope(verb: str, stage: str, scope, summary: dict) -> str | None:
                 and _closed_str(summary.get("outcome"), {_verdict(summary.get("outcome"))})
                 and _verdict(summary["outcome"]) == summary["outcome"]):
             return "validate" if _scope_is(scope, "validate") else None
-    if stage == "BOUND" and verb == "push" and keys == {"result", "errors", "tom", "validation", "outcome"}:
+    if (stage == "BOUND" and verb in ("push", "review --refresh-bound")
+            and keys == {"result", "errors", "tom", "validation", "outcome"}):
         validation = summary.get("validation")
         ok_val = (isinstance(validation, dict)
                   and set(validation) == {"tom", "report_schema"}
                   and _closed_str(validation.get("tom"), _VALIDATION)
                   and _closed_str(validation.get("report_schema"), _VALIDATION))
-        if (ok_val and _closed_str(summary.get("result"), {_verdict(summary.get("result"))})
-                and _verdict(summary["result"]) == summary["result"] and _nn(summary.get("errors"))
+        allowed = ({"PUSHED", "DRY_RUN_OK", "INVALID"} if verb == "push"
+                   else {"REFRESHED", "INVALID"})
+        if (ok_val and _closed_str(summary.get("result"), allowed)
+                and _nn(summary.get("errors"))
                 and _tom_flag(summary.get("tom"))
                 and _verdict(summary.get("outcome")) == summary.get("outcome")
                 and _closed_str(summary.get("outcome"), {_verdict(summary.get("outcome"))})
@@ -1254,7 +1257,7 @@ def _verdict(value) -> str:
                "STALE_DATA", "OK", "N/A", "PUSHED", "DRY_RUN_OK", "INVALID", "RELOADED", "RELOAD_FAILED",
                "ENGINE_UNAVAILABLE", "DESKTOP_DIRTY", "DESKTOP_STATE_UNKNOWN", "NOT_READY", "TIMEOUT",
                "INCOMPLETE", "BLOCKED", "GENERATED", "UNKNOWN", "PROTOCOL_ERROR",
-               "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY", "LEGACY",
+               "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY", "LEGACY", "REFRESHED",
                "UNKNOWN_TYPE", "REFUSED", "STATIC_ONLY"}
     if value in allowed:
         return value
@@ -1314,6 +1317,23 @@ def _reload_ready(value) -> bool:
     return isinstance(value, dict) and (value.get("ok") is True or value.get("result") == "RELOADED")
 
 
+def _bound_summary(findings, result: str) -> dict:
+    """One BOUND summary shape for push and refresh, so outcomes cannot drift."""
+    f = findings or []
+    errors = sum(1 for x in f if x.get("severity") == "error")
+    codes = {str(x.get("code", "")) for x in f}
+    tom_failed = any(str(x.get("code", "")).startswith(("TOM_", "TMDL_")) and
+                     x.get("severity") == "error" for x in f)
+    tom = "FAIL" if tom_failed else "PASS" if "TOM_PASSED" in codes else "NOT_RUN"
+    schema = "PASS" if "REPORT_SCHEMA_PASSED" in codes else "FAIL" if any(
+        x.get("code") == "PBIR" and x.get("severity") == "error" for x in f) else "NOT_RUN"
+    return {"result": result, "errors": errors,
+            "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+            "validation": {"tom": tom, "report_schema": schema},
+            "outcome": "FAIL" if errors or result == "INVALID" else
+                       "PASS" if tom == schema == "PASS" else "INCOMPLETE"}
+
+
 def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | None:
     """Summaries contain only outcomes, object/check identifiers and coarse counts."""
     if not isinstance(out, dict):
@@ -1328,19 +1348,7 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
         return "PARSED", {"errors": errors, "warnings": sum(1 for x in f if x.get("severity") == "warning"),
                           "outcome": "FAIL" if errors or out.get("ok") is False else "PASS"}
     if verb == "push" and out.get("result") in ("PUSHED", "DRY_RUN_OK", "INVALID"):
-        f = out.get("findings") or []
-        errors = sum(1 for x in f if x.get("severity") == "error")
-        codes = {str(x.get("code", "")) for x in f}
-        tom_failed = any(str(x.get("code", "")).startswith(("TOM_", "TMDL_")) and
-                         x.get("severity") == "error" for x in f)
-        tom = "FAIL" if tom_failed else "PASS" if "TOM_PASSED" in codes else "NOT_RUN"
-        schema = "PASS" if "REPORT_SCHEMA_PASSED" in codes else "FAIL" if any(
-            x.get("code") == "PBIR" and x.get("severity") == "error" for x in f) else "NOT_RUN"
-        return "BOUND", {"result": out["result"], "errors": errors,
-                         "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
-                         "validation": {"tom": tom, "report_schema": schema},
-                         "outcome": "FAIL" if errors or out["result"] == "INVALID" else
-                                    "PASS" if tom == schema == "PASS" else "INCOMPLETE"}
+        return "BOUND", _bound_summary(out.get("findings") or [], out["result"])
     if verb == "desktop" and action in ("open", "reload"):
         ready = (_reload_ready(out.get("reload")) if action == "reload" else out.get("engine") == "READY")
         return "LOADED", {"action": action, "ready": ready,
@@ -1458,6 +1466,97 @@ def record(ws, project, verb: str, action: str | None, out: dict) -> None:
     for stage, scope, summary in events:
         lines.append({**shared, "stage": stage, "scope": scope, "summary": summary})
     _append_lines(ws, lines)
+
+
+def _refresh_state(ws, project):
+    """Live refresh preconditions. Returns (revisions, expected mirrored inventory).
+
+    Fail-closed: pending recovery, excluded mirror additions, pending mirror
+    edits, real drift against the manifest, and pending staged visuals or
+    images all refuse. Refresh binds saved files only, never unpushed edits
+    or unsaved Desktop state.
+    """
+    from . import mirror
+    man = mirror.load_manifest(ws, project)
+    if not man:
+        raise PbzError("NO_MIRROR", "run `pbz pull` first")
+    if mirror.pending_recovery(ws, project):
+        raise PbzError("REFUSED", "pending recovery; resolve it before refreshing bound evidence")
+    if mirror.excluded_mirror_additions(ws, project):
+        raise PbzError("REFUSED", "files under excluded directories are not part of the model")
+    if any(mirror.mirror_changes(ws, project, man).values()):
+        raise PbzError("REFUSED", "mirror has unpushed edits; push or preflight binds them, "
+                                  "refresh binds saved files only")
+    expected = {rel: info.get("real") for rel, info in (man.get("files") or {}).items()}
+    live = {rel: file_sha(path) for rel, path in mirror.project_files(project, ws)}
+    if live != expected:
+        raise PbzError("REFUSED", "real files differ from the pulled manifest; "
+                                  "run `pbz pull` first, then refresh")
+    report_json = os.path.join(project.report_dir, "definition", "report.json")
+    text = read_text(report_json)[0] if os.path.exists(report_json) else ""
+    pkgs, imgs_new = mirror._pending_resources(ws, project, text)
+    if pkgs or imgs_new:
+        raise PbzError("REFUSED", "pending staged visuals or images; push before "
+                                  "refreshing bound evidence")
+    return (mirror_rev(ws, project), real_rev(ws, project)), expected
+
+
+def refresh_bound(ws, project) -> dict:
+    """Revalidate the saved files and record BOUND at the current revision.
+
+    For Desktop rewrites followed by pull, where no push is needed and push
+    would return NOTHING_TO_PUSH. Never touches HUMAN_ACCEPTED: acceptance
+    stays bound to the revision the human accepted. Returns bound_refresh
+    metadata with result REFRESHED, UNCHANGED, or INVALID; every refusal
+    raises PbzError and appends nothing.
+    """
+    from . import mirror
+    if _manifest_present(ws):
+        _require_migration(ws)
+    revs, expected = _refresh_state(ws, project)
+    entries, _skipped = _load_entries(ws, project)
+    latest = None
+    for entry in entries:
+        if entry.get("stage") == "BOUND" and entry.get("scope") == "push":
+            latest = entry
+    previous = ({"mirror": latest["mirror_rev"], "real": latest["real_rev"]}
+                if latest is not None else None)
+    revision = {"mirror": revs[0], "real": revs[1]}
+    same_revision = (latest is not None
+                     and (latest["mirror_rev"], latest["real_rev"]) == revs)
+    if same_revision and latest["summary"].get("outcome") in ("PASS", "FAIL"):
+        summary = latest["summary"]
+        return {"result": "UNCHANGED", "previous": previous, "revision": revision,
+                "errors": summary["errors"], "validation": summary["validation"],
+                "outcome": summary["outcome"]}
+    out = mirror.preflight(ws, project, expected_inventory=expected)
+    result = out.get("result") if isinstance(out, dict) else None
+    findings = out.get("findings") if isinstance(out, dict) else None
+    if result not in ("PREFLIGHT_OK", "INVALID") or not isinstance(findings, list) \
+            or not all(isinstance(f, dict) for f in findings):
+        code = _verdict(result) if isinstance(result, str) else "UNKNOWN"
+        raise PbzError("REFUSED", f"bound refresh refused ({code}); nothing recorded")
+    summary = _bound_summary(findings, "REFRESHED" if result == "PREFLIGHT_OK" else "INVALID")
+    # Post-validation consistency: live state must still match the captured
+    # revision and inventory, or the verdict binds the wrong bytes.
+    revs_after, expected_after = _refresh_state(ws, project)
+    if revs_after != revs or expected_after != expected:
+        raise PbzError("REFUSED", "project files changed during validation; "
+                                  "pull and retry")
+    if same_revision and latest["summary"].get("outcome") == "INCOMPLETE" and all(
+            summary[key] == latest["summary"].get(key)
+            for key in ("errors", "tom", "validation", "outcome")):
+        return {"result": "UNCHANGED", "previous": previous, "revision": revision,
+                "errors": summary["errors"], "validation": summary["validation"],
+                "outcome": summary["outcome"]}
+    entry = {"ts": dt.datetime.now().replace(microsecond=0).isoformat(),
+             "project": project.name, "verb": "review --refresh-bound",
+             "stage": "BOUND", "scope": "push",
+             "mirror_rev": revs[0], "real_rev": revs[1], "summary": summary}
+    _append_lines(ws, [entry])
+    return {"result": summary["result"], "previous": previous, "revision": revision,
+            "errors": summary["errors"], "validation": summary["validation"],
+            "outcome": summary["outcome"]}
 
 
 # ---------------------------------------------------------------- release classes
@@ -1774,7 +1873,7 @@ def _md(text: str) -> str:
 
 
 def review(ws, project, accept: bool = False, current_spec_digest: str | None = None,
-           legacy_migration: dict | None = None) -> dict:
+           legacy_migration: dict | None = None, bound_refresh: dict | None = None) -> dict:
     from . import changes, consumers
     cur_m, cur_r = mirror_rev(ws, project), real_rev(ws, project)
     if accept:
@@ -1890,6 +1989,8 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
                                   "note": "Migrated legacy records are shown redacted and never count as proof."}
     if legacy_migration is not None:
         out["legacy_migration"] = legacy_migration
+    if bound_refresh is not None:
+        out["bound_refresh"] = bound_refresh
     from . import handoff
     out["packet"] = handoff.write_packet(ws, "REVIEW.md", _markdown(out, ws, project, rows), "reviews")
     out["file"] = "pbz-workspace/REVIEW.md"
@@ -1907,6 +2008,10 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
         if "evidence_integrity" in out:
             L.append(out["evidence_integrity"])
         L.append("")
+    if out.get("bound_refresh"):
+        meta = out["bound_refresh"]
+        L += [f"Bound refresh: {meta['result']} (mirror `{meta['revision']['mirror']}`, "
+              f"real files `{meta['revision']['real']}`, outcome {meta['outcome']}).", ""]
     if out.get("legacy_migration"):
         mig = out["legacy_migration"]
         L += ["## Legacy migration", "",
