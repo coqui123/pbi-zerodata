@@ -4735,6 +4735,7 @@ class SnapshotSkewTransplantTests(unittest.TestCase):
         self.alpha_id = identity.resolve(self.ws, self.alpha, apply=True).project_id
         self.beta_id = identity.resolve(self.ws, self.beta, apply=True).project_id
         self.mode = "good"
+        self.ping_override = None
         self.enterContext(patch(
             "pbz.desktop.require_port",
             side_effect=lambda project: self.PORTS[project.name]))
@@ -4746,6 +4747,8 @@ class SnapshotSkewTransplantTests(unittest.TestCase):
 
     def _engine(self, verb, payload, timeout=1800, **kwargs):
         if verb == "ping":
+            if self.ping_override is not None:
+                return dict(self.ping_override)
             if self.mode == "ping-wrong-layout":
                 return {"ok": True, "snapshot_layout": "flat-v0"}
             return {"ok": True, "snapshot_layout": "project-v1"}
@@ -4786,6 +4789,120 @@ class SnapshotSkewTransplantTests(unittest.TestCase):
             checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
         self.assertEqual(raised.exception.code, "ENGINE_VERSION")
         self.assertFalse((self._namespace(self.alpha_id) / "results" / "monthly.json").exists())
+
+    ENGINE_VERSION_DETAIL = (
+        "the pbz engine does not support project-scoped snapshots; "
+        "project-scoped snapshots require snapshot layout project-v1 "
+        "(bundled engine contract version 1); the engine reported snapshot "
+        "layout {layout} and contract version {version}; upgrade the engine")
+
+    def _result_file(self):
+        return self._namespace(self.alpha_id) / "results" / "monthly.json"
+
+    def _assert_engine_version_detail(self, ping, layout, version, action="save"):
+        self.ping_override = ping
+        with self.assertRaises(PbzError) as raised:
+            checks.snapshot(self.ws, self.alpha, action, "monthly", self.SPEC)
+        self.assertEqual(raised.exception.code, "ENGINE_VERSION")
+        self.assertEqual(
+            raised.exception.detail,
+            self.ENGINE_VERSION_DETAIL.format(layout=layout, version=version))
+        self.assertFalse(self._result_file().exists())
+        return raised.exception.detail
+
+    def test_engine_version_detail_wrong_layout_with_version(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "1", "snapshot_layout": "flat-v0"},
+            "unrecognized", "1")
+
+    def test_engine_version_detail_existing_fixture_shape(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "snapshot_layout": "flat-v0"},
+            "unrecognized", "missing")
+
+    def test_engine_version_detail_missing_layout(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "1"}, "missing", "1")
+
+    def test_engine_version_detail_both_absent(self):
+        self._assert_engine_version_detail({"ok": True}, "missing", "missing")
+
+    def test_engine_version_detail_both_none(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": None, "snapshot_layout": None},
+            "missing", "missing")
+
+    def test_engine_version_detail_shape_valid_canaries(self):
+        detail = self._assert_engine_version_detail(
+            {"ok": True, "version": "CANARY-N09", "snapshot_layout": "CANARY-N09"},
+            "unrecognized", "unrecognized")
+        self.assertNotIn("CANARY-N09", detail)
+
+    def test_engine_version_detail_unsafe_values(self):
+        detail = self._assert_engine_version_detail(
+            {"ok": True, "version": {"canary": "CANARY-N09"},
+             "snapshot_layout": "flat v0 CANARY-N09"},
+            "unrecognized", "unrecognized")
+        self.assertNotIn("CANARY-N09", detail)
+
+    def test_engine_version_detail_empty_strings(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "", "snapshot_layout": ""},
+            "unrecognized", "unrecognized")
+
+    def test_engine_version_detail_overlong_values(self):
+        detail = self._assert_engine_version_detail(
+            {"ok": True, "version": "v" * 64, "snapshot_layout": "l" * 64},
+            "unrecognized", "unrecognized")
+        self.assertNotIn("v" * 64, detail)
+        self.assertNotIn("l" * 64, detail)
+
+    def test_engine_version_detail_trailing_newline(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "1\n", "snapshot_layout": "flat-v0\n"},
+            "unrecognized", "unrecognized")
+
+    def test_engine_version_detail_non_string_layout(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "1", "snapshot_layout": ["flat-v0"]},
+            "unrecognized", "1")
+
+    def test_engine_version_detail_int_version(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": 1, "snapshot_layout": "flat-v0"},
+            "unrecognized", "unrecognized")
+
+    def test_engine_version_detail_bool_version(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": True, "snapshot_layout": "flat-v0"},
+            "unrecognized", "unrecognized")
+
+    def test_engine_version_detail_compare_action(self):
+        self._assert_engine_version_detail(
+            {"ok": True, "version": "1", "snapshot_layout": "flat-v0"},
+            "unrecognized", "1", action="compare")
+
+    def test_failed_ping_is_engine_unavailable_not_engine_version(self):
+        self.ping_override = {"ok": False}
+        with self.assertRaises(PbzError) as raised:
+            checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
+        self.assertEqual(raised.exception.code, "ENGINE_UNAVAILABLE")
+        self.assertFalse(self._result_file().exists())
+
+    def test_supported_ping_version_1_save_publishes(self):
+        self.ping_override = {"ok": True, "version": "1", "snapshot_layout": "project-v1"}
+        checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
+        self.assertTrue(self._result_file().exists())
+
+    def test_supported_ping_version_2_save_publishes(self):
+        self.ping_override = {"ok": True, "version": "2", "snapshot_layout": "project-v1"}
+        checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
+        self.assertTrue(self._result_file().exists())
+
+    def test_supported_ping_no_version_save_publishes(self):
+        self.ping_override = {"ok": True, "snapshot_layout": "project-v1"}
+        checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
+        self.assertTrue(self._result_file().exists())
 
     def test_save_with_wrong_project_echo_over_existing_pair_is_engine_unavailable(self):
         checks.snapshot(self.ws, self.alpha, "save", "monthly", self.SPEC)
