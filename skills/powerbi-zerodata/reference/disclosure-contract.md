@@ -96,3 +96,42 @@ Round 15 does not add agent-visible validation statistics. A rejected synthetic 
 `SYNTH_VALIDATE_REJECTED`. `memscrub --show` is human-only and does not return scrubbed text to
 an agent. CJK names that are not separated by spaces may stay unmatched in free text even when
 an exact index entry exists.
+
+## Unsafe mode (human-only, out of agent contract)
+
+Unsafe mode (`--unsafe` before the verb or `PBZ_UNSAFE=1`) is outside the agent disclosure
+contract and is never available to agents or MCP clients.
+
+- **Terminal gate and containment**: runs only in a human interactive terminal (agents and non-TTY
+  callers receive `UNSAFE_REQUIRES_HUMAN_TERMINAL`; `pbz mcp` refuses with `UNSAFE_MCP_REFUSED`;
+  non-exact `--unsafe` spellings refuse with `UNSAFE_REQUEST_INVALID`; `pbz guard` blocks agent
+  invocations passing `--unsafe` or `PBZ_UNSAFE=1`; `pbz.common.child_env()` strips `PBZ_UNSAFE`
+  from all spawned subprocesses). Every active or refused unsafe request prints a loud `WARNING:
+  UNSAFE mode active/requested` banner to stderr.
+- **No config persistence**: `.pbz/policy.json` refuses any top-level `unsafe` key (`REFUSED` /
+  malformed), and `pbz admin policy-repair-unsafe` removes it in a human terminal.
+- **Detokenizing surfaces vs. redacted surfaces**: only `diff --patch`, `describe`, `values`,
+  `changes`, and `consent read` detokenize output for the human terminal (leaving missing and
+  opaque/HMAC tokens tokenized, escaping control characters, and exposing no file-output flags).
+  The unchanged diagnostic verbs (`validate`, `bpa`, `health`, `check`, `probe`, `smoke`, `audit`,
+  `audit memory` buckets and predicates, `layout`, `handoff`, `docs`) stay redacted with identical
+  exit codes, and all persisted workspace files (`.pbz/evidence.jsonl`, `.pbz/push-log.jsonl`,
+  `.pbz/handoff.json`, `pbz-workspace/REVIEW.md`, `pbz-workspace/HANDOFF.md`, mirror files) stay
+  redacted. Approval and waiver surfaces (`consent approve`, `review --accept`, `push`,
+  `preflight`) intentionally change outcomes under unsafe mode, as enumerated below.
+- **Approvals, preview PNGs, review, push waivers, recipes, and provenance**:
+  - `consent approve` auto-grants `utf8-text` and `worksheet-cell-text` without `--attested` using
+    `approved_by: "UNSAFE_MODE"` and `attested_no_sensitive_data: false` (`consent read` reports
+    `privacy_basis: "UNSAFE_MODE_NO_ATTESTATION"`); `metadata-only` (`UNSUPPORTED`) and
+    `synthetic-brand-asset` PNG (`ATTESTATION_REQUIRED`) are excluded, and `pbz preview` brand PNG
+    embedding refuses `UNSAFE_MODE` receipts (`CONSENT_REQUIRED`).
+  - `review --accept` records `UNSAFE_ACCEPTED` (never counted as `human_visual_review`, never
+    displaces `HUMAN_ACCEPTED`, excluded from static proof, and does not advance the handoff cursor).
+  - `push` and `preflight` waive only `DESKTOP_OPEN` and `scoped_extra_paths`; `DESKTOP_DIRTY`,
+    `PENDING_PQ_CHANGES`, `CONFLICT`, `UNKNOWN_TOKEN`, `RECOVERY_REQUIRED`, `REFUSED`, and
+    `UNSAFE_PATH` still refuse.
+  - `recipe run` forwards a process-internal capability so nested steps detokenize and carry
+    `"unsafe": true`, while recipe step definitions still forbid `--unsafe` flags (`BAD_REQUEST`).
+  - Provenance markers (`unsafe`, `unsafe_source`, `approved_by: "UNSAFE_MODE"`,
+    `privacy_basis: "UNSAFE_MODE_NO_ATTESTATION"`, `UNSAFE_ACCEPTED`, `unsafe_waivers`) stay
+    explicit across envelopes, receipts, evidence, `REVIEW.md`, `HANDOFF.md`, and `pbz docs`.
