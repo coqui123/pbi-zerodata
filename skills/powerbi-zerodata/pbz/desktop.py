@@ -143,6 +143,18 @@ def _resolve_recovery_candidates(environ, isfile) -> list[str]:
     return candidates
 
 
+def _bounded_cleanup(proc) -> None:
+    """Kill and reap with a bounded wait; never block indefinitely."""
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        pass
+
+
 def _recover_ps(script: str, timeout: int, deadline: float | None) -> str | None:
     """Explicit-path recovery after a classified baseline launch failure."""
     candidates = _resolve_recovery_candidates(os.environ, os.path.isfile)
@@ -164,40 +176,19 @@ def _recover_ps(script: str, timeout: int, deadline: float | None) -> str | None
             return None
         refreshed = effective - (time.monotonic() - start)
         if refreshed <= 0:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.communicate()
-            except Exception:
-                pass
+            _bounded_cleanup(proc)
             _check_deadline(deadline)
             return None
         try:
             stdout, _stderr = proc.communicate(timeout=refreshed)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.communicate()
-            except Exception:
-                pass
+            _bounded_cleanup(proc)
             if capped:
                 raise _DeadlineExceeded from None
             _check_deadline(deadline)
             return None
         except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.communicate()
-            except Exception:
-                pass
+            _bounded_cleanup(proc)
             _check_deadline(deadline)
             return None
         _check_deadline(deadline)

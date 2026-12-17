@@ -1208,6 +1208,34 @@ class LauncherRecoveryTests(unittest.TestCase):
     def _close_project(self):
         return SimpleNamespace(name="Synthetic")
 
+    def test_failed_kill_cleanup_is_bounded(self):
+        popen_calls = []
+        cleanup_timeouts = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(PermissionError, winerror=5)
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            proc = SimpleNamespace(returncode=None)
+            state = {"calls": 0}
+            def communicate(timeout=None):
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    raise desktop.subprocess.TimeoutExpired(cmd, timeout)
+                cleanup_timeouts.append(timeout)
+                raise desktop.subprocess.TimeoutExpired(cmd, timeout)
+            proc.communicate = communicate
+            def kill():
+                raise self._exc(PermissionError, winerror=5)
+            proc.kill = kill
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            self.assertIsNone(desktop._ps("synthetic"))
+        self.assertEqual(popen_calls, [self.REAL_PWSH])
+        self.assertEqual(len(cleanup_timeouts), 1)
+        self.assertIsNotNone(cleanup_timeouts[0])
+
     def test_close_alias_failure_delivers_exactly_once(self):
         deliveries = []
         popen_calls = []
