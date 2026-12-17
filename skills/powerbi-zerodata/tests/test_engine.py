@@ -1371,6 +1371,128 @@ Console.WriteLine("compiles probe acceptance passed");
         _expect_sources_unchanged(f"compiles probe build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_scrub_approved_names(tmp: Path) -> None:
+    """Offline .NET acceptance: approved names keep their interiors verbatim (E07-2).
+
+    Scrubber.Scrub appends an approved quoted or bracketed known name
+    verbatim, then runs the whitespace collapse and the word and number
+    marker collapses over the whole output, so an approved name's interior
+    (a doubled space, tabs, literal marker text) is rewritten. The fix
+    makes the post-processing segment-aware: approved segments stay
+    verbatim and normalization applies only to the unprotected runs
+    between them. The equivalence is bounded: before truncation, text
+    outside approved interiors is normalized exactly as before, but the
+    global 300-character cap still applies to the joined output, so a
+    preserved interior can cut a protected name or displace the text that
+    follows it. R1-R11 are red (fail on the base, pass after the fix) and
+    pin exact outputs, including a displaced suffix (R6) and a number
+    marker pushed across the cap (R7); C1-C5 are controls that pass on
+    both (unprotected collapse, unapproved masking, doubled delimiters, a
+    long name cut at the cap, and the provenance-blind incomplete-marker
+    repair, pinned rather than redesigned). Requires the Windows .NET SDK;
+    no Desktop connection; synthetic inputs only. The harness calls the
+    public Scrubber surface; failing labels are collected before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-approved-names"
+    helper.mkdir()
+    artifacts = tmp / "scrub-approved-names-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubApprovedNames.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+// Red cases: the base normalizes the whole output and rewrites approved
+// interiors; the segment-aware fix keeps them verbatim.
+var spaced = new Scrubber(new[] { "Sales  Actual" });
+Check(spaced.Scrub("The [Sales  Actual] failed") == "The [Sales  Actual] failed",
+    "E07-2 R1: a bracketed approved name keeps its double space");
+Check(spaced.Scrub("The 'Sales  Actual' failed") == "The 'Sales  Actual' failed",
+    "E07-2 R2: a quoted approved name keeps its double space");
+Check(new Scrubber(new[] { "«w»-«w»" }).Scrub("The [«w»-«w»] failed") == "The [«w»-«w»] failed",
+    "E07-2 R3: literal word markers inside an approved name are not collapsed");
+Check(new Scrubber(new[] { "«n».«n»" }).Scrub("The [«n».«n»] failed") == "The [«n».«n»] failed",
+    "E07-2 R4: literal number markers inside an approved name are not collapsed");
+Check(new Scrubber(new[] { "Sales\t\tActual" }).Scrub("The [Sales\t\tActual] failed") == "The [Sales\t\tActual] failed",
+    "E07-2 R5: both tabs inside an approved name are kept");
+// R6: the preserved double space makes the joined output 301 characters, so
+// the cap cuts the final "!".
+string dots = new string('.', 294);
+Check(new Scrubber(new[] { "A  B" }).Scrub("[A  B]" + dots + "!") == "[A  B]" + dots,
+    "E07-2 R6: the preserved interior displaces the suffix at the cap");
+// R7: the preserved double space pushes the generated number marker across
+// the cap; the incomplete-marker repair removes the fragment and Trim
+// removes the space before it.
+string longName = new string('x', 292) + "  y";
+Check(new Scrubber(new[] { longName }).Scrub("[" + longName + "] 123") == "[" + longName + "]",
+    "E07-2 R7: the preserved interior pushes the number marker across the cap");
+Check(spaced.Scrub("The [Sales  Actual] SELECT secret FROM t failed", new[] { "SELECT secret FROM t" })
+        == "The [Sales  Actual] «q» failed",
+    "E07-2 R8: an echo beside an approved name is masked and the name stays verbatim");
+Check(spaced.Scrub("[Sales  Actual] failed") == "[Sales  Actual] failed",
+    "E07-2 R9: an approved name at the start keeps its interior");
+Check(spaced.Scrub("The [Sales  Actual]") == "The [Sales  Actual]",
+    "E07-2 R9: an approved name at the end keeps its interior");
+// R10/R11 pin the segment-aware half: normalization still applies to the
+// unprotected runs around an approved segment, so skipping all
+// post-processing when an approved name is present would fail these.
+Check(spaced.Scrub("The   [Sales  Actual]   failed") == "The [Sales  Actual] failed",
+    "E07-2 R10: whitespace outside an approved name still collapses");
+Check(spaced.Scrub("zzz-zzz [Sales  Actual] 123.456") == "«w» [Sales  Actual] «n»",
+    "E07-2 R11: markers outside an approved name still collapse");
+
+// Controls (green on the base and after the fix).
+var none = new Scrubber(Array.Empty<string>());
+Check(none.Scrub("the   the") == "the the", "E07-2 C1: unprotected whitespace still collapses");
+Check(none.Scrub("zzz-zzz") == "«w»", "E07-2 C1: unprotected word markers still collapse");
+Check(none.Scrub("123.456") == "«n»", "E07-2 C1: unprotected number markers still collapse");
+Check(none.Scrub("[Secret Name]") == "«q»", "E07-2 C2: an unapproved bracketed name is still masked");
+Check(new Scrubber(new[] { "A]B" }).Scrub("The [A]]B] failed") == "The [A]]B] failed",
+    "E07-2 C3: a doubled closing bracket is re-escaped");
+Check(new Scrubber(new[] { "O'Brien" }).Scrub("The 'O''Brien' failed") == "The 'O''Brien' failed",
+    "E07-2 C3: a doubled quote is re-escaped");
+string over = new string('x', 305);
+Check(new Scrubber(new[] { over }).Scrub("[" + over + "]") == "[" + new string('x', 299),
+    "E07-2 C4: a long approved name is cut at the cap");
+// C5: the existing incomplete-marker repair is provenance-blind: at the
+// cutoff it also removes from a literal « inside an approved name. Pinned,
+// not redesigned.
+string markerTail = new string('x', 297) + "«w";
+Check(new Scrubber(new[] { markerTail }).Scrub("[" + markerTail + "]") == "[" + new string('x', 297),
+    "E07-2 C5: an incomplete literal marker at the cutoff is removed");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub approved names acceptance passed");
+''', "utf-8")
+    label = "offline scrub approved names: protected interiors verbatim"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubApprovedNames.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub approved names build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub approved names acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub approved names build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_index_stamp_binding(tmp: Path) -> None:
     """Offline .NET acceptance: the index model stamp binds the data collected (E08-4).
 
@@ -4254,6 +4376,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_index_stamp_binding(tmp)
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
+    test_scrub_approved_names(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
@@ -5600,6 +5723,7 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
             (test_word_index_flags, "word index flags"),
             (test_emit_terminal, "emit terminal"),
             (test_compiles_probe, "compiles probe"),
+            (test_scrub_approved_names, "scrub approved names"),
             (test_index_stamp_binding, "index stamp binding"),
             (test_snapshot_core, "snapshot core"),
             (test_numeric_precision, "numeric precision"),
