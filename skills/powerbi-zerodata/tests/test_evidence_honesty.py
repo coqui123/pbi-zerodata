@@ -1348,6 +1348,72 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertIn("chain_mac", appended)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 
+    def test_separator_only_interruption_survives_rotation(self):
+        body = self._legacy().encode()
+        self.assertFalse(body.endswith(b"\n"))
+        self._write_active(body)
+        self._migrate()
+        # Interrupted append: only the separator after the unterminated
+        # bound prefix reached the active log.
+        with open(self._active(), "ab") as handle:
+            handle.write(b"\n")
+        with open(self._active(), "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        segment = evidence._rotate(self.ws)
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        review = self._review()
+        self.assertNotIn("result", review)
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        self.assertEqual(review["legacy_evidence"]["items"][0]["status"],
+                         "LEGACY_MIGRATED")
+        self.assertEqual(self._migrate()["result"], "ALREADY_MIGRATED")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+
+    def test_blank_remainder_beyond_separator_invalid_after_rotation(self):
+        # (terminated, remainder, chain after rotation). The single
+        # separator after an unterminated prefix is the control: same
+        # sequence, valid. Everything else stays invalid, including a
+        # prefix already LF-terminated, which gets no separator allowance.
+        cases = [(False, b"\n", "OK")]
+        cases += [(False, remainder, "BROKEN") for remainder in
+                  (b"\n\n", b" \n", b"\n ", b" ", b"\r\n")]
+        cases.append((True, b"\n", "BROKEN"))
+        for terminated, remainder, chain in cases:
+            with self.subTest(remainder=remainder, terminated=terminated):
+                self.setUp()
+                body = self._legacy().encode()
+                if terminated:
+                    body += b"\n"
+                self._write_active(body)
+                self.assertEqual(self._migrate()["result"], "MIGRATED")
+                self.assertEqual(evidence.verify_chain(self.ws)["chain"],
+                                 "OK")
+                with open(self._active(), "ab") as handle:
+                    handle.write(remainder)
+                evidence._rotate(self.ws)
+                # An empty active log makes the rotated segment a non-last
+                # file, the state the blank-remainder rule governs; the
+                # control case proves the empty log alone stays valid.
+                with open(self._active(), "wb") as handle:
+                    handle.write(b"")
+                checked = evidence.verify_chain(self.ws)
+                self.assertEqual(checked["chain"], chain)
+                if chain == "BROKEN":
+                    self.assertEqual(checked["reason"],
+                                     "LEGACY_MIGRATION_MISMATCH")
+
     def test_legacy_never_proof_and_redacted_display(self):
         canary = "CANARY-ID|pipe`tick<script>"
         legacy = self._legacy(
