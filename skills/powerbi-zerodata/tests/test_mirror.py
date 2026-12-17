@@ -504,7 +504,7 @@ def generic_read_and_width(check):
             check(readable in text, f"2.13.0 standard walk publishes {readable} readable")
         shown = scoped_style(ws, project)
         properties = shown[0]["properties"] if shown else []
-        check("values.backColor [metadata=Ledger.Variance] = (complex)" in properties,
+        check("values.backColor [metadata=Ledger.Variance] = conditional: [Variance] < 0 -> #8B0000; default #FFFFFF" in properties,
               "2.13.0 style shows conditional background")
         check("values.fontColor [metadata=Ledger.Variance] = #FFFFFF" in properties,
               "2.13.0 style shows literal font color")
