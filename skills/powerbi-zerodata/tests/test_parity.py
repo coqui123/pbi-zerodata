@@ -463,10 +463,12 @@ def build(root):
 
 
 def canary_blocks(text: str) -> dict[str, list[str]]:
-    # T54-6 twin of test_e2e.blocks(): extracted unchanged so the witness below
-    # can feed it synthetic text; the guard/CRLF fix lands in green, not here.
-    return {m.group(1): [x.strip() for x in m.group(2).splitlines() if x.strip()]
-            for m in re.finditer(r"```([\w-]+)\n(.*?)```", text, re.S)}
+    # T54-6 twin of test_e2e.blocks(), guarding the blocks the parity scan consumes.
+    out = {m.group(1): [x.strip() for x in m.group(2).splitlines() if x.strip()]
+           for m in re.finditer(r"```([\w-]+)\r?\n(.*?)```", text, re.S)}
+    for name in ("canary-strings", "canary-blob-strings", "canary-numbers", "canary-derived-numbers"):
+        assert out.get(name), f"CANARIES.md block {name} is missing or empty"
+    return out
 
 
 def canary_blocks_witness(check) -> None:

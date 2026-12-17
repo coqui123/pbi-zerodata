@@ -8,6 +8,7 @@ Run: python tests/test_consolidate.py
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -44,8 +45,11 @@ def wj(path: str, obj) -> None:
     wr(path, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
 
 
-def setup(prefix: str):
+def setup(prefix: str, stack: ExitStack):
     tmp = tempfile.mkdtemp(prefix=prefix)
+    # Cleanup registered at allocation: an exception in setup or main still
+    # removes the workspace when main's stack unwinds (after diagnostics).
+    stack.callback(shutil.rmtree, tmp, ignore_errors=True)
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -140,6 +144,13 @@ def _push_problems(res) -> list[str]:
 
 
 def main() -> int:
+    # ExitStack owns every workspace cleanup (registered in setup) and the
+    # scoped validate.report_author patch, so both unwind on any exit.
+    with ExitStack() as stack:
+        return _main(stack)
+
+
+def _main(stack: ExitStack) -> int:
     fails: list[str] = []
     outputs: list = []
 
@@ -182,7 +193,7 @@ def main() -> int:
         errs = [f for f in validate.run_mirror(ws, project) if f["severity"] == "error"]
         check(not errs, f"pbz validate after {label}: {errs}")
 
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
+    stack.enter_context(patch.object(validate, "report_author", lambda *a, **k: []))  # schema validator needs a Desktop-made report; TOM still runs
 
     # ================================================================ 0. families() units (in memory, CRLF text)
     yoy = ("\tmeasure '{m}' =\n\t\t\tVAR cur = [{b}]\n\t\t\t// prior year\n"
@@ -241,7 +252,7 @@ def main() -> int:
         check(selected["bases"] == ["A", "B", "C"], "members disambiguate collided family id")
 
     # ================================================================ 1. merge 'Sales Copy' into 'Total Sales'
-    tmp1, ws, project = setup("pbzcons1-")
+    tmp1, ws, project = setup("pbzcons1-", stack)
     mdef = os.path.join(project.mirror_model, "definition")
     rdef = os.path.join(project.mirror_report, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
@@ -375,7 +386,7 @@ def main() -> int:
     pushed(ws, project, "merge")
 
     # ================================================================ 2. alias for an external name, cross-table merge
-    tmp2, ws, project = setup("pbzcons2-")
+    tmp2, ws, project = setup("pbzcons2-", stack)
     mdef = os.path.join(project.mirror_model, "definition")
     rdef = os.path.join(project.mirror_report, "definition")
     consumers.add(ws, project, objects=["[Sales Copy]"], label="Board pack")
@@ -438,7 +449,7 @@ def main() -> int:
     pushed(ws, project, "cross-table merge")
 
     # ================================================================ 3. families and calc_group
-    tmp3, ws, project = setup("pbzcons3-")
+    tmp3, ws, project = setup("pbzcons3-", stack)
     mdef = os.path.join(project.mirror_model, "definition")
     rdef = os.path.join(project.mirror_report, "definition")
     sp = os.path.join(mdef, "tables", "Sales.tmdl")
@@ -540,7 +551,7 @@ def main() -> int:
     # sees aliases inside its own scope). The reference survives rewriting: the merge must
     # refuse instead of committing the duplicate's removal.
     def alias_fixture(prefix):
-        tmp, ws, project = setup(prefix)
+        tmp, ws, project = setup(prefix, stack)
         mdef = os.path.join(project.mirror_model, "definition")
         rdef = os.path.join(project.mirror_report, "definition")
         scaffold.measure_table(ws, project, "_Measures")
@@ -589,8 +600,8 @@ def main() -> int:
     blob = json.dumps(outputs, ensure_ascii=False)
     for s in test_parity.SECRETS:
         check(s not in blob, f"secret in verb output: {s!r}")
-    for t in (tmp1, tmp2, tmp3, tmp4, tmp5):
-        shutil.rmtree(t, ignore_errors=True)
+    # tmp1..tmp5 removal is registered on the stack; it runs after the
+    # failure diagnostics below, when main()'s ExitStack unwinds.
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
@@ -607,9 +618,19 @@ def live() -> int:
     if "PBIDesktop.exe" in out:
         print("SKIP live: another Power BI Desktop is running")
         return 0
-    fails: list[str] = []
     tmp = tempfile.mkdtemp(prefix="pbzcglive-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
+    with patch.dict(os.environ, {"PBZ_SYNTH_ROOT": os.path.join(tmp, "synth")}):
+        try:
+            return _live(tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _live(tmp: str) -> int:
+    import subprocess
+    from pbz import desktop, synth, synthtest, tmdl
+    from test_synth import _kill
+    fails: list[str] = []
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -640,21 +661,21 @@ def live() -> int:
     try:
         b = synth.build(ws, project, rows=300, seed=11)
         if not b.get("valid"):
-            fails.append(f"synth build: {b}")
-        op = synth.open_(ws, project, wait=480)
-        if not (op.get("open") and op.get("engine") == "READY"):
-            fails.append(f"synth open: {op}")
+            fails.append(f"synth build: {b}")  # do not open Desktop on an invalid build
         else:
-            res = synthtest.check(ws, project, spec)
-            bad = [(x["id"], x["status"]) for x in res["results"] if x["status"] != "PASS"]
-            if bad or len(res["results"]) != 7:
-                fails.append(f"wrappers differ from the old measures on fake data: {bad}")
+            op = synth.open_(ws, project, wait=480)
+            if not (op.get("open") and op.get("engine") == "READY"):
+                fails.append(f"synth open: {op}")
+            else:
+                res = synthtest.check(ws, project, spec)
+                bad = [(x["id"], x["status"]) for x in res["results"] if x["status"] != "PASS"]
+                if bad or len(res["results"]) != 7:
+                    fails.append(f"wrappers differ from the old measures on fake data: {bad}")
     finally:
         if desktop.find_instance(sp):
             desktop.close(sp, wait=30)
         if desktop.find_instance(sp):
             _kill(tmp)
-    shutil.rmtree(tmp, ignore_errors=True)
     for f in fails:
         print("FAIL live", f)
     print("live ok" if not fails else f"{len(fails)} live failure(s)")

@@ -42,13 +42,25 @@ class PolicyFailClosedTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        prior_present = "PBZ_PRIVATE_ROOT" in os.environ
+        prior_value = os.environ.get("PBZ_PRIVATE_ROOT")
+
+        def _restore_private_root():
+            if prior_present:
+                os.environ["PBZ_PRIVATE_ROOT"] = prior_value
+            else:
+                os.environ.pop("PBZ_PRIVATE_ROOT", None)
+
         os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        self.addCleanup(_restore_private_root)
         self.root = os.path.join(self.tmp.name, "ws")
         self.ws = self._workspace(self.root)
         self.outside = tempfile.TemporaryDirectory()
         self.addCleanup(self.outside.cleanup)
         _reset()
+        # Registered last, so LIFO cleanup clears the guard caches before the
+        # temp directories are deleted.
+        self.addCleanup(_reset)
 
     def _workspace(self, root, body=None, pbip="X.pbip"):
         os.makedirs(root, exist_ok=True)

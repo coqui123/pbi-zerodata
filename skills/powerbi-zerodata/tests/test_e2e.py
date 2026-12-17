@@ -27,12 +27,18 @@ sys.path.insert(0, SKILL)
 from pbz import dpapi  # noqa: E402
 from pbz.common import Workspace  # noqa: E402
 
+REQUIRED_BLOCKS = ("canary-strings", "canary-blob-strings", "canary-numbers",
+                   "canary-derived-numbers", "canary-request-strings", "canary-stems")
+
+
 def blocks(text: str | None = None) -> dict[str, list[str]]:
     if text is None:
         text = open(os.path.join(FIXTURE, "CANARIES.md"), encoding="utf-8").read()
     out = {}
-    for m in re.finditer(r"```([\w-]+)\n(.*?)```", text, re.S):
+    for m in re.finditer(r"```([\w-]+)\r?\n(.*?)```", text, re.S):
         out[m.group(1)] = [l.strip() for l in m.group(2).splitlines() if l.strip()]
+    for name in REQUIRED_BLOCKS:
+        assert out.get(name), f"CANARIES.md block {name} is missing or empty"
     return out
 
 
