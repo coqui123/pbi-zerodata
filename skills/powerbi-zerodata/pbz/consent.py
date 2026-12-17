@@ -448,7 +448,7 @@ def approved_png(ws, consent_id: str) -> tuple[dict, bytes]:
     if not data.startswith(signature):
         raise PbzError("UNSUPPORTED", "approved brand asset must be a valid PNG")
     out = bytearray(signature)
-    offset, seen_header, seen_data, seen_end = 8, False, False, False
+    offset, seen_header, seen_data, seen_end, idat_closed = 8, False, False, False, False
     compressed, row_size, expected_size, needs_palette, has_palette = bytearray(), 0, 0, False, False
     color_type, bit_depth, palette_size, seen_trns = None, 0, 0, False
     while offset < len(data):
@@ -487,8 +487,12 @@ def approved_png(ws, consent_id: str) -> tuple[dict, bytes]:
         if kind in (b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"):
             out.extend(data[offset:end])
         if kind == b"IDAT":
+            if idat_closed:
+                raise PbzError("UNSUPPORTED", "approved PNG data chunks are not consecutive")
             seen_data = True
             compressed.extend(payload)
+        elif seen_data:
+            idat_closed = True
         if kind == b"PLTE":
             if has_palette or seen_data or not size or size > 768 or size % 3:
                 raise PbzError("UNSUPPORTED", "approved PNG palette is invalid")

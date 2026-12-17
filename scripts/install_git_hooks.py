@@ -48,6 +48,28 @@ exit $?
 ''').encode("utf-8")
 
 
+def _snapshot(paths) -> dict:
+    """Capture (symlink flag, body or None if absent, mode or None) per path."""
+    state = {}
+    for path in paths:
+        if path.is_symlink():
+            # Never follow a link: its body is not hook content we may plan on.
+            state[path] = (True, None, path.lstat().st_mode)
+        elif path.exists():
+            state[path] = (False, path.read_bytes(), path.stat().st_mode)
+        else:
+            state[path] = (False, None, None)
+    return state
+
+
+def _preflight(snapshot) -> None:
+    """Revalidate the complete snapshot before any hook change is applied."""
+    current = _snapshot(snapshot)
+    if current != snapshot:
+        changed = next(path for path in snapshot if current[path] != snapshot[path])
+        raise ValueError(f"hook state changed during installation: {changed}; retry the installation")
+
+
 def install(root: str, source: str, chain: bool = False) -> list[str]:
     shared = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root,
                             capture_output=True, text=True)
@@ -57,35 +79,76 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
     hooks = Path(git_path if os.path.isabs(git_path) else os.path.join(root, git_path))
     sources = {name: (Path(source) / name).read_bytes() for name in NAMES}
     known = KNOWN | {hashlib.sha256(body).hexdigest() for body in sources.values()}
+
+    hooks.mkdir(parents=True, exist_ok=True)
+    # Exclusive deterministic lock: a pre-existing lock fails closed and is
+    # never auto-broken or deleted by us. The lock excludes cooperating
+    # installers; residual TOCTOU against unrelated editors between the
+    # preflight revalidation and the apply loop remains possible.
+    lock = hooks / ".pbz-install.lock"
+    try:
+        lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise ValueError(f"installer lock already exists: {lock}; refusing to install") from None
+    try:
+        return _install_locked(hooks, sources, known, chain)
+    finally:
+        os.close(lock_fd)
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _install_locked(hooks, sources, known, chain) -> list[str]:
+    paths = [hooks / (name + suffix) for name in NAMES for suffix in ("", ".pbz-host", ".pbz")]
+    snapshot = _snapshot(paths)
     writes = []
+    disabled_hosts = []
 
-    def read(path):
-        if path.is_symlink():
+    def body(path):
+        linked, content, _mode = snapshot[path]
+        if linked:
             raise ValueError(f"refusing linked hook: {path}")
-        return path.read_bytes() if path.exists() else None
+        return content
 
-    # Plan both hooks and every sidecar before writing any destination.
+    def mode(path):
+        return snapshot[path][2]
+
+    # Plan both hooks and every sidecar from the snapshot before writing any
+    # destination.
     for name in NAMES:
         dest = hooks / name
-        current = read(dest)
+        current = body(dest)
         host, owned = hooks / (name + ".pbz-host"), hooks / (name + ".pbz")
-        host_body, owned_body = read(host), read(owned)
+        host_body, owned_body = body(host), body(owned)
         if current == wrapper(name):
             if host_body is None or owned_body is None or hashlib.sha256(owned_body).hexdigest() not in known:
                 raise ValueError(f"unverified PBZ chain: {dest}")
-            writes.append((owned, sources[name], owned.stat().st_mode | stat.S_IEXEC))
+            writes.append((dest, wrapper(name), mode(dest) | stat.S_IEXEC))
+            writes.append((owned, sources[name], mode(owned) | stat.S_IEXEC))
+            host_mode = mode(host)
         elif current is None or hashlib.sha256(current).hexdigest() in known:
             if host_body is not None or owned_body is not None:
                 raise ValueError(f"foreign hook sidecar: {dest}")
-            writes.append((dest, sources[name], (dest.stat().st_mode if dest.exists() else 0o644) | stat.S_IEXEC))
+            writes.append((dest, sources[name], (mode(dest) if current is not None else 0o644) | stat.S_IEXEC))
+            host_mode = None
         elif not chain:
             raise ValueError(f"foreign hook: {dest}; use --chain to preserve it")
         else:
             if host_body is not None or owned_body is not None:
                 raise ValueError(f"foreign hook sidecar: {dest}")
-            writes.extend(((host, current, dest.stat().st_mode),
+            writes.extend(((host, current, mode(dest)),
                            (owned, sources[name], 0o744), (dest, wrapper(name), 0o744)))
-    hooks.mkdir(parents=True, exist_ok=True)
+            host_mode = mode(dest)
+        # The wrapper runs the preserved host hook only under [ -x ]; a host
+        # sidecar without any exec bit is silently skipped, so warn on POSIX
+        # without enabling it or changing its preserved mode.
+        if (os.name == "posix" and host_mode is not None
+                and not host_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)):
+            disabled_hosts.append(host)
+
+    _preflight(snapshot)
 
     def replace_file(dest, body, mode):
         fd, temp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=hooks)
@@ -120,6 +183,9 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
             print("warning: hook installation may be partially applied; "
                   f"could not restore: {', '.join(unrestored)}", file=sys.stderr)
         raise
+    for host in disabled_hosts:
+        print(f"warning: preserved host hook {host} is disabled (not executable); "
+              "its mode is preserved and it will not run", file=sys.stderr)
     return [str(hooks / name) for name in NAMES]
 
 

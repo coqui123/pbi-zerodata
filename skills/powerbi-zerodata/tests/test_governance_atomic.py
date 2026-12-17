@@ -270,12 +270,15 @@ class RoleFilterPermissionTests(unittest.TestCase):
 
     def _refused(self, fixture, dax, table="Customer", code="REFUSED"):
         path = fixture[2]
-        before = _bytes(str(path.parent))
+        # Snapshot the whole model definition directory, not just roles/, so a
+        # refused operation cannot slip a collateral write into database.tmdl,
+        # model.tmdl, or tables/*.tmdl past this check.
+        before = _bytes(str(path.parent.parent))
         with patch("pbz.governance._write") as writer, self.assertRaises(PbzError) as caught:
             self._filter(fixture, dax, table)
         self.assertEqual(caught.exception.code, code)
         writer.assert_not_called()
-        self.assertEqual(_bytes(str(path.parent)), before)
+        self.assertEqual(_bytes(str(path.parent.parent)), before)
 
     def _refuse_block(self, block, *values, table="Customer", proof=None):
         for dax in values:

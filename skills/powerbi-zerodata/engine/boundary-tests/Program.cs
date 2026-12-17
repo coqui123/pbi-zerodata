@@ -314,6 +314,32 @@ var E = Row("Other", "Extra");
     }
 }
 
+// PKG-T2-07 (E16-2): a negative cap is refused before any enumeration; zero
+// keeps its one-row-lookahead semantics (truncated exactly when a row exists,
+// that row pulled once and never published).
+{
+    var negIt = new Counting(Rows(A, B));
+    bool negThrew = false;
+    try { DepsCollect.Collect(negIt, -1, NameOf, TypeOf); }
+    catch (ArgumentOutOfRangeException) { negThrew = true; }
+    Check("negative-cap-throws", negThrew);
+    Check("negative-cap-zero-pulls", negIt.Pulls == 0, $"pulls={negIt.Pulls}");
+    var negFarIt = new Counting(Rows(A));
+    bool negFarThrew = false;
+    try { DepsCollect.Collect(negFarIt, -100, NameOf, TypeOf); }
+    catch (ArgumentOutOfRangeException) { negFarThrew = true; }
+    Check("negative-cap-far-throws-zero-pulls", negFarThrew && negFarIt.Pulls == 0,
+        $"threw={negFarThrew} pulls={negFarIt.Pulls}");
+    var zeroIt = new Counting(Rows(A, B));
+    var (zeroEdges, zeroTruncated) = DepsCollect.Collect(zeroIt, 0, NameOf, TypeOf);
+    Check("zero-cap-lookahead", zeroTruncated && zeroIt.Pulls == 1 && zeroEdges.Count == 0,
+        $"truncated={zeroTruncated} pulls={zeroIt.Pulls} edges={zeroEdges.Count}");
+    var zeroEmptyIt = new Counting(Rows());
+    var (zeroEmptyEdges, zeroEmptyTruncated) = DepsCollect.Collect(zeroEmptyIt, 0, NameOf, TypeOf);
+    Check("zero-cap-empty", !zeroEmptyTruncated && zeroEmptyIt.Pulls == 0 && zeroEmptyEdges.Count == 0,
+        $"truncated={zeroEmptyTruncated} pulls={zeroEmptyIt.Pulls} edges={zeroEmptyEdges.Count}");
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 

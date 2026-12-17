@@ -1033,6 +1033,44 @@ class GitHookTests(unittest.TestCase):
     def snapshot(self):
         return {str(p.relative_to(self.hooks)): p.read_bytes() for p in self.hooks.iterdir() if p.is_file()}
 
+    def _write_host_hooks(self, mode=0o755):
+        for name in self.inst.NAMES:
+            host = self.hooks / name
+            host.write_bytes(b"#!/bin/sh\nprintf \"host\\n\"\n")
+            host.chmod(mode)
+
+    def _extra_hook_files(self):
+        known = {name + suffix for name in self.inst.NAMES
+                 for suffix in ("", ".pbz", ".pbz-host")}
+        return {p.name for p in self.hooks.iterdir()
+                if p.name not in known and not p.name.endswith(".sample")}
+
+    def _wrap_preflight(self, mutate=None):
+        self.assertTrue(hasattr(self.inst, "_preflight"),
+                        "installer must expose the _preflight(snapshot) seam")
+        original = self.inst._preflight
+        state = {"calls": 0, "lock_names": set()}
+
+        def wrapped(*args, **kwargs):
+            state["calls"] += 1
+            state["lock_names"] |= self._extra_hook_files()
+            if mutate is not None and state["calls"] == 1:
+                mutate()
+            return original(*args, **kwargs)
+
+        return patch.object(self.inst, "_preflight", side_effect=wrapped), state
+
+    def _reset_hooks(self):
+        for path in list(self.hooks.iterdir()):
+            if path.name.endswith(".sample"):
+                continue
+            if path.is_symlink() or path.is_file():
+                if not path.is_symlink():
+                    # Restore writable first: the mode variant leaves a
+                    # read-only hook on Windows, which cannot be unlinked.
+                    path.chmod(0o644)
+                path.unlink()
+
     def test_preflight_second_foreign_hook(self):
         (self.hooks / "pre-push").write_bytes(b"foreign")
         before = self.snapshot()
@@ -1081,12 +1119,180 @@ class GitHookTests(unittest.TestCase):
             host = self.hooks / name
             host.write_bytes(b'#!/bin/sh\nprintf "HOST-MUST-NOT-RUN"\nexit 7\n')
             host.chmod(0o640)
-        self.install(chain=True)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.install(chain=True)
+        if os.name != "nt":
+            self.assertIn("disabled", stderr.getvalue().lower())
         for name in self.inst.NAMES:
+            if os.name != "nt":
+                self.assertIn(name, stderr.getvalue())
             self.assertEqual((self.hooks / (name + ".pbz-host")).stat().st_mode & 0o777, 0o640)
             out = subprocess.run([str(self.hooks / name), "origin", "a b"], input=b"input\n", capture_output=True)
             self.assertEqual(out.returncode, 0)
             self.assertEqual(out.stdout, b"pbz:origin a binput\n")
+
+    def test_chain_reinstall_repairs_wrapper_exec_and_warns_disabled_host(self):
+        self._write_host_hooks(0o751)
+        self.install(chain=True)
+        if os.name == "nt":
+            # Mocked planning seam: the equal-wrapper branch must schedule a
+            # (dest, wrapper, mode | S_IEXEC) repair even though the physical
+            # Windows mode carries no exec bit. The repair plan is the
+            # installer's local writes list of (dest, body, mode) tuples,
+            # applied by replace_file as chmod(temp, S_IMODE(mode)) followed
+            # by os.replace(temp, dest), so recording those two calls
+            # reconstructs each planned tuple that reaches the apply loop.
+            # The chmod argument (not the physical Windows stat, which
+            # cannot carry the exec bit) is where mode | S_IEXEC is
+            # observable; S_IMODE strips the S_IFREG file-type bits from
+            # the faked stat mode, leaving 0o644 | S_IEXEC.
+            real_stat = Path.stat
+            hooks = self.hooks
+            names = self.inst.NAMES
+
+            def fake_stat(path, *args, **kwargs):
+                if path.parent == hooks and path.name in names:
+                    return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644)
+                return real_stat(path, *args, **kwargs)
+
+            planned = []
+            chmod_modes = {}
+            real_chmod = os.chmod
+            real_replace = os.replace
+
+            def recording_chmod(path, mode, *args, **kwargs):
+                chmod_modes[str(path)] = mode
+                return real_chmod(path, mode, *args, **kwargs)
+
+            def recording_replace(src, dest):
+                planned.append((Path(dest), Path(src).read_bytes(),
+                                chmod_modes.get(str(src))))
+                return real_replace(src, dest)
+
+            with patch.object(Path, "stat", fake_stat), \
+                    patch.object(self.inst.os, "chmod", side_effect=recording_chmod), \
+                    patch.object(self.inst.os, "replace", side_effect=recording_replace), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.install(chain=True)
+            for name in names:
+                self.assertIn((self.hooks / name, self.inst.wrapper(name),
+                               0o644 | stat.S_IEXEC), planned)
+                self.assertEqual((self.hooks / (name + ".pbz-host")).read_bytes(),
+                                 b"#!/bin/sh\nprintf \"host\\n\"\n")
+            return
+        # Control: wrapper loses its exec bit while the host stays
+        # executable; reinstall repairs the wrapper with no warning.
+        for name in self.inst.NAMES:
+            (self.hooks / name).chmod(0o644)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.install(chain=True)
+        self.assertNotIn("disabled", stderr.getvalue().lower())
+        for name in self.inst.NAMES:
+            self.assertEqual((self.hooks / name).stat().st_mode & 0o777, 0o744)
+            self.assertEqual((self.hooks / (name + ".pbz-host")).stat().st_mode & 0o777, 0o751)
+        # Damaged host: wrapper and preserved host both lose exec bits.
+        # Reinstall restores the wrapper, preserves the host mode, and warns
+        # on stderr that the preserved host hook is disabled.
+        for name in self.inst.NAMES:
+            (self.hooks / name).chmod(0o644)
+            (self.hooks / (name + ".pbz-host")).chmod(0o640)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.install(chain=True)
+        self.assertIn("disabled", stderr.getvalue().lower())
+        for name in self.inst.NAMES:
+            self.assertIn(name, stderr.getvalue())
+            self.assertEqual((self.hooks / name).stat().st_mode & 0o777, 0o744)
+            self.assertEqual((self.hooks / (name + ".pbz-host")).stat().st_mode & 0o777, 0o640)
+
+    def test_preflight_mutation_aborts_without_changes_and_cleans_lock(self):
+        # Runs before the temp-dir cleanup, restoring writable mode before
+        # unlinking any read-only hook the mode variant leaves behind.
+        self.addCleanup(self._reset_hooks)
+        variants = ["body", "mode", "owned-sidecar", "host-sidecar"]
+        if os.name == "posix":
+            variants.append("symlink")
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self._reset_hooks()
+                self._write_host_hooks(0o755)
+                earlier = (self.hooks / "pre-commit").read_bytes()
+                later = self.hooks / "pre-push"
+                target = self.root / "foreign-target"
+                target.write_bytes(b"foreign target\n")
+
+                def mutate(variant=variant, later=later, target=target):
+                    if variant == "body":
+                        later.write_bytes(b"#!/bin/sh\n# swapped foreign hook\n")
+                    elif variant == "mode":
+                        # Windows chmod only toggles the read-only bit, so
+                        # 0o600 would be a no-op there; 0o444 clears write.
+                        later.chmod(0o444 if os.name == "nt" else 0o600)
+                    elif variant == "owned-sidecar":
+                        (self.hooks / "pre-push.pbz").write_bytes(b"foreign owned\n")
+                    elif variant == "host-sidecar":
+                        (self.hooks / "pre-push.pbz-host").write_bytes(b"foreign host\n")
+                    else:
+                        later.unlink()
+                        later.symlink_to(target)
+
+                wrap, state = self._wrap_preflight(mutate)
+                with wrap:
+                    with self.assertRaises(ValueError) as caught:
+                        self.install(chain=True)
+                self.assertIn("retry", str(caught.exception).lower())
+                self.assertEqual(state["calls"], 1)
+                self.assertEqual(len(state["lock_names"]), 1, state)
+                # Earlier hook and its sidecars are untouched; no wrapper or
+                # sidecar was created for either hook.
+                self.assertEqual((self.hooks / "pre-commit").read_bytes(), earlier)
+                for name in self.inst.NAMES:
+                    for suffix in (".pbz", ".pbz-host"):
+                        sidecar = self.hooks / (name + suffix)
+                        injected = (name == "pre-push" and
+                                    ((variant == "owned-sidecar" and suffix == ".pbz") or
+                                     (variant == "host-sidecar" and suffix == ".pbz-host")))
+                        if injected:
+                            self.assertTrue(sidecar.exists())
+                        else:
+                            self.assertFalse(sidecar.exists(), sidecar)
+                # Injected foreign content is preserved, never overwritten.
+                if variant == "body":
+                    self.assertEqual(later.read_bytes(), b"#!/bin/sh\n# swapped foreign hook\n")
+                elif variant == "mode" and os.name == "posix":
+                    self.assertEqual(later.stat().st_mode & 0o777, 0o600)
+                elif variant == "owned-sidecar":
+                    self.assertEqual((self.hooks / "pre-push.pbz").read_bytes(), b"foreign owned\n")
+                elif variant == "host-sidecar":
+                    self.assertEqual((self.hooks / "pre-push.pbz-host").read_bytes(), b"foreign host\n")
+                elif variant == "symlink":
+                    self.assertTrue(later.is_symlink())
+                    self.assertEqual(os.readlink(later), str(target))
+                # Installer lock created by this process is cleaned up even
+                # on the refusal path.
+                self.assertEqual(self._extra_hook_files(), set())
+
+    def test_preexisting_installer_lock_fails_closed_and_is_preserved(self):
+        self._write_host_hooks(0o755)
+        wrap, state = self._wrap_preflight()
+        with wrap:
+            self.install(chain=True)
+        # Lock was held under preflight and cleaned up on success.
+        self.assertEqual(len(state["lock_names"]), 1, state)
+        self.assertEqual(self._extra_hook_files(), set())
+        lock_name = next(iter(state["lock_names"]))
+        self._reset_hooks()
+        self._write_host_hooks(0o755)
+        lock = self.hooks / lock_name
+        lock.write_bytes(b"pre-existing lock sentinel\n")
+        before = self.snapshot()
+        with self.assertRaises(ValueError) as caught:
+            self.install(chain=True)
+        self.assertIn(lock_name, str(caught.exception))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(lock.read_bytes(), b"pre-existing lock sentinel\n")
 
     def test_chain_runs_through_git_commit_and_push(self):
         subprocess.run(["git", "config", "user.name", "Hook Test"], cwd=self.root, check=True)
@@ -2165,7 +2371,7 @@ class LifecycleReportTests(unittest.TestCase):
         import run_posix
         tests_json = Path(tmp, "tests.json")
         tests_json.write_text(
-            json.dumps({"tests": list(run_posix.REQUIRED_IDS)}),
+            json.dumps({"tests": list(run_posix.REQUIRED_IDS), "exceptions": []}),
             encoding="utf-8")
         captured = {}
         real_mkdtemp = tempfile.mkdtemp
@@ -2477,8 +2683,14 @@ def main() -> int:
     resp = [json.loads(x) for x in out.splitlines() if x.strip()]
     by_id = {r.get("id"): r for r in resp}
     check(all(r.get("jsonrpc") == "2.0" for r in resp), "non JSON-RPC line on stdout")
-    check(len(resp) == len([m for m in msgs if not (isinstance(m, dict) and "id" not in m)]) + 2,
-          f"one response per request (got {len(resp)})")
+    from collections import Counter
+    # Exact multiset: the notification is silent, the batch and the unparseable
+    # line each answer once with a null ID, and id 99 (no method) answers too.
+    check(Counter(r.get("id") for r in resp)
+          == Counter([1, 2, 3, *range(10, 31), 99, None, None]),
+          f"response ID multiset: {[r.get('id') for r in resp]}")
+    check(all(("result" in r) != ("error" in r) for r in resp),
+          f"exactly one of result/error per response: {resp}")
 
     init = by_id.get(1, {}).get("result", {})
     check(init.get("protocolVersion") == "2025-06-18" and init.get("serverInfo", {}).get("name") == "pbz"
@@ -2515,40 +2727,64 @@ def main() -> int:
         except (KeyError, IndexError, ValueError):
             return {}, None
 
-    d, err = payload(10)
-    check(d.get("verb") == "pull" and err is False, f"pull: {d} {err}")
-    d, err = payload(11)
-    check(d.get("verb") == "status" and d.get("mirror") == "present" and err is False, f"status: {d}")
-    d, _ = payload(12)
+    def success(mid):
+        d, err = payload(mid)
+        check(err is False, f"request {mid} isError: {err} ({d})")
+        return d
+
+    d = success(10)
+    check(d.get("verb") == "pull", f"pull: {d}")
+    d = success(11)
+    check(d.get("verb") == "status" and d.get("mirror") == "present", f"status: {d}")
+    d = success(12)
     check(d.get("verb") == "describe" and {t["table"] for t in d.get("tables", [])} >= {"Sales", "Customer"}, "describe overview")
-    d, _ = payload(13)
+    d = success(13)
     check(d.get("measure") == "Total Sales" and "Sales[Amount]" in d.get("depends_on", []), f"describe measure: {d}")
-    d, _ = payload(14)
+    d = success(14)
     check(d.get("class") == "sensitive" and "values" not in d, f"values on a sensitive column: {d}")
-    d, _ = payload(15)
-    check(d.get("verb") == "unused" and set(d.get("summary", {})) <= {"measure", "table"}, f"unused kinds: {d.get('summary')}")
-    d, _ = payload(16)
+    d = success(15)
+    # Exact filtered summary, derived at runtime from the test_parity.build
+    # fixture itself (its model and report, measure/table kinds only,
+    # private objects out, every usage state present), not from the MCP
+    # payload or the mirror the server built.
+    from pbz import common, usage
+    fixture_project = common.Workspace(root).project()
+    graph = usage.build(None, fixture_project,
+                        extra_reports=[fixture_project.report_dir],
+                        model_dir=os.path.join(fixture_project.model_dir, "definition"))
+    expected_summary: dict = {}
+    for key, obj in graph.objects.items():
+        if obj.kind not in ("measure", "table") or obj.private:
+            continue
+        expected_summary.setdefault(obj.kind, {s: 0 for s in usage.STATES})[graph.state[key]] += 1
+    check(d.get("verb") == "unused" and d.get("summary") == expected_summary,
+          f"unused kinds: {d.get('summary')} (want {expected_summary})")
+    d = success(16)
     check(d.get("verb") == "lineage" and d.get("trees"), "lineage")
-    d, _ = payload(17)
+    d = success(17)
     check(d.get("verb") == "layout" and d.get("pages") and d["pages"][0].get("map"), "layout map")
-    d, _ = payload(18)
+    d = success(18)
     check(d.get("verb") == "validate", "validate")
-    d, _ = payload(19)
+    d = success(19)
     check(d.get("verb") == "bpa" and d.get("model", {}).get("grade") in
           ("Power BI Pro", "Good", "Ok", "Poor", "Awful", "Power BI Criminal"), f"bpa labels: {d.get('model')}")
-    d, _ = payload(20)
+    d = success(20)
     check(d.get("result") == "DRY_RUN", f"unused remove dry run: {d.get('result')}")
     d, err = payload(21)
     check(err is True and d.get("error") == "NOT_FOUND", f"CLI error as isError: {d} {err}")
-    d, _ = payload(22)
+    d = success(22)
     check(d.get("verb") == "format" and d.get("mode") == "check", "format check")
     for mid, code in ((23, -32602), (24, -32602), (25, -32602), (26, -32602), (27, -32602), (28, -32602),
                       (30, -32601)):
         check(by_id.get(mid, {}).get("error", {}).get("code") == code, f"request {mid}: {by_id.get(mid)}")
-    d, err = payload(29)
-    check(d.get("verb") == "status" and err is False, f"tool workspace is ignored: {d} {err}")
-    check(any(r.get("id") is None and r.get("error", {}).get("code") == -32600 for r in resp), "batch refused")
-    check(any(r.get("id") is None and r.get("error", {}).get("code") == -32700 for r in resp), "parse error")
+    d = success(29)
+    check(d.get("verb") == "status", f"tool workspace is ignored: {d}")
+    # The two null-ID responses account for each malformed input exactly:
+    # the batch is refused (-32600) and the unparseable line is a parse
+    # error (-32700), once each and nothing else.
+    check(Counter((r.get("error") or {}).get("code") for r in resp if r.get("id") is None)
+          == Counter({-32600: 1, -32700: 1}),
+          f"null-ID error codes: {[r for r in resp if r.get('id') is None]}")
     check(by_id.get(99, {}).get("error", {}).get("code") == -32600, "request without method")
     err_text = p.stderr.decode("utf-8", errors="replace")
     check(err_text.strip().splitlines() == ["pbz mcp: ready", "pbz mcp: stdin closed"], f"stderr chatter: {err_text!r}")

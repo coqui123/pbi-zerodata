@@ -1,66 +1,207 @@
 {
-  "windows": {
-    "withheld_files": [
-      "PBZ_SKIP {\"test\": \"__main__.WithholdUnknownTests.test_mixed_case_tmdl_withheld_on_disk\", \"reason\": \"filesystem is case-insensitive: the mixed-case paths name the same directory\"}"
-    ],
-    "bookmarks_atomic": [
-      "PBZ_SKIP {\"test\": \"__main__.BookmarkResolutionTests.test_find_case_variant_ids\", \"reason\": \"filesystem cannot represent case-variant bookmark files\"}"
-    ],
-    "doctor_ci": [
-      "PBZ_SKIP {\"test\": \"__main__.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match\", \"reason\": \"needs a non-root POSIX process so directory read permission is enforced\"}"
-    ],
-    "mcp": [
-      "PBZ_SKIP {\"test\": \"__main__.GitHookTests.test_chain_bytes_args_stdin_and_status\", \"reason\": \"direct shell hook execution is POSIX-only\"}",
-      "PBZ_SKIP {\"test\": \"__main__.GitHookTests.test_non_executable_host_is_ignored\", \"reason\": \"executable mode semantics require POSIX\"}",
-      "PBZ_SKIP {\"test\": \"__main__.InstallerTransactionTests.test_atomic_text_preserves_mode_and_symlink\", \"reason\": \"POSIX modes and symlink\"}",
-      "PBZ_SKIP {\"test\": \"__main__.InstallerTransactionTests.test_posix_lock_timeout_is_named_conflict\", \"reason\": \"POSIX flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.InstallerTransactionTests.test_absent_noop_holder_removes_parents_before_waiter_retries\", \"reason\": \"POSIX flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.InstallerTransactionTests.test_absent_noop_lock_unlinks_before_unlocking\", \"reason\": \"POSIX flock and unlink of open file\"}",
-      "PBZ_SKIP {\"test\": \"__main__.InstallerTransactionTests.test_absent_noop_lock_waiter_retries_replaced_inode\", \"reason\": \"POSIX flock and unlink of open file\"}"
-    ],
-    "mirror_recovery_honesty": [
-      "PBZ_SKIP {\"test\": \"__main__.MirrorEditJournalTests.test_recovery_guard_excludes_concurrent_recovery\", \"reason\": \"fcntl recovery guard seam\"}",
-      "PBZ_SKIP {\"test\": \"__main__.RecoveryHonestyTests.test_open_editor_save_during_successful_quarantine_return_is_preserved\", \"reason\": \"open editor handle follows renamed inode\"}"
-    ],
-    "pbz_state_atomic": [
-      "PBZ_SKIP {\"test\": \"__main__.StateAtomicTests.test_allocator_path_swapped_during_acquisition_refused\", \"reason\": \"POSIX flock only\"}",
-      "PBZ_SKIP {\"test\": \"__main__.StateAtomicTests.test_allocator_posix_deadline\", \"reason\": \"POSIX flock only\"}",
-      "PBZ_SKIP {\"test\": \"__main__.StateAtomicTests.test_allocator_replaced_path_refused\", \"reason\": \"cannot rename an open lock on Windows\"}"
-    ],
-    "snapshot_store": [
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_denied_lock_open_refuses_reader\", \"reason\": \"POSIX lock open\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_denied_reader_refuses_while_live_writer_holds_name\", \"reason\": \"POSIX lock open\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_flock_enolck_falls_through_both_open_modes\", \"reason\": \"POSIX flock failure\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_read_only_recovery_write_failure_preserves_tree\", \"reason\": \"POSIX read-only flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_same_name_saves_wait_for_compare_and_other_saves\", \"reason\": \"POSIX flock observer\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_10_step_two_reader_waits_for_writer\", \"reason\": \"POSIX read-only flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_11_double_interrupt_closes_holder_but_preserves_child_lock\", \"reason\": \"POSIX inherited flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_11_engine_child_keeps_lock_after_holder_death\", \"reason\": \"POSIX inherited flock\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_11_posix_timed_out_child_is_reaped\", \"reason\": \"POSIX file descriptor inheritance\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_11_timeout_names_class_after_kill_and_wait\", \"reason\": \"POSIX timeout cleanup\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_cleanup_rechecks_live_spec_after_sync\", \"reason\": \"POSIX recovery fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_clear_requires_successful_result_sync\", \"reason\": \"POSIX recovery fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_failed_specs_sync_retains_journal\", \"reason\": \"POSIX directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_live_sync_failure_blocks_cleanup\", \"reason\": \"POSIX recovery fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_save_specs_sync_failure_retains_journal\", \"reason\": \"POSIX directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_13_staged_unlink_failure_leaves_ignored_orphan\", \"reason\": \"POSIX journal durability\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_17_other_name_syncs_directory_chain_before_dispatch\", \"reason\": \"POSIX creation-race directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_17_result_directory_entry_synced_before_advancing_journal\", \"reason\": \"POSIX directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_17_snapshots_sync_precedes_journal_unlink_after_engine_creates_results\", \"reason\": \"POSIX directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_17_superseding_sync_failure_preserves_governing_journal\", \"reason\": \"POSIX directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_24_clearing_post_replace_sync_failure_uses_installed_bytes\", \"reason\": \"POSIX journal directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_24_clearing_rechecks_result_after_sync\", \"reason\": \"POSIX annotation prerequisite fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_26_clear_failure_falls_back_to_marker_or_retains_flag\", \"reason\": \"POSIX annotation directory fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_26_native_communicate_exceptions\", \"reason\": \"POSIX native communicate faults\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_26_native_spawn_failure_and_timeout_distinguish_payload_state\", \"reason\": \"POSIX spawn and timeout\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_27_absent_before_result_syncs_snapshots_parent\", \"reason\": \"POSIX clearing prerequisite fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_27_replaced_results_directory_requires_parent_sync\", \"reason\": \"POSIX clearing prerequisite fsync\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_30_timeout_retries_child_kill_before_confirming_exit\", \"reason\": \"POSIX native cleanup faults\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_30_unconfirmed_timeout_retains_prepared_journal\", \"reason\": \"POSIX child cleanup\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_30_unmoved_supersede_runtime_error_leaves_flag\", \"reason\": \"POSIX native communicate fault\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_case_33_posix_drain_probe_excludes_contender\", \"reason\": \"POSIX shell drain probe\"}",
-      "PBZ_SKIP {\"test\": \"__main__.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable\", \"reason\": \"needs a non-root POSIX process so journal read permission is enforced\"}"
-    ]
-  },
-  "posix": {}
+ "windows": {
+  "withheld_files": [
+   {
+    "test": "__main__.WithholdUnknownTests.test_mixed_case_tmdl_withheld_on_disk",
+    "reason": "filesystem is case-insensitive: the mixed-case paths name the same directory"
+   }
+  ],
+  "bookmarks_atomic": [
+   {
+    "test": "__main__.BookmarkResolutionTests.test_find_case_variant_ids",
+    "reason": "filesystem cannot represent case-variant bookmark files"
+   }
+  ],
+  "doctor_ci": [
+   {
+    "test": "__main__.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match",
+    "reason": "needs a non-root POSIX process so directory read permission is enforced"
+   }
+  ],
+  "mcp": [
+   {
+    "test": "__main__.GitHookTests.test_chain_bytes_args_stdin_and_status",
+    "reason": "direct shell hook execution is POSIX-only"
+   },
+   {
+    "test": "__main__.GitHookTests.test_non_executable_host_is_ignored",
+    "reason": "executable mode semantics require POSIX"
+   },
+   {
+    "test": "__main__.InstallerTransactionTests.test_atomic_text_preserves_mode_and_symlink",
+    "reason": "POSIX modes and symlink"
+   },
+   {
+    "test": "__main__.InstallerTransactionTests.test_posix_lock_timeout_is_named_conflict",
+    "reason": "POSIX flock"
+   },
+   {
+    "test": "__main__.InstallerTransactionTests.test_absent_noop_holder_removes_parents_before_waiter_retries",
+    "reason": "POSIX flock"
+   },
+   {
+    "test": "__main__.InstallerTransactionTests.test_absent_noop_lock_unlinks_before_unlocking",
+    "reason": "POSIX flock and unlink of open file"
+   },
+   {
+    "test": "__main__.InstallerTransactionTests.test_absent_noop_lock_waiter_retries_replaced_inode",
+    "reason": "POSIX flock and unlink of open file"
+   }
+  ],
+  "mirror_recovery_honesty": [
+   {
+    "test": "__main__.MirrorEditJournalTests.test_recovery_guard_excludes_concurrent_recovery",
+    "reason": "fcntl recovery guard seam"
+   },
+   {
+    "test": "__main__.RecoveryHonestyTests.test_open_editor_save_during_successful_quarantine_return_is_preserved",
+    "reason": "open editor handle follows renamed inode"
+   }
+  ],
+  "pbz_state_atomic": [
+   {
+    "test": "__main__.StateAtomicTests.test_allocator_path_swapped_during_acquisition_refused",
+    "reason": "POSIX flock only"
+   },
+   {
+    "test": "__main__.StateAtomicTests.test_allocator_posix_deadline",
+    "reason": "POSIX flock only"
+   },
+   {
+    "test": "__main__.StateAtomicTests.test_allocator_replaced_path_refused",
+    "reason": "cannot rename an open lock on Windows"
+   }
+  ],
+  "snapshot_store": [
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_denied_lock_open_refuses_reader",
+    "reason": "POSIX lock open"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_denied_reader_refuses_while_live_writer_holds_name",
+    "reason": "POSIX lock open"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_flock_enolck_falls_through_both_open_modes",
+    "reason": "POSIX flock failure"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_read_only_recovery_write_failure_preserves_tree",
+    "reason": "POSIX read-only flock"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_same_name_saves_wait_for_compare_and_other_saves",
+    "reason": "POSIX flock observer"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_step_two_reader_waits_for_writer",
+    "reason": "POSIX read-only flock"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_11_double_interrupt_closes_holder_but_preserves_child_lock",
+    "reason": "POSIX inherited flock"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_11_engine_child_keeps_lock_after_holder_death",
+    "reason": "POSIX inherited flock"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_11_posix_timed_out_child_is_reaped",
+    "reason": "POSIX file descriptor inheritance"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_11_timeout_names_class_after_kill_and_wait",
+    "reason": "POSIX timeout cleanup"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_cleanup_rechecks_live_spec_after_sync",
+    "reason": "POSIX recovery fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_clear_requires_successful_result_sync",
+    "reason": "POSIX recovery fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_failed_specs_sync_retains_journal",
+    "reason": "POSIX directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_live_sync_failure_blocks_cleanup",
+    "reason": "POSIX recovery fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_save_specs_sync_failure_retains_journal",
+    "reason": "POSIX directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_13_staged_unlink_failure_leaves_ignored_orphan",
+    "reason": "POSIX journal durability"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_17_other_name_syncs_directory_chain_before_dispatch",
+    "reason": "POSIX creation-race directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_17_result_directory_entry_synced_before_advancing_journal",
+    "reason": "POSIX directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_17_snapshots_sync_precedes_journal_unlink_after_engine_creates_results",
+    "reason": "POSIX directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_17_superseding_sync_failure_preserves_governing_journal",
+    "reason": "POSIX directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_24_clearing_post_replace_sync_failure_uses_installed_bytes",
+    "reason": "POSIX journal directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_24_clearing_rechecks_result_after_sync",
+    "reason": "POSIX annotation prerequisite fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_26_clear_failure_falls_back_to_marker_or_retains_flag",
+    "reason": "POSIX annotation directory fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_26_native_communicate_exceptions",
+    "reason": "POSIX native communicate faults"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_26_native_spawn_failure_and_timeout_distinguish_payload_state",
+    "reason": "POSIX spawn and timeout"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_27_absent_before_result_syncs_snapshots_parent",
+    "reason": "POSIX clearing prerequisite fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_27_replaced_results_directory_requires_parent_sync",
+    "reason": "POSIX clearing prerequisite fsync"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_30_timeout_retries_child_kill_before_confirming_exit",
+    "reason": "POSIX native cleanup faults"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_30_unconfirmed_timeout_retains_prepared_journal",
+    "reason": "POSIX child cleanup"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_30_unmoved_supersede_runtime_error_leaves_flag",
+    "reason": "POSIX native communicate fault"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_33_posix_drain_probe_excludes_contender",
+    "reason": "POSIX shell drain probe"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable",
+    "reason": "needs a non-root POSIX process so journal read permission is enforced"
+   }
+  ]
+ },
+ "posix": {}
 }

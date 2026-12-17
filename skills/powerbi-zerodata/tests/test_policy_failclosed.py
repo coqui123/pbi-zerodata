@@ -4,6 +4,7 @@ Run: python tests/test_policy_failclosed.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -41,13 +42,25 @@ class PolicyFailClosedTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        prior_present = "PBZ_PRIVATE_ROOT" in os.environ
+        prior_value = os.environ.get("PBZ_PRIVATE_ROOT")
+
+        def _restore_private_root():
+            if prior_present:
+                os.environ["PBZ_PRIVATE_ROOT"] = prior_value
+            else:
+                os.environ.pop("PBZ_PRIVATE_ROOT", None)
+
         os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        self.addCleanup(_restore_private_root)
         self.root = os.path.join(self.tmp.name, "ws")
         self.ws = self._workspace(self.root)
         self.outside = tempfile.TemporaryDirectory()
         self.addCleanup(self.outside.cleanup)
         _reset()
+        # Registered last, so LIFO cleanup clears the guard caches before the
+        # temp directories are deleted.
+        self.addCleanup(_reset)
 
     def _workspace(self, root, body=None, pbip="X.pbip"):
         os.makedirs(root, exist_ok=True)
@@ -77,6 +90,61 @@ class PolicyFailClosedTests(unittest.TestCase):
 
     def _allow(self, cmd, cwd):
         self.assertIsNone(self._shell(cmd, cwd), cmd)
+
+    def _assert_structured_deny(self, text, stderr="", forbidden=()):
+        """T37-2: the deny is the structured hook envelope, and neither stream
+        carries a traceback, the workspace path, or any injected text."""
+        payload = json.loads(text)
+        self.assertEqual(payload["hookSpecificOutput"]["permissionDecision"], "deny")
+        for stream in (text, stderr):
+            self.assertNotIn("Traceback", stream)
+            self.assertNotIn(self.root, stream)
+            for marker in forbidden:
+                self.assertNotIn(marker, stream)
+
+    def _setup_lifecycle_witness(self, seeded):
+        """T37-1 witness: run a fresh case's setUp and cleanups and check the
+        lifecycle restores PBZ_PRIVATE_ROOT (seeded value, or absence when
+        seeded is None) and leaves the guard caches empty. Self-contained:
+        the outer environment and caches are restored in finally either way."""
+        outer_present = "PBZ_PRIVATE_ROOT" in os.environ
+        outer_value = os.environ.get("PBZ_PRIVATE_ROOT")
+        try:
+            if seeded is None:
+                os.environ.pop("PBZ_PRIVATE_ROOT", None)
+            else:
+                os.environ["PBZ_PRIVATE_ROOT"] = seeded
+            case = PolicyFailClosedTests("test_validator_parity")
+            try:
+                case.setUp()
+                mirror = os.path.join(case.ws.mirror, "X.SemanticModel",
+                                      "definition", "model.tmdl")
+                guard.classify_path(mirror)
+                self.assertTrue(guard._ROOT)
+                self.assertTrue(guard._SYN)
+                self.assertTrue(guard._POL)
+            finally:
+                case.doCleanups()
+            if seeded is None:
+                self.assertNotIn("PBZ_PRIVATE_ROOT", os.environ)
+            else:
+                self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), seeded)
+            self.assertEqual(guard._ROOT, {})
+            self.assertEqual(guard._SYN, {})
+            self.assertEqual(guard._POL, {})
+        finally:
+            if outer_present:
+                os.environ["PBZ_PRIVATE_ROOT"] = outer_value
+            else:
+                os.environ.pop("PBZ_PRIVATE_ROOT", None)
+            _reset()
+
+    def test_setup_lifecycle_restores_private_root_and_clears_caches(self):
+        sentinel = os.path.join(tempfile.gettempdir(), "pbz-private-root-sentinel")
+        self._setup_lifecycle_witness(sentinel)
+
+    def test_setup_lifecycle_absent_private_root_stays_absent(self):
+        self._setup_lifecycle_witness(None)
 
     def test_missing_defaults_and_valid_shapes_load(self):
         loaded = policy.load(self.ws)
@@ -173,8 +241,8 @@ class PolicyFailClosedTests(unittest.TestCase):
         _reset()
         mirror = os.path.join(self.root, "pbz-workspace", "X.SemanticModel", "definition", "model.tmdl")
         # The junction replaces .pbz; the mirror still lives under the workspace.
-        if os.path.isfile(mirror):
-            self.assertEqual(guard.classify_path(mirror), "error")
+        self.assertTrue(os.path.isfile(mirror))
+        self.assertEqual(guard.classify_path(mirror), "error")
 
     def test_pbz_lstat_permission_error_locks_down(self):
         os.makedirs(self.ws.pbz_dir, exist_ok=True)
@@ -600,14 +668,13 @@ class PolicyFailClosedTests(unittest.TestCase):
 
         event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": self.ws.root,
                  "tool_input": {"file_path": os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")}}
-        buf = __import__("io").StringIO()
-        with patch("builtins.open", side_effect=boom), patch("sys.stdin", __import__("io").StringIO(json.dumps(event))), \
-             patch("sys.stdout", buf):
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch("builtins.open", side_effect=boom), patch("sys.stdin", io.StringIO(json.dumps(event))), \
+             patch("sys.stdout", buf), patch("sys.stderr", err):
             _reset()
             self.assertEqual(guard.main(), 0)
-        text = buf.getvalue()
-        self.assertIn("deny", text)
-        self.assertNotIn("Traceback", text)
+        self._assert_structured_deny(buf.getvalue(), err.getvalue(), forbidden=("injected",))
 
     def test_isolated_guard_process_denies_without_traceback(self):
         os.makedirs(self.ws.pbz_dir, exist_ok=True)
@@ -618,34 +685,37 @@ class PolicyFailClosedTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-I", "-S", os.path.join(SKILL, "pbz", "guard.py"), "--agent", "test"],
                               input=json.dumps(event), text=True, capture_output=True, cwd=self.ws.root)
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("deny", proc.stdout)
-        self.assertNotIn("Traceback", proc.stderr)
-        self.assertNotIn("Traceback", proc.stdout)
+        self._assert_structured_deny(proc.stdout, proc.stderr)
 
     def test_hook_fail_closed(self):
-        import io
         event = {"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": self.outside.name,
                  "tool_input": {"file_path": "notes.md"}}
         buf = io.StringIO()
-        with patch("sys.stdin", io.StringIO("{")), patch("sys.stdout", buf):
+        err = io.StringIO()
+        with patch("sys.stdin", io.StringIO("{")), patch("sys.stdout", buf), patch("sys.stderr", err):
             self.assertEqual(guard.main(), 1)
-        self.assertIn("deny", buf.getvalue())
-        self.assertNotIn("Traceback", buf.getvalue())
+        self._assert_structured_deny(buf.getvalue(), err.getvalue(), forbidden=(self.outside.name,))
         buf = io.StringIO()
-        with patch("sys.stdin", io.StringIO("[]")), patch("sys.stdout", buf):
+        err = io.StringIO()
+        with patch("sys.stdin", io.StringIO("[]")), patch("sys.stdout", buf), patch("sys.stderr", err):
             self.assertEqual(guard.main(), 1)
-        self.assertIn("deny", buf.getvalue())
+        self._assert_structured_deny(buf.getvalue(), err.getvalue(), forbidden=(self.outside.name,))
         buf = io.StringIO()
+        err = io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(event))), patch("sys.stdout", buf), \
+             patch("sys.stderr", err), \
              patch("pbz.guard.decide", side_effect=RuntimeError("boom")):
             self.assertEqual(guard.main(), 0)
-        self.assertIn("deny", buf.getvalue())
+        self._assert_structured_deny(buf.getvalue(), err.getvalue(),
+                                     forbidden=("boom", self.outside.name))
         buf = io.StringIO()
+        err = io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(event))), patch("sys.stdout", buf), \
+             patch("sys.stderr", err), \
              patch("pbz.guard.active_root", side_effect=RuntimeError("boom")):
             self.assertEqual(guard.main(), 1)
-        self.assertIn("deny", buf.getvalue())
-        self.assertNotIn("Traceback", buf.getvalue())
+        self._assert_structured_deny(buf.getvalue(), err.getvalue(),
+                                     forbidden=("boom", self.outside.name))
 
     def test_policy_loosened_missing_budget_and_category_max(self):
         self.assertTrue(guard.policy_loosened({"budgets": {"session_checks": 100}}, {}))
@@ -739,10 +809,36 @@ class PolicyFailClosedTests(unittest.TestCase):
         }), "policy")
 
     def test_validator_parity(self):
-        samples = [{}, {"synthetic": True}, {"version": True}, {"disclosure": "open"}, {"allow": "*"},
-                   {"literals": "strict"}, {"literals": "shape"}, {"category_max": 0}, {"category_max": True}]
-        for sample in samples:
-            self.assertEqual(policy.security_values_ok(sample), guard.security_values_ok(sample))
+        # T37-3 oracle: each expected value is the validators' agreed behavior
+        # on cases this suite already exercises, pinned explicitly so a shared
+        # validation defect cannot pass on parity alone.
+        cases = [
+            ({}, True),
+            ({"synthetic": True}, True),
+            ({"version": 1, "note": "kept"}, True),
+            ({"version": 1}, True),
+            ({"version": True}, False),
+            ({"version": 0}, False),
+            ({"version": 2}, False),
+            ({"version": 1.0}, False),
+            ({"disclosure": "open"}, False),
+            ({"allow": "*"}, False),
+            ({"deny": 5}, False),
+            ({"literals": "strict"}, True),
+            ({"literals": "shape"}, False),
+            ({"category_max": 0}, True),
+            ({"category_max": 1}, True),
+            ({"category_max": True}, False),
+            ({"version": 1, "budgets": []}, False),
+            ({"version": 1, "budgets": {"session_checks": -1}}, False),
+            ({"version": 1, "budgets": {"session_checks": 0}}, True),
+        ]
+        for sample, expected in cases:
+            with self.subTest(sample=sample, expected=expected):
+                self.assertIs(policy.security_values_ok(sample), expected)
+                self.assertIs(guard.security_values_ok(sample), expected)
+                self.assertEqual(policy.security_values_ok(sample),
+                                 guard.security_values_ok(sample))
 
 
 class EngineUnionClosedTests(unittest.TestCase):

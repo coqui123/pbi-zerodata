@@ -3511,15 +3511,39 @@ result.write_bytes(bytes.fromhex(release.read_text()))
         self._assert_public_block()
 
 
+    @staticmethod
+    def _inject_child_script(text, script):
+        marker = "    sys.exit(cli.main(args))"
+        count = text.count(marker)
+        if count != 1:
+            raise AssertionError(
+                f"child script marker count is {count}, expected exactly 1")
+        return text.replace(marker, script + "\n" + marker)
+
     def _start_snapshot_script(self, script, action="save", interruption=None, *, bootstrap="", **options):
         command, env = self._public_child_command(action, interruption, **options)
-        command[3] = command[3].replace("    sys.exit(cli.main(args))",
-                                        script + "\n    sys.exit(cli.main(args))")
+        command[3] = self._inject_child_script(command[3], script)
         command[3] = bootstrap + "\n" + command[3]
         child = subprocess.Popen(command, cwd=self.ws.root, env=env, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self._stop_child, child)
         return child
+
+    def test_child_script_marker_count_is_asserted_before_spawn(self):
+        marker = "    sys.exit(cli.main(args))"
+        injected = self._inject_child_script("before\n" + marker + "\n", "INJECTED")
+        self.assertEqual(injected.count("INJECTED"), 1)
+        self.assertEqual(injected, "before\nINJECTED\n" + marker + "\n")
+        for label, text, count in (("markerless", "before\n", 0),
+                                   ("double-marker", marker + "\n" + marker + "\n", 2)):
+            with self.subTest(label=label):
+                command = [sys.executable, "-c", "pass", text]
+                with patch.object(self, "_public_child_command", return_value=(command, {})), \
+                        patch.object(subprocess, "Popen") as popen:
+                    with self.assertRaises(AssertionError) as caught:
+                        self._start_snapshot_script("INJECTED")
+                self.assertIn(f"count is {count}", str(caught.exception))
+                popen.assert_not_called()
 
     def _posix_read_only_lock_open(self):
         import errno

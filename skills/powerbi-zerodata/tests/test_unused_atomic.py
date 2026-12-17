@@ -166,54 +166,128 @@ class UnusedAtomicTests(unittest.TestCase):
         ws, project = self._project()
         before = _bytes(ws.mirror)
         real = common.write_text
-        calls = {"n": 0}
+        attempted, successful, at_fault = [], [], {}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
-            calls["n"] += 1
-            if calls["n"] >= 2:
+            attempted.append(str(path))
+            if len(attempted) >= 2:
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
                 raise OSError("injected")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 unused.remove(ws, project, only=["measure"])
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertIn("no file changed", caught.exception.detail)
+        # Phase proof: the first write (Orphan.tmdl) actually landed before the
+        # fault on the second write (Sales.tmdl), so rollback had a real
+        # mutation to undo rather than failing before anything changed.
+        self.assertEqual(len(at_fault["attempted"]), 2)
+        self.assertTrue(at_fault["attempted"][0].replace("\\", "/").endswith(
+            "definition/tables/Orphan.tmdl"), at_fault)
+        self.assertEqual(at_fault["successful"], [at_fault["attempted"][0]])
+        self.assertTrue(at_fault["attempted"][1].replace("\\", "/").endswith(
+            "definition/tables/Sales.tmdl"), at_fault)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_manifest_write_rolls_back_the_round(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
+        orphan = os.path.join(project.mirror_model, "definition", "tables", "Orphan.tmdl")
         real = common.write_text
+        real_remove = os.remove
+        attempted, successful = [], []
+        remove_attempted, remove_successful = [], []
+        at_fault = {}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
+            attempted.append(str(path))
             if str(path).replace("\\", "/").endswith("manifest.json"):
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
+                at_fault["remove_attempted"] = list(remove_attempted)
+                at_fault["remove_successful"] = list(remove_successful)
+                at_fault["orphan_exists"] = os.path.isfile(orphan)
                 raise OSError("manifest")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
 
-        with patch("pbz.common.write_text", boom):
+        def boom_remove(path, *args, **kwargs):
+            remove_attempted.append(str(path))
+            result = real_remove(path, *args, **kwargs)
+            remove_successful.append(str(path))
+            return result
+
+        with patch("pbz.common.write_text", boom), \
+                patch("pbz.common.os.remove", boom_remove):
             with self.assertRaises(PbzError) as caught:
                 unused.remove(ws, project, only=["measure"])
         self.assertEqual(caught.exception.code, "FAILED")
+        # Phase proof: the manifest suffix target was actually reached, after
+        # the mirror writes landed; Orphan.tmdl was still present at fault
+        # time (a measure round never deletes it), so the exact-byte restore
+        # below is undoing real writes, not a pre-mutation failure.
+        self.assertIn("attempted", at_fault, "manifest write was never attempted")
+        self.assertTrue(at_fault["attempted"][-1].replace("\\", "/").endswith(
+            "manifest.json"), at_fault)
+        self.assertTrue(any(p.replace("\\", "/").endswith("definition/tables/Sales.tmdl")
+                            for p in at_fault["successful"]), at_fault)
+        self.assertTrue(at_fault["orphan_exists"], at_fault)
+        self.assertNotIn(orphan, at_fault["remove_successful"])
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
     def test_mid_delete_rolls_back_the_round(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
+        orphan = os.path.join(project.mirror_model, "definition", "tables", "Orphan.tmdl")
         real = common.write_text
+        real_remove = os.remove
+        attempted, successful = [], []
+        remove_attempted, remove_successful = [], []
+        at_fault = {}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
+            attempted.append(str(path))
             if str(path).replace("\\", "/").endswith("model.tmdl"):
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
+                at_fault["remove_attempted"] = list(remove_attempted)
+                at_fault["remove_successful"] = list(remove_successful)
+                at_fault["orphan_exists"] = os.path.isfile(orphan)
                 raise OSError("ref")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
 
-        with patch("pbz.common.write_text", boom):
+        def boom_remove(path, *args, **kwargs):
+            remove_attempted.append(str(path))
+            result = real_remove(path, *args, **kwargs)
+            remove_successful.append(str(path))
+            return result
+
+        with patch("pbz.common.write_text", boom), \
+                patch("pbz.common.os.remove", boom_remove):
             with self.assertRaises(PbzError) as caught:
                 unused.remove(ws, project, only=["table"])
         self.assertEqual(caught.exception.code, "FAILED")
-        self.assertTrue(os.path.isfile(os.path.join(project.mirror_model, "definition", "tables", "Orphan.tmdl")))
+        # Phase proof: the model.tmdl suffix target was reached only after
+        # Orphan.tmdl had actually been removed (deletes bypass write_text,
+        # hence the os.remove wrapper), so rollback must resurrect a deleted
+        # file, not merely skip an unstarted round.
+        self.assertIn("attempted", at_fault, "model.tmdl write was never attempted")
+        self.assertTrue(at_fault["attempted"][-1].replace("\\", "/").endswith(
+            "definition/model.tmdl"), at_fault)
+        self.assertIn(orphan, at_fault["remove_attempted"])
+        self.assertIn(orphan, at_fault["remove_successful"])
+        self.assertFalse(at_fault["orphan_exists"], at_fault)
+        self.assertTrue(os.path.isfile(orphan))
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
@@ -222,14 +296,18 @@ class UnusedAtomicTests(unittest.TestCase):
         out = unused.remove(ws, project, only=["measure"])
         removed = _bytes(ws.mirror)
         real = common.write_text
+        attempted, successful = [], []
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
+            attempted.append(str(path))
             raise OSError("restore")
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
                 unused.restore(ws, project, out["restore_point"])
         self.assertEqual(caught.exception.code, "FAILED")
+        self.assertTrue(attempted, "restore write was never attempted")
+        self.assertEqual(successful, [])
         self.assertEqual(_bytes(ws.mirror), removed)
 
     def test_restore_failure_after_first_write_rolls_back(self):
@@ -239,14 +317,20 @@ class UnusedAtomicTests(unittest.TestCase):
         removed = _bytes(ws.mirror)
         real = common.write_text
         calls = {"n": 0}
+        attempted, successful = [], []
         at_fault = {}
 
         def boom(path, text, bom=b"", *, root=None, **_kw):
             calls["n"] += 1
+            attempted.append(str(path))
             if calls["n"] >= 2:
                 at_fault["bytes"] = _bytes(ws.mirror)
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
                 raise OSError("injected")
-            return real(path, text, bom, root=root)
+            result = real(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
 
         with patch("pbz.common.write_text", boom):
             with self.assertRaises(PbzError) as caught:
@@ -254,6 +338,8 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertIn("no file changed", caught.exception.detail)
         self.assertEqual(calls["n"], 2)
+        self.assertEqual(at_fault["successful"], [at_fault["attempted"][0]])
+        self.assertNotEqual(at_fault["attempted"][1], at_fault["attempted"][0])
         self.assertNotEqual(at_fault["bytes"], removed)
         self.assertEqual(_bytes(ws.mirror), removed)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
@@ -352,13 +438,16 @@ class UnusedAtomicTests(unittest.TestCase):
             return graph
 
         real_commit = common.commit_bytes
+        write_branch = {"entered": False, "attempted": [], "successful": []}
 
         def commit(ops):
             if fail == "write" and calls["n"] >= 2:
+                write_branch["entered"] = True
                 if "tree" not in pre_failure:
                     pre_failure["tree"] = _tree(ws.mirror)
 
                 def boom(path, text, bom=b"", *, root=None, **_kw):
+                    write_branch["attempted"].append(str(path))
                     raise OSError("round2")
                 with patch("pbz.common.write_text", boom):
                     return real_commit(ops)
@@ -366,6 +455,15 @@ class UnusedAtomicTests(unittest.TestCase):
 
         with patch("pbz.usage.build", build), patch("pbz.unused.commit_bytes", commit):
             out = unused.remove(ws, project, only=["measure"], cascade=True)
+        if fail == "write":
+            # Phase proof: round 2's commit actually entered the write-failure
+            # branch and attempted a write there, rather than PARTIAL arising
+            # from some earlier stop that never reached the injected fault.
+            self.assertTrue(write_branch["entered"],
+                            "round-2 commit write branch was never entered")
+            self.assertTrue(write_branch["attempted"],
+                            "round-2 commit attempted no write")
+            self.assertEqual(write_branch["successful"], [])
         self.assertEqual(out["result"], "PARTIAL")
         self.assertNotIn("nothing removed", json.dumps(out))
         self.assertNotIn("no file changed", json.dumps(out))

@@ -5,18 +5,33 @@ namespace PbzEngine;
 /// <summary>smoke: runs one caller-built query per visual; reports OK (rows), EMPTY, UNSUPPORTED (no query) or ERROR class.</summary>
 public static class Smoke
 {
+    /// <summary>
+    /// E15-4: validate the whole batch (each element an object with a safe id
+    /// and a string-or-absent dax) before any connection is opened, so a
+    /// malformed later element cannot discard earlier results. Order and
+    /// empty-dax entries are preserved for the execution pass.
+    /// </summary>
+    internal static List<(string Id, string? Dax)> ValidateBatch(JsonArray visuals)
+    {
+        var batch = new List<(string Id, string? Dax)>();
+        foreach (var n in visuals)
+        {
+            if (n is not JsonObject v) throw new BadRequestException("visuals must be objects");
+            batch.Add((J.Id(v), J.Str(v, "dax")));
+        }
+        return batch;
+    }
+
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
         var visuals = req.Arr("visuals") ?? throw new BadRequestException("visuals is required");
+        var batch = ValidateBatch(visuals);
         using var conn = Conn.Open(ctx, port);
         var outArr = new JsonArray();
-        foreach (var n in visuals)
+        foreach (var (id, dax) in batch)
         {
-            if (n is not JsonObject v) throw new BadRequestException("visuals must be objects");
-            string id = J.Id(v);
             var o = new JsonObject { ["id"] = id };
-            string? dax = J.Str(v, "dax");
             if (string.IsNullOrWhiteSpace(dax))
             {
                 o["status"] = "UNSUPPORTED";

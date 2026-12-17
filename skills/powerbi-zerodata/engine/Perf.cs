@@ -125,7 +125,8 @@ public static class Perf
     /// <summary>Same rule as pbz/perf.py (RATIO 1.25). The three numbers never leave this process.</summary>
     public static string Verdict(double oldMs, double newMs, double spread)
     {
-        if (!(oldMs > 0) || !double.IsFinite(newMs)) return "NOISY";
+        if (!double.IsFinite(oldMs) || oldMs <= 0 || !double.IsFinite(newMs) || newMs < 0
+            || !double.IsFinite(spread) || spread < 0) return "NOISY";
         double ratio = newMs / oldMs;
         double delta = Math.Abs(newMs - oldMs);
         if (ratio > Ratio || ratio < 1.0 / Ratio)
@@ -601,7 +602,9 @@ public static class Perf
             if (JsonNode.Parse(text) is not JsonObject o) return false;
             if (o["version"]?.GetValue<int>() != 2 || o["workload"]?.GetValue<string>() != workload) return false;
             if (!TryDouble(o["median"], out median) || median <= 0) return false;
-            if (!TryDouble(o["spread"], out spread) || spread < 0 || !double.IsFinite(spread)) spread = 0;
+            // E06-2: SaveBaseline always writes a numeric spread, so a missing,
+            // non-numeric, non-finite or negative spread is a malformed baseline.
+            if (!TryDouble(o["spread"], out spread) || spread < 0 || !double.IsFinite(spread)) return false;
             return true;
         }
         catch (EngineException)
