@@ -739,15 +739,13 @@ def _summary_scope(verb: str, stage: str, scope, summary: dict) -> str | None:
     return None
 
 
-def _validate_record(obj: dict, project_name: str) -> dict | None:
-    """Whole-record closed shape. Unknown fields are not copied. None means skip."""
-    if not isinstance(obj, dict):
-        return None
-    mac, prev = obj.get("chain_mac"), obj.get("chain_prev")
-    if not (isinstance(mac, str) and _CHAIN_RE.fullmatch(mac)
-            and isinstance(prev, str) and _CHAIN_RE.fullmatch(prev)):
-        return None
-    obj = {k: v for k, v in obj.items() if k not in ("chain_mac", "chain_prev")}
+def _validate_payload(obj: dict, project_name: str | None) -> dict | None:
+    """Closed payload shape shared by chained and legacy records.
+
+    project_name None means any project satisfying the loose bound with a
+    non-empty stripped value (migration is workspace-wide); otherwise the
+    project must match exactly. Unknown fields are not copied.
+    """
     try:
         extras = set(obj) - _TOP
     except TypeError:
@@ -755,7 +753,13 @@ def _validate_record(obj: dict, project_name: str) -> dict | None:
     if extras or any(key not in obj for key in _TOP - {"scope"}):
         return None
     verb, stage = obj.get("verb"), obj.get("stage")
-    if (obj.get("project") != project_name or not isinstance(verb, str) or verb not in _VERBS
+    project = obj.get("project")
+    if project_name is None:
+        if not _loose(project) or not project.strip():
+            return None
+    elif project != project_name:
+        return None
+    if (not isinstance(verb, str) or verb not in _VERBS
             or not isinstance(stage, str) or stage not in STAGES):
         return None
     ts = _canonical_ts(obj.get("ts"))
@@ -767,8 +771,20 @@ def _validate_record(obj: dict, project_name: str) -> dict | None:
     scope = _summary_scope(verb, stage, obj.get("scope"), summary)
     if scope is None:
         return None
-    return {"ts": ts, "project": project_name, "verb": verb, "mirror_rev": obj["mirror_rev"],
+    return {"ts": ts, "project": obj["project"], "verb": verb, "mirror_rev": obj["mirror_rev"],
             "real_rev": obj["real_rev"], "stage": stage, "scope": scope, "summary": summary}
+
+
+def _validate_record(obj: dict, project_name: str) -> dict | None:
+    """Whole-record closed shape. Unknown fields are not copied. None means skip."""
+    if not isinstance(obj, dict):
+        return None
+    mac, prev = obj.get("chain_mac"), obj.get("chain_prev")
+    if not (isinstance(mac, str) and _CHAIN_RE.fullmatch(mac)
+            and isinstance(prev, str) and _CHAIN_RE.fullmatch(prev)):
+        return None
+    obj = {k: v for k, v in obj.items() if k not in ("chain_mac", "chain_prev")}
+    return _validate_payload(obj, project_name)
 
 
 @_locked
