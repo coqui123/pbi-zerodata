@@ -144,6 +144,7 @@ def _vector(tool: mcp.Tool, *, opt_subset=None, drop_pos=None, drop_opt=None,
     must produce for every included argument."""
     argv = list(tool.verb)
     expected = {}
+    bare_flag = None
     for arg, schema, _required in tool.pos:
         if arg == drop_pos:
             continue
@@ -159,7 +160,11 @@ def _vector(tool: mcp.Tool, *, opt_subset=None, drop_pos=None, drop_opt=None,
         if arg == drop_opt or (opt_subset is not None and arg not in opt_subset):
             continue
         if arg == bare_opt:
-            argv.append(flag)
+            # Defer to the end: a bare flag followed by other options is
+            # version-dependent (newer argparse consumes option-like
+            # tokens as fixed-nargs values), while a trailing bare flag
+            # is unambiguously missing its value on every version.
+            bare_flag = flag
             continue
         if mode == "flag":
             argv.append(flag)
@@ -180,6 +185,8 @@ def _vector(tool: mcp.Tool, *, opt_subset=None, drop_pos=None, drop_opt=None,
             expected[arg] = values
         else:  # a new mode must be encoded here deliberately, not skipped
             raise AssertionError(f"{tool.name} {arg}: unknown opt mode {mode!r}")
+    if bare_flag is not None:
+        argv.append(bare_flag)
     return argv, expected
 
 
