@@ -29,7 +29,7 @@ how it ships, which checks ran on which revision, and what is still unverified. 
   | Stage | Recorded by |
   |---|---|
   | `PARSED` | `pbz validate` |
-  | `BOUND` | `pbz push` (TOM, Microsoft's PBIR validator, built-in checks) |
+  | `BOUND` | `pbz push`, or `pbz review --refresh-bound` revalidating the saved files (TOM, Microsoft's PBIR validator, built-in checks) |
   | `LOADED` | `pbz desktop open` / `reload` |
   | `EXECUTED` | `pbz health`, `check`, `snapshot compare`, `smoke` |
   | `STATIC_CONTRACT` | `pbz interactions check` in static mode. It cannot satisfy a runtime requirement or `HUMAN_ACCEPTED` |
@@ -48,6 +48,38 @@ how it ships, which checks ran on which revision, and what is still unverified. 
 - **Coverage**: whether external consumers are registered and whether the human accepted the
   revision. Changed pages are drawn as layout maps (boxes and labels, no data).
 - `pbz handoff` skips a page id that is not one path segment and does not read that page.
+
+### Refresh BOUND after a Desktop rewrite: `pbz review --refresh-bound`
+
+When Desktop rewrites the project and you `pbz pull`, BOUND evidence from the last push is
+STALE at the new revision and push returns `NOTHING_TO_PUSH`, so nothing revalidates.
+`pbz review --refresh-bound` revalidates the saved files in the private staged copy and
+appends one chained BOUND entry at the current revision, then renders the review packet.
+Agents may run it; it records validator verdicts, not acceptance. It never appends,
+modifies, or carries `HUMAN_ACCEPTED`: acceptance stays bound to the revision the human
+accepted and remains STALE until a new `pbz review --accept`. With `--accept` or
+`--migrate-legacy-evidence` it is `BAD_REQUEST`; refresh, read the packet, then accept.
+
+The output carries `bound_refresh` with `result` (`REFRESHED`, `UNCHANGED`, or
+`INVALID`), the previous and current revisions, error count, per-validator results, and
+outcome. A current PASS or FAIL entry reports `UNCHANGED` and appends nothing; a current
+INCOMPLETE entry revalidates and appends only when the summary changes. A completed
+validation with errors records `INVALID` with outcome FAIL. Freshness CURRENT means
+revision-current only, never a pass; with migrated BOUND history the aggregate stage
+stays PARTIAL.
+
+Refresh refuses with `REFUSED` and appends nothing, writing no packet, when the mirror
+has unpushed edits, the real files differ from the pulled manifest (run `pbz pull`
+first), recovery is pending, excluded mirror additions exist, or custom visuals or
+registered images are staged for push. It binds saved files only, not unsaved Desktop
+state: save in Desktop and pull first. The staged mirrored inventory is verified
+byte-exact against the pulled manifest before and after validation, and live state is
+rechecked on both sides; files outside the mirrored inventory (the .pbip copy,
+non-JSON static resources, CustomVisuals already in the report) are not fingerprinted
+by the revision and are not bound by the verdict, exactly as in push. The inventory
+checks establish equality at validation entry and exit; they do not detect a staged
+mirrored file changed and restored entirely during validator execution. Validators are
+trusted non-mutating readers of the private stage.
 
 ### Legacy evidence migration: `pbz review --migrate-legacy-evidence`
 

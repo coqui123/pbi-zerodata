@@ -2626,9 +2626,13 @@ class BoundRefreshTests(unittest.TestCase):
     def _state_snapshot(self):
         from pbz import mirror
         manifest = mirror.manifest_path(self.ws, self.project)
+        # .pbz/evidence.lock is a coordination file any evidence read creates;
+        # it is not project state and is excluded from the snapshot.
+        real = {rel: data for rel, data in self._tree_bytes(self.root).items()
+                if rel != os.path.join(".pbz", "evidence.lock")}
         return {
             "ledger": self._ledger_bytes(),
-            "real": self._tree_bytes(self.root),
+            "real": real,
             "mirror": self._tree_bytes(self.ws.mirror) if os.path.isdir(self.ws.mirror) else {},
             "manifest": open(manifest, "rb").read() if os.path.exists(manifest) else None,
             "packets": len(self.packets),
