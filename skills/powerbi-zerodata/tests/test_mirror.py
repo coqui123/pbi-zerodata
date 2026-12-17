@@ -3776,6 +3776,9 @@ class UnsafePushWaiverTests(_UnsafeMirrorTestBase):
             ("unsafe-desktop-closed-clean", True, "model", None, False, False, "PUSHED", None),
             ("unsafe-desktop-open-report-reload-clean", True, "report", {"unsaved": False}, True, False, "PUSHED", None),
             ("unsafe-desktop-dirty-model", True, "model", {"unsaved": True}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-unknown-dirty-model", True, "model", {"unsaved": None}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-unknown-dirty-report", True, "report", {"unsaved": None}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-missing-dirty-report", True, "report", {"pid": 1}, False, False, "DESKTOP_DIRTY", None),
             ("unsafe-desktop-dirty-report-reload", True, "report", {"unsaved": True}, True, False, "DESKTOP_DIRTY", None),
             ("unsafe-pending-pq-closed", True, "model", None, False, True, "PENDING_PQ_CHANGES", None),
             ("unsafe-pending-pq-also-open", True, "model", {"unsaved": False}, False, True, "PENDING_PQ_CHANGES", None),
@@ -4254,6 +4257,10 @@ class UnsafeDiffRenderTests(_UnsafeMirrorTestBase):
 
         with patch("pbz.mirror.desktop.find_instance", return_value={"unsaved": False}), \
              patch("pbz.mirror.validate.run_stage", return_value=[]):
+            safe_val_rc, safe_val_data, safe_val_err = self._run_cli(
+                ["--workspace", root, "validate"], human=True,
+            )
+            self.assertEqual(safe_val_err, "")
             cmds = (
                 ["--unsafe", "--workspace", root, "diff", "--patch"],
                 ["--unsafe", "--workspace", root, "describe", "[Owner Hours]"],
@@ -4266,8 +4273,17 @@ class UnsafeDiffRenderTests(_UnsafeMirrorTestBase):
                 ["--unsafe", "--workspace", root, "docs", "--format", "json", "--dax"],
             )
             for argv in cmds:
-                rc, _data, _err = self._run_cli(argv, human=True)
-                self.assertEqual(rc, 0, argv)
+                rc, data, err = self._run_cli(argv, human=True)
+                self.assertIn("UNSAFE", err, argv)
+                self.assertIs(data.get("unsafe"), True, argv)
+                if argv[-1] == "validate":
+                    self.assertEqual(rc, safe_val_rc, data)
+                    self.assertEqual(
+                        {k: v for k, v in data.items() if k not in ("unsafe", "unsafe_source")},
+                        safe_val_data,
+                    )
+                else:
+                    self.assertEqual(rc, 0, argv)
 
         for secret in ("Jane Doe", "Zed Quill", "Ana Ruiz", "jane.doe@example.invalid"):
             for base_dir in (ws.pbz_dir, ws.mirror):

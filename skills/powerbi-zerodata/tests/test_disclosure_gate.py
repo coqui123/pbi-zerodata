@@ -2960,16 +2960,19 @@ class UnsafeParserMatrixAndUnchangedSurfacesTests(_UnsafeGateTestBase):
         root, ws, project = self._sales_workspace(
             "unchanged", cust_a="CANARY_UNCHANGED_VAL", title_secret="CANARY_UNCHANGED_TITLE",
         )
-        for verb, extra_patches in (
-            ("validate", ()),
-            ("layout", ()),
-            ("health", (
+        for verb, expected_rc, extra_patches in (
+            ("validate", 2, ()),
+            ("layout", 0, ()),
+            ("health", 1, (
                 patch("pbz.checks.desktop.require_port", return_value=99),
-                patch("pbz.checks.engine_call", return_value={
-                    "ok": True,
-                    "errors": [{"object": "Sales", "message": 'bad "CANARY_UNCHANGED_VAL"'}],
-                    "unprocessed_tables": [],
-                }),
+                patch(
+                    "pbz.checks.engine_call",
+                    side_effect=lambda *_a, **_kw: {
+                        "ok": True,
+                        "errors": [{"object": "Sales", "message": 'bad "CANARY_UNCHANGED_VAL"'}],
+                        "unprocessed_tables": [],
+                    },
+                ),
             )),
         ):
             with self.subTest(unchanged_verb=verb):
@@ -2977,16 +2980,28 @@ class UnsafeParserMatrixAndUnchangedSurfacesTests(_UnsafeGateTestBase):
                 with ExitStack() as stack:
                     for p in extra_patches:
                         stack.enter_context(p)
+                    safe_rc, safe_data, safe_err = self._run_cli(
+                        ["--workspace", str(root), "--project", project.name, verb],
+                        human=True,
+                    )
                     rc, data, err = self._run_cli(
                         ["--unsafe", "--workspace", str(root), "--project", project.name, verb],
                         human=True,
                     )
-                self.assertEqual(rc, 0, data)
+                self.assertEqual(safe_rc, expected_rc, safe_data)
+                self.assertEqual(rc, safe_rc, data)
+                self.assertEqual(safe_err, "")
                 self.assertIn("UNSAFE", err)
                 self.assertIs(data.get("unsafe"), True)
-                blob = json.dumps(data)
-                self.assertNotIn("CANARY_UNCHANGED_VAL", blob)
-                self.assertNotIn("CANARY_UNCHANGED_TITLE", blob)
+                self.assertEqual(
+                    {k: v for k, v in data.items() if k not in ("unsafe", "unsafe_source")},
+                    safe_data,
+                )
+                for blob in (json.dumps(data), json.dumps(data, ensure_ascii=False)):
+                    self.assertNotIn("CANARY_UNCHANGED_VAL", blob)
+                    self.assertNotIn("CANARY_UNCHANGED_TITLE", blob)
+                if verb == "health":
+                    self.assertIn("«Sales[Customer]#", data["errors"][0]["message"])
 
 
 class UnsafeEnvStripTests(_UnsafeGateTestBase):
@@ -3119,5 +3134,85 @@ class UnsafeEnvStripTests(_UnsafeGateTestBase):
                 self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from validate.report_author")
 
 
+class UnsafeGateFixRegressionTests(unittest.TestCase):
+    """PKG-N-18 green-gate fixes: escaping, argv=None, cross-workspace literals."""
+
+    def test_escape_line_separators_and_bidi(self):
+        from pbz import mirror as _mirror
+        for ch in ("\u2028", "\u2029", "\u202e", "\u200f"):
+            out = _mirror._escape_detokenized_text("a" + ch + "+forged")
+            self.assertNotIn(ch, out)
+            self.assertEqual(len(out.splitlines()), 1)
+
+    def test_cli_main_argv_none(self):
+        import contextlib, io as _io
+        from pbz import cli as _cli
+        buf, err = _io.StringIO(), _io.StringIO()
+        with patch.object(sys, "argv", ["pbz", "capabilities"]), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = _cli.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("verb", json.loads(buf.getvalue()))
+
+    def test_changes_identical_token_different_literals(self):
+        from pbz import changes as _changes
+        from pbz import tokens as _tokens
+        with tempfile.TemporaryDirectory() as td:
+            maps = []
+            for label, value in (("a", "Alpha"), ("b", "Beta")):
+                private = os.path.join(td, label)
+                os.makedirs(private)
+                tm = _tokens.TokenMap(private)
+                tok = tm.lit("Sales[Customer]", value, "text", "tmdl", '"' + value + '"')
+                tm.save()
+                maps.append((tm, tok))
+            (tm_a, tok_a), (tm_b, tok_b) = maps
+            self.assertEqual(tok_a, tok_b)
+            expr = 'Sales[Customer] = "' + tok_a + '"'
+            rec_a = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                 exprs={"expression": ("dax", expr)}, props={})
+            rec_b = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                 exprs={"expression": ("dax", expr)}, props={})
+            from pbz import deps as _deps
+            _empty = SimpleNamespace(tables={}, functions=[], expressions=[])
+            _Res = lambda: _deps.Resolver(_empty)
+            out = _changes._compare_model([rec_a], [rec_b], _Res(), _Res(),
+                                          tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob = json.dumps(out, ensure_ascii=False)
+            self.assertIn("Alpha", blob)
+            self.assertIn("Beta", blob)
+            rec_b2 = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr.replace(" = ", "  =  "))}, props={})
+            out2 = _changes._compare_model([rec_a], [rec_b2], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob2 = json.dumps(out2, ensure_ascii=False)
+            self.assertIn("Alpha", blob2)
+            self.assertIn("Beta", blob2)
+            rec_b3 = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", '"prefix" & ' + expr)}, props={})
+            out3 = _changes._compare_model([rec_a], [rec_b3], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob3 = json.dumps(out3, ensure_ascii=False)
+            self.assertIn("Alpha", blob3)
+            self.assertIn("Beta", blob3)
+            tok_u_a = tm_a.lit("Sales[Region]", "Gamma", "text", "tmdl", '"Gamma"')
+            tok_u_b = tm_b.lit("Sales[Region]", "Delta", "text", "tmdl", '"Delta"')
+            self.assertEqual(tok_u_a, tok_u_b)
+            expr_tu = '"' + tok_a + '" & "' + tok_u_a + '"'
+            expr_ut = '"' + tok_u_a + '" & "' + tok_a + '"'
+            rec_tu = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr_tu)}, props={})
+            rec_ut = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr_ut)}, props={})
+            out4 = _changes._compare_model([rec_tu], [rec_ut], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            part4 = out4[0]["expressions"][0]
+            self.assertEqual(part4["literals_changed"], 2, out4)
+            self.assertEqual(sorted(part4["old_literals"]), ['""Alpha""', '""Gamma""'])
+            self.assertEqual(sorted(part4["new_literals"]), ['""Beta""', '""Delta""'])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

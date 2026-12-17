@@ -27,7 +27,8 @@ from .common import (
     PbzError, SIZE_CAP, append_checked, is_snapshot_result_doc, pbz_state_path, read_checked, write_text, _reparse_link,
     _workspace_root, list_names)
 
-STAGES = ("PARSED", "BOUND", "LOADED", "EXECUTED", "STATIC_CONTRACT", "SYNTHETIC", "HANDOFF", "HUMAN_ACCEPTED")
+STAGES = ("PARSED", "BOUND", "LOADED", "EXECUTED", "STATIC_CONTRACT", "SYNTHETIC", "HANDOFF", "HUMAN_ACCEPTED",
+          "UNSAFE_ACCEPTED")
 LOG = "evidence.jsonl"
 LOG_CAP = 1024 * 1024
 GENESIS = "0" * 64
@@ -470,7 +471,7 @@ def _legacy_payload(obj) -> dict | None:
     "<closed prefix>:<text>" beside a summary that validates under that prefix's fixed scope is kept;
     review never displays the text after the prefix. Both spellings compose in one record.
     """
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or obj.get("stage") == "UNSAFE_ACCEPTED":
         return None
     candidates = [obj]
     if obj.get("stage") == "HUMAN_ACCEPTED" and obj.get("verb") == "review":
@@ -582,10 +583,8 @@ def _migrate_legacy(ws) -> dict:
 
 
 @_locked
-def _accepted_macs(ws) -> set[str]:
-    """chain_mac values the fallback reader accepts before the first break,
-    seeded from _anchor; beside an invalid index the GENESIS fallback can
-    accept values verify_chain does not count. An invalid legacy migration accepts nothing."""
+def _chain_macs(ws, *, exclude_stages: tuple[str, ...] = ()) -> set[str]:
+    """chain_mac values on a verified chain prefix before the first break, optionally excluding stages."""
     key, state, _man, view = _reader_state(ws)
     if state == "invalid":
         return set()
@@ -609,10 +608,19 @@ def _accepted_macs(ws) -> set[str]:
                 stopped = True
                 break
             prev = obj["chain_mac"]
-            found.add(prev)
+            if obj.get("stage") not in exclude_stages:
+                found.add(prev)
         if stopped:
             break
     return found
+
+
+def _accepted_macs(ws) -> set[str]:
+    """chain_mac values the fallback reader accepts before the first break,
+    seeded from _anchor; beside an invalid index the GENESIS fallback can
+    accept values verify_chain does not count. An invalid legacy migration or
+    UNSAFE_ACCEPTED record is excluded."""
+    return _chain_macs(ws, exclude_stages=("UNSAFE_ACCEPTED",))
 
 
 def _index_path(ws) -> str:
@@ -990,13 +998,18 @@ def _summary_scope(verb: str, stage: str, scope, summary: dict) -> str | None:
                 and _closed_str(summary.get("outcome"), {_verdict(summary.get("outcome"))})
                 and _verdict(summary["outcome"]) == summary["outcome"]):
             return "validate" if _scope_is(scope, "validate") else None
-    if stage == "BOUND" and verb == "push" and keys == {"result", "errors", "tom", "validation", "outcome"}:
+    if (stage == "BOUND" and verb == "push"
+            and (keys == {"result", "errors", "tom", "validation", "outcome"}
+                 or keys == {"result", "errors", "tom", "validation", "outcome", "unsafe_waivers"})):
+        from .mirror import valid_unsafe_waivers
+        waivers_ok = ("unsafe_waivers" not in keys
+                      or valid_unsafe_waivers(summary.get("unsafe_waivers")) is not None)
         validation = summary.get("validation")
         ok_val = (isinstance(validation, dict)
                   and set(validation) == {"tom", "report_schema"}
                   and _closed_str(validation.get("tom"), _VALIDATION)
                   and _closed_str(validation.get("report_schema"), _VALIDATION))
-        if (ok_val and _closed_str(summary.get("result"), {_verdict(summary.get("result"))})
+        if (waivers_ok and ok_val and _closed_str(summary.get("result"), {_verdict(summary.get("result"))})
                 and _verdict(summary["result"]) == summary["result"] and _nn(summary.get("errors"))
                 and _tom_flag(summary.get("tom"))
                 and _verdict(summary.get("outcome")) == summary.get("outcome")
@@ -1089,7 +1102,7 @@ def _summary_scope(verb: str, stage: str, scope, summary: dict) -> str | None:
         if (summary.get("file") == "HANDOFF.md" and summary.get("outcome") == "GENERATED"
                 and _scope_is(scope, "handoff")):
             return "handoff"
-    if (stage == "HUMAN_ACCEPTED" and verb == "review --accept" and keys == {"accepted"}
+    if (stage in ("HUMAN_ACCEPTED", "UNSAFE_ACCEPTED") and verb == "review --accept" and keys == {"accepted"}
             and summary.get("accepted") is True):
         if scope is None or _scope_is(scope, "review:--accept"):
             return "review:--accept"
@@ -1336,11 +1349,16 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
         tom = "FAIL" if tom_failed else "PASS" if "TOM_PASSED" in codes else "NOT_RUN"
         schema = "PASS" if "REPORT_SCHEMA_PASSED" in codes else "FAIL" if any(
             x.get("code") == "PBIR" and x.get("severity") == "error" for x in f) else "NOT_RUN"
-        return "BOUND", {"result": out["result"], "errors": errors,
-                         "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
-                         "validation": {"tom": tom, "report_schema": schema},
-                         "outcome": "FAIL" if errors or out["result"] == "INVALID" else
-                                    "PASS" if tom == schema == "PASS" else "INCOMPLETE"}
+        summary = {"result": out["result"], "errors": errors,
+                   "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+                   "validation": {"tom": tom, "report_schema": schema},
+                   "outcome": "FAIL" if errors or out["result"] == "INVALID" else
+                              "PASS" if tom == schema == "PASS" else "INCOMPLETE"}
+        from .mirror import valid_unsafe_waivers
+        waivers = valid_unsafe_waivers(out.get("unsafe_waivers"))
+        if waivers is not None:
+            summary["unsafe_waivers"] = waivers
+        return "BOUND", summary
     if verb == "desktop" and action in ("open", "reload"):
         ready = (_reload_ready(out.get("reload")) if action == "reload" else out.get("engine") == "READY")
         return "LOADED", {"action": action, "ready": ready,
@@ -1510,9 +1528,9 @@ def _status(e: dict | None, cur_m: str, cur_r: str, pending: bool, stage: str,
         return "CURRENT"
     if e.get("real_rev") != cur_r:
         return "STALE"
-    if stage in ("LOADED", "EXECUTED", "HANDOFF", "HUMAN_ACCEPTED") and pending:
+    if stage in ("LOADED", "EXECUTED", "HANDOFF", "HUMAN_ACCEPTED", "UNSAFE_ACCEPTED") and pending:
         return "STALE (pending edits not pushed)"
-    if stage in ("LOADED", "EXECUTED", "HANDOFF", "HUMAN_ACCEPTED") and edits_unknown:
+    if stage in ("LOADED", "EXECUTED", "HANDOFF", "HUMAN_ACCEPTED", "UNSAFE_ACCEPTED") and edits_unknown:
         return "STALE"
     return "CURRENT"
 
@@ -1643,7 +1661,7 @@ def static_proof_ok(entries: list[dict], *, mirror_rev: str, spec_digest: str) -
             continue
         if entry.get("stage") != "STATIC_CONTRACT":
             continue
-        if entry.get("stage") == "HUMAN_ACCEPTED":
+        if entry.get("stage") in ("HUMAN_ACCEPTED", "UNSAFE_ACCEPTED"):
             return False
         scope = entry.get("scope") or ""
         if not str(scope).startswith("interactions"):
@@ -1774,7 +1792,7 @@ def _md(text: str) -> str:
 
 
 def review(ws, project, accept: bool = False, current_spec_digest: str | None = None,
-           legacy_migration: dict | None = None) -> dict:
+           legacy_migration: dict | None = None, unsafe: bool = False) -> dict:
     from . import changes, consumers
     cur_m, cur_r = mirror_rev(ws, project), real_rev(ws, project)
     if accept:
@@ -1815,14 +1833,21 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     suggested = _suggested_tests(ws, project, logic)
     if accept:
         accepted = {"ts": dt.datetime.now().replace(microsecond=0).isoformat(), "project": project.name,
-                    "stage": "HUMAN_ACCEPTED", "verb": "review --accept", "mirror_rev": cur_m, "real_rev": cur_r,
+                    "stage": "UNSAFE_ACCEPTED" if unsafe else "HUMAN_ACCEPTED",
+                    "verb": "review --accept", "mirror_rev": cur_m, "real_rev": cur_r,
+                    **({"scope": "review:--accept"} if unsafe else {}),
                     "summary": {"accepted": True}}
         batch = [accepted]
         _append_lines(ws, batch)
         # _stamp replaces the list element. The replacement is what was written.
         stamped = batch[0]
         mac = stamped.get("chain_mac") if isinstance(stamped, dict) else None
-        if isinstance(mac, str) and mac in _accepted_macs(ws):
+        if unsafe:
+            if isinstance(mac, str) and mac in _chain_macs(ws):
+                clean = _validate_record(stamped, project.name)
+                if clean is not None:
+                    entries.append(clean)
+        elif isinstance(mac, str) and mac in _accepted_macs(ws):
             from . import handoff
             handoff.accept_generated(ws, project, cur_m, cur_r)
             clean = _validate_record(stamped, project.name)
@@ -1835,6 +1860,8 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     evidence = []
     for stage in STAGES:
         scoped = [e for (st, _scope), e in latest.items() if st == stage]
+        if stage == "UNSAFE_ACCEPTED" and not scoped:
+            continue  # default-off identity: no unsafe history, no stage entry
         items = [{"scope": _legacy_scope(e["scope"]), "status": "LEGACY_MIGRATED", "verb": e["verb"],
                   "when": e["ts"], "summary": _redact_summary(e["summary"])} if e.get("_legacy_migrated") else
                  {"scope": e.get("scope") or e.get("verb"),
@@ -1939,12 +1966,19 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
         L += ["## Suggested verification", ""] + [f"- `{t}`" if t.startswith("pbz ") else f"- {t}" for t in out["suggested_tests"]] + [""]
     L += ["## Evidence", "", "| Stage | Status | Verb | When | Summary |", "|---|---|---|---|---|"]
     for e in out["evidence"]:
+        if e["stage"] == "UNSAFE_ACCEPTED" and e["status"] == "NOT_RUN" and not e.get("items"):
+            continue
         cell = json.dumps(e.get('summary'), ensure_ascii=False) if e.get('summary') else ''
         if e["status"] == "LEGACY_MIGRATED" or any(
                 item.get("status") == "LEGACY_MIGRATED"
                 for item in (e.get("items") or [])):
             cell = _md(cell)
-        L.append(f"| {e['stage']} | {e['status']} | {e.get('verb', '')} | {e.get('when', '')} | {cell} |")
+        status_cell = e["status"]
+        if e["stage"] == "UNSAFE_ACCEPTED":
+            status_cell = f"{status_cell} (unsafe, not human review)"
+        elif e["stage"] == "BOUND" and isinstance(e.get("summary"), dict) and e["summary"].get("unsafe_waivers"):
+            status_cell = f"{status_cell} (waived: {', '.join(e['summary']['unsafe_waivers'])})"
+        L.append(f"| {e['stage']} | {status_cell} | {e.get('verb', '')} | {e.get('when', '')} | {cell} |")
     L += ["", "### Evidence by scope", "", "| Stage | Scope | Freshness | Outcome |", "|---|---|---|---|"]
     for e in out["evidence"]:
         for item in e.get("items", []):
@@ -1952,9 +1986,19 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
                 L.append(f"| {e['stage']} | {_md(item['scope'])} | {item['status']} | "
                          f"{_md(str(item['summary'].get('outcome', 'UNKNOWN')))} |")
                 continue
-            L.append(f"| {e['stage']} | {item['scope']} | {item['status']} | {item['summary'].get('outcome', 'UNKNOWN')} |")
+            outcome_cell = item["summary"].get("outcome", "UNKNOWN")
+            if e["stage"] == "BOUND" and item["summary"].get("unsafe_waivers"):
+                outcome_cell = f"{outcome_cell} (waived: {', '.join(item['summary']['unsafe_waivers'])})"
+            L.append(f"| {e['stage']} | {item['scope']} | {item['status']} | {outcome_cell} |")
     L += ["", "## Coverage", "", f"- External consumers: {out['coverage']['external_consumers']}",
-          f"- Human visual review: {out['coverage']['human_visual_review']} (`pbz review --accept` in a terminal)", ""]
+          f"- Human visual review: {out['coverage']['human_visual_review']} (`pbz review --accept` in a terminal)"]
+    unsafe_acc = next((e for e in out["evidence"] if e["stage"] == "UNSAFE_ACCEPTED"), None)
+    if unsafe_acc and unsafe_acc["status"] != "NOT_RUN":
+        L.append(f"- Unsafe review acceptance (not human review): {unsafe_acc['status']} (UNSAFE_ACCEPTED)")
+    bound_ev = next((e for e in out["evidence"] if e["stage"] == "BOUND"), None)
+    if bound_ev and isinstance(bound_ev.get("summary"), dict) and bound_ev["summary"].get("unsafe_waivers"):
+        L.append(f"- Push waivers (not clean proof): {', '.join(bound_ev['summary']['unsafe_waivers'])}")
+    L.append("")
     pages = sorted({r.get("page") for r in rows if r.get("side") == "report" and r.get("page")}
                    | {str(r["object"]) for r in rows if r.get("side") == "report" and r.get("kind") == "page"
                       and r.get("status") != "removed"})

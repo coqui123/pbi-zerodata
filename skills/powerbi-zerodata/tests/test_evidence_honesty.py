@@ -2654,6 +2654,12 @@ class UnsafeEvidenceTests(unittest.TestCase):
                 self.fail(f"cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}")
         return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
 
+    def test_review_output_omits_empty_unsafe_accepted_stage(self):
+        rev = self._review_via_api(accept=False)
+        stages = [e["stage"] for e in rev["evidence"]]
+        self.assertNotIn("UNSAFE_ACCEPTED", stages)
+        self.assertIn("HUMAN_ACCEPTED", stages)
+
     def test_cli_review_accept_under_unsafe_and_plain_review_records_nothing(self):
         with self.subTest(case="plain-review-safe"):
             rc, data, _ = self._run_cli_review(["--workspace", self.root, "review"])
@@ -2736,17 +2742,19 @@ class UnsafeEvidenceTests(unittest.TestCase):
                                                mirror_rev=M, spec_digest=self.SPEC_DIGEST)
             self.assertFalse(consumed["human_accepted"])
 
-        for label, kw, expected in (
-            ("current", {}, "CURRENT"),
-            ("stale-mirror", {"cur_m": "m" + "f" * 12}, "STALE"),
-            ("stale-real", {"cur_r": "r" + "f" * 12}, "STALE"),
-            ("stale-pending", {"pending": True}, "STALE (pending edits not pushed)"),
-            ("stale-edits-unknown", {"edits_unknown": True}, "STALE"),
+        for label, kw, expected_stage, expected_item in (
+            ("current", {}, "CURRENT", "CURRENT"),
+            ("stale-mirror", {"cur_m": "m" + "f" * 12}, "STALE", "STALE"),
+            ("stale-real", {"cur_r": "r" + "f" * 12}, "STALE", "STALE"),
+            ("stale-pending", {"pending": True}, "STALE", "STALE (pending edits not pushed)"),
+            ("stale-edits-unknown", {"edits_unknown": True}, "STALE", "STALE"),
         ):
             with self.subTest(staleness=label):
                 rev = self._review_via_api(accept=False, **kw)
                 st = next(s for s in rev["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
-                self.assertEqual(st["status"], expected)
+                self.assertEqual(st["status"], expected_stage)
+                self.assertEqual(len(st["items"]), 1)
+                self.assertEqual(st["items"][0]["status"], expected_item)
 
         for label, human_m, expected_human in (
             ("current-human-not-displaced", M, "CURRENT"),

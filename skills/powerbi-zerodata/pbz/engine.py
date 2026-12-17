@@ -19,6 +19,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from .common import child_env
+
 ENGINE_EXE = Path(__file__).resolve().parent.parent / "engine" / "bin" / "pbz-engine.exe"
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -686,7 +688,7 @@ def call(verb: str, request: dict, timeout: float = 120, *,
         return finish(_fail(verb, "BAD_REQUEST"))
     argv = [str(exe), verb]
     options = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                   cwd=str(exe.parent), creationflags=_CREATE_NO_WINDOW)
+                   cwd=str(exe.parent), creationflags=_CREATE_NO_WINDOW, env=child_env())
     if inheriting:
         stdout, failure, state = _run_inheriting(
             argv, payload, timeout, options, pass_fds, inherit_handles, kill_on_close_job)

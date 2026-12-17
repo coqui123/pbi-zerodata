@@ -36,11 +36,13 @@ how it ships, which checks ran on which revision, and what is still unverified. 
   | `SYNTHETIC` | `pbz synth test run` |
   | `HANDOFF` | `pbz handoff` |
   | `HUMAN_ACCEPTED` | `pbz review --accept`, typed by the reviewer in a terminal (agents get `HUMAN_ONLY`) |
+  | `UNSAFE_ACCEPTED` | `pbz --unsafe review --accept`, typed by the human reviewer in a terminal; never counts as `HUMAN_ACCEPTED` and does not advance handoff |
 
   A record is `CURRENT` when its mirror revision matches and, except for `PARSED`, its real-file
-  revision matches too. `LOADED`, `EXECUTED`, `HANDOFF`, and `HUMAN_ACCEPTED` are
-  `STALE (pending edits not pushed)` while mirror edits are still unpushed. They are `STALE` when
-  the revision differs or the pending-edit check cannot be read. A missing record is `NOT_RUN`.
+  revision matches too. `LOADED`, `EXECUTED`, `HANDOFF`, `HUMAN_ACCEPTED`, and `UNSAFE_ACCEPTED` are
+  `STALE (pending edits not pushed)` while mirror edits are still unpushed (item-level status carries
+  that string; the stage-level status rolls up to `STALE`). They are `STALE` when the revision differs
+  or the pending-edit check cannot be read. A missing record is `NOT_RUN`.
   The stage is `CURRENT` only when every record on it is current, `PARTIAL` when at least one is
   current and another is not, and `STALE` when none are current. Stale evidence is not a pass.
   `pbz review --interactions-spec <file>` binds a static interaction proof to that spec's digest.
@@ -188,3 +190,65 @@ A recipe is a reviewable batch of mirror edits applied as one transaction: data,
   dynamic format strings 1601, DAX user-defined functions 1702, object-level security 1400.
   `--upgrade-compat` raises the level for a dynamic format string or a new function. Object-level
   security does not take that flag. Raising the level is one way: older Desktop builds cannot open the model.
+
+## Unsafe mode: `pbz --unsafe` / `PBZ_UNSAFE=1`
+
+Unsafe mode lets the workspace owner inspect detokenized literals and bypass selected local friction
+gates for a single CLI invocation in their own interactive terminal.
+
+- **Activation and terminal gate**: enabled only per invocation by passing exact `--unsafe` before
+  the verb (`pbz --unsafe <verb> ...`) or setting `PBZ_UNSAFE=1` in the environment (other values
+  such as `0` or `true` are inert). Any non-exact spelling before the verb (such as `--unsaf` or
+  `--unsafe=1`) refuses with `UNSAFE_REQUEST_INVALID`. Active and refused requests emit a loud
+  banner on stderr (`WARNING: UNSAFE mode active/requested (source=<flag|env|flag+env>): redaction
+  and safety gates are disabled for this run.`).
+- **Human terminal only; agents and MCP refused**: requires an interactive human terminal
+  (`UNSAFE_REQUIRES_HUMAN_TERMINAL` otherwise). `pbz mcp` unconditionally refuses with
+  `UNSAFE_MCP_REFUSED` and exposes no unsafe option, `pbz guard` denies agent shell calls passing
+  `--unsafe` or assigning `PBZ_UNSAFE=1`, and `pbz.common.child_env()` strips `PBZ_UNSAFE` from all
+  spawned child processes (`mcp`, `validate`, `engine`, `desktop`, `doctor`).
+- **Never persisted in config**: `.pbz/policy.json` refuses any top-level `unsafe` key as malformed
+  (`REFUSED`), and `pbz guard` blocks agent policy edits adding it. If a top-level `unsafe` key is
+  present on disk, the human owner removes it in a terminal with `pbz admin policy-repair-unsafe`
+  (preserving other valid settings and refusing malformed or aliased files).
+- **Detokenizing reading surfaces**: only `diff --patch`, `describe`, `values`, `changes` (including
+  `--against`), and `consent read` detokenize output (with line breaks and control characters
+  escaped in substituted values, missing or opaque/HMAC tokens kept tokenized, and coarse buckets
+  such as `rows_bucket`, `card_bucket`, `blank_bucket`, and `distinct_bucket` preserved). None of
+  these five verbs accept file-output flags.
+- **Unchanged redacted surfaces**: the diagnostic verbs `validate`, `bpa`, `health`, `check`,
+  `probe`, `smoke`, `audit`, `audit memory` (coarse bands and predicates only), `layout`,
+  `handoff`, and `docs` stay redacted with identical exit codes (`pbz health` still retokenizes
+  error messages). Approval and waiver surfaces (`consent approve`, `review --accept`, `push`,
+  `preflight`) intentionally change outcomes under unsafe mode, as enumerated below. All persisted workspace artifacts (`.pbz/evidence.jsonl`,
+  `.pbz/push-log.jsonl`, `.pbz/handoff.json`, `pbz-workspace/REVIEW.md`,
+  `pbz-workspace/HANDOFF.md`, mirror files) stay redacted.
+- **Consent approvals and preview PNG exclusion**: `pbz --unsafe consent approve <id>` (still
+  human-terminal only) auto-grants `utf8-text` and `worksheet-cell-text` requests without
+  `--attested`, recording `approved_by: "UNSAFE_MODE"` and `attested_no_sensitive_data: false`
+  (`consent read` reports `privacy_basis: "UNSAFE_MODE_NO_ATTESTATION"`). Passing `--attested`
+  still records `LOCAL_HUMAN` and `attested_no_sensitive_data: true`. `metadata-only` refuses
+  (`UNSUPPORTED`), `synthetic-brand-asset` PNG requests refuse auto-approval (`ATTESTATION_REQUIRED`),
+  and `pbz preview` brand-asset PNG embedding refuses any `UNSAFE_MODE` or unattested receipt
+  (`CONSENT_REQUIRED`).
+- **Review acceptance and handoff**: `pbz --unsafe review --accept` appends `UNSAFE_ACCEPTED` instead
+  of `HUMAN_ACCEPTED`. `UNSAFE_ACCEPTED` never counts toward `coverage.human_visual_review`, never
+  displaces an existing `HUMAN_ACCEPTED` record, does not satisfy `static_proof_ok` or
+  `consume_static`, and does not call `handoff.accept_generated()` (so `.pbz/handoff.json` is not
+  created or advanced). `REVIEW.md` marks it `(unsafe, not human review)`.
+- **Push and preflight waivers**: `pbz push` and `pbz preflight` waive only `DESKTOP_OPEN` and
+  `scoped_extra_paths` (bundled edits alongside a 2.13.0 `tableEx` width or `growToFit` edit).
+  Hard safety refusals remain enforced: `DESKTOP_DIRTY`, `PENDING_PQ_CHANGES`, `CONFLICT`,
+  `UNKNOWN_TOKEN`, `RECOVERY_REQUIRED`, `REFUSED`, `UNSAFE_PATH`, and malformed header or `$schema`
+  refusals on 2.13.0 `tableEx`. Unlike safe preflight, unsafe preflight checks `DESKTOP_DIRTY` and
+  `PENDING_PQ_CHANGES` as well as `DESKTOP_OPEN`.
+- **Recipes**: `pbz --unsafe recipe run` forwards an internal capability to nested step calls, so
+  step outputs detokenize and each step record carries `"unsafe": true`, while keeping evidence
+  suppression, `max_files`, validation, and `ROLLED_BACK` guarantees unchanged. Recipe step `args`
+  still reject `--unsafe` flags before `--` (`BAD_REQUEST`).
+- **Provenance markers**: CLI JSON envelopes carry `"unsafe": true` and `"unsafe_source":
+  "flag"|"env"|"flag+env"` (or `"unsafe_requested": true`, `"unsafe": false` on refused requests);
+  consent receipts and reads carry `"approved_by": "UNSAFE_MODE"` and `"privacy_basis":
+  "UNSAFE_MODE_NO_ATTESTATION"`; `BOUND` evidence, `.pbz/push-log.jsonl`, `REVIEW.md`
+  (`(waived: ...)`, `Push waivers (not clean proof)`), `HANDOFF.md` (`Waived push`), and `pbz docs`
+  (`[waived: ...]`) preserve `unsafe_waivers` verbatim as closed provenance markers.
