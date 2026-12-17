@@ -1,18 +1,19 @@
 """Offline honesty checks for smoke coverage and multi-hit culture moves."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL))
 
-from pbz import common, governance, pbir, smoke, tmdl  # noqa: E402
+from pbz import checks, common, governance, pbir, smoke, tmdl  # noqa: E402
 
 
 def _parse(obj):
@@ -465,6 +466,418 @@ class ParseBeforeSpendTests(unittest.TestCase):
             with self.assertRaises(common.PbzError) as caught:
                 smoke.run(ws, project, page="Nope")
         self.assertEqual(caught.exception.code, "NOT_FOUND")
+
+
+def _card():
+    return {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}},
+                               "Property": "Total"}}}]}}}}}
+
+
+def _table(field):
+    return {"visual": {"visualType": "tableEx", "query": {"queryState": {"Values": {
+        "projections": [{"field": field}]}}}}}
+
+
+class SmokeOutcomeDiagnosticsTests(unittest.TestCase):
+    """PKG-N-12: EMPTY/UNSUPPORTED/BUDGET reasons and remaining budget."""
+
+    def _workspace(self, pages):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        ws = common.Workspace(str(root))
+        ws.private = str(root / "private")
+        (root / "Fix.pbip").write_text("{}")
+        project = common.Project(ws, "Fix")
+        for pid, (pname, visuals) in pages.items():
+            page = Path(project.mirror_report) / "definition" / "pages" / pid
+            page.mkdir(parents=True)
+            (page / "page.json").write_text(json.dumps({"name": pid, "displayName": pname}))
+            for vid, visual in visuals.items():
+                vdir = page / "visuals" / vid
+                vdir.mkdir(parents=True)
+                text = visual if isinstance(visual, str) else json.dumps(visual)
+                (vdir / "visual.json").write_text(text)
+        os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
+        return ws, project
+
+    def _run(self, ws, project, spend=True, engine=None, budget=None, page=None):
+        budget = {"used_today": 1, "limit": 50, "remaining": 49} if budget is None else budget
+        engine = engine or {"ok": True, "visuals": []}
+        with patch("pbz.checks.spend", side_effect=spend if callable(spend) else None,
+                   return_value=spend if not callable(spend) else None) as spend_mock, \
+             patch("pbz.checks.budget_status", return_value=budget, create=True) as budget_mock, \
+             patch("pbz.desktop.require_port", return_value=1) as port_mock, \
+             patch("pbz.smoke.engine_call", return_value=engine) as engine_mock:
+            out = smoke.run(ws, project, page=page)
+        budget_mock.assert_called_once_with(ws, "smoke")
+        return out, spend_mock, budget_mock, port_mock, engine_mock
+
+    def _engine(self, *rows):
+        return {"ok": True, "visuals": [{"id": f"p1/{vid}", "status": status, **extra}
+                                        for vid, status, extra in rows]}
+
+    _REASONS = {"UNSUPPORTED": {"opaque_visual", "unknown_aggregation", "no_projections",
+                                 "unresolvable_bindings"},
+                "BUDGET": {"budget_exhausted"}, "N/A": {"non_data_visual"},
+                "EMPTY": {"no_rows_returned"}}
+
+    def _assert_reason_contract(self, out):
+        for row in out["visuals"]:
+            if row["status"] in self._REASONS:
+                self.assertIn(row.get("reason"), self._REASONS[row["status"]], row)
+            else:
+                self.assertNotIn("reason", row, row)
+            self.assertNotIn("_pid", row)
+
+    def test_opaque_visuals_report_reason(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": {}, "v2": "[]"})})
+        out, spend_mock, _b, port_mock, engine_mock = self._run(ws, project)
+        self.assertEqual([r["status"] for r in out["visuals"]], ["UNSUPPORTED", "UNSUPPORTED"])
+        self.assertEqual([r["reason"] for r in out["visuals"]], ["opaque_visual", "opaque_visual"])
+        self.assertEqual([r["coverage"] for r in out["visuals"]], ["NONE", "NONE"])
+        self.assertEqual(out["outcome"], {"version": 1, "status": "BLOCKED",
+                                          "code": "INCONCLUSIVE_EVIDENCE", "exit_code": 3})
+        spend_mock.assert_not_called()
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_unsupported_table_reasons_and_supported_control(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": _table(_agg("Sales", "Amount", 99)),
+            "v2": {"visual": {"visualType": "tableEx", "query": {"queryState": {}}}},
+            "v3": _table({"Bogus": {}}),
+            "v4": _table(_column("Sales", "Region")),
+        })})
+        out, _s, _b, _p, engine_mock = self._run(
+            ws, project, engine=self._engine(("v4", "OK", {})))
+        rows = {r["visual"]: r for r in out["visuals"]}
+        self.assertEqual((rows["v1"]["status"], rows["v1"]["reason"], rows["v1"]["type"]),
+                         ("UNSUPPORTED", "unknown_aggregation", "tableEx"))
+        self.assertEqual((rows["v2"]["status"], rows["v2"]["reason"]),
+                         ("UNSUPPORTED", "no_projections"))
+        self.assertEqual((rows["v3"]["status"], rows["v3"]["reason"]),
+                         ("UNSUPPORTED", "unresolvable_bindings"))
+        self.assertEqual(rows["v4"]["status"], "OK")
+        self.assertNotIn("reason", rows["v4"])
+        items = engine_mock.call_args[0][1]["visuals"]
+        self.assertEqual([i["id"] for i in items], ["p1/v4"])
+        self.assertIn("SUMMARIZECOLUMNS", items[0]["dax"])
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_isolated_empty_is_blocked_not_pass(self):
+        from pbz import evidence
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        out, _s, _b, _p, _e = self._run(ws, project, engine=self._engine(("v1", "EMPTY", {})))
+        row = out["visuals"][0]
+        self.assertEqual((row["status"], row["reason"], row["coverage"]),
+                         ("EMPTY", "no_rows_returned", "FULL"))
+        self.assertEqual(out["summary"], {"executed": {"EMPTY": 1}, "not_executed": {}})
+        self.assertEqual(out["outcome"]["status"], "BLOCKED")
+        self.assertEqual(out["outcome"]["code"], "INCONCLUSIVE_EVIDENCE")
+        self.assertEqual(out["outcome"]["exit_code"], 3)
+        stage, summary = evidence.summarize("smoke", None, out)
+        self.assertEqual((stage, summary["outcome"], summary["executed"]),
+                         ("EXECUTED", "INCOMPLETE", True))
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_ok_plus_empty_and_multiple_empty_are_blocked(self):
+        for visuals, rows in (
+                ({"v1": _card(), "v2": _card()}, (("v1", "OK", {}), ("v2", "EMPTY", {}))),
+                ({"v1": _card(), "v2": _card()}, (("v1", "EMPTY", {}), ("v2", "EMPTY", {})))):
+            with self.subTest(rows=rows):
+                ws, project = self._workspace({"p1": ("Synthetic", visuals)})
+                out, _s, _b, _p, _e = self._run(ws, project, engine=self._engine(*rows))
+                self.assertEqual(out["outcome"]["status"], "BLOCKED")
+                self.assertEqual(out["outcome"]["code"], "INCONCLUSIVE_EVIDENCE")
+                self.assertEqual(out["summary"]["not_executed"], {})
+                self.assertEqual(out["budget"],
+                                 {"used_today": 1, "limit": 50, "remaining": 49})
+                self._assert_reason_contract(out)
+
+    def test_empty_with_invalid_class_is_protocol_error_without_reason(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        out, _s, _b, _p, _e = self._run(
+            ws, project, engine=self._engine(("v1", "EMPTY", {"class": "NOPE"})))
+        self.assertEqual(out["visuals"][0]["status"], "PROTOCOL_ERROR")
+        self.assertNotIn("reason", out["visuals"][0])
+        self.assertEqual(out["outcome"]["status"], "FAILED")
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_budget_stop_reports_complete_rows(self):
+        from pbz import evidence
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": _card(), "v2": _card(), "v3": _card(),
+            "v4": {"visual": {"visualType": "textbox"}},
+            "v5": {},
+        })})
+        spend = Mock(side_effect=[True, False])
+        out, spend_mock, _b, _p, engine_mock = self._run(
+            ws, project, spend=spend, engine=self._engine(("v1", "OK", {})),
+            budget={"used_today": 50, "limit": 50, "remaining": 0})
+        self.assertEqual(spend_mock.call_count, 2)
+        self.assertEqual([i["id"] for i in engine_mock.call_args[0][1]["visuals"]], ["p1/v1"])
+        self.assertEqual([(r["visual"], r["status"]) for r in out["visuals"]],
+                         [("v1", "OK"), ("v2", "BUDGET"), ("v3", "BUDGET"),
+                          ("v4", "N/A"), ("v5", "UNSUPPORTED")])
+        rows = {r["visual"]: r for r in out["visuals"]}
+        self.assertEqual(rows["v2"]["reason"], "budget_exhausted")
+        self.assertEqual(rows["v3"]["reason"], "budget_exhausted")
+        self.assertEqual(rows["v4"]["reason"], "non_data_visual")
+        self.assertEqual(rows["v5"]["reason"], "opaque_visual")
+        self.assertEqual(out["summary"]["not_executed"],
+                         {"BUDGET": 2, "N/A": 1, "UNSUPPORTED": 1})
+        self.assertEqual(out["status"], "BUDGET")
+        self.assertEqual(out["outcome"], {"version": 1, "status": "BLOCKED",
+                                          "code": "BUDGET", "exit_code": 3})
+        self.assertEqual(out["budget"], {"used_today": 50, "limit": 50, "remaining": 0})
+        self._assert_reason_contract(out)
+        stage, summary = evidence.summarize("smoke", None, out)
+        self.assertEqual((stage, summary), ("EXECUTED", {"outcome": "BLOCKED",
+                                                         "status": "BUDGET", "executed": False}))
+
+    def test_first_charge_refused_complete_payload(self):
+        from pbz import evidence
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card(), "v2": _card()})})
+        spend = Mock(return_value=False)
+        out, spend_mock, _b, port_mock, engine_mock = self._run(
+            ws, project, spend=spend, budget={"used_today": 50, "limit": 50, "remaining": 0})
+        self.assertEqual(spend_mock.call_count, 1)
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+        self.assertEqual([r["status"] for r in out["visuals"]], ["BUDGET", "BUDGET"])
+        self.assertEqual(out["summary"], {"executed": {}, "not_executed": {"BUDGET": 2}})
+        self.assertEqual(out["budget"], {"used_today": 50, "limit": 50, "remaining": 0})
+        self._assert_reason_contract(out)
+        self.assertEqual(out["outcome"]["code"], "BUDGET")
+        stage, summary = evidence.summarize("smoke", None, out)
+        self.assertEqual((stage, summary["outcome"], summary["executed"]),
+                         ("EXECUTED", "BLOCKED", False))
+
+    def test_multi_page_and_page_filter_budget_rows(self):
+        pages = {"p1": ("One", {"v1": _card(), "v2": _card()}),
+                 "p2": ("Two", {"v3": _card()})}
+        ws, project = self._workspace(pages)
+        spend = Mock(side_effect=[True, False])
+        out, spend_mock, _b, _p, _e = self._run(
+            ws, project, spend=spend, engine=self._engine(("v1", "OK", {})))
+        self.assertEqual(spend_mock.call_count, 2)
+        self.assertEqual([(r["page"], r["visual"], r["status"]) for r in out["visuals"]],
+                         [("One", "v1", "OK"), ("One", "v2", "BUDGET"), ("Two", "v3", "BUDGET")])
+        ws, project = self._workspace(pages)
+        spend = Mock(return_value=True)
+        out, spend_mock, _b, _p, engine_mock = self._run(
+            ws, project, spend=spend, page="Two",
+            engine={"ok": True, "visuals": [{"id": "p2/v3", "status": "OK"}]})
+        self.assertEqual(spend_mock.call_count, 1)
+        self.assertEqual([(r["page"], r["visual"]) for r in out["visuals"]], [("Two", "v3")])
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_all_non_executable_shows_budget_without_spending(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": {"visual": {"visualType": "textbox"}}, "v2": {}})})
+        out, spend_mock, _b, port_mock, engine_mock = self._run(ws, project)
+        spend_mock.assert_not_called()
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self.assertEqual([r["status"] for r in out["visuals"]], ["N/A", "UNSUPPORTED"])
+        self.assertEqual(out["outcome"]["code"], "INCONCLUSIVE_EVIDENCE")
+        self._assert_reason_contract(out)
+
+    def test_zero_visual_page_shows_budget(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {})})
+        out, spend_mock, _b, port_mock, engine_mock = self._run(ws, project)
+        spend_mock.assert_not_called()
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+        self.assertEqual(out["visuals"], [])
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self.assertEqual(out["outcome"]["status"], "SUCCEEDED")
+
+    def test_snapshot_ordering_across_spend_loop(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": _card(), "v2": _card(), "v3": _card()})})
+        parent = Mock()
+        parent.spend.side_effect = [True, True, False]
+        parent.budget_status.return_value = {"used_today": 50, "limit": 50, "remaining": 0}
+        parent.require_port.return_value = 1
+        parent.engine_call.return_value = self._engine(("v1", "OK", {}), ("v2", "OK", {}))
+        with patch("pbz.checks.spend", parent.spend),              patch("pbz.checks.budget_status", parent.budget_status, create=True),              patch("pbz.desktop.require_port", parent.require_port),              patch("pbz.smoke.engine_call", parent.engine_call):
+            out = smoke.run(ws, project)
+        order = [name for name, _args, _kwargs in parent.mock_calls]
+        self.assertEqual(order, ["spend", "spend", "spend", "budget_status",
+                                 "require_port", "engine_call"])
+        self.assertEqual(out["budget"], {"used_today": 50, "limit": 50, "remaining": 0})
+        self.assertEqual([r["status"] for r in out["visuals"]], ["OK", "OK", "BUDGET"])
+        self._assert_reason_contract(out)
+
+    def _seed_state(self, ws, counter):
+        os.makedirs(ws.private, exist_ok=True)
+        path = Path(ws.private) / "state.json"
+        path.write_text(json.dumps({"day": dt.date.today().isoformat(), "smoke": counter}))
+        return path
+
+    def test_real_budget_integration_and_policy_limit(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        state = self._seed_state(ws, 49)
+        with patch("pbz.desktop.require_port", return_value=1), \
+             patch("pbz.smoke.engine_call", return_value=self._engine(("v1", "OK", {}))):
+            out = smoke.run(ws, project)
+        self.assertEqual(out["budget"], {"used_today": 50, "limit": 50, "remaining": 0})
+        self.assertEqual(json.loads(state.read_text())["smoke"], 50)
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 50, "limit": 50, "remaining": 0})
+        self.assertEqual(json.loads(state.read_text())["smoke"], 50)
+        pbz_dir = Path(ws.root) / ".pbz"
+        pbz_dir.mkdir(exist_ok=True)
+        (pbz_dir / "policy.json").write_text(json.dumps({"budgets": {"smoke_runs_per_day": 7}}))
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 50, "limit": 7, "remaining": 0})
+
+    def test_budget_status_units(self):
+        ws, _project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 0, "limit": 50, "remaining": 50})
+        self.assertFalse((Path(ws.private) / "state.json").exists())
+        os.makedirs(ws.private, exist_ok=True)
+        stale = Path(ws.private) / "state.json"
+        stale.write_text(json.dumps({"day": "2000-01-01", "smoke": 49}))
+        before = stale.read_bytes()
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 0, "limit": 50, "remaining": 50})
+        self.assertEqual(stale.read_bytes(), before)
+        valid = self._seed_state(ws, 3)
+        before = valid.read_bytes()
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 3, "limit": 50, "remaining": 47})
+        self.assertEqual(valid.read_bytes(), before)
+        state = self._seed_state(ws, 60)
+        before = state.read_bytes()
+        self.assertEqual(checks.budget_status(ws, "smoke"),
+                         {"used_today": 60, "limit": 50, "remaining": 0})
+        self.assertEqual(state.read_bytes(), before)
+        state.write_text("{")
+        with self.assertRaises(common.PbzError) as caught:
+            checks.budget_status(ws, "smoke")
+        self.assertEqual(caught.exception.code, "REFUSED")
+
+    def test_counter_validation_refuses_before_charge(self):
+        for counter in (True, -1, 1.5, "49"):
+            with self.subTest(counter=counter):
+                ws, _project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+                state = self._seed_state(ws, counter)
+                before = state.read_bytes()
+                with self.assertRaises(common.PbzError) as caught:
+                    checks.spend(ws, "smoke")
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(state.read_bytes(), before)
+                with self.assertRaises(common.PbzError) as caught:
+                    checks.budget_status(ws, "smoke")
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(state.read_bytes(), before)
+
+    def test_malformed_state_refuses_run_without_spending(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": {"visual": {"visualType": "textbox"}}})})
+        self._seed_state(ws, True)
+        with patch("pbz.desktop.require_port") as port_mock, \
+             patch("pbz.smoke.engine_call") as engine_mock:
+            with self.assertRaises(common.PbzError) as caught:
+                smoke.run(ws, project)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+
+    def test_snapshot_refusal_after_spend_propagates(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        spend = Mock(return_value=True)
+        with patch("pbz.checks.spend", spend), \
+             patch("pbz.checks.budget_status", create=True,
+                   side_effect=common.PbzError("REFUSED", "checks state is malformed")), \
+             patch("pbz.desktop.require_port") as port_mock, \
+             patch("pbz.smoke.engine_call") as engine_mock:
+            with self.assertRaises(common.PbzError) as caught:
+                smoke.run(ws, project)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(spend.call_count, 1)
+        port_mock.assert_not_called()
+        engine_mock.assert_not_called()
+
+    def test_error_controls(self):
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card()})})
+        out, _s, _b, _p, _e = self._run(
+            ws, project, engine=self._engine(("v1", "ERROR", {"class": "SYNTAX"})))
+        self.assertEqual((out["visuals"][0]["status"], out["visuals"][0]["class"]),
+                         ("ERROR", "SYNTAX"))
+        self.assertNotIn("reason", out["visuals"][0])
+        self.assertEqual((out["outcome"]["status"], out["outcome"]["code"], out["outcome"]["exit_code"]),
+                         ("FAILED", "ASSERTION_FAILED", 1))
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card(), "v2": _card()})})
+        out, _s, _b, _p, _e = self._run(
+            ws, project, engine=self._engine(("v1", "ERROR", {"class": "SYNTAX"}),
+                                             ("v2", "EMPTY", {})))
+        self.assertEqual(out["outcome"]["status"], "FAILED")
+        self._assert_reason_contract(out)
+
+    def test_fault_plus_budget_precedence(self):
+        for fault in ("ERROR", "PROTOCOL_ERROR"):
+            with self.subTest(fault=fault):
+                ws, project = self._workspace({"p1": ("Synthetic", {"v1": _card(), "v2": _card()})})
+                rows = (("v1", "ERROR", {"class": "SYNTAX"}),) if fault == "ERROR" else ()
+                spend = Mock(side_effect=[True, False])
+                out, _sm, _b, _p, _e = self._run(
+                    ws, project, spend=spend, engine=self._engine(*rows),
+                    budget={"used_today": 50, "limit": 50, "remaining": 0})
+                self.assertEqual(out["visuals"][0]["status"], fault)
+                self.assertEqual(out["visuals"][1]["status"], "BUDGET")
+                self.assertEqual((out["outcome"]["status"], out["outcome"]["code"]),
+                                 ("BLOCKED", "BUDGET"))
+                self.assertEqual(out["budget"],
+                                 {"used_today": 50, "limit": 50, "remaining": 0})
+                self.assertEqual(out["outcome"]["exit_code"], 3)
+                self._assert_reason_contract(out)
+
+    def test_partial_ok_control_unchanged(self):
+        visual = _visual([{"type": "TopN", "filter": {"From": [], "Where": [
+            {"Condition": {"In": {"Table": {}}}}]}}])
+        ws, project = self._workspace({"p1": ("Synthetic", {"v1": visual})})
+        out, _s, _b, _p, engine_mock = self._run(ws, project, engine=self._engine(("v1", "OK", {})))
+        self.assertEqual((out["visuals"][0]["status"], out["visuals"][0]["coverage"]),
+                         ("OK", "PARTIAL"))
+        self.assertEqual(out["outcome"]["code"], "INCONCLUSIVE_EVIDENCE")
+        self.assertIn("SUMMARIZECOLUMNS", engine_mock.call_args[0][1]["visuals"][0]["dax"])
+        self.assertEqual(out["budget"], {"used_today": 1, "limit": 50, "remaining": 49})
+        self._assert_reason_contract(out)
+
+    def test_evidence_additive_fields_and_privacy(self):
+        from pbz import evidence
+        base = {"verb": "smoke", "summary": {"executed": {"OK": 1, "EMPTY": 1},
+                                             "not_executed": {"UNSUPPORTED": 1}},
+                "visuals": [{"status": "OK", "coverage": "FULL"},
+                            {"status": "EMPTY", "coverage": "FULL"},
+                            {"status": "UNSUPPORTED", "coverage": "NONE"}]}
+        enriched = json.loads(json.dumps(base))
+        enriched["visuals"][1]["reason"] = "no_rows_returned"
+        enriched["visuals"][2]["reason"] = "opaque_visual"
+        enriched["budget"] = {"used_today": 2, "limit": 50, "remaining": 48}
+        self.assertEqual(evidence.summarize("smoke", None, base),
+                         evidence.summarize("smoke", None, enriched))
+        sentinel = "SENTINEL-N12"
+        ws, project = self._workspace({"p1": ("Synthetic", {
+            "v1": _table(_agg("Sales", sentinel, 99))})})
+        out, _s, _b, _p, _e = self._run(ws, project)
+        diagnostics = json.dumps({"reason": out["visuals"][0]["reason"], "budget": out["budget"]})
+        self.assertNotIn(sentinel, diagnostics)
 
 
 if __name__ == "__main__":

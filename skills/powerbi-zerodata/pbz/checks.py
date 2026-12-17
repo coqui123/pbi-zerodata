@@ -380,6 +380,14 @@ class _StateLock:
         return False
 
 
+def _counter(st: dict, kind: str) -> int:
+    """Persisted daily counter, refused unless an exact non-negative int (bool is not one)."""
+    value = st[kind]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PbzError("REFUSED", _STATE_MALFORMED)
+    return value
+
+
 def spend(ws, kind: str, n: int = 1) -> bool:
     """Charge n units of a daily disclosure budget (checks, probes, snapshot_queries, smoke). False when spent."""
     if isinstance(n, bool) or not isinstance(n, int) or n < 0:
@@ -389,11 +397,24 @@ def spend(ws, kind: str, n: int = 1) -> bool:
     with _StateLock(ws):
         st = _load_state(ws)
         key, default = DAILY[kind]
-        if st[kind] + n > int(budgets.get(key, default)):
+        used = _counter(st, kind)
+        if used + n > int(budgets.get(key, default)):
             return False
-        st[kind] += n
+        st[kind] = used + n
         _save_state(ws, st)
         return True
+
+
+def budget_status(ws, kind: str) -> dict:
+    """Read-only daily budget snapshot: used today, policy limit, remaining. Charges nothing."""
+    from . import policy as policy_mod
+    budgets = policy_mod.load(ws).get("budgets", {})
+    with _StateLock(ws):
+        st = _load_state(ws)
+        key, default = DAILY[kind]
+        used = _counter(st, kind)
+        limit = int(budgets.get(key, default))
+        return {"used_today": used, "limit": limit, "remaining": max(0, limit - used)}
 
 
 def _literal_values(toks) -> set[str]:
