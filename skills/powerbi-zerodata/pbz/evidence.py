@@ -399,10 +399,9 @@ def _migration(ws, key):
         if entry_i != len(bound):
             return "invalid", None, None
         prev, count, need = anchor, 0, man["chained_records_at_migration"]
+        checkpoint = prev if need == 0 else None
         for _path, _legacy, rest in view:
             for line in rest.split("\n"):
-                if count == need:
-                    break
                 if not line.strip():
                     continue
                 obj = json.loads(line)
@@ -410,7 +409,11 @@ def _migration(ws, key):
                     return "invalid", None, None
                 prev = obj["chain_mac"]
                 count += 1
-        if count != need or prev != man["chained_tip_at_migration"]:
+                if count == need:
+                    checkpoint = prev
+        # Every chained record currently present must authenticate, not
+        # only those up to the migration-time checkpoint.
+        if checkpoint is None or count < need or checkpoint != man["chained_tip_at_migration"]:
             return "invalid", None, None
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OSError, PbzError):
         return "invalid", None, None
@@ -1686,17 +1689,30 @@ def _freshness(statuses: list[str]) -> str:
 
 
 def _legacy_scope(scope: str) -> str:
-    """Closed scope prefix only: free text after it is never shown."""
+    """Closed scope prefix only: free text after it is never shown.
+
+    Anything outside the closed prefixes the validator can produce fails
+    closed to the fixed redaction token; no scope component is echoed.
+    """
     if scope in _FIXED_SCOPES:
         return scope
     for fixed in sorted(_FIXED_SCOPES, key=len, reverse=True):
         if scope.startswith(fixed + ":"):
             return fixed + ":" + _REDACTED
-    return scope.split(":", 1)[0] + ":" + _REDACTED
+    for fixed in ("synth-test", "review"):
+        if scope.startswith(fixed + ":"):
+            return fixed + ":" + _REDACTED
+    return _REDACTED
 
 
 _LEGACY_KEEP = {"outcome", "result", "status", "action", "coverage", "file"}
 _COUNT_MAPS = {"checks", "queries", "smoke", "counts"}
+_SUMMARY_KEYS = {"errors", "warnings", "outcome", "result", "tom", "validation",
+                 "action", "ready", "status", "executed", "health_errors",
+                 "unprocessed_tables", "checks", "ids", "id", "snapshot",
+                 "queries", "smoke", "partial_filters", "page", "coverage",
+                 "test", "file", "accepted", "counts", "spec_digest",
+                 "native_executed", "report_schema"}
 
 
 def _scrub(value):
@@ -1705,19 +1721,38 @@ def _scrub(value):
     if isinstance(value, list):
         return [_scrub(v) for v in value]
     if isinstance(value, dict):
-        return {k: _scrub(v) for k, v in value.items()}
+        return {(k if k in _SUMMARY_KEYS else _REDACTED): _scrub(v)
+                for k, v in value.items()}
     return value
+
+
+def _legacy_keep_value(key, value) -> bool:
+    """True only for the closed values the summary validator admits."""
+    if not isinstance(value, str):
+        return False
+    if key in ("outcome", "result", "status"):
+        return _verdict(value) == value
+    if key == "action":
+        return value in ("open", "reload")
+    if key == "coverage":
+        return value == "QUERY_ONLY"
+    if key == "file":
+        return value == "HANDOFF.md"
+    return False
 
 
 def _redact_summary(summary: dict) -> dict:
     """Legacy summary for display: closed-vocabulary strings stay, every other string is a fixed token."""
     out = {}
     for k, v in summary.items():
-        if k == "validation" and isinstance(v, dict):
-            out[k] = {vk: vv if _closed_str(vv, _VALIDATION) else _REDACTED for vk, vv in v.items()}
+        if k not in _SUMMARY_KEYS:
+            out[_REDACTED] = _scrub(v)
+        elif k == "validation" and isinstance(v, dict):
+            out[k] = {vk: (v[vk] if _closed_str(v[vk], _VALIDATION) else _REDACTED)
+                      for vk in ("tom", "report_schema") if vk in v}
         elif k in _COUNT_MAPS and _count_map(v):
             out[k] = dict(v)
-        elif k in _LEGACY_KEEP and isinstance(v, str):
+        elif k in _LEGACY_KEEP and _legacy_keep_value(k, v):
             out[k] = v
         else:
             out[k] = _scrub(v)
@@ -1889,7 +1924,9 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
     L += ["## Evidence", "", "| Stage | Status | Verb | When | Summary |", "|---|---|---|---|---|"]
     for e in out["evidence"]:
         cell = json.dumps(e.get('summary'), ensure_ascii=False) if e.get('summary') else ''
-        if e["status"] == "LEGACY_MIGRATED":
+        if e["status"] == "LEGACY_MIGRATED" or any(
+                item.get("status") == "LEGACY_MIGRATED"
+                for item in (e.get("items") or [])):
             cell = _md(cell)
         L.append(f"| {e['stage']} | {e['status']} | {e.get('verb', '')} | {e.get('when', '')} | {cell} |")
     L += ["", "### Evidence by scope", "", "| Stage | Scope | Freshness | Outcome |", "|---|---|---|---|"]

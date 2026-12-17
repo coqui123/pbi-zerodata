@@ -58,7 +58,8 @@ them as they are; it never rewrites, reorders, or deletes a ledger byte.
 Procedure (the human, in their own terminal):
 
 1. Back up first: copy `.pbz/evidence.jsonl`, `.pbz/evidence.d/`, `.pbz/evidence.chain.json` (if
-   present), and the private store key out of the workspace.
+   present), `.pbz/evidence.legacy-migration.json` (if present), and the private store key out of
+   the workspace.
 2. Run `pbz review --migrate-legacy-evidence`. Agents get `HUMAN_ONLY`. With `--accept` it is
    `BAD_REQUEST` before anything changes; migrate, read the packet, then accept in a separate run.
    `--interactions-spec` is read and checked before the migration.
@@ -99,10 +100,17 @@ holds legacy lines, and every segment after it, is never pruned. The active log 
 
 Integrity: any change to a bound prefix (one byte, whitespace, a deleted file), a blank-only
 remainder appended to a fully bound segment, a change to the authenticated manifest content or its
-MAC, to the index anchor, or to the chained records up to the migration checkpoint is
-`LEGACY_MIGRATION_MISMATCH`. The binding is content-addressed: moving a chained record across a
-file boundary without changing the authenticated record sequence is indistinguishable from
-rotation and is not detected. Then the chain is `BROKEN`, review is
+MAC, to the index anchor, or any change that invalidates authentication of a chained record
+currently present (before or after the migration checkpoint), including a torn or malformed
+appended line, is `LEGACY_MIGRATION_MISMATCH`. Legacy prefixes are byte-bound; chained records
+are authenticated by content, not byte-for-byte. The binding is content-addressed: moving a
+chained record across a file boundary without changing the authenticated record sequence is
+indistinguishable from rotation and is not detected. A chained sequence shorter than the
+migration-time checkpoint, or whose MAC at that checkpoint differs from the authenticated
+migration-time tip, is also `LEGACY_MIGRATION_MISMATCH`; only removal of a post-migration tail
+that preserves the checkpoint and leaves a valid chain can go undetected. On
+`LEGACY_MIGRATION_MISMATCH` the chain is
+`BROKEN`, review is
 `INCOMPLETE` with a fixed integrity note, no record counts (including earlier acceptances), every
 evidence append refuses before a key is created, and a new migration refuses.
 
@@ -125,9 +133,21 @@ reports the legacy ledger broken again, and chained evidence appended after migr
 recognized accepts, becomes unreadable again until the package is restored or the manual path is
 taken; preserved original bytes remain reviewable through that manual path.
 
+Guarantee limits: integrity begins at migration; the manifest proves the legacy bytes are the ones
+a human bound at migration time, not that legacy lines were honest when first written, which is why
+they never count as proof. Completeness of chained records appended after migration is not
+guaranteed: deleting a post-migration tail is the underlying ledger's inherited limitation.
+Deleting both the manifest and the legacy history beside a chained suffix that verifies from the
+anchor is indistinguishable from a ledger that never had legacy records. Atomic manifest
+publication does not establish power-loss durability. If publication fails after key creation, the
+retryable state is key present and manifest absent; re-running migration reuses that key. Starting
+fresh after archiving the evidence state aside reuses the existing private-store key when one is
+present, so new chained evidence stays verifiable under it; a new key is created only when no key
+file exists, and a present but unusable key is never replaced, it blocks until the original key
+context is restored.
+
 Threat model: the manifest proves the legacy bytes are the ones a human bound at migration time
-with this workspace's chain key. It does not prove legacy lines were honest when first written; that
-is why they never count as proof. Anyone who holds the chain key can forge a manifest, as they can
+with this workspace's chain key. Anyone who holds the chain key can forge a manifest, as they can
 forge chained records.
 
 ## Recipes: `pbz recipe run <file.json> [--param name=value]`
