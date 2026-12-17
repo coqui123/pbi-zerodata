@@ -1776,6 +1776,29 @@ def _snapshot_engine_error(res):
     return PbzError(_class_of(res.get("class"), _PY_CLASS) or "ENGINE_UNAVAILABLE")
 
 
+def _engine_version_error(ping):
+    # Finite-vocabulary labels only: engine-supplied ping values are never
+    # echoed raw into the diagnostic. The layout field renders missing or
+    # unrecognized (project-v1 passes the gate and cannot occur here); the
+    # version field renders 1 only for the exact bundled contract string.
+    layout = ping.get("snapshot_layout")
+    layout_label = "missing" if layout is None else "unrecognized"
+    version = ping.get("version")
+    if version is None:
+        version_label = "missing"
+    elif version == "1":
+        version_label = "1"
+    else:
+        version_label = "unrecognized"
+    return PbzError(
+        "ENGINE_VERSION",
+        "the pbz engine does not support project-scoped snapshots; "
+        "project-scoped snapshots require snapshot layout project-v1 "
+        "(bundled engine contract version 1); the engine reported snapshot "
+        f"layout {layout_label} and contract version {version_label}; "
+        "upgrade the engine")
+
+
 class _StampMismatch(Exception):
     """Carries a CORRUPT_STATE stamp failure out of the save success block
     without widening its recovery conversion to unrelated failures."""
@@ -1953,7 +1976,7 @@ def snapshot(ws, project, action: str, name: str, spec: dict | None) -> dict:
     if not ping.get("ok"):
         raise _snapshot_engine_error(ping)
     if ping.get("snapshot_layout") != "project-v1":
-        raise PbzError("ENGINE_VERSION", "the pbz engine does not support project-scoped snapshots; upgrade the engine")
+        raise _engine_version_error(ping)
     # Step 5: identity writes under the workspace identity lock.
     notes = []
     with identity.identity_lock(ws):
