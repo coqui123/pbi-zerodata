@@ -1590,10 +1590,10 @@ class LegacyMigrationTests(unittest.TestCase):
     def test_legacy_history_lists_every_record_beside_chained(self):
         first = _line("validate", "PARSED", "validate",
                       {"errors": 0, "warnings": 0, "outcome": "PASS"},
-                      ts="2026-01-02T03:04:05")
+                      ts="2026-01-05T03:04:05")
         second = _line("validate", "PARSED", "validate",
                        {"errors": 0, "warnings": 0, "outcome": "PASS"},
-                       ts="2026-01-03T03:04:05")
+                       ts="2026-01-06T03:04:05")
         chained = self._chained()
         body = (first + "\n" + second + "\n" + json.dumps(chained) + "\n").encode()
         self._write_active(body)
@@ -1602,14 +1602,14 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertEqual(review["legacy_evidence"]["records"], 2)
         items = review["legacy_evidence"]["items"]
         self.assertEqual(sorted(i["when"] for i in items),
-                         ["2026-01-02T03:04:05", "2026-01-03T03:04:05"])
+                         ["2026-01-05T03:04:05", "2026-01-06T03:04:05"])
         self.assertTrue(all(i["status"] == "LEGACY_MIGRATED" for i in items))
         parsed = self._stage(review, "PARSED")
         self.assertTrue(any(i["status"] == "CURRENT" for i in parsed["items"]))
         packet = "\n".join(self.packets)
         self.assertRegex(packet, r"\b2 migrated legacy records\b")
-        self.assertEqual(packet.count("2026-01-02T03:04:05"), 1)
-        self.assertEqual(packet.count("2026-01-03T03:04:05"), 1)
+        self.assertEqual(packet.count("2026-01-05T03:04:05"), 1)
+        self.assertEqual(packet.count("2026-01-06T03:04:05"), 1)
 
     def test_cli_flag_dispatches_migration_and_human_gate(self):
         body = (self._legacy() + "\n").encode()
