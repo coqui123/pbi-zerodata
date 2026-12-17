@@ -2976,8 +2976,8 @@ class BoundRefreshTests(unittest.TestCase):
             self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
         # Tamper with the bound legacy prefix: migration state becomes invalid.
         tampered = json.dumps({**legacy, "ts": "2026-01-02T03:04:06"}) + "\n"
-        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
-            handle.write(tampered)
+        with open(self._ledger_path(), "wb") as handle:
+            handle.write(tampered.encode("utf-8"))
         real_before = self._tree_bytes(self.root)
         mirror_before = self._tree_bytes(self.ws.mirror)
         with self._preflight_stub() as stub, self._packet_spy():
@@ -3204,8 +3204,8 @@ class BoundRefreshTests(unittest.TestCase):
                                    "tables", "T.tmdl")
         for target in (real_file, mirror_file):
             with self.subTest(target="real" if target == real_file else "mirror"):
-                original = open(target, encoding="utf-8").read()
-                mutated = original.replace("M = 1", "M = 7")
+                original = open(target, "rb").read()
+                mutated = original.replace(b"M = 1", b"M = 7")
                 snapshot = self._state_snapshot()
                 revs_before = self._revs()
                 state = {"fired": False}
@@ -3214,7 +3214,7 @@ class BoundRefreshTests(unittest.TestCase):
                                        mutated=mutated, state=state):
                     findings = real_run_stage(ws, project, stage, tm)
                     state["fired"] = True
-                    with open(target, "w", encoding="utf-8") as handle:
+                    with open(target, "wb") as handle:
                         handle.write(mutated)
                     return findings
 
@@ -3228,11 +3228,11 @@ class BoundRefreshTests(unittest.TestCase):
                     # Expected state: only the injected target mutation differs.
                     expected = self._state_snapshot()
                     rel = os.path.relpath(target, self.root)
-                    self.assertEqual(expected["real"][rel], mutated.encode("utf-8"))
+                    self.assertEqual(expected["real"][rel], mutated)
                     expected["real"][rel] = snapshot["real"][rel]
                     if target == mirror_file:
                         mrel = os.path.relpath(target, self.ws.mirror)
-                        self.assertEqual(expected["mirror"][mrel], mutated.encode("utf-8"))
+                        self.assertEqual(expected["mirror"][mrel], mutated)
                         expected["mirror"][mrel] = snapshot["mirror"][mrel]
                     self.assertEqual(expected, snapshot)
                     revs_after = self._revs()
@@ -3243,7 +3243,7 @@ class BoundRefreshTests(unittest.TestCase):
                         self.assertNotEqual(revs_after[0], revs_before[0])
                         self.assertEqual(revs_after[1], revs_before[1])
                 finally:
-                    with open(target, "w", encoding="utf-8") as handle:
+                    with open(target, "wb") as handle:
                         handle.write(original)
 
     # -- fixture 9 and CLI -------------------------------------------------
@@ -3320,8 +3320,14 @@ class BoundRefreshTests(unittest.TestCase):
         before = self._ledger_bytes()
         out = self._review_out()
         self.assertNotIn("bound_refresh", out)
-        self.assertEqual(json.dumps(out, sort_keys=True), '{"changes": [], "changes_total": 0, "changes_truncated": false, "classes": {}, "coverage": {"external_consumers": "none registered", "human_from_static": false, "human_visual_review": "NOT_RUN", "runtime_from_static": false, "static_contract": false}, "edits_unknown": false, "evidence": [{"items": [], "stage": "PARSED", "status": "NOT_RUN"}, {"items": [{"scope": "push", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}], "stage": "BOUND", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}, {"items": [], "stage": "LOADED", "status": "NOT_RUN"}, {"items": [], "stage": "EXECUTED", "status": "NOT_RUN"}, {"items": [], "stage": "STATIC_CONTRACT", "status": "NOT_RUN"}, {"items": [], "stage": "SYNTHETIC", "status": "NOT_RUN"}, {"items": [], "stage": "HANDOFF", "status": "NOT_RUN"}, {"items": [], "stage": "HUMAN_ACCEPTED", "status": "NOT_RUN"}], "file": "pbz-workspace/REVIEW.md", "next": [], "packet": "pbz-workspace/REVIEW.md", "pending_edits": false, "project": "Canary", "revision": {"mirror": "m25cff153894b", "real": "rd4171d314513"}, "suggested_tests": [], "verb": "review"}')
-        self.assertEqual(self.packets[-1], '# Review packet: Canary\n\nRevision: mirror `m25cff153894b`, real files `rd4171d314513`. Pending edits: no.\n\nNo pending edits since the last pull or push.\n\n## Evidence\n\n| Stage | Status | Verb | When | Summary |\n|---|---|---|---|---|\n| PARSED | NOT_RUN |  |  |  |\n| BOUND | CURRENT | push | 2026-01-02T03:04:05 | {"result": "PUSHED", "errors": 0, "tom": true, "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"} |\n| LOADED | NOT_RUN |  |  |  |\n| EXECUTED | NOT_RUN |  |  |  |\n| STATIC_CONTRACT | NOT_RUN |  |  |  |\n| SYNTHETIC | NOT_RUN |  |  |  |\n| HANDOFF | NOT_RUN |  |  |  |\n| HUMAN_ACCEPTED | NOT_RUN |  |  |  |\n\n### Evidence by scope\n\n| Stage | Scope | Freshness | Outcome |\n|---|---|---|---|\n| BOUND | push | CURRENT | PASS |\n\n## Coverage\n\n- External consumers: none registered\n- Human visual review: NOT_RUN (`pbz review --accept` in a terminal)\n\nReal-data evidence above is verdicts only (counts and ids); values never enter this packet.\n')
+        # Revision fingerprints differ by platform line endings in the
+        # synthetic fixture; normalize them, everything else is byte-exact.
+        rendered = json.dumps(out, sort_keys=True).replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        packet = self.packets[-1].replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        self.assertEqual(rendered, '{"changes": [], "changes_total": 0, "changes_truncated": false, "classes": {}, "coverage": {"external_consumers": "none registered", "human_from_static": false, "human_visual_review": "NOT_RUN", "runtime_from_static": false, "static_contract": false}, "edits_unknown": false, "evidence": [{"items": [], "stage": "PARSED", "status": "NOT_RUN"}, {"items": [{"scope": "push", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}], "stage": "BOUND", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}, {"items": [], "stage": "LOADED", "status": "NOT_RUN"}, {"items": [], "stage": "EXECUTED", "status": "NOT_RUN"}, {"items": [], "stage": "STATIC_CONTRACT", "status": "NOT_RUN"}, {"items": [], "stage": "SYNTHETIC", "status": "NOT_RUN"}, {"items": [], "stage": "HANDOFF", "status": "NOT_RUN"}, {"items": [], "stage": "HUMAN_ACCEPTED", "status": "NOT_RUN"}], "file": "pbz-workspace/REVIEW.md", "next": [], "packet": "pbz-workspace/REVIEW.md", "pending_edits": false, "project": "Canary", "revision": {"mirror": "m25cff153894b", "real": "rd4171d314513"}, "suggested_tests": [], "verb": "review"}')
+        self.assertEqual(packet, '# Review packet: Canary\n\nRevision: mirror `m25cff153894b`, real files `rd4171d314513`. Pending edits: no.\n\nNo pending edits since the last pull or push.\n\n## Evidence\n\n| Stage | Status | Verb | When | Summary |\n|---|---|---|---|---|\n| PARSED | NOT_RUN |  |  |  |\n| BOUND | CURRENT | push | 2026-01-02T03:04:05 | {"result": "PUSHED", "errors": 0, "tom": true, "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"} |\n| LOADED | NOT_RUN |  |  |  |\n| EXECUTED | NOT_RUN |  |  |  |\n| STATIC_CONTRACT | NOT_RUN |  |  |  |\n| SYNTHETIC | NOT_RUN |  |  |  |\n| HANDOFF | NOT_RUN |  |  |  |\n| HUMAN_ACCEPTED | NOT_RUN |  |  |  |\n\n### Evidence by scope\n\n| Stage | Scope | Freshness | Outcome |\n|---|---|---|---|\n| BOUND | push | CURRENT | PASS |\n\n## Coverage\n\n- External consumers: none registered\n- Human visual review: NOT_RUN (`pbz review --accept` in a terminal)\n\nReal-data evidence above is verdicts only (counts and ids); values never enter this packet.\n')
         self.assertEqual(self._ledger_bytes(), before)
 
     # -- fixture 11 --------------------------------------------------------
