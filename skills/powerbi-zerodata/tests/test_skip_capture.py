@@ -390,10 +390,23 @@ class SkipCaptureTests(unittest.TestCase):
                 serial_inventory(changed)
 
     def test_declared_skips_match_approved_inventory(self):
+        # R06-1: approvals are structured {test, reason} records. APPROVED_WINDOWS
+        # stays in observed PBZ_SKIP string form for the report fixtures above.
         declared = json.loads((MANIFEST.parent / 'offline_skips.json').read_text())['windows']
+        structured = {
+            suite: sorted(
+                (json.loads(line.removeprefix('PBZ_SKIP ')) for line in skips),
+                key=lambda record: (record['test'], record['reason']))
+            for suite, skips in APPROVED_WINDOWS.items()}
         self.assertEqual(
-            {suite: sorted(skips) for suite, skips in declared.items()},
-            {suite: sorted(skips) for suite, skips in APPROVED_WINDOWS.items()})
+            {suite: sorted(records, key=lambda record: (
+                record.get('test', ''), record.get('reason', ''))
+                if isinstance(record, dict) else ('', str(record)))
+             for suite, records in declared.items()},
+            structured)
+        for records in declared.values():
+            for record in records:
+                self.assertEqual(set(record), {'test', 'reason'})
 
     def test_bare_skip_line_still_captured(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'), contextlib.redirect_stdout(io.StringIO()):

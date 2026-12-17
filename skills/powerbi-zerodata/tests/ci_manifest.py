@@ -2,6 +2,8 @@
 import hashlib
 import collections
 import json
+import math
+import os
 import re
 import subprocess
 import tempfile
@@ -28,6 +30,164 @@ def control_path(path):
 
 
 BASELINE = TESTS / 'offline_baseline.json'
+
+def finite_number(value):
+    """True for a non-bool int/float with a finite value (R04-1 shared check)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return isinstance(value, int) or math.isfinite(value)
+
+
+def _weight(entry):
+    """The suite's allocation weight, defaulting to 1 when absent (R03-1).
+
+    A present weight must be a finite, non-bool number greater than zero;
+    bool/NaN/inf/string/non-positive weights are refused naming the suite.
+    """
+    if 'weight' not in entry:
+        return 1
+    weight = entry['weight']
+    if not finite_number(weight) or weight <= 0:
+        raise ValueError(
+            f"invalid weight for suite {entry.get('id')!r}: {weight!r} "
+            '(weight must be a finite number greater than zero)')
+    try:
+        return float(weight)
+    except OverflowError:
+        raise ValueError(
+            f"invalid weight for suite {entry.get('id')!r}: {weight!r} "
+            '(weight must be a finite number greater than zero)') from None
+
+
+def _argv_problem(argv):
+    if not isinstance(argv, list) or not argv:
+        return 'argv must be a non-empty list of non-empty strings'
+    for index, item in enumerate(argv):
+        if not isinstance(item, str) or not item:
+            return f'argv[{index}] must be a non-empty string'
+    return None
+
+
+def _inventory_rows(rows, label):
+    if not isinstance(rows, list):
+        raise ValueError(f'{label}: suites must be a list of rows')
+    seen = set()
+    for index, row in enumerate(rows):
+        where = f'{label}: suites[{index}]'
+        if not isinstance(row, dict):
+            raise ValueError(f'{where} must be an object with id and argv')
+        if set(row) != {'id', 'argv'}:
+            raise ValueError(
+                f'{where} keys must be exactly id and argv, '
+                f'got {sorted(row)}')
+        if not isinstance(row['id'], str) or not row['id'].strip():
+            raise ValueError(f'{where}.id must be a non-empty string')
+        if row['id'] in seen:
+            raise ValueError(f'{where}.id duplicates suite id {row["id"]!r}')
+        seen.add(row['id'])
+        problem = _argv_problem(row['argv'])
+        if problem:
+            raise ValueError(f'{where}.{problem}')
+    return rows
+
+
+def validate_inventory_doc(doc, label):
+    """Frozen contract for offline_additions/offline_baseline docs (R07-5).
+
+    Shape, exact keys and id uniqueness only; row counts are inventory
+    evidence, never a validator constraint. Returns the document unchanged.
+    """
+    expected = ({'description', 'suites'} if 'baseline' in label
+                else {'suites'})
+    if not isinstance(doc, dict):
+        raise ValueError(f'{label}: document must be an object')
+    if set(doc) != expected:
+        raise ValueError(
+            f'{label}: keys must be exactly {sorted(expected)}, '
+            f'got {sorted(doc)}')
+    if 'description' in expected and not isinstance(doc['description'], str):
+        raise ValueError(f'{label}: description must be a string')
+    _inventory_rows(doc['suites'], label)
+    return doc
+
+
+def validate_suites_doc(rows):
+    """Frozen contract for the offline_suites.json document (R07-5)."""
+    label = 'offline_suites.json'
+    if not isinstance(rows, list):
+        raise ValueError(f'{label}: document must be a list of suite rows')
+    seen = set()
+    for index, row in enumerate(rows):
+        where = f'{label}: row {index}'
+        if not isinstance(row, dict):
+            raise ValueError(f'{where} must be an object')
+        keys = set(row)
+        if keys not in ({'argv', 'engine', 'id', 'windows'},
+                        {'argv', 'engine', 'id', 'windows', 'weight'}):
+            raise ValueError(
+                f'{where} keys must be exactly argv, engine, id, windows '
+                f'plus optional weight, got {sorted(keys)}')
+        if not isinstance(row['id'], str) or not row['id'].strip():
+            raise ValueError(f'{where}.id must be a non-empty string')
+        if row['id'] in seen:
+            raise ValueError(f'{where}.id duplicates suite id {row["id"]!r}')
+        seen.add(row['id'])
+        problem = _argv_problem(row['argv'])
+        if problem:
+            raise ValueError(f'{where}.{problem}')
+        for field in ('windows', 'engine'):
+            if not isinstance(row[field], bool):
+                raise ValueError(f'{where}.{field} must be a boolean')
+        if 'weight' in row:
+            try:
+                _weight(row)
+            except ValueError as error:
+                raise ValueError(f'{label}: row {index}: {error}') from error
+    return rows
+
+
+def validate_posix_doc(doc):
+    """Frozen contract for the posix_tests.json document (R07-5)."""
+    label = 'posix_tests.json'
+    if not isinstance(doc, dict):
+        raise ValueError(f'{label}: document must be an object')
+    if set(doc) != {'tests', 'exceptions'}:
+        raise ValueError(
+            f'{label}: keys must be exactly exceptions and tests, '
+            f'got {sorted(doc)}')
+    tests = doc['tests']
+    if not isinstance(tests, list):
+        raise ValueError(f'{label}: tests must be a list of test IDs')
+    seen = set()
+    for index, test_id in enumerate(tests):
+        if not isinstance(test_id, str) or not test_id.strip():
+            raise ValueError(f'{label}: tests[{index}] must be a non-empty string')
+        if test_id in seen:
+            raise ValueError(f'{label}: tests[{index}] duplicates test id {test_id!r}')
+        seen.add(test_id)
+    exceptions = doc['exceptions']
+    if not isinstance(exceptions, list):
+        raise ValueError(f'{label}: exceptions must be a list of records')
+    exception_ids = set()
+    for index, record in enumerate(exceptions):
+        where = f'{label}: exceptions[{index}]'
+        if not isinstance(record, dict):
+            raise ValueError(f'{where} must be an object')
+        if set(record) != {'id', 'owner', 'rationale'}:
+            raise ValueError(
+                f'{where} keys must be exactly id, owner, rationale, '
+                f'got {sorted(record)}')
+        for field in ('id', 'owner', 'rationale'):
+            if not isinstance(record[field], str) or not record[field].strip():
+                raise ValueError(f'{where}.{field} must be a non-empty string')
+        if record['id'] in exception_ids:
+            raise ValueError(f'{where}.id duplicates exception id {record["id"]!r}')
+        exception_ids.add(record['id'])
+        if record['id'] in seen:
+            raise ValueError(
+                f'{where}.id {record["id"]!r} must not also appear in tests')
+    return doc
+
 
 
 def validate(entries, tests=TESTS):
@@ -59,8 +219,7 @@ def validate(entries, tests=TESTS):
             raise ValueError(e['id'] + ' must be engine-free')
         if script.name == 'test_engine.py' and not (e['engine'] and e['windows']):
             raise ValueError('engine-offline requires engine and windows')
-        if e.get('weight', 1) <= 0:
-            raise ValueError('weight must be positive')
+        _weight(e)
         scripts.append(script.name)
     actual = set(scripts)
     if actual != expected:
@@ -82,25 +241,40 @@ def validate(entries, tests=TESTS):
 
 
 def load(path=MANIFEST):
-    return validate(json.loads(Path(path).read_text(encoding='utf-8')))
+    # R07-5: the raw document is shape-validated before validate() adds its
+    # registration checks (and before controls() can add source keys).
+    return validate(validate_suites_doc(
+        json.loads(Path(path).read_text(encoding='utf-8'))))
 
 
 def allocate(entries, count):
-    if count < 1:
-        raise ValueError('shard count must be positive')
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError(f'shard count must be a positive int, got {count!r}')
     groups, weights = [[] for _ in range(count)], [0.0] * count
-    for entry in sorted(entries, key=lambda e: (-e.get('weight', 1), e['id'])):
+    for entry in sorted(entries, key=lambda e: (-_weight(e), e['id'])):
         slot = min(range(count), key=lambda n: (weights[n], n))
         groups[slot].append(entry)
-        weights[slot] += entry.get('weight', 1)
+        weights[slot] += _weight(entry)
     return groups
 
 
 def controls(entries, path=None, check_scripts=True):
     """Explicit expected-failure experiments; the normal manifest stays frozen."""
-    if not path:
+    # R07-5 path boundary: None or '' means no controls, a list is the
+    # records themselves ([] is zero controls), a string/PathLike is loaded;
+    # any other value (False, 0, ...) is refused instead of bypassing checks.
+    if path is None or path == '':
         return entries, {}
-    records = path if isinstance(path, list) else json.loads(control_path(path).read_text(encoding='utf-8'))
+    if isinstance(path, list):
+        records = path
+        if not records:
+            return entries, {}
+    elif isinstance(path, (str, os.PathLike)):
+        records = json.loads(control_path(path).read_text(encoding='utf-8'))
+    else:
+        raise ValueError(
+            f'failure controls path must be None, a list of records, or a '
+            f'path, got {path!r}')
     result = {e['id']: dict(e) for e in entries}
     expected = {}
 
@@ -126,6 +300,10 @@ def controls(entries, path=None, check_scripts=True):
         if name in seen:
             fail(index, record, 'duplicate control id')
         seen.add(name)
+        unknown = sorted(set(record) - {'id', 'purpose', 'reason', 'exit_code',
+                                        'argv', 'script', 'revision', 'sha256'})
+        if unknown:
+            fail(index, record, f'unknown keys {unknown}')
         if record.get('purpose') not in ('historical', 'injected'):
             fail(index, record, 'purpose must be historical or injected')
         if not isinstance(record.get('reason'), str) or not record['reason']:

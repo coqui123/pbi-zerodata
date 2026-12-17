@@ -5,6 +5,9 @@ using TOM = Microsoft.AnalysisServices.Tabular;
 
 namespace PbzEngine;
 
+/// <summary>E13-1 decision over the requested refresh tables.</summary>
+internal enum RefreshTablesDecision { UnknownObject, Unsupported, Execute }
+
 /// <summary>
 /// refresh (v1.1): the engine never refreshes data partitions. Power BI Desktop refuses external refreshes of M
 /// partitions (its Power Query session is not available to external clients and it raises a modal error), so data
@@ -18,6 +21,24 @@ namespace PbzEngine;
 public static class Refresh
 {
     const int SourceCalculated = 2, SourceCalculationGroup = 7;
+
+    /// <summary>
+    /// E13-1: two passes over the resolved tables. An unknown table wins over
+    /// an unsupported one whatever the request order (UNKNOWN_OBJECT
+    /// precedence is deliberate); only then is the unsupported check applied
+    /// to the full set. A table with no partitions is unsupported.
+    /// </summary>
+    internal static RefreshTablesDecision DecideRefreshTables(
+        IReadOnlyList<(string Name, bool Exists, IReadOnlyList<int> PartitionSourceTypes)> tables)
+    {
+        foreach (var t in tables)
+            if (!t.Exists) return RefreshTablesDecision.UnknownObject;
+        foreach (var t in tables)
+            if (t.PartitionSourceTypes.Count == 0
+                || t.PartitionSourceTypes.Any(p => p is not (SourceCalculated or SourceCalculationGroup)))
+                return RefreshTablesDecision.Unsupported;
+        return RefreshTablesDecision.Execute;
+    }
 
     public static JsonObject Run(Req req, Ctx ctx)
     {
@@ -34,13 +55,22 @@ public static class Refresh
             if (tables != null)
             {
                 if (tables.Count == 0) throw new BadRequestException("tables must not be empty");
-                foreach (var t in tables)
-                {
-                    var tm = conn.Meta.FindTable(t) ?? throw new EngineException(ErrorClass.UNKNOWN_OBJECT, "refresh table not found");
-                    if (tm.Partitions.Count == 0 || tm.Partitions.Any(p => p.SourceType is not (SourceCalculated or SourceCalculationGroup)))
-                        return Ctx.Ok("refresh", new JsonObject { ["status"] = "UNSUPPORTED" });
-                    if (!names.Contains(tm.Name)) names.Add(tm.Name);
-                }
+                // E13-1: resolve every table first, then decide over the full
+                // set, so a mixed unknown/unsupported list refuses the same
+                // way in either order.
+                var resolved = tables.Select(t => conn.Meta.FindTable(t)).ToList();
+                var decision = DecideRefreshTables(tables.Select((t, i) => (
+                    Name: t,
+                    Exists: resolved[i] != null,
+                    PartitionSourceTypes: (IReadOnlyList<int>)(
+                        resolved[i]?.Partitions.Select(p => p.SourceType).ToList()
+                        ?? new List<int>()))).ToList());
+                if (decision == RefreshTablesDecision.UnknownObject)
+                    throw new EngineException(ErrorClass.UNKNOWN_OBJECT, "refresh table not found");
+                if (decision == RefreshTablesDecision.Unsupported)
+                    return Ctx.Ok("refresh", new JsonObject { ["status"] = "UNSUPPORTED" });
+                foreach (var tm in resolved)
+                    if (!names.Contains(tm!.Name)) names.Add(tm.Name);
             }
             Allow(candidates, dbName);
             if (names.Count == 0)

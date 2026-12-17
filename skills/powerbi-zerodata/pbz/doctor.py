@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -1423,7 +1424,36 @@ def get_branch_protection(repo_root: Path | None, branch: str | None, branch_rea
     return _res("unknown", "NOT_FOUND")
 
 
-def _parse_skip_records(lines: list) -> tuple[Counter | None, bool]:
+def _parse_skip_records(records: list) -> tuple[Counter | None, bool]:
+    """Approved offline_skips.json records for one suite (R06-1).
+
+    Approvals are structured {"test": ..., "reason": ...} objects with
+    exactly those keys and non-empty string values; a record-supplied
+    suite override, a duplicate approval, or a legacy serialized
+    "PBZ_SKIP {...}" string is a parse error. Observed sidecar lines keep
+    their string form and go through _parse_observed_skip_records.
+    """
+    if not isinstance(records, list):
+        return None, False
+    out: Counter = Counter()
+    for record in records:
+        if (not isinstance(record, dict)
+                or set(record) != {"test", "reason"}
+                or not isinstance(record["test"], str)
+                or not record["test"].strip()
+                or not isinstance(record["reason"], str)
+                or not record["reason"].strip()):
+            return None, False
+        key = json.dumps({"test": record["test"], "reason": record["reason"]},
+                         sort_keys=True)
+        if key in out:
+            return None, False
+        out[key] += 1
+    return out, True
+
+
+def _parse_observed_skip_records(lines: list) -> tuple[Counter | None, bool]:
+    """Observed sidecar skip lines, in their unchanged PBZ_SKIP form."""
     out: Counter = Counter()
     for line in lines:
         if not isinstance(line, str):
@@ -1442,6 +1472,74 @@ def _parse_skip_records(lines: list) -> tuple[Counter | None, bool]:
         except (ValueError, TypeError):
             return None, False
     return out, True
+
+
+def _valid_suites_doc(listed) -> bool:
+    """Local duplicate of the offline_suites.json contract (R07-5).
+
+    Production code does not import from tests/, so the shape check the
+    test-side validator enforces is repeated here: a non-empty list of
+    rows with exactly argv/engine/id/windows plus optional weight,
+    unique non-empty IDs, non-empty argv of non-empty strings, boolean
+    requirements, and a finite positive weight when present.
+    """
+    if not isinstance(listed, list) or not listed:
+        return False
+    seen = set()
+    for row in listed:
+        if not isinstance(row, dict):
+            return False
+        if set(row) not in ({"argv", "engine", "id", "windows"},
+                            {"argv", "engine", "id", "windows", "weight"}):
+            return False
+        if not isinstance(row["id"], str) or not row["id"].strip():
+            return False
+        if row["id"] in seen:
+            return False
+        seen.add(row["id"])
+        argv = row["argv"]
+        if (not isinstance(argv, list) or not argv
+                or any(not isinstance(item, str) or not item for item in argv)):
+            return False
+        if not isinstance(row["windows"], bool) or not isinstance(row["engine"], bool):
+            return False
+        if "weight" in row:
+            weight = row["weight"]
+            if (isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                    or (isinstance(weight, float)
+                        and not math.isfinite(weight))
+                    or weight <= 0):
+                return False
+    return True
+
+
+def _valid_posix_doc(doc) -> bool:
+    """Local duplicate of the posix_tests.json contract (R07-5)."""
+    if not isinstance(doc, dict) or set(doc) != {"tests", "exceptions"}:
+        return False
+    tests = doc["tests"]
+    if not isinstance(tests, list):
+        return False
+    seen = set()
+    for test_id in tests:
+        if not isinstance(test_id, str) or not test_id.strip() or test_id in seen:
+            return False
+        seen.add(test_id)
+    exceptions = doc["exceptions"]
+    if not isinstance(exceptions, list):
+        return False
+    exception_ids = set()
+    for record in exceptions:
+        if not isinstance(record, dict) or set(record) != {"id", "owner", "rationale"}:
+            return False
+        if any(not isinstance(record[field], str) or not record[field].strip()
+               for field in ("id", "owner", "rationale")):
+            return False
+        if record["id"] in exception_ids or record["id"] in seen:
+            return False
+        exception_ids.add(record["id"])
+    return True
 
 
 def _lane_from_os_string(value: str) -> str | None:
@@ -1575,16 +1673,14 @@ def _serial_skip_status(serial_doc, candidate_dir: Path, approved_for_plat: dict
         return _res(approved_count, sum(observed.values()), "unknown", "MISSING_SUITES")
 
     expected: Counter = Counter()
-    for suite_id, lines in approved_for_plat.items():
-        if not isinstance(suite_id, str) or not isinstance(lines, list):
+    for suite_id, records in approved_for_plat.items():
+        if not isinstance(suite_id, str):
             return _res(approved_count, None, "mismatch", "PARSE_ERROR")
-        for line in lines:
-            if not isinstance(line, str):
-                return _res(approved_count, None, "mismatch", "PARSE_ERROR")
-            item = _canonical_skip(line)
-            if not item:
-                return _res(approved_count, None, "mismatch", "PARSE_ERROR")
-            expected[(suite_id, item)] += 1
+        suite_counter, ok = _parse_skip_records(records)
+        if not ok or suite_counter is None:
+            return _res(approved_count, None, "mismatch", "PARSE_ERROR")
+        for item, count in suite_counter.items():
+            expected[(suite_id, item)] += count
 
     sidecars = _list_sidecar_files(candidate_dir)
     if sidecars is None:
@@ -1784,15 +1880,9 @@ def get_skips_status(
                 listed = json.loads(suites_path.read_text(encoding="utf-8"), object_pairs_hook=_json_object)
             except (OSError, ValueError, UnicodeDecodeError):
                 return _res(_count_for(determined), None, "unknown", "PARSE_ERROR")
-            if not isinstance(listed, list) or not listed:
+            if not _valid_suites_doc(listed):
                 return _res(_count_for(determined), None, "unknown", "PARSE_ERROR")
-            required_ids = []
-            for entry in listed:
-                if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
-                    return _res(_count_for(determined), None, "unknown", "PARSE_ERROR")
-                required_ids.append(entry["id"])
-            if len(required_ids) != len(set(required_ids)):
-                return _res(_count_for(determined), None, "unknown", "PARSE_ERROR")
+            required_ids = [entry["id"] for entry in listed]
         return _serial_skip_status(
             serial_doc, candidate_dir, data.get(compare_platform, {}), _count_for(determined), expected_sha, compare_platform, required_ids,
             expected_run=expected_run,
@@ -1886,7 +1976,7 @@ def get_skips_status(
             lines = f.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
             return _res(approved_count, None, "mismatch", "PARSE_ERROR")
-        s_counter, ok = _parse_skip_records(lines)
+        s_counter, ok = _parse_observed_skip_records(lines)
         if not ok or s_counter is None:
             return _res(approved_count, None, "mismatch", "PARSE_ERROR")
         observed_by_suite[suite_name] = s_counter
@@ -2030,12 +2120,13 @@ def _posix_lane_report(candidate_dir: Path | None, skill_dir: Path | None = None
         return {"status": "unknown", "reason": "NOT_RUN", "lane": "posix"}
     base = skill_dir or Path(__file__).resolve().parents[1]
     try:
-        expected_doc = json.loads((base / "tests" / "posix_tests.json").read_text(encoding="utf-8"))
+        expected_doc = json.loads((base / "tests" / "posix_tests.json").read_text(encoding="utf-8"), object_pairs_hook=_json_object)
         report = json.loads((candidate_dir / "posix.json").read_text(encoding="utf-8"), object_pairs_hook=_json_object)
     except (OSError, ValueError, UnicodeDecodeError):
         return {"status": "unknown", "reason": "PARSE_ERROR", "lane": "posix"}
-    expected = expected_doc.get("tests") if isinstance(expected_doc, dict) else None
-    return posix_exemption_status(report, expected if isinstance(expected, list) else None)
+    if not _valid_posix_doc(expected_doc):
+        return {"status": "unknown", "reason": "PARSE_ERROR", "lane": "posix"}
+    return posix_exemption_status(report, expected_doc["tests"])
 
 
 def evaluate_ci_outcome(ci_data: dict) -> str:

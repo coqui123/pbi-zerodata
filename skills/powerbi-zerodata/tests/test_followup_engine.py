@@ -71,6 +71,34 @@ class EngineRequestTests(unittest.TestCase):
         self.assertEqual(json.loads(seen["input"].decode("utf-8")), {"name": "Ok", "n": 1.5})
         self.assertNotIn(b"NaN", seen["input"])
 
+    def test_deeply_nested_request_is_bad_request_and_is_not_sent(self):
+        # S01-2: json.dumps raises RecursionError (not TypeError/ValueError) on
+        # deep nesting; it must collapse to BAD_REQUEST, engine never runs.
+        payload: dict = {}
+        cursor = payload
+        for _ in range(20000):
+            cursor["x"] = {}
+            cursor = cursor["x"]
+        exe = Path(self._touch())
+        with patch.object(engine, "ENGINE_EXE", exe), \
+                patch.object(engine.subprocess, "run", side_effect=AssertionError("engine ran")):
+            out = engine.call("perf", payload)
+        self.assertEqual(out, {"ok": False, "verb": "perf", "class": "BAD_REQUEST"})
+
+    def test_deeply_nested_request_missing_exe_is_engine_unavailable(self):
+        # S01-2 precedence pin: serialization stays after the exe check, so a
+        # missing exe wins over the deep-nesting serialization failure.
+        payload: dict = {}
+        cursor = payload
+        for _ in range(20000):
+            cursor["x"] = {}
+            cursor = cursor["x"]
+        missing = Path(tempfile.gettempdir()) / "pbz-engine-definitely-missing.exe"
+        with patch.object(engine, "ENGINE_EXE", missing), \
+                patch.object(engine.subprocess, "run", side_effect=AssertionError("engine ran")):
+            out = engine.call("perf", payload)
+        self.assertEqual(out, {"ok": False, "verb": "perf", "class": "ENGINE_UNAVAILABLE"})
+
     def _touch(self) -> str:
         handle = tempfile.NamedTemporaryFile(prefix="pbz-engine-", delete=False)
         handle.close()
