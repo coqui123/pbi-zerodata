@@ -1171,6 +1171,22 @@ class LauncherRecoveryTests(unittest.TestCase):
             self.assertIsNone(desktop._ps("synthetic"))
         self.assertEqual(popen_calls, [self.REAL_PWSH])
 
+    def test_candidate_creation_failure_after_timeout_never_advances(self):
+        popen_calls = []
+        now = [1000.0]
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(PermissionError, winerror=5)
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            now[0] += 61
+            raise self._exc(PermissionError, winerror=5)
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop.time, "monotonic", lambda: now[0]), \
+                patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            self.assertIsNone(desktop._ps("synthetic"))
+        self.assertEqual(popen_calls, [self.REAL_PWSH])
+
     def test_communicate_failure_is_terminal(self):
         popen_calls = []
         def fake_run(cmd, capture_output=True, timeout=None):
