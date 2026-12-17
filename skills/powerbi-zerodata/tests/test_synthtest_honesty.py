@@ -106,6 +106,43 @@ class SynthtestHonestyTests(unittest.TestCase):
         self.assertEqual(bad["queries"], [])
         self.assertEqual(self.calls, {"query": 0, "info": 0})
 
+    def test_malformed_saved_query_records_are_not_comparable(self):
+        info = {"seed": 1, "rows": 20, "profile": "standard"}
+        gold = {"id": "q", "dax": "EVALUATE ROW()", "columns": ["v"], "rows": [[1]]}
+        doc = {"model_hash": synthtest.model_hash(self.project), "synth": info}
+        self._mark(datetime.now().isoformat())
+        cases = {
+            "short-row": {"rows": [[]]},
+            "string-row": {"rows": ["1"]},
+            "nested-cell": {"rows": [[{"value": 1}]]},
+            "bad-keys": {"keys": ["missing"]},
+        }
+        with patch("pbz.synthtest.QUERY", self._counted_query):
+            self._save("valid", dict(doc, queries=[gold]))
+            self.assertEqual(synthtest.run(self.ws, self.project, "valid")["result"], "SAME")
+            self.assertEqual(self.calls["query"], 1)
+            for name, malformed in cases.items():
+                with self.subTest(case=name):
+                    self._save(name, dict(doc, queries=[dict(gold, **malformed)]))
+                    self.calls["query"] = 0
+                    out = synthtest.run(self.ws, self.project, name)
+                    self.assertEqual(self.calls["query"], 0)
+                    self.assertEqual(out, {
+                        "verb": "synth-test", "action": "run", "name": name,
+                        "result": "NOT_COMPARABLE", "summary": {}, "tolerance": 1e-9,
+                        "queries": [], "data": "synthetic", "note": "saved envelope is malformed",
+                    })
+
+    def test_list_reports_array_document_as_unreadable(self):
+        self._save("valid", {"synth": {"seed": 1, "rows": 20}, "queries": []})
+        expected = {"verb": "synth-test", "action": "list", "tests": [
+            {"name": "valid", "saved": None, "queries": 0, "seed": 1, "rows": 20},
+        ]}
+        self.assertEqual(synthtest.list_(self.ws), expected)
+        self._save("array", [])
+        expected["tests"].insert(0, {"name": "array", "error": "unreadable"})
+        self.assertEqual(synthtest.list_(self.ws), expected)
+
     def test_invalid_and_stale_builds_are_not_comparable(self):
         doc = {"name": "q", "model_hash": synthtest.model_hash(self.project),
                "synth": {"seed": 1, "rows": 20, "profile": "standard"},

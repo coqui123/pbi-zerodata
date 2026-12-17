@@ -2907,5 +2907,58 @@ class MirrorTxnRestoreHonestyTests(unittest.TestCase):
             "completed")
 
 
+class JournalEntryShapeTests(unittest.TestCase):
+    def test_malformed_entries_are_invalid_and_recovery_leaves_bytes_unchanged(self):
+        for case in ("missing-before", "missing-data", "data-before-mismatch",
+                     "missing-backup", "applied-wrong-type"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                ws = common.Workspace(os.path.join(root, "ws"))
+                ws.private = os.path.join(root, "private")
+                project = common.Project(ws, "Mini")
+                os.makedirs(ws.mirror)
+                rel = "Mini.SemanticModel/definition/tables/Sales.tmdl"
+                before, after = b"table Sales\n", b"table Sales\n\tmeasure M = 1\n"
+                if case == "missing-backup":
+                    target = os.path.join(ws.root, rel)
+                    common.replace_bytes(target, before, root=ws.root)
+                    directory, journal = mirror._begin_transaction(
+                        ws, project, "tx1", [("workspace", rel, common.sha(after))])
+                    del journal["entries"][0]["backup"]
+                else:
+                    target = os.path.join(ws.mirror, rel)
+                    directory = os.path.join(mirror._transaction_dir(ws, project), "tx1")
+                    os.makedirs(directory)
+                    entry = {"scope": "mirror", "path": rel, "before": common.sha(before),
+                             "after": common.sha(after), "data": base64.b64encode(before).decode("ascii")}
+                    if case == "missing-before":
+                        del entry["before"]
+                    elif case == "missing-data":
+                        del entry["data"]
+                    elif case == "data-before-mismatch":
+                        entry["data"] = None
+                    else:
+                        entry["applied"] = 42
+                    journal = {"version": 1, "kind": "mirror_edit", "state": "APPLYING",
+                               "entries": [entry]}
+                common.replace_bytes(target, after, root=ws.root)
+                with open(os.path.join(directory, "journal.json"), "w", encoding="utf-8") as handle:
+                    json.dump(journal, handle)
+                # Public recovery keeps this coordination file even on refusal.
+                with open(os.path.join(os.path.dirname(directory), ".commit-lock.recover"), "wb") as handle:
+                    handle.write(b"\0")
+                trees = (ws.root, ws.mirror, ws.private)
+                before_trees = [file_map(tree) for tree in trees]
+                pending = mirror.pending_recovery(ws, project)
+                with patch.object(mirror.desktop, "find_instance", return_value=None):
+                    outcome = mirror.recover(ws, project, "tx1")
+                self.assertEqual(
+                    (pending, outcome, [file_map(tree) for tree in trees]),
+                    ([{"id": "tx1", "state": "INVALID"}],
+                     {"verb": "recover", "result": "RECOVERY_REQUIRED",
+                      "transactions": [{"id": "tx1", "result": "RECOVERY_REQUIRED"}]},
+                     before_trees),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

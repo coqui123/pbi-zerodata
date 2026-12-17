@@ -294,7 +294,7 @@ def main() -> int:
     grow_to_fit_scenarios(check)
     scoped_edit_guard_scenarios(check)
     scan_disclosure(check)
-    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests):
+    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
         res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         for test_case, tb in res.failures + res.errors:
@@ -4293,6 +4293,67 @@ class UnsafeDiffRenderTests(_UnsafeMirrorTestBase):
                         with open(fpath, encoding="utf-8", errors="replace") as handle:
                             content = handle.read()
                         self.assertNotIn(secret, content, f"canary {secret!r} leaked into {fpath}")
+
+
+
+class PersistedLoaderShapeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = common.Workspace(os.path.join(tmp.name, "ws"))
+        self.ws.private = os.path.join(tmp.name, "private")
+        self.project = common.Project(self.ws, "Mini")
+        os.makedirs(self.ws.mirror)
+        self.manifest = mirror.manifest_path(self.ws, self.project)
+
+    def test_load_manifest_refuses_malformed_content(self):
+        for case, text in (
+            ("invalid-json", "{not json"),
+            ("array-root", "[1, 2]"),
+            ("string-root", '"x"'),
+            ("files-list", '{"files": []}'),
+            ("entry-non-dict", '{"files": {"sample.tmdl": 42}}'),
+            ("real-missing", '{"files": {"sample.tmdl": {}}}'),
+            ("real-wrong-type", '{"files": {"sample.tmdl": {"real": 42}}}'),
+        ):
+            with self.subTest(case=case):
+                write(self.manifest, text)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror.load_manifest(self.ws, self.project)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+
+    def test_load_manifest_preserves_empty_and_missing(self):
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+        write(self.manifest, "{}")
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+
+    def test_persisted_loaders_refuse_array_roots_and_nested_strings(self):
+        from pbz import requirements, synthtest, unused
+
+        ws, project = self.ws, self.project
+        loaders = (
+            ("mirror", self.manifest, "files", lambda: mirror.load_manifest(ws, project),
+             ("REFUSED", "manifest is malformed")),
+            ("unused", os.path.join(ws.mirror, unused.TRASH, "shape-probe", "manifest.json"),
+             "files", lambda: unused.restore(ws, project, "shape-probe"),
+             ("INVALID", "restore point is unreadable")),
+            ("synth-test", synthtest._path(ws, "shape-probe"), "synth", lambda: synthtest.list_(ws), None),
+            ("requirements", requirements._path(ws, project), "tasks", lambda: requirements.status(ws, project),
+             ("REFUSED", "requirement ledger is malformed")),
+        )
+        for name, path, member, load, refusal in loaders:
+            for case, doc in (("array-root", [{"shape": "probe"}]),
+                              ("nested-string", {member: "shape-probe"})):
+                with self.subTest(loader=name, case=case):
+                    write(path, json.dumps(doc))
+                    if refusal is None:
+                        self.assertEqual(load(), {"verb": "synth-test", "action": "list",
+                                                  "tests": [{"name": "shape-probe", "error": "unreadable"}]})
+                    else:
+                        with self.assertRaises(common.PbzError) as caught:
+                            load()
+                        self.assertEqual((caught.exception.code, caught.exception.detail), refusal)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ Run: python tests/test_repair_props_atomic.py
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -170,6 +171,47 @@ class RepairPropsAtomicTests(unittest.TestCase):
             self.assertIn("page.json", caught.exception.detail)
             self.assertNotIn("Expecting", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_malformed_nested_documents_refuse_apply_and_dry_run(self):
+        cases = {
+            "pages/p1/visuals/v1/visual.json": {"name": "v1", "visual": {"query": False}},
+            "pages/p1/page.json": {"name": "p1", "visualInteractions": [{"source": [], "target": "v1"}]},
+            "pages/pages.json": {"pageOrder": ""},
+            "bookmarks/bookmarks.json": {"items": [{"children": 0}]},
+            "bookmarks/b1.bookmark.json": {"options": []},
+        }
+        for document, body in cases.items():
+            for dry in (False, True):
+                with self.subTest(document=document, dry_run=dry):
+                    ws, project = self._project()
+                    path = os.path.join(project.mirror_report, "definition", document)
+                    _write(path, json.dumps(body))
+                    before = _bytes(ws.mirror)
+                    rel = os.path.relpath(path, ws.mirror).replace(os.sep, "/")
+                    try:
+                        with self.assertRaises(PbzError) as caught:
+                            repair.run(ws, project, dry_run=dry, fields=True)
+                        self.assertEqual((caught.exception.code, caught.exception.detail), ("REFUSED", rel))
+                    finally:
+                        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_non_object_bookmark_item_refuses_with_or_without_stale_item(self):
+        for case, items in (("sole", ["junk"]), ("mixed", ["junk", {"name": "stale"}])):
+            for dry in (False, True):
+                with self.subTest(case=case, dry_run=dry):
+                    ws, project = self._project()
+                    tables = Path(project.mirror_model) / "definition" / "tables"
+                    _write(str(tables / "Sales.tmdl"), SALES.replace("\t\tformatString: #,0\n", ""))
+                    document = "bookmarks/bookmarks.json"
+                    _write(os.path.join(project.mirror_report, "definition", document),
+                           json.dumps({"items": items}))
+                    before = _bytes(ws.mirror)
+                    try:
+                        with self.assertRaises(PbzError) as caught:
+                            repair.run(ws, project, dry_run=dry)
+                        self.assertEqual((caught.exception.code, caught.exception.detail), ("REFUSED", document))
+                    finally:
+                        self.assertEqual(_bytes(ws.mirror), before)
 
 
 if __name__ == "__main__":

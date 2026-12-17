@@ -209,6 +209,79 @@ _VISUAL_SCHEMA = (
     "visualContainer/2.4.0/schema.json")
 
 
+class PrivateDisclosureLoadTests(unittest.TestCase):
+    def setUp(self):
+        self.private = self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_malformed_token_maps_are_refused(self):
+        token = "«pii#1»"
+        record = {"label": "pii", "kind": "raw", "raws": {"pbir_full": "synthetic"}}
+        valid = {"version": 1, "next": {"pii": 1}, "keys": {"fixture": token},
+                 "tokens": {token: record}}
+        cases = [
+            ("invalid-json", b"{"),
+            ("invalid-utf8", b"\xff"),
+        ]
+        malformed = [
+            ("list-root", []), ("string-root", "map"), ("null-root", None),
+            ("missing-version", {key: valid[key] for key in ("next", "tokens", "keys")}),
+            ("missing-keys", {key: valid[key] for key in ("version", "next", "tokens")}),
+            ("bad-next", dict(valid, next=[])),
+            ("bad-tokens", dict(valid, tokens=[])),
+            ("bad-keys", dict(valid, keys=[])),
+            ("key-value", dict(valid, keys={"fixture": 1})),
+            ("non-dict-record", dict(valid, tokens={token: "record"})),
+            ("record-label", dict(valid, tokens={token: dict(record, label=1)})),
+            ("record-kind", dict(valid, tokens={token: dict(record, kind=None)})),
+            ("non-dict-raws", dict(valid, tokens={token: dict(record, raws=[])})),
+            ("raw-value", dict(valid, tokens={token: dict(record, raws={"pbir_full": 1})})),
+        ]
+        for version in (None, True, "1", 1.0, 2):
+            malformed.append((f"version-{version!r}", dict(valid, version=version)))
+        for counter in (True, "1", 1.0, -1, 0):
+            malformed.append((f"counter-{counter!r}", dict(valid, next={"pii": counter})))
+        cases.extend((case, json.dumps(data).encode("utf-8")) for case, data in malformed)
+        with patch.object(dpapi, "read_protected",
+                          return_value=json.dumps(valid).encode("utf-8")):
+            loaded = tokens.TokenMap(self.private)
+            self.assertEqual(loaded.data, valid)
+        for case, raw in cases:
+            with self.subTest(case=case), patch.object(dpapi, "read_protected", return_value=raw):
+                with self.assertRaises(PbzError) as caught:
+                    tokens.TokenMap(self.private)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "token map could not be read")
+
+    def test_malformed_classifier_records_are_refused(self):
+        col = "People[Owner]"
+        valid = {"type": "string", "class": "sensitive", "hmacs": [], "word_hmacs": []}
+        cases = (
+            ("non-dict-record", "record"),
+            ("non-string-type", dict(valid, type=1)),
+            ("non-string-class", dict(valid, **{"class": True})),
+            ("string-hmacs", dict(valid, hmacs="abc")),
+            ("non-string-hmac", dict(valid, hmacs=[1])),
+            ("string-word-hmacs", dict(valid, word_hmacs="abc")),
+            ("non-string-word-hmac", dict(valid, word_hmacs=[1])),
+        )
+        stored = {"index.json": json.dumps({"columns": {col: valid}}).encode("utf-8"),
+                  "categories.bin": b"{}"}
+        with patch.object(dpapi, "unprotect", return_value=b"{}"), \
+                patch.object(dpapi, "load_key", return_value=b"k" * 32):
+            loaded = Classifier(None, self.private, {"sensitive_columns": [col]}, stored=stored)
+            self.assertEqual(loaded.index["columns"], {col: valid})
+        for case, record in cases:
+            stored = {"index.json": json.dumps({"columns": {col: record}}).encode("utf-8"),
+                      "categories.bin": b"{}"}
+            with self.subTest(case=case), \
+                    patch.object(dpapi, "unprotect", return_value=b"{}"), \
+                    patch.object(dpapi, "load_key", return_value=b"k" * 32):
+                with self.assertRaises(PbzError) as caught:
+                    Classifier(None, self.private, {"sensitive_columns": [col]}, stored=stored)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "private index could not be read")
+
+
 class Round15ClassifierTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2013,6 +2086,44 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
             with self.subTest(candidate=candidate[:40]):
                 with self.assertRaises(ValueError):
                     tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
+
+    def test_decode_map_invalid_surrogate_pairs_match_json_and_offsets(self):
+        for raw in (r"x\uD800\u0041z", r"x\uDBFF\uFFFFz"):
+            with self.subTest(raw=raw):
+                self.assertEqual(tokens._decode_map(raw), (json.loads(f'"{raw}"'), [0, 1, 7, 13, 14]))
+
+    def test_decode_map_valid_astral_pair_matches_json_and_offsets(self):
+        raw = r"x\uD83D\uDE00z"
+        self.assertEqual(tokens._decode_map(raw), (json.loads(f'"{raw}"'), [0, 1, 13, 14]))
+
+    def test_2130_free_text_screened_after_invalid_surrogate_pair(self):
+        email = "synthetic@example.com"
+        body = ledger_visual()
+        body["visual"]["query"]["description"] = f"decode-map-placeholder reach {email} today"
+        for pair in (r"\uD800\u0041", r"\uDBFF\uFFFF"):
+            with self.subTest(pair=pair):
+                original = visual_text(body).replace("decode-map-placeholder", pair)
+                output = self.tokenize(original)
+                description = json.loads(output)["visual"]["query"]["description"]
+                self.assertNotIn(email, output)
+                self.assertRegex(
+                    description,
+                    r"\A" + re.escape(json.loads(f'"{pair}"'))
+                    + r" reach «pii#[1-9][0-9]*» today\Z")
+
+    def test_2130_deneb_values_screened_after_invalid_surrogate_pair(self):
+        inline = "synthetic-inline-value"
+        body = ledger_visual()
+        value = "'" + json.dumps({"description": "decode-map-placeholder",
+                                  "data": {"values": [{"name": inline}]}}) + "'"
+        body["filterConfig"] = {"filters": [ledger_filter("Account", value)]}
+        original = visual_text(body).replace("decode-map-placeholder", r"\uD800\u0041")
+        output = self.tokenize(original)
+        site = self.account_site(json.loads(output))
+        self.assertNotIn(inline, output)
+        expected = value.replace("decode-map-placeholder", json.loads(r'"\uD800\u0041"'))
+        prefix, suffix = expected.split(json.dumps([{"name": inline}]))
+        self.assertRegex(site, r"\A" + re.escape(prefix) + r"«payload:deneb#[1-9][0-9]*»" + re.escape(suffix) + r"\Z")
 
     def test_2130_deneb_trailing_newline_matches_twin(self):
         # Twin (2.10.0, base walk): LIT_RE accepts the value as a string literal before the
