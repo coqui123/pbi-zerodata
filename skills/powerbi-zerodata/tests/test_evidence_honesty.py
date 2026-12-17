@@ -1752,9 +1752,12 @@ class LegacyMigrationTests(unittest.TestCase):
         review.assert_not_called()
         self.assertFalse(os.path.lexists(self._manifest()))
 
-        def review_after_migration(ws, project, accept=False):
+        def review_after_migration(ws, project, accept=False,
+                                   legacy_migration=None):
             self.assertTrue(os.path.lexists(self._manifest()))
             self.assertEqual(evidence.verify_chain(ws)["chain"], "OK")
+            self.assertEqual(legacy_migration["result"], "MIGRATED")
+            self.assertEqual(legacy_migration["scope"], "workspace")
             return {"verb": "review"}
 
         with patch("pbz.cli._is_human", return_value=True), \
@@ -2342,6 +2345,182 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertIn(r'{"note": "a\|b\`c&lt;d&gt;"}', rendered)
         self.assertNotIn('{"note": "a|b`c<d>"}', rendered)
         self.assertEqual(evidence._md("a\\b|c"), r"a\\b\|c")
+
+    # -- amendment 8: Unicode blankness, segment position, section 7 gaps --
+    def _evidence_snapshot(self):
+        state = {}
+        for base, _dirs, names in os.walk(self.ws.pbz_dir):
+            for name in names:
+                if name == "evidence.lock":
+                    continue
+                path = os.path.join(base, name)
+                with open(path, "rb") as handle:
+                    state[os.path.relpath(path, self.ws.pbz_dir)] = \
+                        handle.read()
+        state["key"] = (open(self._key_path(), "rb").read()
+                        if os.path.lexists(self._key_path()) else None)
+        state["active_exists"] = os.path.lexists(self._active())
+        return state
+
+    def _assert_rejected_everywhere(self, before):
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        entries, _skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        self.assertEqual(self._evidence_snapshot(), before)
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+        with self.assertRaises(PbzError) as caught:
+            evidence.record(self.ws, self.project, "validate", None,
+                            {"findings": [], "ok": True})
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+
+    def test_unicode_blank_remainder_invalid_in_rotated_segment(self):
+        remainders = ["\u00a0".encode("utf-8"), b"\x1c",
+                      "\u2003".encode("utf-8")]
+        for terminated in (True, False):
+            for remainder in remainders:
+                if not terminated:
+                    remainder = b"\n" + remainder
+                for active in ("empty", "missing", "later"):
+                    with self.subTest(terminated=terminated,
+                                      remainder=remainder, active=active):
+                        self.setUp()
+                        body = self._legacy().encode()
+                        if terminated:
+                            body += b"\n"
+                        self._write_active(body)
+                        self.assertEqual(self._migrate()["result"],
+                                         "MIGRATED")
+                        with open(self._active(), "ab") as handle:
+                            handle.write(remainder)
+                        segment = evidence._rotate(self.ws)
+                        if active == "empty":
+                            with open(self._active(), "wb") as handle:
+                                handle.write(b"")
+                        elif active == "later":
+                            # Migrated segment is neither only nor last.
+                            self._write_segment("0009.jsonl", b"\n")
+                            with open(self._active(), "wb") as handle:
+                                handle.write(b"")
+                        else:
+                            self.assertFalse(os.path.lexists(self._active()))
+                        with open(segment, "rb") as handle:
+                            self.assertEqual(handle.read(), body + remainder)
+                        self._assert_rejected_everywhere(
+                            self._evidence_snapshot())
+
+    def test_blank_remainder_missing_active_and_separator_control(self):
+        # Terminated prefix plus extra LF, rotated, no active log yet:
+        # still invalid everywhere. Separator control: valid.
+        for terminated, chain in ((True, "BROKEN"), (False, "OK")):
+            with self.subTest(terminated=terminated):
+                self.setUp()
+                body = self._legacy().encode()
+                if terminated:
+                    body += b"\n"
+                self._write_active(body)
+                self.assertEqual(self._migrate()["result"], "MIGRATED")
+                with open(self._active(), "ab") as handle:
+                    handle.write(b"\n")
+                evidence._rotate(self.ws)
+                self.assertFalse(os.path.lexists(self._active()))
+                if chain == "BROKEN":
+                    self._assert_rejected_everywhere(
+                        self._evidence_snapshot())
+                else:
+                    self.assertEqual(
+                        evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_nothing_to_migrate_empty_and_rotated_current_format(self):
+        self._write_active(b"")
+        before = self._evidence_snapshot()
+        self.assertEqual(self._migrate()["result"], "NOTHING_TO_MIGRATE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+        self.setUp()
+        first = self._chained()
+        second = self._chained(prev=first["chain_mac"])
+        self._write_segment("0001.jsonl",
+                            (json.dumps(first) + "\n").encode())
+        self._write_active((json.dumps(second) + "\n").encode())
+        before = self._evidence_snapshot()
+        self.assertEqual(self._migrate()["result"], "NOTHING_TO_MIGRATE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_migration_commits_then_review_fails_retry_already(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence"]
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.review",
+                   side_effect=PbzError("REFUSED", "packet failed")) as rev:
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        rev.assert_called_once()
+        self.assertTrue(os.path.lexists(self._manifest()))
+        manifest_before = open(self._manifest(), "rb").read()
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry",
+                   return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.handoff.accept_generated", return_value=False):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertIn("Migration result: ALREADY_MIGRATED",
+                      "\n".join(self.packets).splitlines())
+        self.assertEqual(open(self._manifest(), "rb").read(),
+                         manifest_before)
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_missing_key_chained_suffix_refuses_without_writes(self):
+        chained = self._chained()
+        body = (self._legacy() + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        os.remove(self._key_path())
+        before = self._evidence_snapshot()
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_cli_migration_metadata_reaches_packet(self):
+        self._write_active((self._legacy() + "\n").encode())
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence"]
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry",
+                   return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.handoff.accept_generated", return_value=False):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        lines = "\n".join(self.packets).splitlines()
+        self.assertIn("Migration result: MIGRATED", lines)
+        self.assertIn("Migration scope: workspace", lines)
 
     def test_cli_flag_registered(self):
         # parser_only returns the argument parser without dispatching.
