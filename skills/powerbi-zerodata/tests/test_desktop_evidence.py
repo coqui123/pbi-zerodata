@@ -972,4 +972,375 @@ class HandoffTests(unittest.TestCase):
             [row({"MISMATCH": 1}), row({"MATCH": 1})], mirror_rev=rev, spec_digest=digest))
 
 
+class LauncherRecoveryTests(unittest.TestCase):
+    """PKG-N-13: PowerShell launcher recovery after classified launch failure."""
+
+    REAL_PWSH = r"C:\Program Files\PowerShell\7\pwsh.exe"
+    SYSTEM32 = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+    def _exc(self, cls, winerror=None, errno=None):
+        exc = cls("synthetic launch failure")
+        if winerror is not None:
+            exc.winerror = winerror
+        if errno is not None:
+            exc.errno = errno
+        return exc
+
+    def _proc(self, stdout=b"[]", returncode=0):
+        return SimpleNamespace(stdout=stdout, stderr=b"", returncode=returncode)
+
+    def _popen_ok(self, calls, output=b"[]", returncode=0):
+        def fake_popen(cmd, stdout=None, stderr=None):
+            calls.append(list(cmd))
+            proc = SimpleNamespace(returncode=returncode)
+            proc.communicate = lambda timeout=None: (output, b"")
+            proc.kill = lambda: None
+            return proc
+        return fake_popen
+
+    def _patch_recovery(self, candidates):
+        return patch.object(desktop, "_is_windows", return_value=True, create=True), \
+            patch.object(desktop, "_resolve_recovery_candidates",
+                         return_value=list(candidates), create=True)
+
+    def test_concurrent_alias_failure_recovers(self):
+        import threading
+        popen_calls = []
+        barrier = threading.Barrier(4, timeout=10)
+        def fake_run(cmd, capture_output=True, timeout=None):
+            if cmd[0] == "pwsh":
+                raise self._exc(PermissionError, winerror=5)
+            raise AssertionError(f"unexpected bare launch {cmd!r}")
+        def fake_popen(cmd, stdout=None, stderr=None):
+            barrier.wait()
+            popen_calls.append(list(cmd))
+            proc = SimpleNamespace(returncode=0)
+            proc.communicate = lambda timeout=None: (b'[{"ProcessId": 7, "CommandLine": "synthetic"}]', b"")
+            proc.kill = lambda: None
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        results, errors = [], []
+        def worker():
+            try:
+                results.append(desktop.processes())
+            except Exception as exc:  # collected and asserted below
+                errors.append(exc)
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads: t.start()
+            for t in threads: t.join(15)
+            for t in threads: self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [[{"pid": 7, "cmd": "synthetic"}]] * 4)
+        self.assertEqual([c[0] for c in popen_calls], [self.REAL_PWSH] * 4)
+
+    def test_baseline_success_never_recovers(self):
+        calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            calls.append(list(cmd))
+            return self._proc(b"ok")
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver as resolve, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+            self.assertEqual(desktop._ps("synthetic"), "ok")
+            self.assertEqual(desktop._ps("synthetic"), "ok")
+        self.assertEqual([c[0] for c in calls], ["pwsh", "pwsh"])
+        resolve.assert_not_called()
+
+    def test_working_path_powershell_never_recovers(self):
+        calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            calls.append(cmd[0])
+            if cmd[0] == "pwsh":
+                raise self._exc(FileNotFoundError, winerror=2)
+            return self._proc(b"ps51")
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver as resolve, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+            self.assertEqual(desktop._ps("synthetic"), "ps51")
+        self.assertEqual(calls, ["pwsh", "powershell"])
+        resolve.assert_not_called()
+
+    def test_both_bare_names_missing_recovers_to_fixed_install(self):
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(FileNotFoundError, winerror=2)
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=self._popen_ok(popen_calls, output=b"recovered")):
+            self.assertEqual(desktop._ps("synthetic"), "recovered")
+        self.assertEqual([c[0] for c in popen_calls], [self.REAL_PWSH])
+
+    def test_errno_only_and_conflicting_winerror_never_recover(self):
+        for exc in (self._exc(PermissionError, errno=13),
+                    self._exc(PermissionError, winerror=999),
+                    self._exc(OSError, errno=2)):
+            win, resolver = self._patch_recovery([self.REAL_PWSH])
+            with win, resolver as resolve, \
+                    patch.object(desktop.subprocess, "run", side_effect=exc), \
+                    patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+                self.assertIsNone(desktop._ps("synthetic"))
+            resolve.assert_not_called()
+
+    def test_non_windows_never_recovers(self):
+        with patch.object(desktop, "_is_windows", return_value=False, create=True), \
+                patch.object(desktop.subprocess, "run",
+                             side_effect=self._exc(PermissionError, winerror=5)), \
+                patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+            self.assertIsNone(desktop._ps("synthetic"))
+
+    def test_nonzero_and_timeout_never_recover(self):
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver as resolve, \
+                patch.object(desktop.subprocess, "run", return_value=self._proc(b"", 1)), \
+                patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+            self.assertIsNone(desktop._ps("synthetic"))
+        resolve.assert_not_called()
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver as resolve, \
+                patch.object(desktop.subprocess, "run",
+                             side_effect=desktop.subprocess.TimeoutExpired("pwsh", 60)), \
+                patch.object(desktop.subprocess, "Popen", side_effect=AssertionError("no recovery")):
+            self.assertIsNone(desktop._ps("synthetic"))
+        resolve.assert_not_called()
+
+    def test_classifier_shapes(self):
+        for winerror in (2, 3, 5, 193, 1920, 267):
+            self.assertTrue(desktop._is_launch_failure(self._exc(OSError, winerror=winerror)))
+        self.assertFalse(desktop._is_launch_failure(self._exc(OSError, errno=13)))
+        self.assertFalse(desktop._is_launch_failure(self._exc(OSError, winerror=999)))
+        self.assertFalse(desktop._is_launch_failure(ValueError("x")))
+        exc = self._exc(PermissionError, winerror=5)
+        exc.__context__ = desktop.subprocess.TimeoutExpired("pwsh", 60)
+        self.assertFalse(desktop._is_launch_failure(exc))
+
+    def test_resolver_order_eligibility_and_dedupe(self):
+        env = {
+            "PATH": r"C:\Users\synthetic\AppData\Local\Microsoft\WindowsApps;"
+                    r'"C:\Tools";relative;C:relative;\rooted;\\server\share\bin;C:\Tools',
+            "ProgramFiles": r"C:\Program Files",
+            "SystemRoot": r"C:\Windows",
+        }
+        existing = {
+            r"c:\users\synthetic\appdata\local\microsoft\windowsapps\pwsh.exe",
+            r"c:\users\synthetic\appdata\local\microsoft\windowsapps\powershell.exe",
+            r"relative\pwsh.exe", r"c:relative\pwsh.exe", r"\rooted\pwsh.exe",
+            r"c:\tools\pwsh.exe", r"\\server\share\bin\pwsh.exe",
+            r"c:\program files\powershell\7\pwsh.exe",
+            r"c:\tools\powershell.exe",
+            r"c:\windows\system32\windowspowershell\v1.0\powershell.exe",
+        }
+        got = desktop._resolve_recovery_candidates(
+            env, lambda p: p.lower() in existing)
+        self.assertEqual(got, [r"C:\Tools\pwsh.exe", r"\\server\share\bin\pwsh.exe",
+                               r"C:\Program Files\PowerShell\7\pwsh.exe",
+                               r"C:\Tools\powershell.exe", self.SYSTEM32])
+
+    def test_resolver_never_raises_on_bad_env(self):
+        self.assertEqual(desktop._resolve_recovery_candidates({}, lambda p: True), [])
+        def boom(p):
+            raise OSError("synthetic")
+        self.assertEqual(desktop._resolve_recovery_candidates(
+            {"PATH": r"C:\Tools"}, boom), [])
+
+    def test_candidate_creation_failure_advances_only_when_classified(self):
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(PermissionError, winerror=5)
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            if cmd[0] == self.REAL_PWSH:
+                raise self._exc(PermissionError, winerror=5)
+            proc = SimpleNamespace(returncode=0)
+            proc.communicate = lambda timeout=None: (b"second", b"")
+            proc.kill = lambda: None
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            self.assertEqual(desktop._ps("synthetic"), "second")
+        self.assertEqual(popen_calls, [self.REAL_PWSH, self.SYSTEM32])
+        popen_calls.clear()
+        def fake_popen_unclassified(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            raise self._exc(PermissionError, winerror=999)
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen_unclassified):
+            self.assertIsNone(desktop._ps("synthetic"))
+        self.assertEqual(popen_calls, [self.REAL_PWSH])
+
+    def test_communicate_failure_is_terminal(self):
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(PermissionError, winerror=5)
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            proc = SimpleNamespace(returncode=None)
+            def communicate(timeout=None):
+                raise self._exc(PermissionError, winerror=5)
+            proc.communicate = communicate
+            proc.kill = lambda: None
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            self.assertIsNone(desktop._ps("synthetic"))
+        self.assertEqual(popen_calls, [self.REAL_PWSH])
+
+    def _close_project(self):
+        return SimpleNamespace(name="Synthetic")
+
+    def test_close_alias_failure_delivers_exactly_once(self):
+        deliveries = []
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            if "CloseMainWindow" in cmd[-1]:
+                raise self._exc(PermissionError, winerror=5)
+            return self._proc(b"")
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(list(cmd))
+            deliveries.append(cmd[-1])
+            proc = SimpleNamespace(returncode=0)
+            proc.communicate = lambda timeout=None: (b"", b"")
+            proc.kill = lambda: None
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH])
+        with win, resolver, patch.object(desktop, "find_instance", return_value={"pid": 7}), \
+                patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            result = desktop.close(self._close_project(), wait=0)
+        self.assertEqual(result["result"], "CLOSED")
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual([c[0] for c in popen_calls], [self.REAL_PWSH])
+
+    def test_close_kill_path_error_never_redelivers(self):
+        # Baseline fake records one delivery, consumes the effective
+        # timeout, then raises the kill-path PermissionError shape.
+        for wait in (0, 5):
+            deliveries = []
+            now = [1000.0]
+            def fake_run(cmd, capture_output=True, timeout=None):
+                if "CloseMainWindow" in cmd[-1]:
+                    deliveries.append(cmd[-1])
+                    now[0] += timeout
+                    raise self._exc(PermissionError, winerror=5)
+                return self._proc(b"alive")
+            win, resolver = self._patch_recovery([self.REAL_PWSH])
+            with win, resolver as resolve, \
+                    patch.object(desktop.time, "monotonic", lambda: now[0]), \
+                    patch.object(desktop.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
+                    patch.object(desktop, "find_instance", return_value={"pid": 7}), \
+                    patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                    patch.object(desktop.subprocess, "Popen",
+                                 side_effect=AssertionError("no recovery")):
+                result = desktop.close(self._close_project(), wait=wait)
+            self.assertEqual(len(deliveries), 1)
+            resolve.assert_not_called()
+            self.assertIn(result["result"], ("WAITING_ON_DIALOG", "UNKNOWN"))
+
+    def test_concurrent_real_resolver(self):
+        import threading
+        env = {"PATH": r"C:\Tools", "SystemRoot": r"C:\Windows"}
+        existing = {r"c:\tools\pwsh.exe"}
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            raise self._exc(PermissionError, winerror=5)
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            proc = SimpleNamespace(returncode=0)
+            proc.communicate = lambda timeout=None: (b"[]", b"")
+            proc.kill = lambda: None
+            return proc
+        real_resolver = desktop._resolve_recovery_candidates
+        barrier = threading.Barrier(4, timeout=10)
+        seen = set()
+        seen_lock = threading.Lock()
+        def synced_isfile(path):
+            ident = threading.get_ident()
+            with seen_lock:
+                first = ident not in seen
+                seen.add(ident)
+            if first:
+                barrier.wait()
+            return path.lower() in existing
+        results, errors = [], []
+        def worker():
+            try:
+                results.append(desktop.processes())
+            except Exception as exc:
+                errors.append(exc)
+        with patch.object(desktop, "_is_windows", return_value=True, create=True), \
+                patch.object(desktop, "_resolve_recovery_candidates",
+                             side_effect=lambda environ, isfile: real_resolver(
+                                 env, synced_isfile), create=True), \
+                patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads: t.start()
+            for t in threads: t.join(15)
+            for t in threads: self.assertFalse(t.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [[]] * 4)
+        self.assertEqual(popen_calls, [r"C:\Tools\pwsh.exe"] * 4)
+
+    def test_close_recovery_communicate_timeout_never_redelivers(self):
+        deliveries = []
+        popen_calls = []
+        def fake_run(cmd, capture_output=True, timeout=None):
+            if "CloseMainWindow" in cmd[-1]:
+                raise self._exc(PermissionError, winerror=5)
+            return self._proc(b"alive")
+        def fake_popen(cmd, stdout=None, stderr=None):
+            popen_calls.append(cmd[0])
+            deliveries.append(cmd[-1])
+            proc = SimpleNamespace(returncode=None)
+            state = {"calls": 0, "kills": 0}
+            popen_calls.append(state)
+            def communicate(timeout=None):
+                state["calls"] += 1
+                if state["calls"] == 1:
+                    raise desktop.subprocess.TimeoutExpired(cmd, timeout)
+                return (b"", b"")
+            proc.communicate = communicate
+            def kill():
+                state["kills"] += 1
+                raise self._exc(PermissionError, winerror=5)
+            proc.kill = kill
+            return proc
+        win, resolver = self._patch_recovery([self.REAL_PWSH, self.SYSTEM32])
+        with win, resolver, patch.object(desktop, "find_instance", return_value={"pid": 7}), \
+                patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+            result = desktop.close(self._close_project(), wait=0)
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(popen_calls[0], self.REAL_PWSH)
+        self.assertEqual(len(popen_calls), 2)
+        self.assertGreaterEqual(popen_calls[1]["calls"], 1)
+        self.assertEqual(popen_calls[1]["kills"], 1)
+        self.assertEqual(result["result"], "WAITING_ON_DIALOG")
+
+    def test_close_both_bare_names_fnf_winerror_gate(self):
+        for winerror, expect_recovery in ((2, True), (None, False)):
+            deliveries = []
+            def fake_run(cmd, capture_output=True, timeout=None):
+                if "CloseMainWindow" in cmd[-1]:
+                    raise self._exc(FileNotFoundError, winerror=winerror)
+                return self._proc(b"")
+            def fake_popen(cmd, stdout=None, stderr=None):
+                deliveries.append(cmd[-1])
+                proc = SimpleNamespace(returncode=0)
+                proc.communicate = lambda timeout=None: (b"", b"")
+                proc.kill = lambda: None
+                return proc
+            win, resolver = self._patch_recovery([self.REAL_PWSH])
+            with win, resolver, patch.object(desktop, "find_instance", return_value={"pid": 7}), \
+                    patch.object(desktop.subprocess, "run", side_effect=fake_run), \
+                    patch.object(desktop.subprocess, "Popen", side_effect=fake_popen):
+                result = desktop.close(self._close_project(), wait=0)
+            self.assertEqual(len(deliveries), 1 if expect_recovery else 0)
+            self.assertEqual(result["result"], "CLOSED")
+
+
 if __name__=='__main__':unittest.main()
