@@ -19,7 +19,23 @@ import re
 import subprocess
 from pathlib import Path
 
-from .common import child_env
+if __package__ in (None, ""):  # loaded as a top-level module by engine tests
+    import os as _os
+
+    def child_env(base=None, **updates):
+        source = _os.environ if base is None else base
+        env = {k: v for k, v in source.items()
+               if k != "PBZ_UNSAFE" and (_os.name != "nt" or k.upper() != "PBZ_UNSAFE")}
+        for k, v in updates.items():
+            if k == "PBZ_UNSAFE" or (_os.name == "nt" and k.upper() == "PBZ_UNSAFE"):
+                continue
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        return env
+else:
+    from .common import child_env
 
 ENGINE_EXE = Path(__file__).resolve().parent.parent / "engine" / "bin" / "pbz-engine.exe"
 

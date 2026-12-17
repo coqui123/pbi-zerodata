@@ -3144,6 +3144,25 @@ class UnsafeGateFixRegressionTests(unittest.TestCase):
             self.assertNotIn(ch, out)
             self.assertEqual(len(out.splitlines()), 1)
 
+    def test_engine_top_level_child_env_parity(self):
+        import importlib.util
+        from pbz import common as _common
+        spec = importlib.util.spec_from_file_location(
+            "pbz_engine_top", os.path.join(os.path.dirname(__file__), "..", "pbz", "engine.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = [
+            ({"PBZ_UNSAFE": "1", "A": "b"}, {}),
+            ({}, {"PBZ_UNSAFE": "1", "B": "c"}),
+            ({"A": "b", "C": "d"}, {"A": None}),
+            ({"pbz_unsafe": "1", "A": "b"}, {}),
+        ]
+        for base, updates in cases:
+            snapshot = dict(base)
+            self.assertEqual(mod.child_env(base, **updates),
+                             _common.child_env(base, **updates))
+            self.assertEqual(base, snapshot)
+
     def test_cli_main_argv_none(self):
         import contextlib, io as _io
         from pbz import cli as _cli
