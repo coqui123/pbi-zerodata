@@ -384,8 +384,13 @@ def _migration(ws, key):
                 return "invalid", None, None
             if rest and prefix and not prefix.endswith(b"\n") and not rest.startswith(b"\n"):
                 return "invalid", None, None
-            if rest and not rest.strip() and file_i < len(files) - 1:
-                # A fully bound segment is immutable; only the active log grows.
+            if rest and not rest.strip() and file_i < len(files) - 1 and not (
+                    final and rest == b"\n" and prefix
+                    and not prefix.endswith(b"\n")):
+                # A fully bound segment is immutable; only the active log
+                # grows. The one exception is the separator LF after an
+                # unterminated final bound prefix, which an interrupted
+                # append may leave behind before a later rotation.
                 return "invalid", None, None
             legacy = [line for line in prefix.decode("utf-8").split("\n") if line.strip()]
             if len(legacy) != entry["records"]:
