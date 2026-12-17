@@ -1569,6 +1569,48 @@ class LegacyMigrationTests(unittest.TestCase):
             handle.write(reformatted)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 
+    def test_conflicting_scope_prefix_refuses_and_matched_suffix_migrates(self):
+        summary = {"action": "open", "ready": True, "outcome": "PASS"}
+        bad = self._legacy(verb="desktop open", stage="LOADED",
+                           scope="desktop:reload:historical note", summary=summary)
+        self._write_active((bad + "\n").encode())
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        good = self._legacy(verb="desktop open", stage="LOADED",
+                            scope="desktop:open:historical note", summary=summary)
+        self._write_active((good + "\n").encode())
+        self.assertEqual(self._migrate()["result"], "MIGRATED")
+        review = self._review()
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn("historical note", rendered)
+
+    def test_legacy_history_lists_every_record_beside_chained(self):
+        first = _line("validate", "PARSED", "validate",
+                      {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                      ts="2026-01-02T03:04:05")
+        second = _line("validate", "PARSED", "validate",
+                       {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                       ts="2026-01-03T03:04:05")
+        chained = self._chained()
+        body = (first + "\n" + second + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        review = self._review()
+        self.assertEqual(review["legacy_evidence"]["records"], 2)
+        items = review["legacy_evidence"]["items"]
+        self.assertEqual(sorted(i["when"] for i in items),
+                         ["2026-01-02T03:04:05", "2026-01-03T03:04:05"])
+        self.assertTrue(all(i["status"] == "LEGACY_MIGRATED" for i in items))
+        parsed = self._stage(review, "PARSED")
+        self.assertTrue(any(i["status"] == "CURRENT" for i in parsed["items"]))
+        packet = "\n".join(self.packets)
+        self.assertRegex(packet, r"\b2 migrated legacy records\b")
+        self.assertEqual(packet.count("2026-01-02T03:04:05"), 1)
+        self.assertEqual(packet.count("2026-01-03T03:04:05"), 1)
+
     def test_cli_flag_dispatches_migration_and_human_gate(self):
         body = (self._legacy() + "\n").encode()
         self._write_active(body)
