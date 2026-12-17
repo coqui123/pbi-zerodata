@@ -490,7 +490,7 @@ class SpecInputGateTests(unittest.TestCase):
         self._import_refused(short)
         self.assertEqual(open(model, "rb").read(), b'{"ok":true,"note":"CANARY-SPEC-SECRET"}')
 
-    def test_ancestor_junction_and_hardlink_refuse_before_read(self):
+    def test_ancestor_junction_refuses_before_read(self):
         outside = os.path.join(self.tmp.name, "outside")
         os.makedirs(outside)
         secret = os.path.join(outside, "spec.json")
@@ -499,6 +499,9 @@ class SpecInputGateTests(unittest.TestCase):
         make_junction(self, link, outside)
         self._refused(os.path.join(link, "spec.json"))
         self._import_refused(os.path.join(link, "spec.json"))
+        self.assertIn(b"CANARY-SPEC-SECRET", open(secret, "rb").read())
+
+    def test_hardlink_refuses_before_read(self):
         plain = os.path.join(self.tmp.name, "plain.json")
         self._file(plain, b'{"checks":[]}')
         hard = os.path.join(self.tmp.name, "hard.json")
@@ -509,7 +512,6 @@ class SpecInputGateTests(unittest.TestCase):
         self.assertGreater(os.lstat(plain).st_nlink, 1)
         self._refused(hard)
         self._import_refused(hard)
-        self.assertIn(b"CANARY-SPEC-SECRET", open(secret, "rb").read())
 
     def test_deep_ancestor_walk_fails_closed(self):
         outside = os.path.join(self.tmp.name, "deep-outside")

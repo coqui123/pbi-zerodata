@@ -477,20 +477,49 @@ def main() -> int:
 
     # ---------------------------------------------------------------- OLS
     gv.role_add(ws, project, "Limited")
+
+    def ols_state():
+        # T46-8: exact column-permission name-to-value mapping, plus the Sales
+        # row-filter expression text (Node.expr region sliced from its doc, so
+        # offset shifts from later edits do not masquerade as filter changes).
+        # The raw columnPermission names ride along too: the mapping alone
+        # would collapse duplicate children, so callers also assert the
+        # underlying node count and the uniqueness of the names.
+        m = model()
+        tps = {c.name: c for c in m.role_nodes["Limited"].children if c.kind == "tablePermission"}
+        perm_nodes = ([c for c in tps["Customer"].children if c.kind == "columnPermission"]
+                      if "Customer" in tps else [])
+        perms = {c.name: c.props.get("metadataPermission", "").strip() for c in perm_nodes}
+        sales = tps.get("Sales")
+        filt = (m.docs[sales.file].text[sales.expr.start:sales.expr.end].strip()
+                if sales is not None and sales.expr is not None else None)
+        return tps, perms, filt, [c.name for c in perm_nodes]
+
     r = md.role_ols(ws, project, "Limited", "'Customer'[Name]", "none")
     r2 = md.role_ols(ws, project, "Limited", "Orphan", "none")
-    rn = model().role_nodes["Limited"]
-    tps = {c.name: c for c in rn.children if c.kind == "tablePermission"}
-    check("Customer" in tps and any(c.kind == "columnPermission" and c.name == "Name" for c in tps["Customer"].children)
-          and tps["Orphan"].props.get("metadataPermission", "").strip() == "none", f"ols: {r} {r2}")
+    tps, perms, _, perm_names = ols_state()
+    check(perms == {"Name": "none"} and len(perm_names) == 1
+          and len(set(perm_names)) == len(perm_names)
+          and tps["Orphan"].props.get("metadataPermission", "").strip() == "none",
+          f"ols: {r} {r2} perms={perms} perm_names={perm_names}")
     r = md.role_ols(ws, project, "Limited", "'Customer'[SortOrder]", "none")
-    tps = {c.name: c for c in model().role_nodes["Limited"].children if c.kind == "tablePermission"}
-    check(sum(1 for c in tps["Customer"].children if c.kind == "columnPermission") == 2, f"second column: {r}")
+    tps, perms, _, perm_names = ols_state()
+    check(perms == {"Name": "none", "SortOrder": "none"} and len(perm_names) == 2
+          and len(set(perm_names)) == len(perm_names),
+          f"second column: {r} perms={perms} perm_names={perm_names}")
     gv.role_filter(ws, project, "Limited", "Sales", "[Region] <> \"North\"")
+    _, perms, sales_filter, perm_names = ols_state()
+    check(perms == {"Name": "none", "SortOrder": "none"} and len(perm_names) == 2
+          and len(set(perm_names)) == len(perm_names)
+          and sales_filter == '[Region] <> "North"',
+          f"sales filter created: {sales_filter!r} perms={perms} perm_names={perm_names}")
     pushed("object-level security")
     r = md.role_ols(ws, project, "Limited", "'Customer'[SortOrder]", "default")
-    tps = {c.name: c for c in model().role_nodes["Limited"].children if c.kind == "tablePermission"}
-    check(sum(1 for c in tps["Customer"].children if c.kind == "columnPermission") == 1, f"default removes: {r}")
+    tps, perms, filt_after, perm_names = ols_state()
+    check(perms == {"Name": "none"} and len(perm_names) == 1
+          and len(set(perm_names)) == len(perm_names),
+          f"default removes: {r} perms={perms} perm_names={perm_names}")
+    check(filt_after == sales_filter, f"sales filter preserved across OLS edit: {sales_filter!r} -> {filt_after!r}")
     refused(md.role_ols, ws, project, "Limited", "'Customer'[Nope]", "none", code="NOT_FOUND")
     refused(md.role_ols, ws, project, "Limited", "Orphan", "hidden", code="BAD_REQUEST")
     pushed("ols removal")

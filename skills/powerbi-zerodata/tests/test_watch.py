@@ -13,7 +13,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -98,9 +98,12 @@ class TestWatch(unittest.TestCase):
             return []
 
         with patch.object(validate, "run_mirror", side_effect=mock_val), \
-             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}) as mock_bpa:
             out = watch.run(self.ws, self.project, seconds=1, intervals=3)
             self.assertEqual(val_calls[0], 1)
+            self.assertEqual(mock_bpa.call_count, 1)
+            self.assertEqual(mock_bpa.call_args_list,
+                             [call(self.ws, self.project, "all")] * 1)
             self.assertEqual(len(out["passes"]), 1)
             self.assertEqual(mock_sleep.call_count, 2)
 
@@ -119,9 +122,12 @@ class TestWatch(unittest.TestCase):
         mock_sleep.side_effect = sleep_side_effect
 
         with patch.object(validate, "run_mirror", side_effect=mock_val), \
-             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}) as mock_bpa:
             out = watch.run(self.ws, self.project, seconds=1, intervals=2)
             self.assertEqual(val_calls[0], 2)
+            self.assertEqual(mock_bpa.call_count, 2)
+            self.assertEqual(mock_bpa.call_args_list,
+                             [call(self.ws, self.project, "all")] * 2)
             self.assertEqual(len(out["passes"]), 2)
 
     @patch("time.sleep", return_value=None)
@@ -343,9 +349,12 @@ class TestWatch(unittest.TestCase):
             return []
 
         with patch.object(validate, "run_mirror", side_effect=mock_val), \
-             patch.object(bpa, "run", return_value={"model": {"findings": 0}}):
+             patch.object(bpa, "run", return_value={"model": {"findings": 0}}) as mock_bpa:
             out = watch.run(self.ws, self.project, seconds=1, rescan=True, intervals=3)
             self.assertEqual(val_calls[0], 3)
+            self.assertEqual(mock_bpa.call_count, 3)
+            self.assertEqual(mock_bpa.call_args_list,
+                             [call(self.ws, self.project, "all")] * 3)
             self.assertEqual(len(out["passes"]), 3)
 
     @patch("time.sleep", return_value=None)
@@ -435,11 +444,13 @@ class TestWatch(unittest.TestCase):
     @patch("time.sleep", return_value=None)
     def test_unsafe_path_fatal_in_polling_mode(self, mock_sleep):
         with patch.object(watch, "tree_digest", side_effect=PbzError("UNSAFE_PATH", "refusing to scan link")), \
-             patch.object(validate, "run_mirror") as mock_val:
+             patch.object(validate, "run_mirror") as mock_val, \
+             patch.object(bpa, "run") as mock_bpa:
             with self.assertRaises(PbzError) as ctx:
                 watch.run(self.ws, self.project, seconds=1)
             self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
             mock_val.assert_not_called()
+            mock_bpa.assert_not_called()
             mock_sleep.assert_not_called()
 
     @patch("time.sleep", return_value=None)
@@ -607,7 +618,8 @@ class TestWatch(unittest.TestCase):
 
     def test_fail_closed_incomplete_scan_does_not_call_validation(self):
         with patch.object(common, "read_checked", side_effect=OSError("disk read error")), \
-             patch.object(validate, "run_mirror") as mock_val:
+             patch.object(validate, "run_mirror") as mock_val, \
+             patch.object(bpa, "run") as mock_bpa:
             with self.assertRaises(PbzError) as ctx:
                 watch.run(self.ws, self.project, once=True)
             self.assertEqual(ctx.exception.code, "SCAN_FAILED")
@@ -615,6 +627,7 @@ class TestWatch(unittest.TestCase):
             self.assertIsNone(ctx.exception.__cause__)
             self.assertTrue(ctx.exception.__suppress_context__)
             mock_val.assert_not_called()
+            mock_bpa.assert_not_called()
 
     def test_zero_data_error_tokens_never_leak_paths_or_raw_errors(self):
         # Create .pbip and mirror model so cli discovery and project initialization succeed

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import re
 import secrets
@@ -69,6 +70,15 @@ def add_page(ws, project, name: str, width: int | None = None, height: int | Non
         raise PbzError("BAD_REQUEST", "a page needs a plain display name")
     if tooltip and drillthrough:
         raise PbzError("BAD_REQUEST", "a page is a tooltip page or a drillthrough page, not both")
+    for label, value in (("width", width), ("height", height)):
+        if value is None:
+            continue
+        try:
+            valid = type(value) in (int, float) and math.isfinite(value) and value > 0
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise PbzError("BAD_REQUEST", f"page {label} must be a finite positive number")
     rdir = project.mirror_report
     pdir, meta_p, meta, pages = _pages(rdir)
     if not os.path.isdir(pdir):
@@ -79,8 +89,8 @@ def add_page(ws, project, name: str, width: int | None = None, height: int | Non
         _find_page(pages, after)  # unknown anchor refuses before any write
     ver = _versions(rdir).get("page", "2.1.0")
     pid = _id()
-    width = width or (320 if tooltip else 1280)
-    height = height or (240 if tooltip else 720)
+    width = (320 if tooltip else 1280) if width is None else width
+    height = (240 if tooltip else 720) if height is None else height
     page = {"$schema": f"{SCHEMA}/page/{ver}/schema.json", "name": pid, "displayName": name,
             "displayOption": "ActualSize" if tooltip else "FitToPage", "height": height, "width": width}
     if hidden or tooltip:
@@ -367,8 +377,10 @@ def add_visual(ws, project, vtype: str, page: str, fields: list[str], pos: str |
     if pos:
         try:
             x, y, w, h = [float(v) for v in pos.split(",")]
-        except ValueError:
+        except (ValueError, OverflowError):
             raise PbzError("BAD_REQUEST", "--pos is x,y,width,height")
+        if not all(math.isfinite(n) for n in (x, y, w, h)) or w <= 0 or h <= 0:
+            raise PbzError("BAD_REQUEST", "--pos needs finite x,y and a positive width,height")
     else:
         x, y, placed = _free_spot(existing, float(w), float(h), float(pages[pid].get("width", 1280)),
                                   float(pages[pid].get("height", 720)))

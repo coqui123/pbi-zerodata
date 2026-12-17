@@ -89,6 +89,48 @@ class SynthtestAtomicTests(unittest.TestCase):
         self.assertEqual(file_map(os.path.dirname(path)), before)
         self.assertFalse(any(name.endswith(".pbz-tmp") for _d, _x, names in os.walk(self.ws.root) for name in names))
 
+    def test_mid_save_replace_failure_after_temp_write_restores(self):
+        # T24-3: temporary-write progress, not partial destination publication.
+        # Save is a single commit_bytes write op; inject at the os.replace
+        # boundary inside replace_bytes, after the temp write has succeeded.
+        built = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._mark(built)
+        path = synthtest._path(self.ws, "keep")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"name":"keep"}\n')
+        before = file_map(os.path.dirname(path))
+        real_replace = os.replace
+        faults, temp_bytes = [], []
+
+        def counted_replace(src, dst, *args, **kwargs):
+            if os.path.abspath(dst) == os.path.abspath(path) and not faults:
+                faults.append((src, dst))
+                with open(src, "rb") as f:
+                    temp_bytes.append(f.read())
+                raise OSError("replace failed after temp write")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with patch("pbz.synthtest.QUERY", self._query), patch("os.replace", counted_replace):
+            with self.assertRaises(common.PbzError) as caught:
+                synthtest.save(self.ws, self.project, "keep", SPEC, replace=True)
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(faults), 1)
+        self.assertTrue(faults[0][0].endswith(".pbz-tmp"))
+        self.assertEqual(len(temp_bytes), 1)
+        self.assertTrue(temp_bytes[0])
+        self.assertNotEqual(temp_bytes[0], before[os.path.basename(path)])
+        self.assertEqual(json.loads(temp_bytes[0].decode("utf-8"))["name"], "keep")
+        self.assertEqual(file_map(os.path.dirname(path)), before)
+        self.assertFalse(any(name.endswith(".pbz-tmp") for _d, _x, names in os.walk(self.ws.root) for name in names))
+        with patch("pbz.synthtest.QUERY", self._query):
+            out = synthtest.save(self.ws, self.project, "keep", SPEC, replace=True)
+        self.assertEqual(out["action"], "save")
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["name"], "keep")
+        self.assertEqual(saved["queries"][0]["id"], "q")
+
     def test_unreadable_is_refused_and_run_short_circuits(self):
         path = synthtest._path(self.ws, "gone")
         os.makedirs(os.path.dirname(path), exist_ok=True)

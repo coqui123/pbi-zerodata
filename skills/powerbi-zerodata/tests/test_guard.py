@@ -65,24 +65,26 @@ def _exit_code(records) -> int:
 
 
 def _shape_ok(out) -> bool:
-    """Whether a PreToolUse hook response has a valid shape. Malformed shapes (a
-    parsed JSON null, non-object JSON, a present but non-object
-    hookSpecificOutput, a deny without a string reason) are infrastructure
-    failures, never verdicts; verdict() is only invoked on valid shapes."""
-    if out is _JSON_NULL:
-        return False
+    """Whether a PreToolUse hook response has a valid shape. The only valid
+    shapes are None (empty stdout, allow) and the exact deny envelope
+    {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+    "permissionDecision": "deny", "permissionDecisionReason": str}}. Every
+    other parsed response (a JSON null, non-object JSON, {}, a missing, allow,
+    or ask decision, a deny in the wrong envelope, a wrong hookEventName, a
+    deny without a string reason) is an infrastructure failure, never a
+    verdict; verdict() is only invoked on valid shapes."""
     if out is None:
         return True
-    if not isinstance(out, dict):
+    if not isinstance(out, dict) or set(out) != {"hookSpecificOutput"}:
         return False
-    if "hookSpecificOutput" not in out:
-        return True
     hso = out["hookSpecificOutput"]
     if not isinstance(hso, dict):
         return False
-    if hso.get("permissionDecision") == "deny":
-        return isinstance(hso.get("permissionDecisionReason"), str)
-    return True
+    return (set(hso) == {"hookEventName", "permissionDecision",
+                         "permissionDecisionReason"}
+            and hso["hookEventName"] == "PreToolUse"
+            and hso["permissionDecision"] == "deny"
+            and isinstance(hso["permissionDecisionReason"], str))
 
 
 _INFRA_ERRORS = (subprocess.TimeoutExpired, AssertionError, UnicodeDecodeError,
@@ -204,7 +206,8 @@ def _reject_constant(value):
 def run(event: dict, agent: str = "claude") -> dict | None:
     p = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", agent],
                        input=json.dumps(event).encode(), capture_output=True, timeout=60)
-    assert p.returncode == 0, p.stderr.decode(errors="replace")
+    if p.returncode != 0:
+        raise AssertionError(p.stderr.decode(errors="replace"))
     out = p.stdout.decode()
     if not out.strip(" \t\r\n"):
         return None
@@ -366,11 +369,42 @@ def _probe_containment() -> bool:
              fake(out_bytes=b'{"hookSpecificOutput": {"permissionDecision": "deny"}}'),
              lambda: eval_case("probe reason", event, None, "claude"),
              "probe reason [claude]", "fail", False, want_diag=("infrastructure", "malformed", "probe reason", "[claude]"))
+    # T14-1 witnesses: only empty stdout (allow) and the exact PreToolUse deny
+    # envelope are valid shapes; every other parsed response is malformed.
+    scenario("empty object response", eval_case, fake(out_bytes=b"{}"),
+             lambda: eval_case("probe empty object", event, None, "claude"),
+             "probe empty object [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe empty object", "[claude]"))
+    scenario("missing permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse"}}'),
+             lambda: eval_case("probe missing decision", event, None, "claude"),
+             "probe missing decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe missing decision", "[claude]"))
+    scenario("allow permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'),
+             lambda: eval_case("probe allow decision", event, None, "claude"),
+             "probe allow decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe allow decision", "[claude]"))
+    scenario("ask permission decision", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}'),
+             lambda: eval_case("probe ask decision", event, None, "claude"),
+             "probe ask decision [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe ask decision", "[claude]"))
+    scenario("deny in the wrong envelope", eval_case,
+             fake(out_bytes=b'{"permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}'),
+             lambda: eval_case("probe wrong envelope", event, None, "claude"),
+             "probe wrong envelope [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe wrong envelope", "[claude]"))
+    scenario("deny with wrong hook event name", eval_case,
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PostToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}}'),
+             lambda: eval_case("probe wrong hook event", event, None, "claude"),
+             "probe wrong hook event [claude]", "fail", False,
+             want_diag=("infrastructure", "malformed", "probe wrong hook event", "[claude]"))
     scenario("empty stdout is a valid allow", eval_case, fake(out_bytes=b""),
              lambda: eval_case("probe empty", event, None, "claude"),
              "probe empty [claude]", "pass", True, forbid_diag=("infrastructure",))
     scenario("well-formed denial", eval_case,
-             fake(out_bytes=b'{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}}'),
+             fake(out_bytes=b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Script blocked: probe"}}'),
              lambda: eval_case("probe denial", event, "Script blocked", "claude"),
              "probe denial [claude]", "pass", True, forbid_diag=("infrastructure",))
     ss_event = {"hook_event_name": "SessionStart", "cwd": "ws", "source": "startup"}

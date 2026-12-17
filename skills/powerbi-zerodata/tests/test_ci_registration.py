@@ -23854,8 +23854,24 @@ class CiRegistrationTests(unittest.TestCase):
                     kw['stdout'].write(b'ok')
                     return subprocess.CompletedProcess(argv, 0)
                 scanner = unittest.mock.Mock(return_value={'completed': True, 'ok': True})
-                with patch.object(Path, 'read_text', side_effect=OSError('log read') if target == 'log-read' else None):
+                # T12-3: preserve the real method and delegate every read
+                # except the intended child log (built at
+                # tests/run_offline.py as output / (entry id + '.log')),
+                # recording that targeted hit before raising. The identity
+                # and sha setup faults fire before the child runs, so those
+                # variants see only pass-through real reads and no hit.
+                intended_log = Path(tmp) / (self.entries[0]['id'] + '.log')
+                targeted_reads = []
+                real_read_text = Path.read_text
+                def targeted_read_text(path, *args, **kwargs):
+                    if Path(path) == intended_log:
+                        targeted_reads.append(Path(path))
+                        raise OSError('log read')
+                    return real_read_text(path, *args, **kwargs)
+                with patch.object(Path, 'read_text', targeted_read_text):
                     report = run_offline.execute([self.entries[0]], output=tmp, run=child, scanner=scanner)
+                self.assertEqual(targeted_reads,
+                                 [intended_log] if target == 'log-read' else [])
                 scanner.assert_called_once()
                 self.assertFalse(report['ok'])
                 if target == 'log-read':
@@ -27910,6 +27926,38 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[3] / '.github/workflows/offline-shadow.yml'
         return path.read_text(encoding='utf-8')
 
+    @staticmethod
+    def _workflow_text(name):
+        path = Path(__file__).resolve().parents[3] / '.github/workflows' / name
+        return path.read_text(encoding='utf-8')
+
+    @staticmethod
+    def _job_timeouts(text):
+        # Job-level timeout-minutes only: jobs at indent 2 under the top
+        # level jobs: key, job properties at indent 4. Step timeouts sit
+        # deeper and are read from the parsed steps instead.
+        timeouts = {}
+        job = None
+        in_jobs = False
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(' '))
+            if indent == 0:
+                in_jobs = line.rstrip() == 'jobs:'
+                job = None
+                continue
+            if not in_jobs:
+                continue
+            if indent == 2:
+                job = line.strip().rstrip(':')
+                continue
+            if indent == 4 and job is not None:
+                key, sep, value = line.strip().partition(':')
+                if sep and key.strip() == 'timeout-minutes':
+                    timeouts[job] = int(value.strip())
+        return timeouts
+
     def test_w02_3_no_concurrency_key_in_offline_shadow(self):
         # W02-3: both concurrency groups included github.run_id, unique per run, so neither
         # could ever serialize two runs. The remedy deletes the dead blocks and preserves the
@@ -27945,6 +27993,66 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         self.assertEqual(declarations[0].strip(), 'PBZ_CI_CONTROLS: ${{ inputs.controls }}')
         self.assertEqual(len(declarations[0]) - len(declarations[0].lstrip(' ')), 2,
                          f'the single declaration must be workflow env: {declarations[0]!r}')
+
+    def test_w02_1_executor_step_timeout_below_job_timeout(self):
+        # W02-1: each execution job's run_offline step carries its own
+        # timeout, strictly below the job timeout, so an overrun still
+        # leaves room for the evidence upload.
+        jobs = self._shadow_jobs()
+        timeouts = self._job_timeouts(self._shadow_text())
+        for job in ('reference', 'shard'):
+            with self.subTest(job=job):
+                self.assertIn(job, timeouts)
+                step = self._executor(jobs[job])
+                self.assertIn('timeout-minutes', step,
+                              f'{job}: executor step has no timeout-minutes: {step!r}')
+                self.assertLess(int(step['timeout-minutes']), timeouts[job],
+                                f'{job}: step timeout must be below job timeout')
+
+    def test_w02_1_job_timeouts_at_least_tests_yml_parity(self):
+        # W02-1: reference mirrors the tests.yml serial shape and shard
+        # mirrors its shard shape; parse both workflows at runtime so the
+        # budgets cannot silently drift below parity.
+        shadow = self._job_timeouts(self._shadow_text())
+        tests = self._job_timeouts(self._workflow_text('tests.yml'))
+        for job in ('reference', 'shard'):
+            self.assertIn(job, shadow)
+        for job in ('serial', 'shard'):
+            self.assertIn(job, tests)
+        self.assertGreaterEqual(shadow['reference'], tests['serial'],
+                                'reference job timeout below tests.yml serial parity')
+        self.assertGreaterEqual(shadow['shard'], tests['shard'],
+                                'shard job timeout below tests.yml shard parity')
+
+    def test_w02_4_pip_installs_carry_exact_jsonschema_pin(self):
+        # W02-4: both execution jobs install jsonschema with an exact ==
+        # pin, never a bare or ranged requirement. Asserted per job, not
+        # as an aggregate count: a total of two installs could hide one
+        # job installing twice while the other never installs, and each
+        # job's pin is validated independently.
+        jobs = self._shadow_jobs()
+        for job in ('reference', 'shard'):
+            with self.subTest(job=job):
+                installs = [step['run'] for step in jobs[job]
+                            if 'pip install' in step.get('run', '')]
+                self.assertEqual(len(installs), 1,
+                                 f'{job}: expected exactly one pip install step: {installs!r}')
+                run = installs[0]
+                tokens = [token.strip('\'";') for token in run.split()
+                          if token.strip('\'";').startswith('jsonschema')]
+                self.assertEqual(len(tokens), 1, run)
+                self.assertRegex(tokens[0], r'^jsonschema==[0-9][A-Za-z0-9.!+_-]*$',
+                                 f'{job}: jsonschema install is not an exact == pin: {run!r}')
+
+    def test_w02_4_every_step_has_a_name(self):
+        # W02-4: every step in all three jobs is named, so the hosted log
+        # identifies each phase without reading the workflow.
+        jobs = self._shadow_jobs()
+        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate'})
+        unnamed = [(job, index, step) for job, steps in jobs.items()
+                   for index, step in enumerate(steps)
+                   if not step.get('name', '').strip()]
+        self.assertEqual(unnamed, [], f'unnamed steps: {unnamed!r}')
 
 
 _POSIX_WITNESS_DRIVER = r'''

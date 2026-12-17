@@ -82,6 +82,43 @@ class A11yAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    def test_tab_order_one_shot_failure_on_second_target_rolls_back(self):
+        # Path-aware one-shot companion to the persistent-failure test above:
+        # unrelated writes do not consume the fault, the first intended
+        # visual.json mutation lands, and the fault fires exactly once on the
+        # second distinct intended target so rollback must undo a real change.
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        base = os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals")
+        intended = {os.path.join(base, vid, "visual.json") for vid in ("v_ok", "v_next")}
+        real = common.write_text
+        attempted, successful, at_fault = [], [], {}
+
+        def boom(path, text, bom=b"", *, root=None, **_kw):
+            attempted.append(str(path))
+            distinct = list(dict.fromkeys(p for p in attempted if p in intended))
+            if len(distinct) == 2 and "target" not in at_fault:
+                at_fault["target"] = str(path)
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
+                raise OSError("disk")
+            result = real(path, text, bom, root=root)
+            successful.append(str(path))
+            return result
+
+        with patch("pbz.common.write_text", boom):
+            with self.assertRaises(PbzError) as caught:
+                a11y.fix_tab_order(ws, project, "Page")
+            self.assertEqual(caught.exception.code, "FAILED")
+        self.assertIn("target", at_fault, "second intended target was never attempted")
+        self.assertIn(at_fault["target"], intended)
+        self.assertIn(at_fault["target"], at_fault["attempted"])
+        landed = [p for p in at_fault["successful"] if p in intended]
+        self.assertGreaterEqual(len(landed), 1, at_fault)
+        self.assertNotIn(at_fault["target"], landed)
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
     def test_malformed_candidate_refuses(self):
         ws, project = self._project(broken=True)
         before = _bytes(ws.mirror)
@@ -127,6 +164,44 @@ class A11yAtomicTests(unittest.TestCase):
                 a11y.mobile(ws, project, "Page", "all", remove=True)
             self.assertEqual(caught.exception.code, "FAILED")
         self.assertGreaterEqual(calls["n"], 2)
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_remove_one_shot_failure_on_second_target_restores_deletes(self):
+        # Path-aware one-shot companion to the persistent-failure test above:
+        # unrelated removes do not consume the fault, the first intended
+        # mobile.json delete lands, and the fault fires exactly once on the
+        # second distinct intended target so rollback must resurrect a delete.
+        doc = '{"position": {"x": 0, "y": 0, "width": 10, "height": 10}}\n'
+        ws, project = self._project(mobile={"v_ok": doc, "v_next": doc})
+        before = _bytes(ws.mirror)
+        base = os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals")
+        intended = {os.path.join(base, vid, "mobile.json") for vid in ("v_ok", "v_next")}
+        real = os.remove
+        attempted, successful, at_fault = [], [], {}
+
+        def boom(path, *args, **kwargs):
+            attempted.append(str(path))
+            distinct = list(dict.fromkeys(p for p in attempted if p in intended))
+            if len(distinct) == 2 and "target" not in at_fault:
+                at_fault["target"] = str(path)
+                at_fault["attempted"] = list(attempted)
+                at_fault["successful"] = list(successful)
+                raise OSError("disk")
+            result = real(path, *args, **kwargs)
+            successful.append(str(path))
+            return result
+
+        with patch("pbz.common.os.remove", boom):
+            with self.assertRaises(PbzError) as caught:
+                a11y.mobile(ws, project, "Page", "all", remove=True)
+            self.assertEqual(caught.exception.code, "FAILED")
+        self.assertIn("target", at_fault, "second intended target was never attempted")
+        self.assertIn(at_fault["target"], intended)
+        self.assertIn(at_fault["target"], at_fault["attempted"])
+        landed = [p for p in at_fault["successful"] if p in intended]
+        self.assertGreaterEqual(len(landed), 1, at_fault)
+        self.assertNotIn(at_fault["target"], landed)
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 

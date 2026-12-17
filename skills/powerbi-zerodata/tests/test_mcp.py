@@ -2683,8 +2683,14 @@ def main() -> int:
     resp = [json.loads(x) for x in out.splitlines() if x.strip()]
     by_id = {r.get("id"): r for r in resp}
     check(all(r.get("jsonrpc") == "2.0" for r in resp), "non JSON-RPC line on stdout")
-    check(len(resp) == len([m for m in msgs if not (isinstance(m, dict) and "id" not in m)]) + 2,
-          f"one response per request (got {len(resp)})")
+    from collections import Counter
+    # Exact multiset: the notification is silent, the batch and the unparseable
+    # line each answer once with a null ID, and id 99 (no method) answers too.
+    check(Counter(r.get("id") for r in resp)
+          == Counter([1, 2, 3, *range(10, 31), 99, None, None]),
+          f"response ID multiset: {[r.get('id') for r in resp]}")
+    check(all(("result" in r) != ("error" in r) for r in resp),
+          f"exactly one of result/error per response: {resp}")
 
     init = by_id.get(1, {}).get("result", {})
     check(init.get("protocolVersion") == "2025-06-18" and init.get("serverInfo", {}).get("name") == "pbz"
@@ -2721,40 +2727,64 @@ def main() -> int:
         except (KeyError, IndexError, ValueError):
             return {}, None
 
-    d, err = payload(10)
-    check(d.get("verb") == "pull" and err is False, f"pull: {d} {err}")
-    d, err = payload(11)
-    check(d.get("verb") == "status" and d.get("mirror") == "present" and err is False, f"status: {d}")
-    d, _ = payload(12)
+    def success(mid):
+        d, err = payload(mid)
+        check(err is False, f"request {mid} isError: {err} ({d})")
+        return d
+
+    d = success(10)
+    check(d.get("verb") == "pull", f"pull: {d}")
+    d = success(11)
+    check(d.get("verb") == "status" and d.get("mirror") == "present", f"status: {d}")
+    d = success(12)
     check(d.get("verb") == "describe" and {t["table"] for t in d.get("tables", [])} >= {"Sales", "Customer"}, "describe overview")
-    d, _ = payload(13)
+    d = success(13)
     check(d.get("measure") == "Total Sales" and "Sales[Amount]" in d.get("depends_on", []), f"describe measure: {d}")
-    d, _ = payload(14)
+    d = success(14)
     check(d.get("class") == "sensitive" and "values" not in d, f"values on a sensitive column: {d}")
-    d, _ = payload(15)
-    check(d.get("verb") == "unused" and set(d.get("summary", {})) <= {"measure", "table"}, f"unused kinds: {d.get('summary')}")
-    d, _ = payload(16)
+    d = success(15)
+    # Exact filtered summary, derived at runtime from the test_parity.build
+    # fixture itself (its model and report, measure/table kinds only,
+    # private objects out, every usage state present), not from the MCP
+    # payload or the mirror the server built.
+    from pbz import common, usage
+    fixture_project = common.Workspace(root).project()
+    graph = usage.build(None, fixture_project,
+                        extra_reports=[fixture_project.report_dir],
+                        model_dir=os.path.join(fixture_project.model_dir, "definition"))
+    expected_summary: dict = {}
+    for key, obj in graph.objects.items():
+        if obj.kind not in ("measure", "table") or obj.private:
+            continue
+        expected_summary.setdefault(obj.kind, {s: 0 for s in usage.STATES})[graph.state[key]] += 1
+    check(d.get("verb") == "unused" and d.get("summary") == expected_summary,
+          f"unused kinds: {d.get('summary')} (want {expected_summary})")
+    d = success(16)
     check(d.get("verb") == "lineage" and d.get("trees"), "lineage")
-    d, _ = payload(17)
+    d = success(17)
     check(d.get("verb") == "layout" and d.get("pages") and d["pages"][0].get("map"), "layout map")
-    d, _ = payload(18)
+    d = success(18)
     check(d.get("verb") == "validate", "validate")
-    d, _ = payload(19)
+    d = success(19)
     check(d.get("verb") == "bpa" and d.get("model", {}).get("grade") in
           ("Power BI Pro", "Good", "Ok", "Poor", "Awful", "Power BI Criminal"), f"bpa labels: {d.get('model')}")
-    d, _ = payload(20)
+    d = success(20)
     check(d.get("result") == "DRY_RUN", f"unused remove dry run: {d.get('result')}")
     d, err = payload(21)
     check(err is True and d.get("error") == "NOT_FOUND", f"CLI error as isError: {d} {err}")
-    d, _ = payload(22)
+    d = success(22)
     check(d.get("verb") == "format" and d.get("mode") == "check", "format check")
     for mid, code in ((23, -32602), (24, -32602), (25, -32602), (26, -32602), (27, -32602), (28, -32602),
                       (30, -32601)):
         check(by_id.get(mid, {}).get("error", {}).get("code") == code, f"request {mid}: {by_id.get(mid)}")
-    d, err = payload(29)
-    check(d.get("verb") == "status" and err is False, f"tool workspace is ignored: {d} {err}")
-    check(any(r.get("id") is None and r.get("error", {}).get("code") == -32600 for r in resp), "batch refused")
-    check(any(r.get("id") is None and r.get("error", {}).get("code") == -32700 for r in resp), "parse error")
+    d = success(29)
+    check(d.get("verb") == "status", f"tool workspace is ignored: {d}")
+    # The two null-ID responses account for each malformed input exactly:
+    # the batch is refused (-32600) and the unparseable line is a parse
+    # error (-32700), once each and nothing else.
+    check(Counter((r.get("error") or {}).get("code") for r in resp if r.get("id") is None)
+          == Counter({-32600: 1, -32700: 1}),
+          f"null-ID error codes: {[r for r in resp if r.get('id') is None]}")
     check(by_id.get(99, {}).get("error", {}).get("code") == -32600, "request without method")
     err_text = p.stderr.decode("utf-8", errors="replace")
     check(err_text.strip().splitlines() == ["pbz mcp: ready", "pbz mcp: stdin closed"], f"stderr chatter: {err_text!r}")

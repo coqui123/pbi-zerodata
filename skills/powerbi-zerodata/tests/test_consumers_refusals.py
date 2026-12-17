@@ -128,8 +128,11 @@ class ConsumerRefusalTests(unittest.TestCase):
         _write(path, "{not json")
         with open(path, "rb") as f:
             before = f.read()
-        with self.assertRaises(PbzError):
+        with self.assertRaises(PbzError) as caught:
             consumers.add(ws, project, objects=["[Gone]"], label="elsewhere")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, "consumer registry is malformed")
+        self.assertNotIn(ws.root, caught.exception.detail)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), before)
 
@@ -140,6 +143,10 @@ class ConsumerRefusalTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             unused.remove(ws, project, only=["measure"])
         self.assertEqual(caught.exception.code, "INCOMPLETE")
+        self.assertEqual(caught.exception.detail,
+                         "a report file or a registered consumer could not be read or fully "
+                         "covered (see `pbz consumers list`); nothing removed")
+        self.assertNotIn(ws.root, caught.exception.detail)
         self.assertEqual(_bytes(ws.root), before)
         rep = unused.report(ws, project)
         self.assertEqual(rep["analysis"], "incomplete")
