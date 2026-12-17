@@ -624,7 +624,7 @@ class SimilarScopeTests(unittest.TestCase):
             consolidate.merge(self.ws, self.project, "FiltCountB", "FiltCountA", dry_run=True)
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
 
-    def test_natural_join_second_table_still_poisons(self):
+    def test_summarize_addcolumns_group_column_stays_uncertain(self):
         self._assert_uncertain_pair("SumzGroupB", "SumzGroupA")
 
     def test_shared_lineage_joins_stay_certain(self):
@@ -653,16 +653,28 @@ class SimilarScopeTests(unittest.TestCase):
     def test_substitutewithindex_rankx_value_stays_certain(self):
         self._assert_certain_pair("SubstRankCtrlA", "SubstRankCtrlB")
 
-    def test_narrowed_swi_caller_is_refused(self):
-        for dup, into in (("SwiNarrowB", "SwiNarrowA"), ("AllMultiB", "AllMultiA"),
-                          ("AllExcSpanB", "AllExcSpanA"), ("AllNbB", "AllNbA"),
-                          ("AllExcDirectB", "AllExcDirectA"), ("TopnAllB", "TopnAllA"),
-                          ("JoinShadowB", "JoinShadowA"), ("PadB", "PadA"),
-                          ("CtorCommaB", "CtorCommaA"), ("UnionPadB", "UnionPadA"),
-                          ("ShadowCtorB", "ShadowCtorA")):
+    def test_substitutewithindex_narrowed_rankx_value_is_refused(self):
+        for dup, into in (("SwiNarrowB", "SwiNarrowA"),):
             with self.subTest(into=into):
                 self._assert_uncertain_into_pair(dup, into)
 
+    def test_all_family_narrowed_table_is_refused(self):
+        for dup, into in (("AllMultiB", "AllMultiA"), ("AllExcSpanB", "AllExcSpanA"),
+                          ("AllNbB", "AllNbA"), ("AllExcDirectB", "AllExcDirectA"),
+                          ("TopnAllB", "TopnAllA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_join_and_padded_setop_sources_are_refused(self):
+        for dup, into in (("JoinShadowB", "JoinShadowA"), ("PadB", "PadA"),
+                          ("UnionPadB", "UnionPadA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_table_constructor_bare_column_is_refused(self):
+        for dup, into in (("CtorCommaB", "CtorCommaA"), ("ShadowCtorB", "ShadowCtorA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
     def test_measure_outside_narrowed_source_stays_certain(self):
         self._assert_certain_pair("NarrowMeasCtrlA", "NarrowMeasCtrlB")
 
@@ -681,21 +693,31 @@ class SimilarScopeTests(unittest.TestCase):
     def test_owner_captured_name_is_refused(self):
         self._assert_uncertain_into_pair("CapSelfB", "CapSelfA")
 
-    def test_var_union_and_intermediate_consumers_are_refused(self):
-        for dup, into in (("VarUnionPadB", "VarUnionPadA"), ("IntermB", "IntermA"),
-                          ("CrossJoinNarrowB", "CrossJoinNarrowA"),
-                          ("JoinBareVarB", "JoinBareVarA"), ("CalcPredB", "CalcPredA"),
-                          ("CalcPred2B", "CalcPred2A"), ("ParenVarB", "ParenVarA"),
-                          ("CalcPred3B", "CalcPred3A"),
-                          ("TopnFilterAllB", "TopnFilterAllA"),
-                          ("ExcAccB", "ExcAccA"), ("ScopeVarB", "ScopeVarA"),
-                          ("ScopeNestB", "ScopeNestA"), ("ScopeOrderB", "ScopeOrderA"),
-                          ("VarRefPadB", "VarRefPadA"), ("VarSeqB", "VarSeqA"),
-                          ("IterStaleB", "IterStaleA"), ("VarParenSeqB", "VarParenSeqA"),
-                          ("IterStale2B", "IterStale2A")):
+    def test_var_union_pad_and_intermediate_projection_are_refused(self):
+        for dup, into in (("VarUnionPadB", "VarUnionPadA"), ("IntermB", "IntermA")):
             with self.subTest(into=into):
                 self._assert_uncertain_into_pair(dup, into)
 
+    def test_join_var_operands_are_refused(self):
+        for dup, into in (("CrossJoinNarrowB", "CrossJoinNarrowA"), ("JoinBareVarB", "JoinBareVarA"),
+                          ("ParenVarB", "ParenVarA"), ("VarRefPadB", "VarRefPadA"),
+                          ("VarParenSeqB", "VarParenSeqA"), ("IterStale2B", "IterStale2A")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_calculatetable_and_except_predicate_sources_are_refused(self):
+        for dup, into in (("CalcPredB", "CalcPredA"), ("CalcPred2B", "CalcPred2A"),
+                          ("CalcPred3B", "CalcPred3A"), ("TopnFilterAllB", "TopnFilterAllA"),
+                          ("ExcAccB", "ExcAccA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_inline_var_scope_and_order_are_refused(self):
+        for dup, into in (("ScopeVarB", "ScopeVarA"), ("ScopeNestB", "ScopeNestA"),
+                          ("ScopeOrderB", "ScopeOrderA"), ("VarSeqB", "VarSeqA"),
+                          ("IterStaleB", "IterStaleA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
     def test_var_join_shadow_is_refused(self):
         self._assert_uncertain_into_pair("JoinShadowVarB", "JoinShadowVarA")
 
@@ -758,39 +780,65 @@ class SimilarScopeTests(unittest.TestCase):
     def test_bare_column_in_topn_sort_is_uncertain(self):
         self._assert_uncertain_into_pair("TopnBareB", "TopnBareA")
 
-    def test_count_taught_and_clause_brackets_are_uncertain(self):
+    def test_topn_rank_and_window_orderby_brackets_are_uncertain(self):
         for dup, into in (("TopnCntB", "TopnCntA"), ("RankBareB", "RankBareA"),
-                          ("FailB", "FailA"), ("ExcB", "ExcA"),
-                          ("PoisB", "PoisA"), ("UnionRowB", "UnionRowA"), ("WinOptB", "WinOptA"),
-                          ("UnionWrapB", "UnionWrapA"), ("UnionAllB", "UnionAllA"),
-                          ("TopnExcB", "TopnExcA"), ("NestUnionB", "NestUnionA"),
-                          ("SelColB", "SelColA"), ("AllExcB", "AllExcA"),
-                          ("TreatB", "TreatA"), ("TreatFirstB", "TreatFirstA"),
-                          ("RankxB", "RankxA"), ("PercxB", "PercxA"), ("ConcatxB", "ConcatxA"),
-                          ("XnpvB", "XnpvA"), ("XnpvTopB", "XnpvTopA"),
-                          ("XnpvExcB", "XnpvExcA"), ("XnpvSelB", "XnpvSelA"),
-                          ("XnpvRankB", "XnpvRankA"), ("XnpvDateB", "XnpvDateA"),
-                          ("XnpvThirdB", "XnpvThirdA"), ("XnpvUnionB", "XnpvUnionA"),
-                          ("XnpvProjB", "XnpvProjA"), ("WrapProjB", "WrapProjA"),
-                          ("PlainProjB", "PlainProjA"), ("ValuesColB", "ValuesColA"),
-                          ("AddColB", "AddColA"), ("ProjCapB", "ProjCapA"),
-                          ("SumzCapB", "SumzCapA"), ("SumzColB", "SumzColA"),
-                          ("SelOptB", "SelOptA"), ("RollupB", "RollupA"),
-                          ("SelMidB", "SelMidA"), ("SelStrB", "SelStrA"),
-                          ("ShadowB", "ShadowA"), ("TopnCapB", "TopnCapA"),
-                          ("XnpvShadowB", "XnpvShadowA"), ("RankCapB", "RankCapA"),
-                          ("RowXnpvB", "RowXnpvA"), ("VarXnpvB", "VarXnpvA"),
-                          ("RollupWrapB", "RollupWrapA"),
-                          ("XnpvNestShadowB", "XnpvNestShadowA"),
-                          ("VarAliasB", "VarAliasA"), ("VarNestB", "VarNestA"),
-                          ("WinXnpvB", "WinXnpvA"), ("XnpvColShadowB", "XnpvColShadowA"),
-                          ("TopnColShadowB", "TopnColShadowA"), ("FnbColB", "FnbColA")):
+                          ("FailB", "FailA"), ("WinOptB", "WinOptA")):
             with self.subTest(into=into):
                 self._assert_uncertain_into_pair(dup, into)
 
+    def test_union_except_and_treatas_sources_are_uncertain(self):
+        for dup, into in (("ExcB", "ExcA"), ("PoisB", "PoisA"),
+                          ("UnionRowB", "UnionRowA"), ("UnionWrapB", "UnionWrapA"),
+                          ("UnionAllB", "UnionAllA"), ("TopnExcB", "TopnExcA"),
+                          ("NestUnionB", "NestUnionA"), ("SelColB", "SelColA"),
+                          ("AllExcB", "AllExcA"), ("TreatB", "TreatA"),
+                          ("TreatFirstB", "TreatFirstA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_iterator_scalar_arguments_are_uncertain(self):
+        for dup, into in (("RankxB", "RankxA"), ("PercxB", "PercxA"),
+                          ("ConcatxB", "ConcatxA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_xnpv_table_and_value_arguments_are_uncertain(self):
+        for dup, into in (("XnpvB", "XnpvA"), ("XnpvTopB", "XnpvTopA"),
+                          ("XnpvExcB", "XnpvExcA"), ("XnpvSelB", "XnpvSelA"),
+                          ("XnpvRankB", "XnpvRankA"), ("XnpvDateB", "XnpvDateA"),
+                          ("XnpvThirdB", "XnpvThirdA"), ("XnpvUnionB", "XnpvUnionA"),
+                          ("XnpvProjB", "XnpvProjA"), ("WrapProjB", "WrapProjA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_projection_column_capture_is_uncertain(self):
+        for dup, into in (("PlainProjB", "PlainProjA"), ("ValuesColB", "ValuesColA"),
+                          ("AddColB", "AddColA"), ("ProjCapB", "ProjCapA"),
+                          ("SumzCapB", "SumzCapA"), ("SumzColB", "SumzColA"),
+                          ("SelOptB", "SelOptA"), ("RollupB", "RollupA"),
+                          ("SelMidB", "SelMidA"), ("SelStrB", "SelStrA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_added_column_shadow_is_uncertain(self):
+        for dup, into in (("ShadowB", "ShadowA"), ("TopnCapB", "TopnCapA"),
+                          ("XnpvShadowB", "XnpvShadowA"), ("RankCapB", "RankCapA"),
+                          ("RowXnpvB", "RowXnpvA"), ("VarXnpvB", "VarXnpvA"),
+                          ("RollupWrapB", "RollupWrapA"), ("XnpvNestShadowB", "XnpvNestShadowA"),
+                          ("VarAliasB", "VarAliasA"), ("VarNestB", "VarNestA"),
+                          ("WinXnpvB", "WinXnpvA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_shadow_column_scalar_arguments_are_uncertain(self):
+        for dup, into in (("XnpvColShadowB", "XnpvColShadowA"), ("TopnColShadowB", "TopnColShadowA"),
+                          ("FnbColB", "FnbColA")):
+            with self.subTest(into=into):
+                self._assert_uncertain_into_pair(dup, into)
+
+    def test_missing_table_pair_stays_uncertain(self):
         with self.subTest(into="MissingA"):
             self._assert_uncertain_pair("MissingB", "MissingA")
-
     def test_unlisted_scalar_wrapper_still_poisons(self):
         self._assert_uncertain_into_pair("ContainsB", "ContainsA")
 

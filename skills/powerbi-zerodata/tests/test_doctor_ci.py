@@ -4046,7 +4046,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         wrong = self.test_root / "serial-wrong-os"
         self._write_serial(wrong, {"schema": 1, "shard": "serial", "sha": sha, "ok": True, "identity": {"os": "Windows-10"}, "executed": [{"id": "s", "exit_code": 0, "error": None, "skip_reasons": []}]}, "posix")
         self.assertEqual(doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=wrong, expected_sha=sha, platform="posix")["reason"], "PLATFORM_MISMATCH")
-        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s"}, {"id": "other"}]), encoding="utf-8")
+        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s", "argv": ["tests/test_s.py"], "windows": False, "engine": False}, {"id": "other", "argv": ["tests/test_other.py"], "windows": False, "engine": False}]), encoding="utf-8")
         missing = self.test_root / "serial-missing-suite"
         self._write_serial(missing, {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,
@@ -4624,6 +4624,149 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
              patch.object(doctor.os, "access", return_value=True), \
              patch.object(doctor, "_run_git", side_effect=[(0, ".git/hooks/pre-push"), (1, "")]):
             self.assertEqual(doctor.get_hook_mode(self.test_root), "full")
+
+    # PKG-T2-07 R06-1/R07-5 doctor consumers. Synthetic skill trees only.
+    def _t207_skill(self, name, manifest):
+        skill = self.test_root / name
+        (skill / "tests").mkdir(parents=True)
+        (skill / "tests" / "offline_skips.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        return skill
+
+    def _t207_sidecars(self, name, lines=None):
+        sidecars = self.test_root / name
+        sidecars.mkdir()
+        (sidecars / "suite_a.skips.jsonl").write_text(
+            "\n".join(lines or []) + ("\n" if lines else ""), encoding="utf-8")
+        (sidecars / "provenance.json").write_text(json.dumps(
+            {"sha": "1" * 40, "platform": "windows", "exit_code": 0,
+             "status": "passed"}), encoding="utf-8")
+        return sidecars
+
+    def test_r06_1_doctor_structured_manifest_matches_observed_sidecar(self):
+        skill = self._t207_skill("t207-structured", {"windows": {"suite_a": [
+            {"test": "case_one", "reason": "because"}]}, "posix": {}})
+        sidecars = self._t207_sidecars(
+            "t207-structured-sidecars",
+            ['PBZ_SKIP {"test": "case_one", "reason": "because"}'])
+        sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=sidecars,
+                                     platform="windows")
+        self.assertEqual(sk["status"], "match")
+        self.assertIsNone(sk["reason"])
+        self.assertEqual(sk["approved_count"], 1)
+        self.assertEqual(sk["observed_count"], 1)
+
+    def test_r06_1_doctor_rejects_malformed_structured_manifest(self):
+        variants = [
+            [{"test": "case_one", "reason": "because", "extra": "x"}],
+            [{"test": "case_one", "reason": "because", "suite": "other_suite"}],
+            [{"test": "", "reason": "because"}],
+            [{"test": "case_one", "reason": ""}],
+            [{"test": 1, "reason": "because"}],
+            [{"test": "case_one", "reason": None}],
+            [{"test": "case_one"}],
+            [{"reason": "because"}],
+            [{"test": "case_one", "reason": "because"},
+             {"test": "case_one", "reason": "because"}],
+            ['PBZ_SKIP {"test": "case_one", "reason": "because"}'],
+            ["case_one"],
+            [None],
+        ]
+        for index, records in enumerate(variants):
+            skill = self._t207_skill(f"t207-bad-{index}",
+                                     {"windows": {"suite_a": records}, "posix": {}})
+            sidecars = self._t207_sidecars(
+                f"t207-bad-sidecars-{index}",
+                ['PBZ_SKIP {"test": "case_one", "reason": "because"}'])
+            with self.subTest(records=repr(records)[:70]):
+                sk = doctor.get_skips_status(
+                    skill_dir=skill, observed_sidecars_dir=sidecars, platform="windows")
+                self.assertEqual(sk["status"], "unknown")
+                self.assertEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r06_1_doctor_exact_matching_changed_and_substring(self):
+        skill = self._t207_skill("t207-exact", {"windows": {"suite_a": [
+            {"test": "case_one", "reason": "because"}]}, "posix": {}})
+        for index, line in enumerate((
+                'PBZ_SKIP {"test": "case_one", "reason": "because more"}',
+                'PBZ_SKIP {"test": "case_one_extra", "reason": "because"}',
+                'PBZ_SKIP {"test": "case_on", "reason": "because"}',
+                'PBZ_SKIP {"test": "case_one", "reason": "becaus"}')):
+            sidecars = self._t207_sidecars(f"t207-exact-sidecars-{index}", [line])
+            with self.subTest(line=line):
+                sk = doctor.get_skips_status(
+                    skill_dir=skill, observed_sidecars_dir=sidecars, platform="windows")
+                self.assertEqual(sk["status"], "mismatch")
+                self.assertNotEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r07_5_doctor_suites_reader_rejects_malformed_suites_doc(self):
+        sha = "a" * 40
+        valid_row = {"id": "s", "argv": ["tests/test_s.py"],
+                     "windows": False, "engine": False}
+        variants = [
+            [dict(valid_row, surprise=1)],
+            [valid_row, dict(valid_row)],
+            [dict(valid_row, windows="yes")],
+            [dict(valid_row, engine=1)],
+            [dict(valid_row, argv=[])],
+            [dict(valid_row, argv=[1])],
+            [{"id": "s"}],
+            {"suites": [valid_row]},
+        ]
+        for index, doc in enumerate([ [valid_row], *variants]):
+            skill = self._t207_skill(f"t207-suites-{index}",
+                                     {"windows": {}, "posix": {}})
+            (skill / "tests" / "offline_suites.json").write_text(
+                json.dumps(doc), encoding="utf-8")
+            folder = self.test_root / f"t207-suites-evidence-{index}"
+            self._write_serial(folder, {
+                "schema": 1, "shard": "serial", "sha": sha, "ok": True,
+                "scan": {"completed": True, "ok": True},
+                "run": {"id": "9", "attempt": "1", "workflow": "tests"},
+                "executed": [{"id": "s", "exit_code": 0, "error": None,
+                              "skip_reasons": [], "launched": True}],
+            }, "posix")
+            sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder,
+                                         expected_sha=sha, platform="posix")
+            with self.subTest(doc=repr(doc)[:70]):
+                if index == 0:
+                    self.assertEqual(sk["status"], "match")
+                else:
+                    self.assertEqual(sk["status"], "unknown")
+                    self.assertEqual(sk["reason"], "PARSE_ERROR")
+
+    def test_r07_5_doctor_posix_reader_rejects_malformed_posix_doc(self):
+        valid = {"tests": ["test_a.Case.test_one"], "exceptions": []}
+        variants = [
+            dict(valid, extra=1),
+            {"tests": ["test_a.Case.test_one"],
+             "exceptions": [{"id": "test_a.Case.test_one", "owner": "CI",
+                             "rationale": "r"}]},
+            {"tests": ["test_a.Case.test_one", "test_a.Case.test_one"],
+             "exceptions": []},
+            {"tests": ["test_a.Case.test_one"],
+             "exceptions": [{"id": "test_b.Case.test_two", "owner": "CI",
+                             "rationale": "r", "extra": 1}]},
+            {"tests": ["test_a.Case.test_one"]},
+        ]
+        for index, doc in enumerate([valid, *variants]):
+            skill = self.test_root / f"t207-posix-skill-{index}"
+            (skill / "tests").mkdir(parents=True)
+            (skill / "tests" / "posix_tests.json").write_text(
+                json.dumps(doc), encoding="utf-8")
+            candidate = self.test_root / f"t207-posix-evidence-{index}"
+            candidate.mkdir()
+            (candidate / "posix.json").write_text(json.dumps({
+                "schema": 1, "lane": "posix", "os": "Linux-6", "passed": True,
+                "tests": [{"id": "test_a.Case.test_one", "outcome": "passed"}],
+            }), encoding="utf-8")
+            result = doctor._posix_lane_report(candidate, skill_dir=skill)
+            with self.subTest(doc=repr(doc)[:70]):
+                if index == 0:
+                    self.assertEqual(result["status"], "verified")
+                else:
+                    self.assertEqual(result["status"], "unknown")
+                    self.assertEqual(result["reason"], "PARSE_ERROR")
 
 
 if __name__ == "__main__":

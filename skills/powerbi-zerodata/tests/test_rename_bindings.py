@@ -936,6 +936,18 @@ class RenameBindingsTests(unittest.TestCase):
         path.write_text(json.dumps(obj))
         return ws, project, mdef, path
 
+    @staticmethod
+    def _valid_column_rename_ops(mdef):
+        ops = []
+        for rel, old, new in (("tables/Sales.tmdl", "Amount", "Value"),
+                              ("tables/Other.tmdl", "Sales.Amount", "Sales.Value"),
+                              ("roles/Reader.tmdl", "columnPermission Amount", "columnPermission Value")):
+            model_path = Path(mdef, rel)
+            text = model_path.read_text()
+            changed = text.replace(old, new, 1) if rel.startswith("roles/") else text.replace(old, new)
+            ops.append(("write", str(model_path), changed, b""))
+        return ops
+
     def test_report_sibling_paths_and_missed_first_binding(self):
         field = {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"}}
         ws, project, mdef, path = self._report_project({"projections": [field, field]})
@@ -964,12 +976,20 @@ class RenameBindingsTests(unittest.TestCase):
     def test_unrelated_report_string_change_refuses(self):
         ws, project, mdef, path = self._report_project({"queryRef": "Other.Amount"})
         model = tmdl.load_model(mdef)
+        model_ops = self._valid_column_rename_ops(mdef)
+        # Positive control: the valid column rename plan verifies cleanly
+        # while the unrelated report string stays unchanged.
+        rename._verify_plan(ws, project, model, mdef,
+                            model_ops + [("write", str(path), '{"queryRef": "Other.Amount"}', b"")],
+                            "column", "Sales", "Amount", "Value")
         before = _bytes(ws.mirror)
+        # Violation changes only that unrelated string.
         with self.assertRaises(PbzError) as caught:
             rename._verify_plan(ws, project, model, mdef,
-                                [("write", str(path), '{"queryRef":"Other.Value"}', b"")],
-                                "column", "Sales", "Absent", "New")
+                                model_ops + [("write", str(path), '{"queryRef": "Other.Value"}', b"")],
+                                "column", "Sales", "Amount", "Value")
         self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("report string", str(caught.exception))
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_standalone_report_string_substrings_unchanged(self):
@@ -1009,14 +1029,7 @@ class RenameBindingsTests(unittest.TestCase):
             with self.subTest(case=case):
                 ws, project, mdef, path = self._report_project({})
                 model = tmdl.load_model(mdef)
-                model_ops = []
-                for rel, old, new in (("tables/Sales.tmdl", "Amount", "Value"),
-                                      ("tables/Other.tmdl", "Sales.Amount", "Sales.Value"),
-                                      ("roles/Reader.tmdl", "columnPermission Amount", "columnPermission Value")):
-                    model_path = Path(mdef, rel)
-                    text = model_path.read_text()
-                    changed = text.replace(old, new, 1) if rel.startswith("roles/") else text.replace(old, new)
-                    model_ops.append(("write", str(model_path), changed, b""))
+                model_ops = self._valid_column_rename_ops(mdef)
                 # Prove the model plan is valid before adding a report scope violation.
                 rename._verify_plan(ws, project, model, mdef, model_ops,
                                     "column", "Sales", "Amount", "Value")
@@ -1051,10 +1064,17 @@ class RenameBindingsTests(unittest.TestCase):
     def test_malformed_planned_report_refuses(self):
         ws, project, mdef, path = self._report_project({})
         model = tmdl.load_model(mdef)
+        model_ops = self._valid_column_rename_ops(mdef)
+        # Positive control: the valid column rename plan with a valid
+        # report write verifies cleanly.
+        rename._verify_plan(ws, project, model, mdef,
+                            model_ops + [("write", str(path), '{}', b"")],
+                            "column", "Sales", "Amount", "Value")
         before = _bytes(ws.mirror)
         with self.assertRaises(PbzError) as caught:
-            rename._verify_plan(ws, project, model, mdef, [("write", str(path), '{', b"")],
-                                "column", "Sales", "Absent", "New")
+            rename._verify_plan(ws, project, model, mdef,
+                                model_ops + [("write", str(path), '{', b"")],
+                                "column", "Sales", "Amount", "Value")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(_bytes(ws.mirror), before)
 
@@ -1064,13 +1084,7 @@ class RenameBindingsTests(unittest.TestCase):
         model = tmdl.load_model(mdef)
         renamed = json.dumps(field).replace('"Amount"', '"Value"').replace('"Column"', '"Measure"')
         before = _bytes(ws.mirror)
-        model_ops = []
-        for rel, old, new in (("tables/Sales.tmdl", "Amount", "Value"),
-                              ("tables/Other.tmdl", "Sales.Amount", "Sales.Value"),
-                              ("roles/Reader.tmdl", "columnPermission Amount", "columnPermission Value")):
-            model_path = Path(mdef, rel)
-            model_ops.append(("write", str(model_path), model_path.read_text().replace(old, new, 1)
-                              if rel.startswith("roles/") else model_path.read_text().replace(old, new), b""))
+        model_ops = self._valid_column_rename_ops(mdef)
         correct = json.dumps(field).replace('"Amount"', '"Value"')
         rename._verify_plan(ws, project, model, mdef,
                             model_ops + [("write", str(path), correct, b"")],

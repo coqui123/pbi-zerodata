@@ -1,10 +1,19 @@
 """Synthetic shard-context fixtures for measured whole-suite weights."""
+import contextlib
 import copy
+import io
+import json
+import math
+from pathlib import Path
 from statistics import median
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from ci_manifest import allocate
-from ci_weights import compute_weights, apply_weights
+import ci_weights
+from ci_manifest import allocate, load
+from ci_weights import compute_weights, apply_weights, load_reports
 
 
 def report(run, shard, **seconds):
@@ -148,6 +157,144 @@ class CiWeightsTests(unittest.TestCase):
         self.assertEqual(shard_sums, [80, 80])
         self.assertGreater(max(serial_sums), min(serial_sums) * 1.05)
         self.assertLessEqual(max(shard_sums), min(shard_sums) * 1.05)
+
+    # PKG-T2-07 R03-1: weights and shard counts fail closed.
+    def test_r03_1_allocate_rejects_bad_weights_naming_suite(self):
+        for bad in (True, False, math.nan, math.inf, -math.inf, '2', -1, 0, None):
+            suites = entries()
+            suites[0]['weight'] = bad
+            with self.subTest(weight=repr(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    allocate(suites, 2)
+                self.assertIn("'a'", str(caught.exception))
+                self.assertIn(repr(bad), str(caught.exception))
+        suites = entries()
+        suites[0]['weight'] = 2.5
+        self.assertEqual(sum(len(group) for group in allocate(suites, 2)), len(suites))
+
+    def test_r03_1_validate_rejects_bad_weights_naming_suite(self):
+        for bad in (True, math.nan, math.inf, '2', -1):
+            suites = load()
+            suites[0]['weight'] = bad
+            with self.subTest(weight=repr(bad)):
+                from ci_manifest import validate
+                with self.assertRaises(ValueError) as caught:
+                    validate(suites)
+                self.assertIn(suites[0]['id'], str(caught.exception))
+                self.assertIn(repr(bad), str(caught.exception))
+
+    def test_r03_1_allocate_rejects_bad_shard_counts(self):
+        for bad in (True, False, 0, -1, 1.5, '2', None, math.nan, math.inf):
+            with self.subTest(count=repr(bad)), self.assertRaises(ValueError):
+                allocate(entries(), bad)
+        self.assertEqual(len(allocate(entries(), 1)), 1)
+
+    # PKG-T2-07 R04-1: suite seconds fail closed; zero is legitimate.
+    def test_r04_1_seconds_matrix_rejected_naming_run_attempt_suite(self):
+        for bad in (True, False, math.nan, math.inf, -math.inf, '1', -0.5, None):
+            reports = [report(f'run-good-{i}', str(i % 2), a=value)
+                       for i, value in enumerate((1, 2))]
+            reports.append(report('run-bad', '0', a=bad))
+            reports[-1]['run']['attempt'] = '7'
+            with self.subTest(seconds=repr(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    compute_weights(reports)
+                message = str(caught.exception)
+                for named in ('run-bad', '7', "'a'", 'seconds'):
+                    self.assertIn(named, message)
+        reports = [report(f'run-good-{i}', str(i % 2), a=value)
+                   for i, value in enumerate((1, 2))]
+        reports.append(report('run-missing', '0', a=3))
+        del reports[-1]['executed'][0]['seconds']
+        with self.assertRaises(ValueError) as caught:
+            compute_weights(reports)
+        for named in ('run-missing', "'a'", 'seconds'):
+            self.assertIn(named, str(caught.exception))
+        zero = [report(str(i), str(i % 2), a=0) for i in range(3)]
+        self.assertEqual(compute_weights(zero), {'a': 0.1})
+
+    # PKG-T2-07 R04-3: report loading and structure name their context.
+    def test_r04_3_malformed_report_json_names_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'broken-report.json')
+            path.write_text('{not json', encoding='utf-8')
+            with self.assertRaises(ValueError) as caught:
+                load_reports([path])
+            self.assertIn(str(path), str(caught.exception))
+
+    def test_r04_3_missing_report_fields_named_with_index(self):
+        cases = []
+        for field in ('shard', 'sha', 'identity', 'run', 'executed'):
+            reports = [report('run-ctx', str(i % 2), a=1) for i in range(3)]
+            del reports[1][field]
+            cases.append((field, reports))
+        reports = [report('run-ctx', str(i % 2), a=1) for i in range(3)]
+        del reports[1]['run']['id']
+        cases.append(('id', reports))
+        reports = [report('run-ctx', str(i % 2), a=1) for i in range(3)]
+        del reports[1]['executed'][0]['id']
+        cases.append(('id', reports))
+        for field, reports in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError) as caught:
+                    compute_weights(reports)
+                message = str(caught.exception)
+                self.assertIn(field, message)
+                self.assertIn('1', message)
+
+    def test_r04_3_main_routes_errors_to_stderr_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'broken-report.json')
+            path.write_text('{not json', encoding='utf-8')
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(sys, 'argv', ['ci_weights.py', str(path)]), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                    self.assertRaises(SystemExit) as caught:
+                ci_weights.main()
+            self.assertNotEqual(caught.exception.code, 0)
+            self.assertEqual(stdout.getvalue(), '')
+            self.assertIn(str(path), stderr.getvalue())
+
+    # PKG-T2-07 R07-5: ci_weights main validates the suites document it reads.
+    def _run_weights_main(self, tmp, suites_doc):
+        root = Path(tmp)
+        (root / 'offline_suites.json').write_text(json.dumps(suites_doc), encoding='utf-8')
+        paths = []
+        for i in range(3):
+            path = root / f'report-{i}.json'
+            path.write_text(json.dumps(report(f'run-{i}', str(i % 2), a=2)), encoding='utf-8')
+            paths.append(str(path))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with patch.object(ci_weights, '__file__', str(root / 'ci_weights.py')), \
+                patch.object(sys, 'argv', ['ci_weights.py', *paths]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                ci_weights.main()
+            except SystemExit as exc:
+                code = exc.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_r07_5_ci_weights_main_rejects_malformed_suites_doc(self):
+        valid = [dict(id='a', argv=['tests/test_a.py'], windows=False, engine=False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stdout, stderr = self._run_weights_main(tmp, valid)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)['weights'], {'a': 2.0})
+        variants = [
+            [dict(valid[0], surprise=1)],
+            [valid[0], dict(valid[0])],
+            [dict(valid[0], windows='yes')],
+            [dict(valid[0], argv=[])],
+            [dict(valid[0], argv=[1])],
+            {'suites': valid},
+        ]
+        for doc in variants:
+            with self.subTest(doc=repr(doc)[:60]), tempfile.TemporaryDirectory() as tmp:
+                code, stdout, stderr = self._run_weights_main(tmp, doc)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(stdout, '')
+                self.assertIn('offline_suites', stderr)
 
 
 if __name__ == '__main__':
