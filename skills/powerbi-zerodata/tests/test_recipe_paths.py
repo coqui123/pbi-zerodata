@@ -186,6 +186,7 @@ class RecipePathTests(unittest.TestCase):
             "params": "recipe params must be an object with scalar values",
             "limits": "recipe limits must be an object",
             "max_files": "recipe limits.max_files must be a non-negative integer",
+            "verb": f"step 1: verb must be one of the mirror-editing verbs ({', '.join(sorted(recipes.ALLOWED))})",
             "expect": "step 1: expect must be an object",
             "on_error": "step 1: on_error must be an object with skip or fail values",
         }
@@ -199,12 +200,14 @@ class RecipePathTests(unittest.TestCase):
             ("max-files-float", "max_files", 1.5),
             ("max-files-bool", "max_files", True),
             ("max-files-negative", "max_files", -1),
+            ("verb-list", "verb", ["validate"]),
+            ("verb-dict", "verb", {"x": "CANARY_RECIPE_VALUE"}),
             ("expect-not-mapping", "expect", "CANARY_RECIPE_VALUE"),
             ("on-error-not-mapping", "on_error", "CANARY_RECIPE_VALUE"),
             ("on-error-unknown-policy", "on_error", {"BAD_REQUEST": "CANARY_RECIPE_VALUE"}),
         ):
             recipe = json.loads(_spec())
-            if field in ("expect", "on_error"):
+            if field in ("verb", "expect", "on_error"):
                 recipe["steps"][0][field] = value
             elif field == "max_files":
                 recipe["limits"] = {field: value}

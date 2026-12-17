@@ -2070,8 +2070,8 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 self.assertIn(BLOB, text)
 
     def test_2130_disagreeing_or_raising_decode_map_matches_twin(self):
-        # Twin behavior (verified at 2.10.0): the first spelling tokenizes exactly as the
-        # twin does; the second makes the escape decoder raise ValueError at every version.
+        # URI screening retains twin behavior. For the second spelling, deliberately
+        # diverge from the twin's ValueError and preserve the string as json.loads decodes it.
         body = ledger_visual()
         body["visual"]["query"]["description"] = "decode-map-placeholder"
         raw = r"\uD800\u0041 prefix " + LEDGER_URI
@@ -2084,8 +2084,8 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
         original = visual_text(body).replace("decode-map-placeholder", raw)
         for candidate in (original, original.replace("/2.13.0/", "/2.10.0/", 1)):
             with self.subTest(candidate=candidate[:40]):
-                with self.assertRaises(ValueError):
-                    tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
+                text = tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
+                self.assertEqual(json.loads(text)["visual"]["query"]["description"], json.loads(f'"{raw}"'))
 
     def test_decode_map_invalid_surrogate_pairs_match_json_and_offsets(self):
         for raw in (r"x\uD800\u0041z", r"x\uDBFF\uFFFFz"):

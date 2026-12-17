@@ -238,6 +238,14 @@ class Classifier:
                     cats = json.loads(dpapi.unprotect(stored["categories.bin"]))
                     if not isinstance(loaded, dict) or not isinstance(loaded.get("columns"), dict) or not isinstance(cats, dict):
                         raise ValueError()
+                    for info in loaded["columns"].values():
+                        if (not isinstance(info, dict)
+                                or any(not isinstance(info[field], str) for field in ("type", "class") if field in info)):
+                            raise ValueError()
+                        for field in ("hmacs", "word_hmacs"):
+                            digests = info.get(field, [])
+                            if not isinstance(digests, list) or not all(isinstance(digest, str) for digest in digests):
+                                raise ValueError()
                     self.index = loaded
                     self.key = dpapi.load_key(private_dir, create=False)
                     self.categories = {k: v for k, v in cats.items() if isinstance(v, list)

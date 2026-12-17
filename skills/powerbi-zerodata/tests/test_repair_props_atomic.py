@@ -195,6 +195,34 @@ class RepairPropsAtomicTests(unittest.TestCase):
                     finally:
                         self.assertEqual(_bytes(ws.mirror), before)
 
+    def test_malformed_report_members_refuse_after_repairable_page(self):
+        for document, body in (
+            ("bookmarks/bookmarks.json", {"items": [{"children": [{}]}]}),
+            ("pages/pages.json", {"pageOrder": [[]]}),
+            ("bookmarks/b1.bookmark.json", {"explorationState": {"activeSection": {"x": 1}}}),
+        ):
+            with self.subTest(document=document):
+                ws, project = self._project()
+                definition = Path(project.mirror_report) / "definition"
+                page = definition / "pages/p1/page.json"
+                _write(str(page), PAGE.replace('"p1"', '"stale"'))
+                page_rel = page.relative_to(ws.mirror).as_posix()
+                self.assertIn(page_rel, repair.run(ws, project, dry_run=True)["files"])
+
+                path = definition / document
+                _write(str(path), json.dumps(body))
+                before = _bytes(ws.mirror)
+                for dry in (False, True):
+                    with self.subTest(dry_run=dry), patch.object(
+                        repair, "commit_bytes", wraps=repair.commit_bytes
+                    ) as commit:
+                        with self.assertRaises(PbzError) as caught:
+                            repair.run(ws, project, dry_run=dry)
+                        self.assertEqual((caught.exception.code, caught.exception.detail),
+                                         ("REFUSED", path.relative_to(ws.mirror).as_posix()))
+                        commit.assert_not_called()
+                        self.assertEqual(_bytes(ws.mirror), before)
+
     def test_non_object_bookmark_item_refuses_with_or_without_stale_item(self):
         for case, items in (("sole", ["junk"]), ("mixed", ["junk", {"name": "stale"}])):
             for dry in (False, True):

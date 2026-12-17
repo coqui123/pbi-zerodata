@@ -4328,6 +4328,52 @@ class PersistedLoaderShapeTests(unittest.TestCase):
         write(self.manifest, "{}")
         self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
 
+    def test_load_manifest_refuses_excessive_json_nesting(self):
+        depth = max(10_000, sys.getrecursionlimit() + 1)
+        raw = '{"files": {}, "nested": ' + "[" * depth + "0" + "]" * depth + "}"
+        with self.assertRaises(RecursionError):
+            json.loads(raw)
+        write(self.manifest, raw)
+        path = Path(self.manifest)
+        before = path.read_bytes()
+        with self.assertRaises(common.PbzError) as caught:
+            mirror.load_manifest(self.ws, self.project)
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         ("REFUSED", "manifest is malformed"))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_mirror_changes_observed_validates_manifest_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        write(path, "table Sample\n")
+        before = path.read_bytes()
+        for case, entry in (
+            ("real-missing", {}),
+            ("real-wrong-type", {"real": 42}),
+            ("lossy-wrong-type", {"real": common.sha(before), "lossy": "shape-probe"}),
+        ):
+            with self.subTest(case=case):
+                manifest = {"files": {rel: entry}}
+                original = json.dumps(manifest, sort_keys=True)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(json.dumps(manifest, sort_keys=True), original)
+                self.assertEqual(path.read_bytes(), before)
+        for manifest in ({"unexpected": True}, {"version": 1}):
+            with self.subTest(manifest=manifest):
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(path.read_bytes(), before)
+        manifest = {}
+        changes, _observed = mirror._mirror_changes_observed(self.ws, self.project, manifest)
+        self.assertEqual(changes, {"changed": [], "added": [rel], "deleted": []})
+        self.assertEqual(manifest, {})
+        self.assertEqual(path.read_bytes(), before)
+
     def test_persisted_loaders_refuse_array_roots_and_nested_strings(self):
         from pbz import requirements, synthtest, unused
 

@@ -759,6 +759,35 @@ class RecoveryHonestyTests(unittest.TestCase):
         self._journal({"version": 2, "state": "APPLYING", "entries": []})
         self._assert_journal_refused("INVALID")
 
+    def test_malformed_journal_boolean_version(self):
+        self._journal({"version": True, "state": "APPLYING", "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_float_version(self):
+        self._journal({"version": 1.0, "state": "APPLYING", "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_unknown_kind(self):
+        self._journal({"version": 1, "kind": "unknown", "state": "APPLYING", "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_malformed_journal_null_kind(self):
+        self._journal({"version": 1, "kind": None, "state": "APPLYING", "entries": []})
+        self._assert_journal_refused("INVALID")
+
+    def test_legacy_journal_without_kind_remains_valid(self):
+        _rel, _target, directory, journal = self._push_journal(b"before bytes")
+        self.assertNotIn("kind", journal)
+        journal_path = os.path.join(directory, "journal.json")
+        with open(journal_path, "rb") as handle:
+            journal_bytes = handle.read()
+        before = file_map(self.ws.root)
+        self.assertEqual(mirror.pending_recovery(self.ws, self.project),
+                         [{"id": "between-passes", "state": "PREPARED"}])
+        self.assertEqual(file_map(self.ws.root), before)
+        with open(journal_path, "rb") as handle:
+            self.assertEqual(handle.read(), journal_bytes)
+
     def test_journal_entry_path_is_not_echoed(self):
         self._journal({"version": 1, "state": "APPLYING", "entries": [
             {"scope": "workspace", "path": SECRET, "before": None, "after": None}]})

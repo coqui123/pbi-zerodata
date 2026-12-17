@@ -180,9 +180,25 @@ def load_manifest(ws: Workspace, project: Project) -> dict:
         raise PbzError("UNSAFE_PATH", "refusing to write through a link")
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            man = json.load(f)
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError, RecursionError):
+        raise PbzError("REFUSED", "manifest is malformed") from None
+    if not isinstance(man, dict) or (man and not _manifest_files_ok(man.get("files"))):
+        raise PbzError("REFUSED", "manifest is malformed")
+    return man
+
+
+def _manifest_files_ok(files) -> bool:
+    return isinstance(files, dict) and all(
+        isinstance(info, dict)
+        and isinstance(info.get("real"), str)
+        and (info.get("mirror") is None or isinstance(info["mirror"], str))
+        and ("lossy" not in info or isinstance(info["lossy"], bool))
+        and ("classification" not in info or isinstance(info["classification"], str))
+        for info in files.values()
+    )
 
 
 def save_manifest(ws: Workspace, project: Project, man: dict) -> None:
@@ -323,7 +339,13 @@ def mirror_changes(ws: Workspace, project: Project, man: dict, *, checked: bool 
 def _mirror_changes_observed(ws: Workspace, project: Project, man: dict, *, checked: bool = False) -> tuple[dict, dict[str, bytes | None | object]]:
     """Classify changes and retain the observations that authorized each classification."""
     anchor_mirror(ws)
-    files = man.get("files", {})
+    if not isinstance(man, dict):
+        raise PbzError("REFUSED", "manifest is malformed")
+    files = man.get("files")
+    if man and not _manifest_files_ok(files):
+        raise PbzError("REFUSED", "manifest is malformed")
+    if files is None:
+        files = {}
     observed = {}
     changed, added, deleted = [], [], []
     prefixes = (project.name + ".SemanticModel/", project.name + ".Report/")
@@ -870,23 +892,40 @@ def _pull_blocked(ws, project) -> dict | None:
 
 def _journal_ok(journal) -> bool:
     """Known states and entry shapes only. Invalid journals never contribute their payload."""
-    if not isinstance(journal, dict) or journal.get("version") != 1:
+    if not isinstance(journal, dict) or type(journal.get("version")) is not int or journal["version"] != 1:
         return False
-    if journal.get("state") not in _JOURNAL_STATES:
+    state = journal.get("state")
+    if not isinstance(state, str) or state not in _JOURNAL_STATES:
         return False
     entries = journal.get("entries")
     if not isinstance(entries, list):
         return False
+    if "kind" in journal and journal["kind"] != "mirror_edit":
+        return False
+    mirror_edit = journal.get("kind") == "mirror_edit"
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("scope") not in (("mirror",) if journal.get("kind") == "mirror_edit" else ("workspace", "private")):
+        if not isinstance(entry, dict) or entry.get("scope") not in (("mirror",) if mirror_edit else ("workspace", "private")):
             return False
         path = entry.get("path")
         if not isinstance(path, str) or not path or ".." in path.replace("\\", "/").split("/"):
             return False
         for key in ("before", "after"):
-            if key in entry and entry[key] is not None and not isinstance(entry[key], str):
+            if key not in entry or (entry[key] is not None and not isinstance(entry[key], str)):
                 return False
         if "backup" in entry and not isinstance(entry["backup"], str):
+            return False
+        if mirror_edit:
+            if "data" not in entry:
+                return False
+            data = entry["data"]
+            if data is not None and not isinstance(data, str):
+                return False
+            if (data is None) != (entry["before"] is None):
+                return False
+            applied = entry.get("applied")
+            if applied is not None and not isinstance(applied, str):
+                return False
+        elif entry["before"] is not None and "backup" not in entry:
             return False
     return True
 

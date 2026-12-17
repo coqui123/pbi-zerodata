@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -116,6 +117,10 @@ class SynthtestHonestyTests(unittest.TestCase):
             "string-row": {"rows": ["1"]},
             "nested-cell": {"rows": [[{"value": 1}]]},
             "bad-keys": {"keys": ["missing"]},
+            "error-zero": {"error": 0},
+            "error-false": {"error": False},
+            "error-empty-string": {"error": ""},
+            "error-empty-list": {"error": []},
         }
         with patch("pbz.synthtest.QUERY", self._counted_query):
             self._save("valid", dict(doc, queries=[gold]))
@@ -124,6 +129,8 @@ class SynthtestHonestyTests(unittest.TestCase):
             for name, malformed in cases.items():
                 with self.subTest(case=name):
                     self._save(name, dict(doc, queries=[dict(gold, **malformed)]))
+                    path = Path(synthtest._path(self.ws, name))
+                    before = path.read_bytes()
                     self.calls["query"] = 0
                     out = synthtest.run(self.ws, self.project, name)
                     self.assertEqual(self.calls["query"], 0)
@@ -132,6 +139,7 @@ class SynthtestHonestyTests(unittest.TestCase):
                         "result": "NOT_COMPARABLE", "summary": {}, "tolerance": 1e-9,
                         "queries": [], "data": "synthetic", "note": "saved envelope is malformed",
                     })
+                    self.assertEqual(path.read_bytes(), before)
 
     def test_list_reports_array_document_as_unreadable(self):
         self._save("valid", {"synth": {"seed": 1, "rows": 20}, "queries": []})
