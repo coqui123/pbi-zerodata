@@ -997,13 +997,14 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                 loaded = _spec(a.interactions_spec, ws)
                 digest = interactiontest._spec_digest(loaded)
             migration = evidence.migrate_legacy(ws) if a.migrate_legacy_evidence else None
+            # The migration covers the whole workspace ledger, not only the
+            # selected project; metadata reaches JSON and packet alike.
+            mig = {**migration, "scope": "workspace"} if migration else None
             if digest is None:
-                out = evidence.review(ws, project, a.accept)
+                out = evidence.review(ws, project, a.accept, legacy_migration=mig)
             else:
-                out = evidence.review(ws, project, a.accept, current_spec_digest=digest)
-            if migration is not None:
-                # The migration covers the whole workspace ledger, not only the selected project.
-                out["legacy_migration"] = {**migration, "scope": "workspace"}
+                out = evidence.review(ws, project, a.accept, current_spec_digest=digest,
+                                      legacy_migration=mig)
         elif a.cmd == "memscrub":
             out = memscrub.run(ws, project, a.dir, apply=a.apply, show=a.show, human=_is_human())
         elif a.cmd == "unused":

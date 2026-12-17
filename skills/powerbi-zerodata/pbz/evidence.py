@@ -384,13 +384,15 @@ def _migration(ws, key):
                 return "invalid", None, None
             if rest and prefix and not prefix.endswith(b"\n") and not rest.startswith(b"\n"):
                 return "invalid", None, None
-            if rest and not rest.strip() and file_i < len(files) - 1 and not (
+            if rest and not rest.decode("utf-8").strip() \
+                    and path != _log_path(ws) and not (
                     final and rest == b"\n" and prefix
                     and not prefix.endswith(b"\n")):
                 # A fully bound segment is immutable; only the active log
-                # grows. The one exception is the separator LF after an
-                # unterminated final bound prefix, which an interrupted
-                # append may leave behind before a later rotation.
+                # grows. Blankness is decoded-string blankness, matching
+                # the suffix scan. The one exception is the separator LF
+                # after an unterminated final bound prefix, which an
+                # interrupted append may leave behind before rotation.
                 return "invalid", None, None
             legacy = [line for line in prefix.decode("utf-8").split("\n") if line.strip()]
             if len(legacy) != entry["records"]:
@@ -1771,7 +1773,8 @@ def _md(text: str) -> str:
     return text
 
 
-def review(ws, project, accept: bool = False, current_spec_digest: str | None = None) -> dict:
+def review(ws, project, accept: bool = False, current_spec_digest: str | None = None,
+           legacy_migration: dict | None = None) -> dict:
     from . import changes, consumers
     cur_m, cur_r = mirror_rev(ws, project), real_rev(ws, project)
     if accept:
@@ -1885,6 +1888,8 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
                    for e in entries if e.get("_legacy_migrated")]
         out["legacy_evidence"] = {"migrated": True, "records": len(history), "items": history,
                                   "note": "Migrated legacy records are shown redacted and never count as proof."}
+    if legacy_migration is not None:
+        out["legacy_migration"] = legacy_migration
     from . import handoff
     out["packet"] = handoff.write_packet(ws, "REVIEW.md", _markdown(out, ws, project, rows), "reviews")
     out["file"] = "pbz-workspace/REVIEW.md"
@@ -1902,6 +1907,12 @@ def _markdown(out: dict, ws, project, rows: list[dict]) -> str:
         if "evidence_integrity" in out:
             L.append(out["evidence_integrity"])
         L.append("")
+    if out.get("legacy_migration"):
+        mig = out["legacy_migration"]
+        L += ["## Legacy migration", "",
+              f"Migration result: {mig['result']}",
+              f"Migration scope: {mig['scope']}",
+              f"Legacy records: {mig['legacy_records']}", ""]
     if out.get("legacy_evidence"):
         L += ["## Legacy evidence", "",
               f"{out['legacy_evidence']['records']} migrated legacy records for this project are listed as "
