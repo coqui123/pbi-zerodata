@@ -200,6 +200,7 @@ def build(ws, project, include_all: bool = False) -> dict:
             raise
         except (OSError, UnicodeError):
             raise PbzError("REFUSED", "push log is unreadable") from None
+        from .mirror import valid_unsafe_waivers
         for line in lines:
             if not line.strip():
                 continue
@@ -208,6 +209,8 @@ def build(ws, project, include_all: bool = False) -> dict:
             except ValueError:
                 raise PbzError("REFUSED", "push log is malformed")
             if not isinstance(e, dict):
+                raise PbzError("REFUSED", "push log is malformed")
+            if "unsafe_waivers" in e and valid_unsafe_waivers(e["unsafe_waivers"]) is None:
                 raise PbzError("REFUSED", "push log is malformed")
             if e.get("project") == project.name and e.get("stamp", "") > since:
                 entries.append(e)
@@ -284,8 +287,13 @@ def build(ws, project, include_all: bool = False) -> dict:
             elif obj.strip():
                 model_items.append(obj)
     lines = [f"# Visual review checklist: {project.name}", "",
-             f"Push range: `{min(e['stamp'] for e in entries)}` to `{max(e['stamp'] for e in entries)}`.", "",
-             "Open the real report in Power BI Desktop (refresh if needed) and tick each item.", ""]
+             f"Push range: `{min(e['stamp'] for e in entries)}` to `{max(e['stamp'] for e in entries)}`.", ""]
+    waived_entries = [e for e in entries if e.get("unsafe_waivers")]
+    if waived_entries:
+        for we in waived_entries:
+            lines.append(f"- Waived push `{we.get('stamp', '')}`: {', '.join(we['unsafe_waivers'])}")
+        lines.append("")
+    lines += ["Open the real report in Power BI Desktop (refresh if needed) and tick each item.", ""]
     for page in sorted(pages):
         lines.append(f"## {page}")
         for item in sorted(pages[page]):

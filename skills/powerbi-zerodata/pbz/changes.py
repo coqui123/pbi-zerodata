@@ -14,7 +14,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from . import deps, lexers, mirror, pbir, tmdl, usage
+from . import deps, lexers, mirror, pbir, tmdl, tokens, usage
 from .common import PbzError, find_workspace, sha
 
 OBJECT_KINDS = {"model", "database", "table", "column", "measure", "hierarchy", "partition", "relationship", "role",
@@ -162,33 +162,61 @@ def _refs(lang: str, text: str, home: str, res, kind: str = "") -> set[str]:
     return {x for x in map(_ref_label, refs) if x}
 
 
-def expr_change(a: str, b: str, lang: str) -> dict | None:
-    """Class of change between two expression texts; literal changes are counted, never shown."""
+def _expr_literals(text: str, lang: str) -> list[str]:
+    lex = lexers.lex_dax if lang == "dax" else lexers.lex_m
+    return [t.text for t in lexers.significant(lex(text)) if t.kind in LIT]
+
+
+def _attach_unsafe_literals(ch: dict, old_lits: list[str], new_lits: list[str], tm_a, tm_b) -> None:
+    if old_lits and tm_a is not None:
+        ch["old_literals"] = [mirror.detokenize_render_text(v, tm_a, is_tmdl=True) for v in old_lits]
+    if new_lits and tm_b is not None:
+        ch["new_literals"] = [mirror.detokenize_render_text(v, tm_b, is_tmdl=True) for v in new_lits]
+
+
+def _expr_change_detail(a: str, b: str, lang: str) -> tuple[dict | None, list[str], list[str]]:
+    """Class of change between two expression texts plus raw old/new literal token lists."""
     if a == b:
-        return None
+        return None, [], []
     lex = lexers.lex_dax if lang == "dax" else lexers.lex_m
     if " ".join(a.split()) == " ".join(b.split()):
         ta0, tb0 = lexers.significant(lex(a)), lexers.significant(lex(b))
         if len(ta0) == len(tb0) and all(
                 x.kind == y.kind and (x.kind not in LIT or x.text == y.text) for x, y in zip(ta0, tb0)):
-            return {"class": "format_only"}
+            return {"class": "format_only"}, [], []
     ta, tb = lexers.significant(lex(a)), lexers.significant(lex(b))
     if [t.text for t in ta] == [t.text for t in tb]:
-        return {"class": "comments_only"}
+        return {"class": "comments_only"}, [], []
     if len(ta) == len(tb) and all(x.kind == y.kind and (x.kind in LIT or x.text == y.text) for x, y in zip(ta, tb)):
-        return {"class": "literal_only", "literals_changed": sum(x.text != y.text for x, y in zip(ta, tb))}
+        diffs = [(x.text, y.text) for x, y in zip(ta, tb) if x.text != y.text]
+        return {"class": "literal_only", "literals_changed": len(diffs)}, [x for x, _y in diffs], [y for _x, y in diffs]
     wa = ["\0LIT" if t.kind in LIT else t.text for t in ta]
     wb = ["\0LIT" if t.kind in LIT else t.text for t in tb]
+    old_lits: list[str] = []
+    new_lits: list[str] = []
     changed = 0
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, wa, wb, autojunk=False).get_opcodes():
         if op == "equal":
-            changed += sum(x.text != y.text for x, y in zip(ta[i1:i2], tb[j1:j2]) if x.kind in LIT)
+            for x, y in zip(ta[i1:i2], tb[j1:j2]):
+                if x.kind in LIT and x.text != y.text:
+                    changed += 1
+                    old_lits.append(x.text)
+                    new_lits.append(y.text)
         else:
-            changed += max(sum(t.kind in LIT for t in ta[i1:i2]), sum(t.kind in LIT for t in tb[j1:j2]))
+            a_lits = [t.text for t in ta[i1:i2] if t.kind in LIT]
+            b_lits = [t.text for t in tb[j1:j2] if t.kind in LIT]
+            changed += max(len(a_lits), len(b_lits))
+            old_lits.extend(a_lits)
+            new_lits.extend(b_lits)
     out = {"class": "logic"}
     if changed:
         out["literals_changed"] = changed
-    return out
+    return out, old_lits, new_lits
+
+
+def expr_change(a: str, b: str, lang: str) -> dict | None:
+    """Class of change between two expression texts; literal changes are counted, never shown."""
+    return _expr_change_detail(a, b, lang)[0]
 
 
 def _match(a: list, b: list, keyfns) -> tuple[list, list, list]:
@@ -214,7 +242,7 @@ def _match(a: list, b: list, keyfns) -> tuple[list, list, list]:
     return pairs, left, right
 
 
-def _compare_model(a: list, b: list, ares, bres) -> list[dict]:
+def _compare_model(a: list, b: list, ares, bres, *, tm_a=None, tm_b=None, unsafe: bool = False) -> list[dict]:
     pairs, removed, added = _match(a, b, [
         lambda r: ("lt", r.kind, r.lt) if r.lt else None,
         lambda r: r.pkey,
@@ -236,11 +264,50 @@ def _compare_model(a: list, b: list, ares, bres) -> list[dict]:
         parts = []
         for part in sorted(set(x.exprs) | set(y.exprs)):
             if part not in x.exprs or part not in y.exprs:
-                parts.append({"part": part, "class": "added" if part in y.exprs else "removed"})
+                entry = {"part": part, "class": "added" if part in y.exprs else "removed"}
+                if unsafe:
+                    if part in y.exprs:
+                        lang, text = y.exprs[part]
+                        _attach_unsafe_literals(entry, [], _expr_literals(text, lang), tm_a, tm_b)
+                    else:
+                        lang, text = x.exprs[part]
+                        _attach_unsafe_literals(entry, _expr_literals(text, lang), [], tm_a, tm_b)
+                parts.append(entry)
                 continue
             (la, ta), (lb, tb) = x.exprs[part], y.exprs[part]
-            ch = expr_change(ta, tb, lb)
+            ch, old_lits, new_lits = _expr_change_detail(ta, tb, lb)
+            hidden_old: list[str] = []
+            hidden_new: list[str] = []
+            if unsafe and tm_a is not None and tm_b is not None and tm_a is not tm_b:
+                # Same token spelling resolves per workspace; pair occurrences by
+                # spelling, not position, so inserted/removed literals cannot
+                # shift a shared token out of comparison.
+                from collections import Counter
+                counts_a = Counter(_expr_literals(ta, la))
+                counts_b = Counter(_expr_literals(tb, lb))
+                reported_a = Counter(old_lits)
+                reported_b = Counter(new_lits)
+                for spelling in sorted(set(counts_a) & set(counts_b)):
+                    da = mirror.detokenize_render_text(spelling, tm_a, is_tmdl=True)
+                    db = mirror.detokenize_render_text(spelling, tm_b, is_tmdl=True)
+                    if da != db:
+                        # Occurrences already reported by the structural diff
+                        # (for example swapped tokens) are not counted again.
+                        n = min(counts_a[spelling], counts_b[spelling]) - min(
+                            reported_a[spelling], reported_b[spelling])
+                        if n > 0:
+                            hidden_old.extend([da] * n)
+                            hidden_new.extend([db] * n)
             if ch is None:
+                if hidden_old:
+                    parts.append({"part": part, "class": "literal_only",
+                                  "literals_changed": len(hidden_old),
+                                  "old_literals": hidden_old, "new_literals": hidden_new})
+                continue
+            if hidden_old and ch["class"] in ("format_only", "comments_only"):
+                ch = {"class": "literal_only", "literals_changed": len(hidden_old),
+                      "old_literals": hidden_old, "new_literals": hidden_new}
+                parts.append({"part": part, **ch})
                 continue
             if ch["class"] in ("logic", "literal_only"):
                 ra, rb = _refs(la, ta, x.table, ares, x.kind), _refs(lb, tb, y.table, bres, y.kind)
@@ -248,6 +315,12 @@ def _compare_model(a: list, b: list, ares, bres) -> list[dict]:
                     ch["refs_added"] = sorted(rb - ra)
                 if ra - rb:
                     ch["refs_removed"] = sorted(ra - rb)
+            if unsafe:
+                _attach_unsafe_literals(ch, old_lits, new_lits, tm_a, tm_b)
+                if hidden_old:
+                    ch["old_literals"] = ch.get("old_literals", []) + hidden_old
+                    ch["new_literals"] = ch.get("new_literals", []) + hidden_new
+                    ch["literals_changed"] = ch.get("literals_changed", 0) + len(hidden_old)
             parts.append({"part": part, **ch})
         if parts:
             rec["expressions"] = parts
@@ -407,7 +480,7 @@ def _report_side(texts: dict) -> dict:
     return idx
 
 
-def _compare_report(a: dict, b: dict) -> list[dict]:
+def _compare_report(a: dict, b: dict, *, tm_a=None, tm_b=None, unsafe: bool = False) -> list[dict]:
     pages_a = {(v["report"], v["id"]): v["name"] for k, v in a.items() if k[0] == "page"}
     pages_b = {(v["report"], v["id"]): v["name"] for k, v in b.items() if k[0] == "page"}
 
@@ -460,8 +533,10 @@ def _compare_report(a: dict, b: dict) -> list[dict]:
                 if x.get(n) != y.get(n):
                     aspects.append({"condition": "condition (values not shown)"}.get(n, n))
         if v["kind"] == "report measure":
-            ch = expr_change(x["expression"], y["expression"], "dax")
+            ch, old_lits, new_lits = _expr_change_detail(x["expression"], y["expression"], "dax")
             if ch:
+                if unsafe:
+                    _attach_unsafe_literals(ch, old_lits, new_lits, tm_a, tm_b)
                 rec["expression"] = ch
         if v["kind"] == "bookmark" and x.get("name") != y.get("name"):
             rec["status"] = "renamed"
@@ -519,7 +594,7 @@ def _impact(g, rec: dict) -> dict | None:
     return out
 
 
-def run(ws, project, from_: str = "last", to: str = "mirror") -> dict:
+def run(ws, project, from_: str = "last", to: str = "mirror", unsafe: bool = False) -> dict:
     hist = mirror.history_list(ws, project)
     a_name, a = _side(ws, project, from_, hist)
     b_name, b = _side(ws, project, to, hist)
@@ -528,10 +603,11 @@ def run(ws, project, from_: str = "last", to: str = "mirror") -> dict:
     out = {"verb": "changes", "project": project.name, "from": a_name, "to": b_name}
     if not any(files.values()):
         return {**out, "result": "NO_CHANGES"}
+    tm = tokens.TokenMap(ws.private) if unsafe else None
     ra, ma = _model_side(a, project)
     rb, mb = _model_side(b, project)
-    model = _compare_model(ra, rb, deps.Resolver(ma), deps.Resolver(mb))
-    report = _compare_report(_report_side(a), _report_side(b))
+    model = _compare_model(ra, rb, deps.Resolver(ma), deps.Resolver(mb), tm_a=tm, tm_b=tm, unsafe=unsafe)
+    report = _compare_report(_report_side(a), _report_side(b), tm_a=tm, tm_b=tm, unsafe=unsafe)
     if model and b_name == "mirror":
         try:
             g = usage.build(ws, project)
@@ -561,7 +637,7 @@ def _raw_semantic_model(path: str) -> bool:
     return False
 
 
-def compare_against(ws, project, other: str) -> dict:
+def compare_against(ws, project, other: str, unsafe: bool = False) -> dict:
     """Semantic diff of this project's mirror against another workspace's mirror.
 
     `other` is a workspace root (or any path inside it). A raw *.SemanticModel path is refused.
@@ -575,9 +651,12 @@ def compare_against(ws, project, other: str) -> dict:
     if not os.path.isdir(os.path.join(project.mirror_model, "definition")) or not os.path.isdir(
             os.path.join(other_project.mirror_model, "definition")):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
+    tm_a = tokens.TokenMap(ws.private) if unsafe else None
+    tm_b = tokens.TokenMap(other_ws.private) if unsafe else None
     left, left_model = _model_side(mirror.mirror_texts(ws, project), project)
     right, right_model = _model_side(mirror.mirror_texts(other_ws, other_project), other_project)
-    model = _compare_model(left, right, deps.Resolver(left_model), deps.Resolver(right_model))
+    model = _compare_model(left, right, deps.Resolver(left_model), deps.Resolver(right_model),
+                           tm_a=tm_a, tm_b=tm_b, unsafe=unsafe)
     out = {"verb": "changes", "action": "against", "project": project.name, "against": other_project.name}
     if not model:
         return {**out, "result": "NO_CHANGES", "model": []}
