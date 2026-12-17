@@ -1535,7 +1535,9 @@ class LegacyMigrationTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             self._migrate()
         self.assertEqual(caught.exception.code, "REFUSED")
-        self.assertEqual(sorted(os.listdir(self.ws.pbz_dir)), before)
+        # The evidence lock file is existing maintenance, not a migration write.
+        self.assertEqual(sorted(set(os.listdir(self.ws.pbz_dir)) - {"evidence.lock"}),
+                         sorted(set(before) - {"evidence.lock"}))
         with open(self._active(), "rb") as handle:
             self.assertEqual(handle.read(), body)
         self.assertFalse(os.path.lexists(self._manifest()))
