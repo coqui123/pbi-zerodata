@@ -205,6 +205,37 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(e.exception.code,'UNSUPPORTED')
         self.assertNotIn('CANARY',str(e.exception))
 
+    def test_png_separated_idat_refused_consecutive_and_leading_ancillary_accepted(self):
+        # A-consent-4: IDAT chunks must be consecutive; an ancillary chunk between
+        # them closes the sequence and a later IDAT is refused UNSUPPORTED.
+        def chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+        header = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 1, 8, 2, 0, 0, 0))
+        compressed = zlib.compress(b'\x00\x25\x32\x60\x25\x32\x60')
+        half = len(compressed) // 2
+        first, second = compressed[:half], compressed[half:]
+        text = chunk(b'tEXt', b'CANARY_PNG_METADATA')
+        end = chunk(b'IEND', b'')
+
+        def attempt(data):
+            p = self.source('brand.png', data)
+            r = consent.request(self.ws, str(p), 'brand-asset')
+            self.approve(r)
+            return consent.approved_png(self.ws, r['id'])
+
+        # Control: consecutive IDATs are still accepted.
+        receipt, data = attempt(header + chunk(b'IDAT', first) + chunk(b'IDAT', second) + end)
+        self.assertTrue(data.startswith(b'\x89PNG'))
+        self.assertEqual(data.count(b'IDAT'), 2)
+        # Control: an ancillary chunk before the first IDAT is still accepted and stripped.
+        receipt, data = attempt(header + text + chunk(b'IDAT', compressed) + end)
+        self.assertTrue(data.startswith(b'\x89PNG'))
+        self.assertNotIn(b'CANARY_PNG_METADATA', data)
+        with self.assertRaises(PbzError) as e:
+            attempt(header + chunk(b'IDAT', first) + text + chunk(b'IDAT', second) + end)
+        self.assertEqual(e.exception.code, 'UNSUPPORTED')
+        self.assertNotIn('CANARY', str(e.exception))
+
     def test_model_report_cache_private_and_credentials_are_never_approved(self):
         files=['Model.SemanticModel/definition/model.json','Report.Report/definition/page.json',
                '.pbi/anything.txt','.pbz/policy.json','.aws/config.json','.env','model.tmdl','model.pbix','cache.abf.stale']

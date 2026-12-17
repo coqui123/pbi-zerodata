@@ -27,12 +27,49 @@ sys.path.insert(0, SKILL)
 from pbz import dpapi  # noqa: E402
 from pbz.common import Workspace  # noqa: E402
 
-def blocks() -> dict[str, list[str]]:
-    text = open(os.path.join(FIXTURE, "CANARIES.md"), encoding="utf-8").read()
+REQUIRED_BLOCKS = ("canary-strings", "canary-blob-strings", "canary-numbers",
+                   "canary-derived-numbers", "canary-request-strings", "canary-stems")
+
+
+def blocks(text: str | None = None) -> dict[str, list[str]]:
+    if text is None:
+        text = open(os.path.join(FIXTURE, "CANARIES.md"), encoding="utf-8").read()
     out = {}
-    for m in re.finditer(r"```([\w-]+)\n(.*?)```", text, re.S):
+    for m in re.finditer(r"```([\w-]+)\r?\n(.*?)```", text, re.S):
         out[m.group(1)] = [l.strip() for l in m.group(2).splitlines() if l.strip()]
+    for name in REQUIRED_BLOCKS:
+        assert out.get(name), f"CANARIES.md block {name} is missing or empty"
     return out
+
+
+def blocks_witness(expect) -> None:
+    """T54-6 witness (red): synthetic CANARIES text only. blocks() must fail
+    closed, naming the block, on an empty or renamed required block, and must
+    parse a CRLF variant. On the base the empty block returns [] vacuously,
+    the renamed block raises a bare KeyError at access, and CRLF parses to {}
+    (the green fix adds the guards and CRLF tolerance; not done here)."""
+    names = ["canary-strings", "canary-blob-strings", "canary-numbers",
+             "canary-derived-numbers", "canary-request-strings", "canary-stems"]
+
+    def synth(empty=None, rename=None, eol="\n"):
+        parts = []
+        for n in names:
+            label = rename[1] if rename and n == rename[0] else n
+            body = "" if n == empty else f"synthetic-{n}-value{eol}"
+            parts.append(f"```{label}{eol}{body}```{eol}")
+        return eol.join(parts)
+
+    for label, text in (("empty canary-stems", synth(empty="canary-stems")),
+                        ("renamed canary-stems", synth(rename=("canary-stems", "canary-stem")))):
+        try:
+            got = blocks(text)["canary-stems"]
+            expect(False, f"T54-6 witness: {label} block must fail naming canary-stems, got {got!r}")
+        except Exception as e:  # a bare KeyError does not name the failure closed
+            expect(not isinstance(e, KeyError) and "canary-stems" in str(e),
+                   f"T54-6 witness: {label} block must fail naming canary-stems, got {type(e).__name__}: {e}")
+    got = blocks(synth(eol="\r\n"))
+    expect(got == {n: [f"synthetic-{n}-value"] for n in names},
+           f"T54-6 witness: CRLF CANARIES variant must parse all six blocks, got {sorted(got)}")
 
 
 class Runner:
@@ -95,6 +132,8 @@ def visible_text(r: Runner) -> str:
 
 
 def main() -> int:
+    witness_fails: list[str] = []
+    blocks_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]
@@ -111,7 +150,7 @@ def main() -> int:
     shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
     private_root = os.path.join(tmp, "private")
     r = Runner(ws_dir, private_root)
-    fails: list[str] = []
+    fails: list[str] = list(witness_fails)
 
     def expect(cond, msg):
         if not cond:

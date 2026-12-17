@@ -128,10 +128,37 @@ def main() -> int:
     pq = os.path.join(project.model_dir, ".pbi")
     os.makedirs(pq, exist_ok=True)
     open(os.path.join(pq, "unappliedChanges.json"), "w").write("{}")
+
+    def target_snapshot():
+        # T48-5: byte snapshot of the whole target project (model + report),
+        # analogous to recipes._snapshot on the mirror side.
+        snap = {}
+        for base in (project.model_dir, project.report_dir):
+            for cur, _dirs, files in os.walk(base):
+                for f in files:
+                    p = os.path.join(cur, f)
+                    with open(p, "rb") as fh:
+                        snap[os.path.relpath(p, root)] = fh.read()
+        return snap
+
+    target_before = target_snapshot()
+    mirror_before = recipes._snapshot(ws, project)
+    check(not any(b"Guarded" in data for data in target_before.values()),
+          "Guarded edit absent from target before the refused push")
+    check(any(b"Guarded" in data for data in mirror_before.values()),
+          "Guarded edit present in mirror before the refused push")
     res = mirror.push(ws, project)
     check(res["result"] == "PENDING_PQ_CHANGES", f"push with unapplied Power Query edits: {res.get('result')}")
+    check(target_snapshot() == target_before, "refused push left the target byte-identical")
+    check(recipes._snapshot(ws, project) == mirror_before, "refused push left the mirror byte-identical")
+    check(not any(b"Guarded" in data for data in target_snapshot().values()),
+          "Guarded edit still absent from target after the refused push")
+    check(any(b"Guarded" in data for data in recipes._snapshot(ws, project).values()),
+          "Guarded edit still pending in mirror after the refused push")
     os.remove(os.path.join(pq, "unappliedChanges.json"))
     check(mirror.push(ws, project)["result"] == "PUSHED", "push after the user resolved them")
+    check(any(b"Guarded" in data for data in target_snapshot().values()),
+          "Guarded edit present in target after marker removal and PUSHED")
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))
