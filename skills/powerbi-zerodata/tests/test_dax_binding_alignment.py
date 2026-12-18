@@ -58,6 +58,24 @@ class BindingTests(unittest.TestCase):
         return [b for b in deps.dax_bindings(expr, home, self.res, row_home).bindings
                 if expr[b.start:b.end] == "[Price]" and b.qualifier is None][-1]
 
+    def last(self, expr, token, home="Sales", res=None, unqualified=False):
+        res = self.res if res is None else res
+        return [b for b in deps.dax_bindings(expr, home, res).bindings
+                if expr[b.start:b.end] == token and (not unqualified or b.qualifier is None)][-1]
+
+    def edits(self, expr, kind, table, name="Price", new="NewPrice", cur="Sales", res=None, **kw):
+        return rename.dax_ref_edits(expr, 0, len(expr), kind, table, name, new, cur=cur,
+                                    res=self.res if res is None else res, **kw)
+
+    def assert_ambiguous(self, expr, kind, table, **kw):
+        with self.assertRaises(PbzError) as ctx:
+            self.edits(expr, kind, table, **kw)
+        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+
+    def assert_qualify_noop(self, expr, model=None):
+        model = self.model if model is None else model
+        self.assertEqual(rewrite._qualify(expr, model.measure("Control"), model), expr)
+
     def test_e1_keeps_ref_but_is_uncertain(self):
         b = self.price(E1)
         self.assertEqual(b.ref, deps.Ref("column", "Sales", "Price"))
@@ -179,293 +197,213 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(b_outer.ref, deps.Ref("column", "Product", "Price"))
         self.assertFalse(b_outer.uncertain)
 
-    def test_crossjoin_ambiguous_and_nested_shadowing_controls(self):
-        # 1. Ambiguous projected columns: both Sales and Product project Price -> uncertain=True in both orders
+    # T13-2: the former monolithic CROSSJOIN control is split into named
+    # cases below; subTest loops only where shapes are genuine variants.
+
+    def test_crossjoin_ambiguous_projected_columns_refuse_rename(self):
+        # Both Sales and Product project Price -> uncertain=True in both operand orders
         expr_ambig = "SUMX(CROSSJOIN(VALUES(Sales[Price]), VALUES(Product[Price])), [Price])"
-        b_ambig = self.price(expr_ambig)
-        self.assertTrue(b_ambig.uncertain)
-        m = self.model.measure("Control")
-        self.assertEqual(rewrite._qualify(expr_ambig, m, self.model), expr_ambig)
-        # Both rename targets refuse with AMBIGUOUS
-        with self.assertRaises(PbzError) as ctx1:
-            rename.dax_ref_edits(expr_ambig, 0, len(expr_ambig), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx1.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx2:
-            rename.dax_ref_edits(expr_ambig, 0, len(expr_ambig), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx2.exception.code, "AMBIGUOUS")
-
-        # Reverse operand order
         expr_ambig_rev = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Sales[Price])), [Price])"
-        self.assertTrue(self.price(expr_ambig_rev).uncertain)
-        with self.assertRaises(PbzError) as ctx3:
-            rename.dax_ref_edits(expr_ambig_rev, 0, len(expr_ambig_rev), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx3.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx4:
-            rename.dax_ref_edits(expr_ambig_rev, 0, len(expr_ambig_rev), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx4.exception.code, "AMBIGUOUS")
+        self.assert_qualify_noop(expr_ambig)
+        for expr in (expr_ambig, expr_ambig_rev):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
+                # Both rename targets refuse with AMBIGUOUS
+                self.assert_ambiguous(expr, "column", "Sales")
+                self.assert_ambiguous(expr, "column", "Product")
 
-        # 2. Whole-table operands covering Price: ALL(Sales) and VALUES(Product[Price]) in both orders
+    def test_crossjoin_whole_table_operand_refuses_rename(self):
+        # Whole-table operands covering Price: ALL(Sales) and VALUES(Product[Price]) in both
+        # orders, and mixed whole-table Sales with VALUES(Product[Price])
         expr_all = "SUMX(CROSSJOIN(ALL(Sales), VALUES(Product[Price])), [Price])"
-        self.assertTrue(self.price(expr_all).uncertain)
-        with self.assertRaises(PbzError) as ctx5:
-            rename.dax_ref_edits(expr_all, 0, len(expr_all), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx5.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx6:
-            rename.dax_ref_edits(expr_all, 0, len(expr_all), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx6.exception.code, "AMBIGUOUS")
+        for expr in (expr_all,
+                     "SUMX(CROSSJOIN(VALUES(Product[Price]), ALL(Sales)), [Price])",
+                     "SUMX(CROSSJOIN(Sales, VALUES(Product[Price])), [Price])"):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
+        self.assert_ambiguous(expr_all, "column", "Sales")
+        self.assert_ambiguous(expr_all, "column", "Product")
 
-        expr_all_rev = "SUMX(CROSSJOIN(VALUES(Product[Price]), ALL(Sales)), [Price])"
-        self.assertTrue(self.price(expr_all_rev).uncertain)
+    def test_crossjoin_opaque_wrapper_forces_uncertainty(self):
+        # Non-whitelisted (DISTINCT) and non-transparent (TOPN, GENERATE) wrappers around CROSSJOIN force cj_opaque
+        for expr in (
+            "SUMX(DISTINCT(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])",
+            "SUMX(TOPN(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])",
+            "SUMX(TOPN(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), Sales[Qty]), [Price])",
+            "SUMX(GENERATE(Dates, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])",
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
 
-        # Mixed whole-table and projected column: Sales (whole) and VALUES(Product[Price])
-        expr_mixed = "SUMX(CROSSJOIN(Sales, VALUES(Product[Price])), [Price])"
-        self.assertTrue(self.price(expr_mixed).uncertain)
-
-        # 3. Non-whitelisted wrapper around CROSSJOIN forces uncertainty
-        expr_distinct = "SUMX(DISTINCT(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])"
-        self.assertTrue(self.price(expr_distinct).uncertain)
-
-        # 4. Nested iterator shadowing: inner iterator over Dates with column Date shadows outer CROSSJOIN
+    def test_crossjoin_nested_iterator_shadowing_binds_inner_table(self):
+        # Inner iterator over Dates with column Date shadows outer CROSSJOIN
         expr_nested = "SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), SUMX(Dates, [Date]))"
-        b_date = [x for x in deps.dax_bindings(expr_nested, "Sales", self.res).bindings
-                  if expr_nested[x.start:x.end] == "[Date]"][-1]
+        b_date = self.last(expr_nested, "[Date]")
         self.assertEqual(b_date.ref, deps.Ref("column", "Dates", "Date"))
         self.assertFalse(b_date.uncertain)
 
-        # 5. Unsupported/aliased operand alongside known projection
-        expr_alias = 'SUMX(CROSSJOIN(SELECTCOLUMNS(Sales, "Price", Sales[Qty]), VALUES(Product[Price])), [Price])'
-        b_alias = self.price(expr_alias)
-        self.assertTrue(b_alias.uncertain)
+    def test_crossjoin_opaque_aliased_operand_forces_uncertainty(self):
+        for expr in (
+            # Unsupported/aliased operand alongside known projection
+            'SUMX(CROSSJOIN(SELECTCOLUMNS(Sales, "Price", Sales[Qty]), VALUES(Product[Price])), [Price])',
+            # Opaque operand inside transparent FILTER wrapper propagates cj_opaque
+            'SUMX(FILTER(CROSSJOIN(SELECTCOLUMNS(Sales, "Price", Sales[Qty]), VALUES(Product[Price])), TRUE()), [Price])',
+            # Non-whitelisted wrapper inside FILTER operand marks frame opaque
+            'SUMX(CROSSJOIN(FILTER(SELECTCOLUMNS(Dates, "Price", 1), TRUE()), VALUES(Product[Price])), [Price])',
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
 
-        # 6. Same table contributing duplicate column names across operands
+    def test_crossjoin_duplicate_same_table_column_is_uncertain(self):
+        # Same table contributing duplicate column names across operands
         expr_same_tab = "SUMX(CROSSJOIN(VALUES(Sales[Price]), ALL(Sales[Price])), [Price])"
         self.assertTrue(self.price(expr_same_tab).uncertain)
 
-        # 7. Opaque operand inside transparent FILTER wrapper propagates cj_opaque
-        expr_wrapped_alias = 'SUMX(FILTER(CROSSJOIN(SELECTCOLUMNS(Sales, "Price", Sales[Qty]), VALUES(Product[Price])), TRUE()), [Price])'
-        self.assertTrue(self.price(expr_wrapped_alias).uncertain)
+    def test_crossjoin_wrapper_predicate_does_not_reteach_row_table(self):
+        for expr in (
+            # Column ref in wrapper predicate after CROSSJOIN popped does not re-teach row_table
+            "SUMX(CALCULATETABLE(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), Sales[Price] > 0), [Price])",
+            # Pop handler sets has_crossjoin on empty ref joins, preventing predicate re-teaching
+            "SUMX(CALCULATETABLE(CROSSJOIN(VarA, VarB), Sales[Price] > 0), [Price])",
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
 
-        # 8. Column ref in wrapper predicate after CROSSJOIN popped does not re-teach row_table
-        expr_calc_table = "SUMX(CALCULATETABLE(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), Sales[Price] > 0), [Price])"
-        self.assertTrue(self.price(expr_calc_table).uncertain)
-
-        # 9. Nested CROSSJOIN inside a filter predicate does not leak to outer iterator
+    def test_crossjoin_nested_in_filter_predicate_does_not_leak(self):
+        # Nested CROSSJOIN inside a filter predicate does not leak to outer iterator
         expr_nested_cj = "SUMX(FILTER(Sales, COUNTROWS(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date]))) > 0), [Price])"
         b_nested_cj = self.price(expr_nested_cj)
         self.assertEqual(b_nested_cj.ref, deps.Ref("column", "Sales", "Price"))
         self.assertFalse(b_nested_cj.uncertain)
 
-        # 10. Non-whitelisted wrapper inside FILTER operand marks frame opaque
-        expr_filter_selcol = 'SUMX(CROSSJOIN(FILTER(SELECTCOLUMNS(Dates, "Price", 1), TRUE()), VALUES(Product[Price])), [Price])'
-        self.assertTrue(self.price(expr_filter_selcol).uncertain)
-
-        # 11. VAR definition inside CROSSJOIN operand marks operand opaque
+    def test_crossjoin_var_operand_is_opaque(self):
+        # VAR definition inside CROSSJOIN operand marks operand opaque
         expr_var_operand = 'SUMX(CROSSJOIN(VAR P = VALUES(Product[Price]) RETURN ROW("Price", 1), VALUES(Sales[Qty])), [Price])'
         self.assertTrue(self.price(expr_var_operand).uncertain)
 
-        # 12. Predicate join with more operands does not pollute outer source join
+    def test_crossjoin_predicate_join_does_not_pollute_source_join(self):
+        # Predicate join with more operands does not pollute outer source join
         expr_pred_join = 'SUMX(FILTER(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), COUNTROWS(CROSSJOIN(ROW("A", 1), ROW("B", 1), ROW("C", 1))) > 0), [Price])'
         b_pred_join = self.price(expr_pred_join)
         self.assertEqual(b_pred_join.ref, deps.Ref("column", "Product", "Price"))
         self.assertFalse(b_pred_join.uncertain)
 
-        # 13. Non-transparent wrappers (TOPN, SAMPLE, GENERATE) around CROSSJOIN force cj_opaque
-        expr_topn_cj = "SUMX(TOPN(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])"
-        self.assertTrue(self.price(expr_topn_cj).uncertain)
-        expr_topn_order = "SUMX(TOPN(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), Sales[Qty]), [Price])"
-        self.assertTrue(self.price(expr_topn_order).uncertain)
-        expr_generate = "SUMX(GENERATE(Dates, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price]))), [Price])"
-        self.assertTrue(self.price(expr_generate).uncertain)
-
-        # 14. Pop handler sets has_crossjoin on empty ref joins, preventing predicate re-teaching
-        expr_var_cj = "SUMX(CALCULATETABLE(CROSSJOIN(VarA, VarB), Sales[Price] > 0), [Price])"
-        self.assertTrue(self.price(expr_var_cj).uncertain)
-
-        # 14a. Multi-column ALL operand marks join opaque, refusing ambiguous edit
+    def test_crossjoin_multi_column_all_operand_refuses_rename(self):
+        # Multi-column ALL operand marks join opaque, refusing ambiguous edit
         expr_all_multi = "SUMX(CROSSJOIN(ALL(Sales[Qty], Sales[Price]), VALUES(Product[Price])), [Price])"
         self.assertTrue(self.price(expr_all_multi).uncertain)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_all_multi, 0, len(expr_all_multi), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_ambiguous(expr_all_multi, "column", "Product")
 
-        # 15. VAR definitions in table operand force uncertainty on body resolution
-        expr_var_ret_sales = "SUMX(VAR t = CROSSJOIN(VALUES(Dates[Date]), VALUES(Product[Price])) RETURN Sales, [Price])"
-        self.assertTrue(self.price(expr_var_ret_sales).uncertain)
+    def test_crossjoin_var_in_table_operand_is_uncertain(self):
+        # VAR definitions in table operand force uncertainty on body resolution
+        for expr in (
+            "SUMX(VAR t = CROSSJOIN(VALUES(Dates[Date]), VALUES(Product[Price])) RETURN Sales, [Price])",
+            'SUMX(VAR t = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN SELECTCOLUMNS(t, "Price", 1), [Price])',
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
 
-        expr_var_ret_alias = 'SUMX(VAR t = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN SELECTCOLUMNS(t, "Price", 1), [Price])'
-        self.assertTrue(self.price(expr_var_ret_alias).uncertain)
+    def test_crossjoin_var_row_output_refuses_rename(self):
+        for expr in (
+            # Source-level VAR expression with constructed ROW output forces uncertainty
+            'SUMX(VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), [Price])',
+            # Parenthesized VAR expression cannot bypass opacity
+            'SUMX((VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1)), [Price])',
+            # FILTER-wrapped VAR expression cannot bypass opacity
+            'SUMX(FILTER(VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), TRUE()), [Price])',
+            # Nested VAR definition retains opacity through multiple RETURNs
+            'SUMX(VAR A = VAR X = 1 RETURN CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), [Price])',
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue(self.price(expr).uncertain)
+                self.assert_qualify_noop(expr)
+                self.assert_ambiguous(expr, "column", "Product")
+                self.assert_ambiguous(expr, "column", "Sales")
 
-        # 16. Source-level VAR expression with constructed ROW output forces uncertainty
-        expr_var_j = 'SUMX(VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), [Price])'
-        self.assertTrue(self.price(expr_var_j).uncertain)
-        self.assertEqual(rewrite._qualify(expr_var_j, m, self.model), expr_var_j)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_var_j, 0, len(expr_var_j), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_var_j, 0, len(expr_var_j), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-
-        # 16a. Parenthesized VAR expression cannot bypass opacity
-        expr_wrapped_var = 'SUMX((VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1)), [Price])'
-        self.assertTrue(self.price(expr_wrapped_var).uncertain)
-        self.assertEqual(rewrite._qualify(expr_wrapped_var, m, self.model), expr_wrapped_var)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_wrapped_var, 0, len(expr_wrapped_var), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_wrapped_var, 0, len(expr_wrapped_var), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-
-        # 16b. FILTER-wrapped VAR expression cannot bypass opacity
-        expr_filter_var = 'SUMX(FILTER(VAR J = CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), TRUE()), [Price])'
-        self.assertTrue(self.price(expr_filter_var).uncertain)
-        self.assertEqual(rewrite._qualify(expr_filter_var, m, self.model), expr_filter_var)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_filter_var, 0, len(expr_filter_var), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_filter_var, 0, len(expr_filter_var), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-
-        # 16c. Nested VAR definition retains opacity through multiple RETURNs
-        expr_nested_var = 'SUMX(VAR A = VAR X = 1 RETURN CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])) RETURN ROW("Price", 1), [Price])'
-        self.assertTrue(self.price(expr_nested_var).uncertain)
-        self.assertEqual(rewrite._qualify(expr_nested_var, m, self.model), expr_nested_var)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_nested_var, 0, len(expr_nested_var), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_nested_var, 0, len(expr_nested_var), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-
-        # 17. Predicate-local VAR taint stops at predicate boundary and preserves outer provenance
+    def test_crossjoin_predicate_local_var_preserves_provenance(self):
+        # Predicate-local VAR taint stops at predicate boundary and preserves outer provenance
         expr_pred_var = "SUMX(CROSSJOIN(FILTER(Sales, VAR N = 1 RETURN N = 1), VALUES(Dates[Date])), [Price])"
         b_pred_var = self.price(expr_pred_var)
         self.assertEqual(b_pred_var.ref, deps.Ref("column", "Sales", "Price"))
         self.assertFalse(b_pred_var.uncertain)
 
-        # 17a. Operand predicate with real column references does not over-refuse source table
+    def test_crossjoin_operand_predicate_column_refs_rename(self):
+        # Operand predicate with real column references does not over-refuse source table
         expr_operand_pred = "SUMX(CROSSJOIN(FILTER(Sales, Sales[Qty] > 0), VALUES(Dates[Date])), [Qty])"
-        b_operand_pred = [b for b in deps.dax_bindings(expr_operand_pred, "Sales", self.res).bindings
-                          if expr_operand_pred[b.start:b.end] == "[Qty]" and b.qualifier is None][-1]
+        b_operand_pred = self.last(expr_operand_pred, "[Qty]", unqualified=True)
         self.assertEqual(b_operand_pred.ref, deps.Ref("column", "Sales", "Qty"))
         self.assertFalse(b_operand_pred.uncertain)
-        edits_pred = rename.dax_ref_edits(expr_operand_pred, 0, len(expr_operand_pred), "column", "Sales", "Qty", "NewQty",
-                                          cur="Sales", res=self.res)
+        edits_pred = self.edits(expr_operand_pred, "column", "Sales", name="Qty", new="NewQty")
         self.assert_applied(expr_operand_pred, edits_pred,
                             [(34, 39, "[NewQty]"), (68, 73, "[NewQty]")],
                             "SUMX(CROSSJOIN(FILTER(Sales, Sales[NewQty] > 0), VALUES(Dates[Date])), [NewQty])")
 
-        # 17b. Measure collision with CROSSJOIN column forces uncertainty/refusal
+    def test_crossjoin_measure_collision_refuses_rename(self):
+        # Measure collision with CROSSJOIN column forces uncertainty/refusal (own model)
         m_coll = tmdl.load_model("", texts=texts(measures={"Price": "1", "Control": CONTROL}))
         res_coll = deps.Resolver(m_coll)
-        m_ctrl = m_coll.measure("Control")
         expr_meas_coll = "SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price])"
-        b_meas_coll = [b for b in deps.dax_bindings(expr_meas_coll, "Sales", res_coll).bindings
-                       if expr_meas_coll[b.start:b.end] == "[Price]" and b.qualifier is None][-1]
+        b_meas_coll = self.last(expr_meas_coll, "[Price]", res=res_coll, unqualified=True)
         self.assertTrue(b_meas_coll.uncertain)
-        self.assertEqual(rewrite._qualify(expr_meas_coll, m_ctrl, m_coll), expr_meas_coll)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_meas_coll, 0, len(expr_meas_coll), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=res_coll)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_meas_coll, 0, len(expr_meas_coll), "measure", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=res_coll)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_qualify_noop(expr_meas_coll, m_coll)
+        self.assert_ambiguous(expr_meas_coll, "column", "Product", res=res_coll)
+        self.assert_ambiguous(expr_meas_coll, "measure", "Sales", res=res_coll)
 
-        # 18. Extension column inside CROSSJOIN is preserved and not rebound
+    def test_crossjoin_inner_extension_is_not_rebound(self):
+        # Extension column inside CROSSJOIN is preserved and not rebound
         expr_ext_inner = 'SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), SUMX(ADDCOLUMNS(Dates, "Amt", 1), [Amt]))'
-        b_ext_inner = [b for b in deps.dax_bindings(expr_ext_inner, "Sales", self.res).bindings
-                       if expr_ext_inner[b.start:b.end] == "[Amt]"][-1]
+        b_ext_inner = self.last(expr_ext_inner, "[Amt]")
         self.assertEqual(b_ext_inner.ref, deps.Ref("extension", "", "Amt"))
         # Renaming Product[Price] edits only the projection in VALUES, not the inner extension usage
-        edits_ext = rename.dax_ref_edits(expr_ext_inner, 0, len(expr_ext_inner), "column", "Product", "Price", "NewPrice",
-                                         cur="Sales", res=self.res)
+        edits_ext = self.edits(expr_ext_inner, "column", "Product")
         self.assert_applied(expr_ext_inner, edits_ext,
                             [(49, 56, "[NewPrice]")],
                             'SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[NewPrice])), SUMX(ADDCOLUMNS(Dates, "Amt", 1), [Amt]))')
 
-        # 18a. Competing outer extension with same name forces uncertainty regardless of home table
+    def test_crossjoin_competing_outer_extension_refuses_rename(self):
+        # Competing outer extension with same name forces uncertainty regardless of home table
         expr_ext_outer = 'SUMX(ADDCOLUMNS(Dates, "Price", 1), SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price]))'
         b_ext_sales = self.price(expr_ext_outer, home="Sales")
         self.assertEqual(b_ext_sales.ref, deps.Ref("column", "Product", "Price"))
         self.assertTrue(b_ext_sales.uncertain)
-        self.assertEqual(rewrite._qualify(expr_ext_outer, m, self.model), expr_ext_outer)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_ext_outer, 0, len(expr_ext_outer), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_ext_outer, 0, len(expr_ext_outer), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_qualify_noop(expr_ext_outer)
+        self.assert_ambiguous(expr_ext_outer, "column", "Product")
+        self.assert_ambiguous(expr_ext_outer, "column", "Sales")
 
-        b_ext_dates = [b for b in deps.dax_bindings(expr_ext_outer, "Dates", self.res).bindings
-                       if expr_ext_outer[b.start:b.end] == "[Price]"][-1]
+        b_ext_dates = self.last(expr_ext_outer, "[Price]", home="Dates")
         self.assertEqual(b_ext_dates.ref, deps.Ref("column", "Product", "Price"))
         self.assertTrue(b_ext_dates.uncertain)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_ext_outer, 0, len(expr_ext_outer), "column", "Product", "Price", "NewPrice",
-                                 cur="Dates", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_ambiguous(expr_ext_outer, "column", "Product", cur="Dates")
 
-        # 18b. Outer model table competing with inner CROSSJOIN forces uncertainty/AMBIGUOUS refusal
+    def test_crossjoin_competing_outer_model_table_refuses_rename(self):
+        # Outer model table competing with inner CROSSJOIN forces uncertainty/AMBIGUOUS refusal
         expr_outer_model = 'SUMX(Product, SUMX(CROSSJOIN(VALUES(Sales[Price]), VALUES(Dates[Date])), [Price]))'
         b_outer_model = self.price(expr_outer_model)
         self.assertEqual(b_outer_model.ref, deps.Ref("column", "Sales", "Price"))
         self.assertTrue(b_outer_model.uncertain)
-        self.assertEqual(rewrite._qualify(expr_outer_model, m, self.model), expr_outer_model)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_outer_model, 0, len(expr_outer_model), "column", "Sales", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_outer_model, 0, len(expr_outer_model), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_qualify_noop(expr_outer_model)
+        self.assert_ambiguous(expr_outer_model, "column", "Sales")
+        self.assert_ambiguous(expr_outer_model, "column", "Product")
 
-        # 18c. Opaque inner CROSSJOIN with outer extension forces uncertainty/AMBIGUOUS refusal
+    def test_crossjoin_opaque_inner_with_outer_extension_refuses_rename(self):
+        # Opaque inner CROSSJOIN with outer extension forces uncertainty/AMBIGUOUS refusal
         expr_opaque_inner_ext = 'SUMX(ADDCOLUMNS(Dates, "Price", 1), SUMX(CROSSJOIN(TOPN(1, Product), VALUES(Sales[Qty])), [Price]))'
         b_opaque_ext = self.price(expr_opaque_inner_ext)
         self.assertTrue(b_opaque_ext.uncertain)
-        self.assertEqual(rewrite._qualify(expr_opaque_inner_ext, m, self.model), expr_opaque_inner_ext)
-        with self.assertRaises(PbzError) as ctx:
-            rename.dax_ref_edits(expr_opaque_inner_ext, 0, len(expr_opaque_inner_ext), "column", "Product", "Price", "NewPrice",
-                                 cur="Sales", res=self.res)
-        self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+        self.assert_qualify_noop(expr_opaque_inner_ext)
+        self.assert_ambiguous(expr_opaque_inner_ext, "column", "Product")
 
-        # 18d. Bare reference in TOPN and SAMPLE order-by over CROSSJOIN is uncertain and refuses rename
+    def test_crossjoin_orderby_bare_ref_refuses_rename(self):
+        # Bare reference in TOPN and SAMPLE order-by over CROSSJOIN is uncertain and refuses rename
         for fn in ("TOPN", "SAMPLE"):
-            expr_fn_orderby = f"{fn}(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price])"
-            b_fn = [b for b in deps.dax_bindings(expr_fn_orderby, "Sales", self.res).bindings
-                    if expr_fn_orderby[b.start:b.end] == "[Price]"][-1]
-            self.assertTrue(b_fn.uncertain)
-            with self.assertRaises(PbzError) as ctx:
-                rename.dax_ref_edits(expr_fn_orderby, 0, len(expr_fn_orderby), "column", "Sales", "Price", "NewPrice",
-                                     cur="Sales", res=self.res)
-            self.assertEqual(ctx.exception.code, "AMBIGUOUS")
-            with self.assertRaises(PbzError) as ctx:
-                rename.dax_ref_edits(expr_fn_orderby, 0, len(expr_fn_orderby), "column", "Product", "Price", "NewPrice",
-                                     cur="Sales", res=self.res)
-            self.assertEqual(ctx.exception.code, "AMBIGUOUS")
+            with self.subTest(fn=fn):
+                expr_fn_orderby = f"{fn}(1, CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price])"
+                b_fn = self.last(expr_fn_orderby, "[Price]")
+                self.assertTrue(b_fn.uncertain)
+                self.assert_ambiguous(expr_fn_orderby, "column", "Sales")
+                self.assert_ambiguous(expr_fn_orderby, "column", "Product")
 
+    def test_crossjoin_inner_projection_preserves_outer_binding(self):
         # 18e. Astra counterexample: inner single-column projection does not supply other columns
         expr_astra = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), SUMX(VALUES(Sales[Qty]), [Price]))"
         b_astra = self.price(expr_astra)
@@ -482,6 +420,7 @@ class BindingTests(unittest.TestCase):
                                                  cur="Sales", res=self.res)
         self.assert_applied(expr_astra, edits_astra_sales, [], expr_astra)
 
+    def test_crossjoin_whole_table_competes_with_outer_projection(self):
         # Paired control: whole-table Sales DOES supply Price, competing with outer CROSSJOIN
         expr_astra_ctrl = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), SUMX(Sales, [Price]))"
         b_astra_ctrl = self.price(expr_astra_ctrl)
@@ -492,6 +431,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_calculated_column_home_collision(self):
         # 18f. Calculated column (row_home=True): implicit home row context competes with inner CROSSJOIN
         expr_calc_col = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), [Price])"
         b_calc_col = self.price(expr_calc_col, home="Sales", row_home=True)
@@ -502,12 +442,14 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res, row_home=True)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_calculated_column_home_noncollision(self):
         # When inner CROSSJOIN does not supply the column, outer row_home column is certain
         expr_calc_col_non_colliding = "SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), [Price])"
         b_non_colliding = self.price(expr_calc_col_non_colliding, home="Sales", row_home=True)
         self.assertEqual(b_non_colliding.ref, deps.Ref("column", "Sales", "Price"))
         self.assertFalse(b_non_colliding.uncertain)
 
+    def test_crossjoin_calculated_column_same_owner(self):
         # Fable non-compete: when inner CROSSJOIN and outer row_home resolve to the exact same column, it is certain
         expr_calc_col_same = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), [Price])"
         b_same = self.price(expr_calc_col_same, home="Product", row_home=True)
@@ -519,12 +461,13 @@ class BindingTests(unittest.TestCase):
                             [(29, 36, "[NewPrice]"), (61, 68, "[NewPrice]")],
                             "SUMX(CROSSJOIN(VALUES(Product[NewPrice]), VALUES(Dates[Date])), [NewPrice])")
 
+    def test_crossjoin_outer_whole_table_supplier(self):
         # 18g. Outer whole-table supplier correctly replaces stale single-column inner binding
         expr_outer_whole = "SUMX(Product, SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), SUMX(VALUES(Sales[Qty]), [Price])))"
         b_outer_whole = self.price(expr_outer_whole)
         self.assertEqual(b_outer_whole.ref, deps.Ref("column", "Product", "Price"))
         self.assertFalse(b_outer_whole.uncertain)
-        self.assertEqual(rewrite._qualify(expr_outer_whole, m, self.model), expr_outer_whole)
+        self.assertEqual(rewrite._qualify(expr_outer_whole, self.model.measure("Control"), self.model), expr_outer_whole)
         # Renaming Product[Price] produces exactly 1 edit, at the final bare [Price]
         edits_whole_prod = rename.dax_ref_edits(expr_outer_whole, 0, len(expr_outer_whole), "column", "Product", "Price", "NewPrice",
                                                 cur="Sales", res=self.res)
@@ -536,12 +479,14 @@ class BindingTests(unittest.TestCase):
                                                  cur="Sales", res=self.res)
         self.assert_applied(expr_outer_whole, edits_whole_sales, [], expr_outer_whole)
 
+    def test_crossjoin_reversed_operand_outer_supplier(self):
         # Operand-order reversed CROSSJOIN produces identical proven ownership
         expr_outer_whole_rev = "SUMX(Product, SUMX(CROSSJOIN(VALUES(Dates[Date]), VALUES(Sales[Qty])), SUMX(VALUES(Sales[Qty]), [Price])))"
         b_outer_whole_rev = self.price(expr_outer_whole_rev)
         self.assertEqual(b_outer_whole_rev.ref, deps.Ref("column", "Product", "Price"))
         self.assertFalse(b_outer_whole_rev.uncertain)
 
+    def test_crossjoin_inner_multi_column_all_collision(self):
         # 18h. Multi-column ALL supplies multiple columns, competing with outer CROSSJOIN
         expr_all_multi_inner = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), SUMX(ALL(Sales[Qty], Sales[Price]), [Price]))"
         b_all_multi = self.price(expr_all_multi_inner)
@@ -556,6 +501,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_row_table_measure_collision(self):
         # 18i. Ordinary row-table branch marks uncertain when model measure collides
         m_rt_coll = tmdl.load_model("", texts=texts(measures={"Price": "1", "Control": CONTROL}))
         res_rt_coll = deps.Resolver(m_rt_coll)
@@ -568,6 +514,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=res_rt_coll)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_row_table_extension_collision(self):
         # 18j. Ordinary row-table branch marks uncertain when extension column collides
         expr_rt_ext_coll = 'SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Dates[Date])), SUMX(ADDCOLUMNS(Product, "Price", 1), [Price]))'
         b_rt_ext_coll = self.price(expr_rt_ext_coll)
@@ -577,6 +524,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_inner_projection_omits_price(self):
         # 18k. Astra regression: inner multi-column projection omitting Price does not supply Price
         expr_astra_discount = "SUMX(CROSSJOIN(VALUES(Product[Price]), VALUES(Dates[Date])), SUMX(ALL(Sales[Qty], Sales[Discount]), [Price]))"
         b_astra_disc = self.price(expr_astra_discount)
@@ -591,6 +539,7 @@ class BindingTests(unittest.TestCase):
                                                 cur="Sales", res=self.res)
         self.assert_applied(expr_astra_discount, edits_disc_sales, [], expr_astra_discount)
 
+    def test_crossjoin_neither_scope_supplies_price(self):
         # Astra negative control: neither scope supplies Price, cannot select Sales without taint
         expr_astra_other = "SUMX(CROSSJOIN(VALUES(Product[Other]), VALUES(Dates[Date])), SUMX(ALL(Sales[Qty], Sales[Discount]), [Price]))"
         b_astra_other = self.price(expr_astra_other)
@@ -600,6 +549,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_calculatetable_whole_table_collision(self):
         # 18l. Explicit schema classification: unproven shapes (SELECTCOLUMNS, DISTINCT) and CALCULATETABLE
         # Fable CALCULATETABLE: whole-table Product in arg 0 is not downgraded by Sales[Qty] in filter arg
         expr_calc_table_whole = "SUMX(CROSSJOIN(VALUES(Sales[Price]), VALUES(Dates[Date])), SUMX(CALCULATETABLE(Product, VALUES(Sales[Qty])), [Price]))"
@@ -614,6 +564,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_distinct_wrapper_uncertain(self):
         # Astra DISTINCT: unproven wrapper around VALUES cannot authorize lookup of Sales[Price]
         expr_distinct_values = "SUMX(CROSSJOIN(VALUES(Product[Other]), VALUES(Dates[Date])), SUMX(DISTINCT(VALUES(Sales[Qty])), [Price]))"
         b_distinct = self.price(expr_distinct_values)
@@ -623,6 +574,7 @@ class BindingTests(unittest.TestCase):
                                  cur="Sales", res=self.res)
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
+    def test_crossjoin_selectcolumns_wrapper_uncertain(self):
         # Neon SELECTCOLUMNS: unproven projection replacement cannot authorize lookup of Sales[Price]
         expr_selectcolumns = 'SUMX(CROSSJOIN(VALUES(Product[Other]), VALUES(Dates[Date])), SUMX(SELECTCOLUMNS(Sales, "OnlyQty", Sales[Qty]), [Price]))'
         b_selcols = self.price(expr_selectcolumns)
@@ -633,6 +585,7 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "AMBIGUOUS")
 
 
+    def test_crossjoin_sibling_var_does_not_pollute(self):
         # 19. Sibling multi-declaration VAR expression does not pollute subsequent CROSSJOIN iterator
         expr_multi_var = "SUMX(Dates, VAR A = 1 VAR B = 2 RETURN A + B) + SUMX(CROSSJOIN(VALUES(Sales[Qty]), VALUES(Product[Price])), [Price])"
         b_multi_var = self.price(expr_multi_var)

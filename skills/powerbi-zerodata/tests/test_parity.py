@@ -11,6 +11,8 @@ import re
 import shutil
 import sys
 import tempfile
+import unittest
+from unittest import mock
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -534,174 +536,252 @@ def heuristic_canary_scan(check) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def main() -> int:
-    fails: list[str] = []
+class CheckCase(unittest.TestCase):
+    """Soft check(): as in the old main(), every failed check in a test is
+    listed, and the test fails once the method has finished."""
 
-    def check(cond, msg):
+    def setUp(self):
+        self.fails: list[str] = []
+        self.addCleanup(self._report_fails)
+
+    def _report_fails(self):
+        if self.fails:
+            self.fail("\n".join(self.fails))
+
+    def check(self, cond, msg):
         if not cond:
-            fails.append(msg)
+            self.fails.append(msg)
 
-    canary_blocks_witness(check)
-    heuristic_canary_scan(check)
 
-    # ---------------------------------------------------------------- deps resolver units
-    m = tmdl.Model()
-    for tname, cols, meass in (("Sales", ["Amount", "Hours"], ["Total"]), ("Date", ["Date"], []), ("Calc", ["Hours"], [])):
-        t = tmdl.Table(tname)
-        t.columns = {c: tmdl.Column(tname, c) for c in cols}
-        t.measures = {x: tmdl.Measure(tname, x) for x in meass}
-        m.tables[tname] = t
-    m.functions = {"AddTax": None}
-    res = deps.Resolver(m)
-
-    def refs(expr, home="Sales", **kw):
-        d = deps.dax(expr, home, res, **kw)
-        return sorted({(r.kind, r.table, r.name) for r in d.refs}), d
-
-    got, _ = refs("'Sales' [Amount] + Sales[Total]")
-    check(("column", "Sales", "Amount") in got and ("measure", "Sales", "Total") in got, f"qualified refs with space: {got}")
-    got, _ = refs("VAR t = FILTER(Calc, Calc[Hours] > 1) RETURN SUMX(t, t[Hours]) + [Total]")
-    check(("extension", "t", "Hours") in got and ("column", "Calc", "Hours") in got and ("table", "Calc", "Calc") in got,
-          f"VAR table columns are not model refs: {got}")
-    got, _ = refs("SUMX(Calc, [Hours])")
-    check(("column", "Calc", "Hours") in got and ("column", "Sales", "Hours") not in got, f"row context table wins: {got}")
-    got, _ = refs("[Hours] * 2", home="Sales", row_home=True)
-    check(got == [("column", "Sales", "Hours")], f"calculated column home ref: {got}")
-    got, _ = refs('CALCULATE([Total], Sales[Amount] = "«Sales[Amount]#3»", Date[Date] = dt"2026-01-01")')
-    check(("measure", "Sales", "Total") in got and not any("«" in r[2] for r in got), f"tokens are literals: {got}")
-    got, d = refs("(x : NUMERIC, y) => x * y + [Total] + AddTax(1)", function=True)
-    check(("function", "", "AddTax") in got and not d.unresolved, f"UDF params and calls: {got} {d.unresolved}")
-    got, d = refs("SUM(Sales[Nope]) + 'Broken")
-    check(("unresolved", "Sales", "Nope") in got and len(d.unresolved) >= 1, f"unresolved + unterminated quote: {got}")
-    toks = lexers.lex_dax("'unterminated\n+ [Total]")
-    check(any(t.kind == "bracket" and t.value == "Total" for t in toks), "unterminated quote swallows the rest")
-    got, d = refs('USERELATIONSHIP(Sales[Amount], Date[Date])')
-    check(d.relationships and d.relationships[0][0] == "USERELATIONSHIP", f"relationship call: {d.relationships}")
-
-    # ---------------------------------------------------------------- m-lineage units
-    r = mlineage.analyse('let\n  A = #table(type table [X = text, #"Y Z" = number], {}),\n  B = Table.RenameColumns(A, {{"X", "X2"}}),\n'
-                         '  C = Table.ExpandRecordColumn(B, "Y Z", {"p", "q"}, {"P", "Q"}),\n  D = Table.UnpivotOtherColumns(C, {"X2"}, "Attr", "Val")\nin\n  D', {})
-    check(r.get("columns") == ["X2", "Attr", "Val"] and not r["dynamic"], f"m transfer table: {r.get('columns')}")
-
-    # ---------------------------------------------------------------- project
-    tmp = tempfile.mkdtemp(prefix="pbzparity-")
-    root = os.path.join(tmp, "ws")
-    build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    res_pull = mirror.pull(ws, project)
-    check(not res_pull["lossy_files"], f"lossy: {res_pull['lossy_files']}")
-    outputs = []
-
-    g = usage.build(ws, project)
-    st = {g.label(k) + ("@" + o.table if o.kind == "measure" else ""): g.state[k] for k, o in g.objects.items()}
-    expect = {
-        "[Total Sales]@Sales": "used", "[Ship Sales]@Sales": "used", "[Sales Copy]@Sales": "unused",
-        "[Base Unused]@Sales": "used_by_unused", "[Top Unused]@Sales": "unused", "[Named Sales]@Sales": "unused",
-        "Sales[Amount]": "used", "Sales[Region]": "used", "Sales[Comment]": "unused", "Sales[Ghost]": "unused",
-        "Sales[CustomerKey]": "locked", "Customer[CustomerKey]": "locked", "Customer[Name]": "used",
-        "Customer[Segment]": "used", "Customer[SortOrder]": "used", "Customer[Unused Col]": "unused",
-        "Date[Month]": "used", "Date[MonthNo]": "used", "Date[Year]": "used", "Date[Date]": "used",
-        "Sales[ShipDateKey]": "used", "Sales[DueDateKey]": "used_by_unused", "Orphan": "unused", "Orphan[Code]": "unused",
-        "Param": "used", "Time Calc.YTD": "used", "ServerName": "used", "Staging": "unused",
-        "Sales[ShipDateKey] -> Date[Date]": "used", "Sales[DueDateKey] -> Date[Date]": "unused",
-        "Sales[CustomerKey] -> Customer[CustomerKey]": "locked", "[Report Margin]": "used", "[Dead RM]": "unused",
-        "Region Reader": "locked",
-    }
-    for lab, want in expect.items():
-        check(st.get(lab) == want, f"state {lab}: {st.get(lab)} (want {want})")
-    check("RLS filter in role Region Reader" in g.locks.get(usage.key("column", "Customer", "Name"), []), "RLS lock reason")
-
-    out = unused.report(ws, project)
-    outputs.append(out)
-    check(out["analysis"] == "complete" and out["scope"]["reports"] == ["Parity"], f"unused scope: {out['scope']}")
-    rep = {(r["kind"], r["id"]): r["state"] for r in out["report_objects"]}
-    check(rep.get(("custom_visual", "denebViz0000000000000000")) == "unused" and rep.get(("bookmark", "BmOrphan")) == "unreferenced"
-          and ("bookmark", "BmUsed") not in rep, f"report objects: {rep}")
-    lin = unused.lineage(ws, project, "[Total Sales]")
-    outputs.append(lin)
-    kids = {c["object"] for c in lin["trees"][0].get("children", [])}
-    check({"[Base Unused]", "[Ship Sales]", "[Report Margin]", "Param"} <= kids, f"lineage down: {kids}")
-    up = unused.lineage(ws, project, "[Ship Sales]", "up")
-    outputs.append(up)
-    ups = {c["object"] for c in up["trees"][0].get("children", [])}
-    check({"[Total Sales]", "Sales[ShipDateKey] -> Date[Date]"} <= ups, f"lineage up: {ups}")
-    sg = suggest.run(ws, project)
-    outputs.append(sg)
-    ids = sg["counts"]
-    for sid in ("UNUSED_OBJECTS", "UNUSED_VARIABLE", "INACTIVE_RELATIONSHIP_UNUSED", "HIDDEN_PAGE_UNREFERENCED",
-                "HIDDEN_VISUAL", "UNUSED_CUSTOM_VISUAL", "VISUAL_WITHOUT_FIELDS", "EMPTY_FILTER", "VISIBLE_KEY_COLUMN"):
-        check(sid in ids, f"suggestion {sid} missing: {ids}")
-    check(not any(s["id"] == "HIDDEN_PAGE_UNREFERENCED" and "Tip" in s["object"] for s in sg["suggestions"]),
-          "tooltip page flagged as unreferenced")
-    ml = mlineage.run(ws, project)
-    outputs.append(ml)
-    sales = next(t for t in ml["tables"] if t["table"] == "Sales")
-    codes = {p["code"] for p in sales["problems"]}
-    check(codes == {"COLUMN_NOT_IN_QUERY", "QUERY_COLUMN_NOT_IN_MODEL"}, f"m-lineage problems: {sales['problems']}")
-    cust = next(t for t in ml["tables"] if t["table"] == "Customer")
-    check(not cust["problems"] and not cust["dynamic"], f"m-lineage #table: {cust}")
-
-    # ---------------------------------------------------------------- remove, push (TOM validated), restore
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
-    before = {rel: text for rel, text in mirror.mirror_texts(ws, project).items()}
-    original = {rel: open(os.path.join(root, *rel.split("/")), "rb").read() for rel in before}
-    dry = unused.remove(ws, project, dry_run=True)
-    check(dry["result"] == "DRY_RUN" and mirror.mirror_texts(ws, project) == before, "dry run changed files")
-    rm = unused.remove(ws, project)
-    outputs.append(rm)
-    gone = set(rm["removed"])
-    check("measure [Sales Copy]" in gone, f"translated measure not removed: {rm['skipped']}")
-    for want in ("measure [Top Unused]", "measure [Named Sales]", "table Orphan", "m_query Staging",
-                 "relationship Sales[DueDateKey] -> Date[Date]", "column Sales[Comment]", "column Customer[Unused Col]",
-                 "report_measure [Dead RM]", "custom_visual denebViz0000000000000000"):
-        check(want in gone, f"not removed: {want} ({sorted(gone)})")
-    check("measure [Base Unused]" not in gone and "column Sales[DueDateKey]" not in gone, "used_by_unused removed in round 1")
-    mt = mirror.mirror_texts(ws, project)
-    sales_m = mt["Parity.SemanticModel/definition/tables/Sales.tmdl"]
-    check('#"pbz Removed Columns" = Table.RemoveColumns(Kept, {' in sales_m and '"Comment"' in sales_m
-          and sales_m.rstrip().endswith('#"pbz Removed Columns"'), "M removal step")
-    check("ref table Orphan" not in mt["Parity.SemanticModel/definition/model.tmdl"]
-          and '"Orphan"' not in mt["Parity.SemanticModel/definition/model.tmdl"], "model.tmdl ref / query order not pruned")
-    persp = mt["Parity.SemanticModel/definition/perspectives/Sales View.tmdl"]
-    check("Orphan" not in persp and "Comment" not in persp and "Total Sales" in persp and "Sales Copy" not in persp,
-          "perspective not pruned (or a kept object pruned)")
-    culture = mt["Parity.SemanticModel/definition/cultures/de-DE.tmdl"]
-    check("Sales Copy" not in culture and "cultureInfo de-DE" in culture, "translation of a removed measure not pruned")
-    check("Dead RM" not in mt["Parity.Report/definition/reportExtensions.json"]
-          and "Report Margin" in mt["Parity.Report/definition/reportExtensions.json"], "report measure not removed")
-    json.loads(mt["Parity.Report/definition/reportExtensions.json"])
-    json.loads(mt["Parity.Report/definition/report.json"])
-    pushed = mirror.push(ws, project)
-    outputs.append(pushed)
-    check(pushed["result"] == "PUSHED" and not [f for f in pushed["findings"] if f["severity"] == "error"],
-          f"push after removal: {pushed.get('result')} {pushed.get('findings')}")
-    check(not any(f["code"] in {"TOM_FAILED", "TOM_UNAVAILABLE"} for f in pushed.get("findings", [])), "TOM validation did not run")
-    casc = unused.remove(ws, project, cascade=True)
-    outputs.append(casc)
-    check("measure [Base Unused]" in casc.get("removed", []) and "column Sales[DueDateKey]" in casc.get("removed", []),
-          f"cascade: {casc.get('removed')}")
-    rs = unused.restore(ws, project, rm["restore_point"])
-    check(rs["result"] == "CONFLICT", "restore must refuse while later edits sit on top of its files")
-    rs = unused.restore(ws, project, casc["restore_point"])
-    check(rs["result"] == "RESTORED", f"restore: {rs}")
-    rs = unused.restore(ws, project, rm["restore_point"])
-    check(rs["result"] == "RESTORED" and mirror.mirror_texts(ws, project) == before, "restore chain back to the original")
-    pushed = mirror.push(ws, project)
-    check(pushed["result"] == "PUSHED", f"push of the restore: {pushed.get('result')}")
-    real = {rel: open(os.path.join(root, *rel.split("/")), "rb").read() for rel in before}
-    check(all(real[rel] == original[rel] for rel in before), "real files not byte-identical after remove/push/restore/push")
-
-    blob = json.dumps(outputs, ensure_ascii=False)
+def check_no_secrets(check, *outputs) -> None:
+    blob = json.dumps(list(outputs), ensure_ascii=False)
     for s in SECRETS:
         check(s not in blob, f"secret in verb output: {s!r}")
-    shutil.rmtree(tmp, ignore_errors=True)
-    for f in fails:
-        print("FAIL", f)
-    print("ok" if not fails else f"{len(fails)} failure(s)")
-    return 1 if fails else 0
+
+
+class CanaryTests(CheckCase):
+    def test_canary_blocks_witness(self):
+        canary_blocks_witness(self.check)
+
+    def test_canary_heuristic_scan(self):
+        heuristic_canary_scan(self.check)
+
+
+class ResolverTests(CheckCase):
+    """deps resolver units on a fresh three-table model."""
+
+    def setUp(self):
+        super().setUp()
+        m = tmdl.Model()
+        for tname, cols, meass in (("Sales", ["Amount", "Hours"], ["Total"]), ("Date", ["Date"], []), ("Calc", ["Hours"], [])):
+            t = tmdl.Table(tname)
+            t.columns = {c: tmdl.Column(tname, c) for c in cols}
+            t.measures = {x: tmdl.Measure(tname, x) for x in meass}
+            m.tables[tname] = t
+        m.functions = {"AddTax": None}
+        self.res = deps.Resolver(m)
+
+    def refs(self, expr, home="Sales", **kw):
+        d = deps.dax(expr, home, self.res, **kw)
+        return sorted({(r.kind, r.table, r.name) for r in d.refs}), d
+
+    def test_resolver_qualified_refs_with_space(self):
+        got, _ = self.refs("'Sales' [Amount] + Sales[Total]")
+        self.check(("column", "Sales", "Amount") in got and ("measure", "Sales", "Total") in got, f"qualified refs with space: {got}")
+
+    def test_resolver_var_table_columns_are_not_model_refs(self):
+        got, _ = self.refs("VAR t = FILTER(Calc, Calc[Hours] > 1) RETURN SUMX(t, t[Hours]) + [Total]")
+        self.check(("extension", "t", "Hours") in got and ("column", "Calc", "Hours") in got and ("table", "Calc", "Calc") in got,
+                   f"VAR table columns are not model refs: {got}")
+
+    def test_resolver_row_context_table_wins(self):
+        got, _ = self.refs("SUMX(Calc, [Hours])")
+        self.check(("column", "Calc", "Hours") in got and ("column", "Sales", "Hours") not in got, f"row context table wins: {got}")
+
+    def test_resolver_calculated_column_home_ref(self):
+        got, _ = self.refs("[Hours] * 2", home="Sales", row_home=True)
+        self.check(got == [("column", "Sales", "Hours")], f"calculated column home ref: {got}")
+
+    def test_resolver_tokens_are_literals(self):
+        got, _ = self.refs('CALCULATE([Total], Sales[Amount] = "«Sales[Amount]#3»", Date[Date] = dt"2026-01-01")')
+        self.check(("measure", "Sales", "Total") in got and not any("«" in r[2] for r in got), f"tokens are literals: {got}")
+
+    def test_resolver_udf_params_and_calls(self):
+        got, d = self.refs("(x : NUMERIC, y) => x * y + [Total] + AddTax(1)", function=True)
+        self.check(("function", "", "AddTax") in got and not d.unresolved, f"UDF params and calls: {got} {d.unresolved}")
+
+    def test_resolver_unresolved_and_unterminated_quote(self):
+        got, d = self.refs("SUM(Sales[Nope]) + 'Broken")
+        self.check(("unresolved", "Sales", "Nope") in got and len(d.unresolved) >= 1, f"unresolved + unterminated quote: {got}")
+
+    def test_resolver_lexer_unterminated_quote_keeps_rest(self):
+        toks = lexers.lex_dax("'unterminated\n+ [Total]")
+        self.check(any(t.kind == "bracket" and t.value == "Total" for t in toks), "unterminated quote swallows the rest")
+
+    def test_resolver_relationship_call(self):
+        got, d = self.refs('USERELATIONSHIP(Sales[Amount], Date[Date])')
+        self.check(d.relationships and d.relationships[0][0] == "USERELATIONSHIP", f"relationship call: {d.relationships}")
+
+
+class MLineageUnitTests(CheckCase):
+    def test_mlineage_transfer_table(self):
+        r = mlineage.analyse('let\n  A = #table(type table [X = text, #"Y Z" = number], {}),\n  B = Table.RenameColumns(A, {{"X", "X2"}}),\n'
+                             '  C = Table.ExpandRecordColumn(B, "Y Z", {"p", "q"}, {"P", "Q"}),\n  D = Table.UnpivotOtherColumns(C, {"X2"}, "Attr", "Val")\nin\n  D', {})
+        self.check(r.get("columns") == ["X2", "Attr", "Val"] and not r["dynamic"], f"m transfer table: {r.get('columns')}")
+
+
+class ProjectAnalysisTests(CheckCase):
+    """Read-only verbs, each on a fresh pulled copy of the parity project."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.mkdtemp(prefix="pbzparity-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "ws")
+        build(root)
+        self.ws = common.Workspace(root)
+        self.ws.private = os.path.join(tmp, "private")
+        self.project = self.ws.project()
+        self.res_pull = mirror.pull(self.ws, self.project)
+
+    def test_pull_is_not_lossy(self):
+        res_pull = self.res_pull
+        self.check(not res_pull["lossy_files"], f"lossy: {res_pull['lossy_files']}")
+
+    def test_usage_graph_states(self):
+        ws, project, check = self.ws, self.project, self.check
+        g = usage.build(ws, project)
+        st = {g.label(k) + ("@" + o.table if o.kind == "measure" else ""): g.state[k] for k, o in g.objects.items()}
+        expect = {
+            "[Total Sales]@Sales": "used", "[Ship Sales]@Sales": "used", "[Sales Copy]@Sales": "unused",
+            "[Base Unused]@Sales": "used_by_unused", "[Top Unused]@Sales": "unused", "[Named Sales]@Sales": "unused",
+            "Sales[Amount]": "used", "Sales[Region]": "used", "Sales[Comment]": "unused", "Sales[Ghost]": "unused",
+            "Sales[CustomerKey]": "locked", "Customer[CustomerKey]": "locked", "Customer[Name]": "used",
+            "Customer[Segment]": "used", "Customer[SortOrder]": "used", "Customer[Unused Col]": "unused",
+            "Date[Month]": "used", "Date[MonthNo]": "used", "Date[Year]": "used", "Date[Date]": "used",
+            "Sales[ShipDateKey]": "used", "Sales[DueDateKey]": "used_by_unused", "Orphan": "unused", "Orphan[Code]": "unused",
+            "Param": "used", "Time Calc.YTD": "used", "ServerName": "used", "Staging": "unused",
+            "Sales[ShipDateKey] -> Date[Date]": "used", "Sales[DueDateKey] -> Date[Date]": "unused",
+            "Sales[CustomerKey] -> Customer[CustomerKey]": "locked", "[Report Margin]": "used", "[Dead RM]": "unused",
+            "Region Reader": "locked",
+        }
+        for lab, want in expect.items():
+            check(st.get(lab) == want, f"state {lab}: {st.get(lab)} (want {want})")
+        check("RLS filter in role Region Reader" in g.locks.get(usage.key("column", "Customer", "Name"), []), "RLS lock reason")
+
+    def test_unused_report_scope_and_report_objects(self):
+        ws, project, check = self.ws, self.project, self.check
+        out = unused.report(ws, project)
+        check(out["analysis"] == "complete" and out["scope"]["reports"] == ["Parity"], f"unused scope: {out['scope']}")
+        rep = {(r["kind"], r["id"]): r["state"] for r in out["report_objects"]}
+        check(rep.get(("custom_visual", "denebViz0000000000000000")) == "unused" and rep.get(("bookmark", "BmOrphan")) == "unreferenced"
+              and ("bookmark", "BmUsed") not in rep, f"report objects: {rep}")
+        check_no_secrets(check, out)
+
+    def test_lineage_down(self):
+        ws, project, check = self.ws, self.project, self.check
+        lin = unused.lineage(ws, project, "[Total Sales]")
+        kids = {c["object"] for c in lin["trees"][0].get("children", [])}
+        check({"[Base Unused]", "[Ship Sales]", "[Report Margin]", "Param"} <= kids, f"lineage down: {kids}")
+        check_no_secrets(check, lin)
+
+    def test_lineage_up(self):
+        ws, project, check = self.ws, self.project, self.check
+        up = unused.lineage(ws, project, "[Ship Sales]", "up")
+        ups = {c["object"] for c in up["trees"][0].get("children", [])}
+        check({"[Total Sales]", "Sales[ShipDateKey] -> Date[Date]"} <= ups, f"lineage up: {ups}")
+        check_no_secrets(check, up)
+
+    def test_suggest_ids_and_tooltip_page(self):
+        ws, project, check = self.ws, self.project, self.check
+        sg = suggest.run(ws, project)
+        ids = sg["counts"]
+        for sid in ("UNUSED_OBJECTS", "UNUSED_VARIABLE", "INACTIVE_RELATIONSHIP_UNUSED", "HIDDEN_PAGE_UNREFERENCED",
+                    "HIDDEN_VISUAL", "UNUSED_CUSTOM_VISUAL", "VISUAL_WITHOUT_FIELDS", "EMPTY_FILTER", "VISIBLE_KEY_COLUMN"):
+            check(sid in ids, f"suggestion {sid} missing: {ids}")
+        check(not any(s["id"] == "HIDDEN_PAGE_UNREFERENCED" and "Tip" in s["object"] for s in sg["suggestions"]),
+              "tooltip page flagged as unreferenced")
+        check_no_secrets(check, sg)
+
+    def test_m_lineage_problems(self):
+        ws, project, check = self.ws, self.project, self.check
+        ml = mlineage.run(ws, project)
+        sales = next(t for t in ml["tables"] if t["table"] == "Sales")
+        codes = {p["code"] for p in sales["problems"]}
+        check(codes == {"COLUMN_NOT_IN_QUERY", "QUERY_COLUMN_NOT_IN_MODEL"}, f"m-lineage problems: {sales['problems']}")
+        cust = next(t for t in ml["tables"] if t["table"] == "Customer")
+        check(not cust["problems"] and not cust["dynamic"], f"m-lineage #table: {cust}")
+        check_no_secrets(check, ml)
+
+
+class LifecycleTests(CheckCase):
+    """One ordered lifecycle chain on a pulled project, covering dry run,
+    removal, TOM-validated push, cascade and byte-identical restore."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.mkdtemp(prefix="pbzparity-")
+        cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cls.root = os.path.join(tmp, "ws")
+        build(cls.root)
+        cls.ws = common.Workspace(cls.root)
+        cls.ws.private = os.path.join(tmp, "private")
+        cls.project = cls.ws.project()
+        mirror.pull(cls.ws, cls.project)
+        patcher = mock.patch.object(validate, "report_author", lambda *a, **k: [])  # schema validator needs a Desktop-made report; TOM still runs
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+        cls.before = {rel: text for rel, text in mirror.mirror_texts(cls.ws, cls.project).items()}
+        cls.original = {rel: open(os.path.join(cls.root, *rel.split("/")), "rb").read() for rel in cls.before}
+
+    def test_lifecycle_remove_push_cascade_restore_chain(self):
+        ws, project, check = self.ws, self.project, self.check
+        dry = unused.remove(ws, project, dry_run=True)
+        check(dry["result"] == "DRY_RUN" and mirror.mirror_texts(ws, project) == self.before, "dry run changed files")
+        rm = unused.remove(ws, project)
+        gone = set(rm["removed"])
+        check("measure [Sales Copy]" in gone, f"translated measure not removed: {rm['skipped']}")
+        for want in ("measure [Top Unused]", "measure [Named Sales]", "table Orphan", "m_query Staging",
+                     "relationship Sales[DueDateKey] -> Date[Date]", "column Sales[Comment]", "column Customer[Unused Col]",
+                     "report_measure [Dead RM]", "custom_visual denebViz0000000000000000"):
+            check(want in gone, f"not removed: {want} ({sorted(gone)})")
+        check("measure [Base Unused]" not in gone and "column Sales[DueDateKey]" not in gone, "used_by_unused removed in round 1")
+        check_no_secrets(check, rm)
+        mt = mirror.mirror_texts(ws, project)
+        sales_m = mt["Parity.SemanticModel/definition/tables/Sales.tmdl"]
+        check('#"pbz Removed Columns" = Table.RemoveColumns(Kept, {' in sales_m and '"Comment"' in sales_m
+              and sales_m.rstrip().endswith('#"pbz Removed Columns"'), "M removal step")
+        check("ref table Orphan" not in mt["Parity.SemanticModel/definition/model.tmdl"]
+              and '"Orphan"' not in mt["Parity.SemanticModel/definition/model.tmdl"], "model.tmdl ref / query order not pruned")
+        persp = mt["Parity.SemanticModel/definition/perspectives/Sales View.tmdl"]
+        check("Orphan" not in persp and "Comment" not in persp and "Total Sales" in persp and "Sales Copy" not in persp,
+              "perspective not pruned (or a kept object pruned)")
+        culture = mt["Parity.SemanticModel/definition/cultures/de-DE.tmdl"]
+        check("Sales Copy" not in culture and "cultureInfo de-DE" in culture, "translation of a removed measure not pruned")
+        check("Dead RM" not in mt["Parity.Report/definition/reportExtensions.json"]
+              and "Report Margin" in mt["Parity.Report/definition/reportExtensions.json"], "report measure not removed")
+        json.loads(mt["Parity.Report/definition/reportExtensions.json"])
+        json.loads(mt["Parity.Report/definition/report.json"])
+        pushed = mirror.push(ws, project)
+        check(pushed["result"] == "PUSHED" and not [f for f in pushed["findings"] if f["severity"] == "error"],
+              f"push after removal: {pushed.get('result')} {pushed.get('findings')}")
+        check(not any(f["code"] in {"TOM_FAILED", "TOM_UNAVAILABLE"} for f in pushed.get("findings", [])), "TOM validation did not run")
+        check_no_secrets(check, pushed)
+        casc = unused.remove(ws, project, cascade=True)
+        check("measure [Base Unused]" in casc.get("removed", []) and "column Sales[DueDateKey]" in casc.get("removed", []),
+              f"cascade: {casc.get('removed')}")
+        check_no_secrets(check, casc)
+        rs = unused.restore(ws, project, rm["restore_point"])
+        check(rs["result"] == "CONFLICT", "restore must refuse while later edits sit on top of its files")
+        rs = unused.restore(ws, project, casc["restore_point"])
+        check(rs["result"] == "RESTORED", f"restore: {rs}")
+        rs = unused.restore(ws, project, rm["restore_point"])
+        check(rs["result"] == "RESTORED" and mirror.mirror_texts(ws, project) == self.before, "restore chain back to the original")
+        pushed = mirror.push(ws, project)
+        check(pushed["result"] == "PUSHED", f"push of the restore: {pushed.get('result')}")
+        real = {rel: open(os.path.join(self.root, *rel.split("/")), "rb").read() for rel in self.before}
+        check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    unittest.main()
