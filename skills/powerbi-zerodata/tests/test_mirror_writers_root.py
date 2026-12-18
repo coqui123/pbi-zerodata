@@ -17,28 +17,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pbz.common import PbzError, Workspace  # noqa: E402
 from pbz import control, docs, handoff, mirror  # noqa: E402
+from mirror_helpers import _tiny  # noqa: E402
 
 CANARY = b"CANARY-MIRROR-LINE\n"
-
-
-def _tiny(root: str) -> None:
-    model = os.path.join(root, "Canary.SemanticModel", "definition")
-    os.makedirs(os.path.join(model, "tables"))
-    open(os.path.join(root, "Canary.pbip"), "w", encoding="utf-8").close()
-    with open(os.path.join(root, "Canary.SemanticModel", "definition.pbism"), "w", encoding="utf-8") as handle:
-        handle.write("{}\n")
-    with open(os.path.join(model, "database.tmdl"), "w", encoding="utf-8") as handle:
-        handle.write("database\n\tcompatibilityLevel: 1600\n")
-    with open(os.path.join(model, "model.tmdl"), "w", encoding="utf-8") as handle:
-        handle.write("model Model\n\tculture: en-US\n\nref table T\n")
-    with open(os.path.join(model, "tables", "T.tmdl"), "w", encoding="utf-8") as handle:
-        handle.write("table T\n\tmeasure M = 1\n")
-    report = os.path.join(root, "Canary.Report", "definition")
-    os.makedirs(report)
-    with open(os.path.join(root, "Canary.Report", "definition.pbir"), "w", encoding="utf-8") as handle:
-        handle.write("{}\n")
-    with open(os.path.join(report, "report.json"), "w", encoding="utf-8") as handle:
-        handle.write("{}\n")
 
 
 class MirrorWriterTests(unittest.TestCase):
@@ -262,6 +243,23 @@ class MirrorWriterTests(unittest.TestCase):
         self.assertTrue(doc["file"].endswith("Canary.md"))
         control.save(os.path.join(ws.mirror, "requirements", "ledger.json"), {"version": 1}, root=ws.mirror)
         self.assertTrue(os.path.isfile(os.path.join(real, "pbz-workspace", "requirements", "ledger.json")))
+
+
+class MirrorHelpersImportTests(unittest.TestCase):
+    def test_mirror_helpers_does_not_import_test_module(self):
+        import subprocess
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "sys.path.insert(0, %r)\n"
+            "import mirror_helpers\n"
+            "assert 'test_mirror_writers_root' not in sys.modules\n"
+            "assert mirror_helpers._tiny.__module__ == 'mirror_helpers'\n"
+        ) % (SKILL, tests_dir)
+        result = subprocess.run([sys.executable, "-c", code],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

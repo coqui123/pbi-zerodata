@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import time
+import unicodedata
 import uuid
 
 from . import desktop, pbir, policy as policy_mod, tmdl, tokens, validate
@@ -179,9 +180,26 @@ def load_manifest(ws: Workspace, project: Project) -> dict:
         raise PbzError("UNSAFE_PATH", "refusing to write through a link")
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            man = json.load(f)
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError, RecursionError):
+        raise PbzError("REFUSED", "manifest is malformed") from None
+    if not isinstance(man, dict) or (man and not _manifest_files_ok(man.get("files"))):
+        raise PbzError("REFUSED", "manifest is malformed")
+    return man
+
+
+def _manifest_files_ok(files) -> bool:
+    return isinstance(files, dict) and all(
+        isinstance(info, dict)
+        and "mirror" in info
+        and (info["mirror"] is None or isinstance(info["mirror"], str))
+        and (info.get("real") is None or isinstance(info["real"], str))
+        and ("lossy" not in info or isinstance(info["lossy"], bool))
+        and ("classification" not in info or isinstance(info["classification"], str))
+        for info in files.values()
+    )
 
 
 def save_manifest(ws: Workspace, project: Project, man: dict) -> None:
@@ -203,6 +221,74 @@ def _detokenize(rel: str, text: str, tm) -> tuple[str, list[str]]:
     if rel.lower().endswith(".tmdl"):
         return tokens.detokenize_tmdl(text, tm)
     return tokens.detokenize_pbir(text, tm)
+
+
+UNSAFE_WAIVERS = frozenset({"DESKTOP_OPEN", "scoped_extra_paths"})
+
+
+def valid_unsafe_waivers(value) -> list[str] | None:
+    """Return a copy of value when it is a sorted, duplicate-free closed-vocab waiver list."""
+    if (not isinstance(value, list) or not value
+            or any(not isinstance(item, str) or item not in UNSAFE_WAIVERS for item in value)):
+        return None
+    if len(set(value)) != len(value) or value != sorted(value):
+        return None
+    return list(value)
+
+
+def _escape_detokenized_text(text: str) -> str:
+    """Escape line breaks and control characters in substituted detokenized values."""
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Cf"):
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def detokenize_render_text(text: str, tm: tokens.TokenMap, *, is_tmdl: bool = True) -> str:
+    """Detokenize text for unsafe render only, keeping missing and opaque tokens and escaping controls."""
+    def _sub(det_fn):
+        def _repl(match):
+            piece = match.group(0)
+            val, _ = det_fn(piece, tm)
+            return piece if val == piece else _escape_detokenized_text(val)
+        return _repl
+
+    if is_tmdl:
+        return tokens.TOKEN_RE.sub(_sub(tokens.detokenize_tmdl), text)
+
+    def _esc(match):
+        try:
+            tok = "«" + json.loads('"' + match.group(1) + '"') + "»"
+        except ValueError:
+            return match.group(0)
+        rec = tm.get(tok)
+        if rec is None or rec.get("kind") == "hmac":
+            return match.group(0)
+        return tok
+
+    text = tokens.ESC_TOKEN_RE.sub(_esc, text)
+    text = tokens.FULL_JSON_TOKEN_RE.sub(_sub(tokens.detokenize_pbir), text)
+    return tokens.TOKEN_RE.sub(_sub(tokens.detokenize_pbir), text)
+
+
+def render_token_value(tok: str, rec: dict):
+    """Render one TokenMap record to its real literal value with control characters escaped."""
+    if "value" in rec and rec["value"] is not None:
+        val = rec["value"]
+        return _escape_detokenized_text(val) if isinstance(val, str) else val
+    raws = rec.get("raws") or {}
+    raw = raws.get("tmdl") or raws.get("pbir_inner") or raws.get("pbir_full") or tok
+    return _escape_detokenized_text(str(raw))
 
 
 def _checked_raw(path: str, root: str) -> bytes | None:
@@ -254,7 +340,13 @@ def mirror_changes(ws: Workspace, project: Project, man: dict, *, checked: bool 
 def _mirror_changes_observed(ws: Workspace, project: Project, man: dict, *, checked: bool = False) -> tuple[dict, dict[str, bytes | None | object]]:
     """Classify changes and retain the observations that authorized each classification."""
     anchor_mirror(ws)
-    files = man.get("files", {})
+    if not isinstance(man, dict):
+        raise PbzError("REFUSED", "manifest is malformed")
+    files = man.get("files")
+    if man and not _manifest_files_ok(files):
+        raise PbzError("REFUSED", "manifest is malformed")
+    if files is None:
+        files = {}
     observed = {}
     changed, added, deleted = [], [], []
     prefixes = (project.name + ".SemanticModel/", project.name + ".Report/")
@@ -701,7 +793,7 @@ def _merge3(ws: Workspace, project: Project, rel: str, theirs: str | None,
     return merged if clean else None
 
 
-def diff(ws: Workspace, project: Project, patch: bool = False) -> dict:
+def diff(ws: Workspace, project: Project, patch: bool = False, unsafe: bool = False) -> dict:
     man = load_manifest(ws, project)
     if not man:
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
@@ -710,6 +802,7 @@ def diff(ws: Workspace, project: Project, patch: bool = False) -> dict:
     changes, observed = _mirror_changes_observed(ws, project, man, checked=patch)
     out = {"verb": "diff", "project": project.name, **changes}
     if patch:
+        tm = tokens.TokenMap(ws.private) if unsafe else None
         lines = []
         for rel in changes["changed"] + changes["added"]:
             b_raw = observed[rel]
@@ -717,8 +810,14 @@ def diff(ws: Workspace, project: Project, patch: bool = False) -> dict:
                 raise PbzError("RECOVERY_REQUIRED", f"{rel}: not inspected")
             a_path = os.path.join(base_dir(ws, project), *rel.split("/"))
             a_raw = _checked_raw(a_path, ws.private) if os.path.lexists(a_path) else b""
-            a = _split_bom(a_raw or b"")[0].splitlines(keepends=True)
-            b = _split_bom(b_raw)[0].splitlines(keepends=True)
+            a_text = _split_bom(a_raw or b"")[0]
+            b_text = _split_bom(b_raw)[0]
+            if unsafe:
+                is_tmdl = rel.lower().endswith(".tmdl")
+                a_text = detokenize_render_text(a_text, tm, is_tmdl=is_tmdl)
+                b_text = detokenize_render_text(b_text, tm, is_tmdl=is_tmdl)
+            a = a_text.splitlines(keepends=True)
+            b = b_text.splitlines(keepends=True)
             lines.extend(difflib.unified_diff(a, b, f"base/{rel}", f"mirror/{rel}"))
         out["patch"] = "".join(lines)
     return out
@@ -794,23 +893,40 @@ def _pull_blocked(ws, project) -> dict | None:
 
 def _journal_ok(journal) -> bool:
     """Known states and entry shapes only. Invalid journals never contribute their payload."""
-    if not isinstance(journal, dict) or journal.get("version") != 1:
+    if not isinstance(journal, dict) or type(journal.get("version")) is not int or journal["version"] != 1:
         return False
-    if journal.get("state") not in _JOURNAL_STATES:
+    state = journal.get("state")
+    if not isinstance(state, str) or state not in _JOURNAL_STATES:
         return False
     entries = journal.get("entries")
     if not isinstance(entries, list):
         return False
+    if "kind" in journal and journal["kind"] != "mirror_edit":
+        return False
+    mirror_edit = journal.get("kind") == "mirror_edit"
     for entry in entries:
-        if not isinstance(entry, dict) or entry.get("scope") not in (("mirror",) if journal.get("kind") == "mirror_edit" else ("workspace", "private")):
+        if not isinstance(entry, dict) or entry.get("scope") not in (("mirror",) if mirror_edit else ("workspace", "private")):
             return False
         path = entry.get("path")
         if not isinstance(path, str) or not path or ".." in path.replace("\\", "/").split("/"):
             return False
         for key in ("before", "after"):
-            if key in entry and entry[key] is not None and not isinstance(entry[key], str):
+            if key not in entry or (entry[key] is not None and not isinstance(entry[key], str)):
                 return False
         if "backup" in entry and not isinstance(entry["backup"], str):
+            return False
+        if mirror_edit:
+            if "data" not in entry:
+                return False
+            data = entry["data"]
+            if data is not None and not isinstance(data, str):
+                return False
+            if (data is None) != (entry["before"] is None):
+                return False
+            applied = entry.get("applied")
+            if applied is not None and not isinstance(applied, str):
+                return False
+        elif entry["before"] is not None and "backup" not in entry:
             return False
     return True
 
@@ -1459,7 +1575,7 @@ def _scoped_edit_check(real_root, cand_root) -> dict | None:
             entries[index].setdefault("properties", {})["columnAdjustment"] = \
                 copy.deepcopy(_GROW_TO_FIT)
     paths = [".".join(str(part) for part in path) for path in _py_paths(expected, cand)]
-    return {"paths": paths} if paths else None
+    return {"paths": paths, "_waivable_reason": "scoped_extra_paths"} if paths else None
 
 
 def _malformed_headers_refusal(real, cand) -> dict | None:
@@ -1484,7 +1600,7 @@ def _malformed_headers_refusal(real, cand) -> dict | None:
 
 
 def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], files: dict,
-                       new_real: dict) -> dict | None:
+                       new_real: dict, *, unsafe: bool = False, waivers: set[str] | None = None) -> dict | None:
     """The generic guard for a changed visual whose real file declares an unmodeled
     visualContainer version (state "unsupported"). The real file must not have drifted
     since pull, the detokenized candidate must parse as a JSON object with ASCII number
@@ -1531,6 +1647,11 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
         if version == "2.13.0" and isinstance(kind, pbir.JStr) and kind.value == "tableEx":
             refusal = _scoped_edit_refusal(real_root, cand_root)
             if refusal is not None:
+                tag = refusal.pop("_waivable_reason", None)
+                if unsafe and tag == "scoped_extra_paths":
+                    if waivers is not None:
+                        waivers.add("scoped_extra_paths")
+                    continue
                 hint = {"malformed_scoped_shape": _MALFORMED_SCOPED_HINT,
                         "scoped_guard_internal": _INTERNAL_SCOPED_HINT}.get(
                             refusal.get("reason"), _SCOPED_EDITS_HINT)
@@ -1539,8 +1660,38 @@ def _unsupported_guard(ws: Workspace, project: Project, changed: list[str], file
     return None
 
 
+def _pending_resources(ws, project, report_json_text: str):
+    """(custom visual packages, staged images) registered by this report.json.
+
+    One detection path shared by push staging and bound-evidence refresh, so
+    the two cannot diverge on what counts as pending.
+    """
+    from . import images, visuals
+    if not report_json_text:
+        return {}, {}
+    return visuals.pending_for(ws, report_json_text), images.staged(ws, project, report_json_text)
+
+
+def _staged_inventory(stage: str, project: Project) -> dict:
+    """Mirrored inventory of the staged copy: {rel: raw-byte sha256}.
+
+    _scope runs directly on the staged dirs; the stage lives under
+    ws.private, outside the ws.root filter project_files applies.
+    """
+    out = {}
+    for top, kind in ((project.name + ".SemanticModel", "model"),
+                      (project.name + ".Report", "report")):
+        base = os.path.join(stage, top)
+        if not os.path.isdir(base):
+            continue
+        for rel in _scope(base, kind):
+            out[f"{top}/{rel}"] = file_sha(os.path.join(base, *rel.split("/")))
+    return out
+
+
 def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = False,
-         only: list[str] | None = None, preflight_only: bool = False) -> dict:
+         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False,
+         expected_inventory: dict | None = None) -> dict:
     # The push log is checked before any project mutation. A later append failure stays a warning.
     preflight_push_log(ws)
     pending = pending_recovery(ws, project)
@@ -1560,10 +1711,10 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
                 **({"held_back": held} if held else {})}
     files = man.get("files", {})
     touched = ch["changed"] + ch["added"] + ch["deleted"]
-    unsafe = [rel for rel in touched
-              if _path_outside_project(os.path.join(ws.mirror, *rel.split("/")), rel, ws, project)]
-    if unsafe:
-        return {"verb": "push", "project": project.name, "result": "REFUSED", "files": sorted(unsafe),
+    outside_paths = [rel for rel in touched
+                     if _path_outside_project(os.path.join(ws.mirror, *rel.split("/")), rel, ws, project)]
+    if outside_paths:
+        return {"verb": "push", "project": project.name, "result": "REFUSED", "files": sorted(outside_paths),
                 "hint": "files under excluded directories are not part of the model"}
     conflicts = []
     for rel in ch["changed"] + ch["deleted"]:
@@ -1581,20 +1732,26 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
     if conflicts:
         return {"verb": "push", "project": project.name, "result": "CONFLICT", "files": conflicts,
                 "hint": "real files changed since pull (Desktop save?). Run `pbz pull --rebase`."}
+    waivers: set[str] = set()
     model_touched = any(r.startswith(project.name + ".SemanticModel/") for r in touched)
     open_inst = desktop.find_instance(project)
-    if not preflight_only and open_inst and (model_touched or not reload):
-        return {"verb": "push", "project": project.name, "result": "DESKTOP_OPEN",
-                "hint": "close Desktop first (`pbz desktop close`), or use --reload for report-only changes"}
-    if not preflight_only and open_inst and open_inst.get("unsaved"):
-        return {"verb": "push", "project": project.name, "result": "DESKTOP_DIRTY",
-                "hint": "Desktop has unsaved changes a reload would discard: ask the user to save (then pbz pull "
-                        "--rebase) or close it"}
-    if not preflight_only and model_touched and os.path.exists(os.path.join(project.model_dir, ".pbi", "unappliedChanges.json")):
-        return {"verb": "push", "project": project.name, "result": "PENDING_PQ_CHANGES",
-                "hint": "Desktop holds Power Query edits that were never applied; applying them later would "
-                        "overwrite these model changes. Ask the user to apply or discard them in Desktop, save, "
-                        "then pbz pull --rebase"}
+    if not preflight_only or unsafe:
+        if open_inst and (model_touched or not reload):
+            if unsafe:
+                waivers.add("DESKTOP_OPEN")
+            else:
+                return {"verb": "push", "project": project.name, "result": "DESKTOP_OPEN",
+                        "hint": "close Desktop first (`pbz desktop close`), or use --reload for report-only changes"}
+        if open_inst and (open_inst.get("unsaved") or
+                          (unsafe and "DESKTOP_OPEN" in waivers and open_inst.get("unsaved") is not False)):
+            return {"verb": "push", "project": project.name, "result": "DESKTOP_DIRTY",
+                    "hint": "Desktop has unsaved changes a reload would discard: ask the user to save (then pbz pull "
+                            "--rebase) or close it"}
+        if model_touched and os.path.exists(os.path.join(project.model_dir, ".pbi", "unappliedChanges.json")):
+            return {"verb": "push", "project": project.name, "result": "PENDING_PQ_CHANGES",
+                    "hint": "Desktop holds Power Query edits that were never applied; applying them later would "
+                            "overwrite these model changes. Ask the user to apply or discard them in Desktop, save, "
+                            "then pbz pull --rebase"}
     tm = tokens.TokenMap(ws.private)
     new_real: dict[str, tuple[str, bytes]] = {}
     captured_mirror: dict[str, tuple[str, bytes]] = {}
@@ -1612,12 +1769,12 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
     if unknown_all:
         return {"verb": "push", "project": project.name, "result": "UNKNOWN_TOKEN",
                 "tokens": sorted(set(unknown_all))}
-    refused = _unsupported_guard(ws, project, ch["changed"], files, new_real)
+    refused = _unsupported_guard(ws, project, ch["changed"], files, new_real, unsafe=unsafe, waivers=waivers)
     if refused:
         return refused
     # Candidate bytes and the preconditions they were read against, before validation.
     # Added paths were authorized as absent. Do not hash a file that appears later.
-    pre_real = {rel: files[rel]["real"] for rel in ch["changed"] + ch["deleted"]}
+    pre_real = {rel: files[rel].get("real") for rel in ch["changed"] + ch["deleted"]}
     pre_real.update({rel: None for rel in ch["added"]})
     pre_mirror = {rel: hashlib.sha256(bom + mtext.encode("utf-8")).hexdigest()
                   for rel, (mtext, bom) in captured_mirror.items()}
@@ -1647,15 +1804,26 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
         from . import images, visuals  # private custom visuals and images staged since the last push travel with it
         srj = os.path.join(stage, project.name + ".Report", "definition", "report.json")
         new_rj = read_text(srj)[0] if os.path.exists(srj) else ""
-        pkgs = visuals.pending_for(ws, new_rj) if new_rj else {}
+        pkgs, imgs_new = _pending_resources(ws, project, new_rj)
+        real_rj = os.path.join(project.report_dir, "definition", "report.json")
+        imgs_drop = images.dropped(read_text(real_rj)[0], new_rj) if new_rj and os.path.exists(real_rj) else []
+        if expected_inventory is not None and (pkgs or imgs_new or imgs_drop):
+            # Bound refresh validates saved files only. Pending resources live
+            # outside the mirrored inventory, so the staged hash check cannot
+            # see them; refuse explicitly before installing or deleting.
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "pending staged visuals or images; push before refreshing bound evidence"}
         if pkgs:
             visuals.install(pkgs, os.path.join(stage, project.name + ".Report"))
-        real_rj = os.path.join(project.report_dir, "definition", "report.json")
-        imgs_new = images.staged(ws, project, new_rj) if new_rj else {}
-        imgs_drop = images.dropped(read_text(real_rj)[0], new_rj) if new_rj and os.path.exists(real_rj) else []
         images.install(imgs_new, os.path.join(stage, project.name + ".Report"), root=ws.private)
         images.delete(imgs_drop, os.path.join(stage, project.name + ".Report"), root=ws.private)
+        if expected_inventory is not None and _staged_inventory(stage, project) != expected_inventory:
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "staged files differ from the captured inventory; pull and retry"}
         findings = validate.run_stage(ws, project, stage, tm)
+        if expected_inventory is not None and _staged_inventory(stage, project) != expected_inventory:
+            return {"verb": "push", "project": project.name, "result": "CONFLICT",
+                    "hint": "staged files changed during validation; pull and retry"}
         if any(file_sha(_real_path(ws, rel)) != pre_real[rel] for rel in pre_real) or \
                 any(_post_mirror_hash(ws, rel) != pre_mirror[rel] for rel in pre_mirror):
             return {"verb": "push", "project": project.name, "result": "CONFLICT",
@@ -1672,8 +1840,11 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
             new = captured_mirror[rel][0] if rel in captured_mirror else None
             summary += _object_summary(rel, old, new)
         if errors or dry_run or preflight_only:
-            return {"verb": "push", "project": project.name, "result": "INVALID" if errors else "DRY_RUN_OK",
-                    "objects": summary, "findings": findings, **({"held_back": held} if held else {})}
+            out = {"verb": "push", "project": project.name, "result": "INVALID" if errors else "DRY_RUN_OK",
+                   "objects": summary, "findings": findings, **({"held_back": held} if held else {})}
+            if unsafe and waivers and not errors:
+                out["unsafe_waivers"] = sorted(waivers)
+            return out
         authored_before = {}
         authored_after = {}
         for rel in ch["changed"] + ch["added"]:
@@ -1788,10 +1959,11 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
         journal["state"] = "COMMITTED"
         _journal_save(directory, journal)
         transaction = None  # Project and synchronization metadata have committed together.
+        waiver_list = sorted(waivers) if (unsafe and waivers) else None
         warnings = []
         for phase, operation in (
             ("RESOURCE_CLEANUP", lambda: (visuals.clear_pending(ws, installed), images.clear_pending(ws, project, img_in))),
-            ("HISTORY", lambda: (_log_push(ws, project, stamp, summary), snapshot(ws, project, "push"))),
+            ("HISTORY", lambda: (_log_push(ws, project, stamp, summary, waivers=waiver_list) if waiver_list else _log_push(ws, project, stamp, summary), snapshot(ws, project, "push"))),
         ):
             try:
                 operation()
@@ -1799,6 +1971,8 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
                 warnings.append({"code": "POST_COMMIT_" + phase, "message": "commit succeeded; follow-up work is incomplete"})
         result = {"verb": "push", "project": project.name, "result": "PUSHED", "objects": summary,
                   "findings": findings, "backup": stamp}
+        if waiver_list:
+            result["unsafe_waivers"] = waiver_list
         if installed:
             result["custom_visuals_installed"] = installed
         if img_in:
@@ -1831,10 +2005,12 @@ def _push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool =
 
 
 def push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = False,
-         only: list[str] | None = None, preflight_only: bool = False) -> dict:
+         only: list[str] | None = None, preflight_only: bool = False, unsafe: bool = False,
+         expected_inventory: dict | None = None) -> dict:
     preflight_push_log(ws)
     if dry_run or preflight_only:
-        return _push(ws, project, reload, dry_run, only, preflight_only)
+        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe,
+                     expected_inventory=expected_inventory)
     directory = _transaction_dir(ws, project)
     lock = os.path.join(directory, ".commit-lock")
     if _reparse_link(ws.private) or _reparse_link(lock):
@@ -1852,21 +2028,28 @@ def push(ws: Workspace, project: Project, reload: bool = False, dry_run: bool = 
     try:
         with os.fdopen(fd, "w") as f:
             f.write(str(os.getpid()))
-        return _push(ws, project, reload, dry_run, only, preflight_only)
+        return _push(ws, project, reload, dry_run, only, preflight_only, unsafe=unsafe,
+                     expected_inventory=expected_inventory)
     finally:
         remove_file(lock, root=ws.private)
 
 
-def preflight(ws: Workspace, project: Project, only: list[str] | None = None) -> dict:
+def preflight(ws: Workspace, project: Project, only: list[str] | None = None, unsafe: bool = False,
+              expected_inventory: dict | None = None) -> dict:
     """Run the same private staged validators as push, without changing files or Desktop.
 
-    Unlike commit, preflight is safe while Desktop is open/dirty. It validates the saved
+    Safe preflight is unchanged while Desktop is open or dirty. Unsafe preflight applies
+    the push waivers and evaluates the retained Desktop refusals (DESKTOP_DIRTY,
+    PENDING_PQ_CHANGES) for the state observed at preflight time. It validates the saved
     files plus mirror changes, not unsaved UI state. Conflict/token checks still apply.
     """
-    result = push(ws, project, dry_run=True, only=only, preflight_only=True)
+    result = push(ws, project, dry_run=True, only=only, preflight_only=True, unsafe=unsafe,
+                  expected_inventory=expected_inventory)
     result["verb"] = "preflight"
     if result.get("result") == "DRY_RUN_OK":
         result["result"] = "PREFLIGHT_OK"
+    if unsafe and result.get("result") == "PREFLIGHT_OK":
+        result["unsafe"] = True
     result["scope"] = "saved files plus selected mirror changes"
     return result
 
@@ -2155,9 +2338,14 @@ def preflight_push_log(ws: Workspace) -> str:
     return path
 
 
-def _log_push(ws: Workspace, project: Project, stamp: str, summary: list[str]) -> None:
+def _log_push(ws: Workspace, project: Project, stamp: str, summary: list[str],
+              waivers: list[str] | None = None) -> None:
     path = pbz_state_path(ws, "push-log.jsonl")
-    line = json.dumps({"stamp": stamp, "project": project.name, "objects": summary}) + "\n"
+    rec: dict = {"stamp": stamp, "project": project.name, "objects": summary}
+    norm = valid_unsafe_waivers(waivers)
+    if norm is not None:
+        rec["unsafe_waivers"] = norm
+    line = json.dumps(rec) + "\n"
     append_checked(path, line, root=ws.root)
 
 

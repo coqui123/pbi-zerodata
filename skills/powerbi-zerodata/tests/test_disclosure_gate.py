@@ -209,6 +209,79 @@ _VISUAL_SCHEMA = (
     "visualContainer/2.4.0/schema.json")
 
 
+class PrivateDisclosureLoadTests(unittest.TestCase):
+    def setUp(self):
+        self.private = self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_malformed_token_maps_are_refused(self):
+        token = "«pii#1»"
+        record = {"label": "pii", "kind": "raw", "raws": {"pbir_full": "synthetic"}}
+        valid = {"version": 1, "next": {"pii": 1}, "keys": {"fixture": token},
+                 "tokens": {token: record}}
+        cases = [
+            ("invalid-json", b"{"),
+            ("invalid-utf8", b"\xff"),
+        ]
+        malformed = [
+            ("list-root", []), ("string-root", "map"), ("null-root", None),
+            ("missing-version", {key: valid[key] for key in ("next", "tokens", "keys")}),
+            ("missing-keys", {key: valid[key] for key in ("version", "next", "tokens")}),
+            ("bad-next", dict(valid, next=[])),
+            ("bad-tokens", dict(valid, tokens=[])),
+            ("bad-keys", dict(valid, keys=[])),
+            ("key-value", dict(valid, keys={"fixture": 1})),
+            ("non-dict-record", dict(valid, tokens={token: "record"})),
+            ("record-label", dict(valid, tokens={token: dict(record, label=1)})),
+            ("record-kind", dict(valid, tokens={token: dict(record, kind=None)})),
+            ("non-dict-raws", dict(valid, tokens={token: dict(record, raws=[])})),
+            ("raw-value", dict(valid, tokens={token: dict(record, raws={"pbir_full": 1})})),
+        ]
+        for version in (None, True, "1", 1.0, 2):
+            malformed.append((f"version-{version!r}", dict(valid, version=version)))
+        for counter in (True, "1", 1.0, -1, 0):
+            malformed.append((f"counter-{counter!r}", dict(valid, next={"pii": counter})))
+        cases.extend((case, json.dumps(data).encode("utf-8")) for case, data in malformed)
+        with patch.object(dpapi, "read_protected",
+                          return_value=json.dumps(valid).encode("utf-8")):
+            loaded = tokens.TokenMap(self.private)
+            self.assertEqual(loaded.data, valid)
+        for case, raw in cases:
+            with self.subTest(case=case), patch.object(dpapi, "read_protected", return_value=raw):
+                with self.assertRaises(PbzError) as caught:
+                    tokens.TokenMap(self.private)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "token map could not be read")
+
+    def test_malformed_classifier_records_are_refused(self):
+        col = "People[Owner]"
+        valid = {"type": "string", "class": "sensitive", "hmacs": [], "word_hmacs": []}
+        cases = (
+            ("non-dict-record", "record"),
+            ("non-string-type", dict(valid, type=1)),
+            ("non-string-class", dict(valid, **{"class": True})),
+            ("string-hmacs", dict(valid, hmacs="abc")),
+            ("non-string-hmac", dict(valid, hmacs=[1])),
+            ("string-word-hmacs", dict(valid, word_hmacs="abc")),
+            ("non-string-word-hmac", dict(valid, word_hmacs=[1])),
+        )
+        stored = {"index.json": json.dumps({"columns": {col: valid}}).encode("utf-8"),
+                  "categories.bin": b"{}"}
+        with patch.object(dpapi, "unprotect", return_value=b"{}"), \
+                patch.object(dpapi, "load_key", return_value=b"k" * 32):
+            loaded = Classifier(None, self.private, {"sensitive_columns": [col]}, stored=stored)
+            self.assertEqual(loaded.index["columns"], {col: valid})
+        for case, record in cases:
+            stored = {"index.json": json.dumps({"columns": {col: record}}).encode("utf-8"),
+                      "categories.bin": b"{}"}
+            with self.subTest(case=case), \
+                    patch.object(dpapi, "unprotect", return_value=b"{}"), \
+                    patch.object(dpapi, "load_key", return_value=b"k" * 32):
+                with self.assertRaises(PbzError) as caught:
+                    Classifier(None, self.private, {"sensitive_columns": [col]}, stored=stored)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "private index could not be read")
+
+
 class Round15ClassifierTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1997,8 +2070,8 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
                 self.assertIn(BLOB, text)
 
     def test_2130_disagreeing_or_raising_decode_map_matches_twin(self):
-        # Twin behavior (verified at 2.10.0): the first spelling tokenizes exactly as the
-        # twin does; the second makes the escape decoder raise ValueError at every version.
+        # URI screening retains twin behavior. For the second spelling, deliberately
+        # diverge from the twin's ValueError and preserve the string as json.loads decodes it.
         body = ledger_visual()
         body["visual"]["query"]["description"] = "decode-map-placeholder"
         raw = r"\uD800\u0041 prefix " + LEDGER_URI
@@ -2011,8 +2084,46 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
         original = visual_text(body).replace("decode-map-placeholder", raw)
         for candidate in (original, original.replace("/2.13.0/", "/2.10.0/", 1)):
             with self.subTest(candidate=candidate[:40]):
-                with self.assertRaises(ValueError):
-                    tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
+                text = tokens.tokenize_pbir(candidate, scoped_rel().as_posix(), None, self.clf, self.tm)
+                self.assertEqual(json.loads(text)["visual"]["query"]["description"], json.loads(f'"{raw}"'))
+
+    def test_decode_map_invalid_surrogate_pairs_match_json_and_offsets(self):
+        for raw in (r"x\uD800\u0041z", r"x\uDBFF\uFFFFz"):
+            with self.subTest(raw=raw):
+                self.assertEqual(tokens._decode_map(raw), (json.loads(f'"{raw}"'), [0, 1, 7, 13, 14]))
+
+    def test_decode_map_valid_astral_pair_matches_json_and_offsets(self):
+        raw = r"x\uD83D\uDE00z"
+        self.assertEqual(tokens._decode_map(raw), (json.loads(f'"{raw}"'), [0, 1, 13, 14]))
+
+    def test_2130_free_text_screened_after_invalid_surrogate_pair(self):
+        email = "synthetic@example.com"
+        body = ledger_visual()
+        body["visual"]["query"]["description"] = f"decode-map-placeholder reach {email} today"
+        for pair in (r"\uD800\u0041", r"\uDBFF\uFFFF"):
+            with self.subTest(pair=pair):
+                original = visual_text(body).replace("decode-map-placeholder", pair)
+                output = self.tokenize(original)
+                description = json.loads(output)["visual"]["query"]["description"]
+                self.assertNotIn(email, output)
+                self.assertRegex(
+                    description,
+                    r"\A" + re.escape(json.loads(f'"{pair}"'))
+                    + r" reach «pii#[1-9][0-9]*» today\Z")
+
+    def test_2130_deneb_values_screened_after_invalid_surrogate_pair(self):
+        inline = "synthetic-inline-value"
+        body = ledger_visual()
+        value = "'" + json.dumps({"description": "decode-map-placeholder",
+                                  "data": {"values": [{"name": inline}]}}) + "'"
+        body["filterConfig"] = {"filters": [ledger_filter("Account", value)]}
+        original = visual_text(body).replace("decode-map-placeholder", r"\uD800\u0041")
+        output = self.tokenize(original)
+        site = self.account_site(json.loads(output))
+        self.assertNotIn(inline, output)
+        expected = value.replace("decode-map-placeholder", json.loads(r'"\uD800\u0041"'))
+        prefix, suffix = expected.split(json.dumps([{"name": inline}]))
+        self.assertRegex(site, r"\A" + re.escape(prefix) + r"«payload:deneb#[1-9][0-9]*»" + re.escape(suffix) + r"\Z")
 
     def test_2130_deneb_trailing_newline_matches_twin(self):
         # Twin (2.10.0, base walk): LIT_RE accepts the value as a string literal before the
@@ -2571,5 +2682,667 @@ class StrictNumericOverflowTests(unittest.TestCase):
         self.assertEqual(self.clf.literal(float("nan"), "number", ("T", "Amount")), "T[Amount]")
 
 
+class _UnsafeGateTestBase(unittest.TestCase):
+    """Shared synthetic workspace and environment isolation for PKG-N-18 gate tests."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-unsafe-gate-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+
+    def _sales_workspace(self, name="ws", *, meas_extra="", cust_a="CANARY_CUST_ALPHA",
+                         cust_b="CANARY_CUST_BETA", title_secret="CANARY_TITLE_SECRET",
+                         with_index=False):
+        root = Path(self.tmp.name) / name
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "Gate.pbip").write_text(
+            json.dumps({"version": "1.0", "artifacts": [{"report": {"path": "Gate.Report"}}]}),
+            encoding="utf-8",
+        )
+        mdef = root / "Gate.SemanticModel" / "definition"
+        (mdef / "tables").mkdir(parents=True, exist_ok=True)
+        (mdef / "model.tmdl").write_text("model Model\n\tculture: en-US\n\nref table Sales\n", encoding="utf-8")
+        (mdef / "tables" / "Sales.tmdl").write_text(
+            "table Sales\n"
+            "\tlineageTag: 11111111-1111-1111-1111-111111111111\n"
+            f'\tmeasure Keep = CALCULATE(SUM(Sales[Amount]), Sales[Customer] = "{cust_a}"){meas_extra}\n'
+            "\t\tlineageTag: 22222222-2222-2222-2222-222222222222\n"
+            f'\tmeasure Keep2 = CALCULATE(SUM(Sales[Amount]), Sales[Customer] = "{cust_b}")\n'
+            "\t\tlineageTag: 22222222-2222-2222-2222-222222222223\n"
+            "\tcolumn Customer\n"
+            "\t\tdataType: string\n"
+            "\t\tlineageTag: 33333333-3333-3333-3333-333333333333\n"
+            "\t\tsourceColumn: Customer\n"
+            "\tcolumn Status\n"
+            "\t\tdataType: string\n"
+            "\t\tlineageTag: 44444444-4444-4444-4444-444444444444\n"
+            "\t\tsourceColumn: Status\n"
+            "\tcolumn Amount\n"
+            "\t\tdataType: double\n"
+            "\t\tlineageTag: 55555555-5555-5555-5555-555555555555\n"
+            "\t\tsourceColumn: Amount\n"
+            "\tpartition Sales = m\n"
+            "\t\tmode: import\n"
+            "\t\tsource = let x = 1 in x\n",
+            encoding="utf-8",
+        )
+        rdef = root / "Gate.Report" / "definition"
+        (rdef / "pages" / "p1" / "visuals" / "card1").mkdir(parents=True, exist_ok=True)
+        (root / "Gate.Report" / "definition.pbir").write_text(
+            json.dumps({"version": "4.0", "datasetReference": {"byPath": {"path": "../Gate.SemanticModel"}}}),
+            encoding="utf-8",
+        )
+        (rdef / "report.json").write_text(json.dumps({
+            "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.3.0/schema.json",
+        }), encoding="utf-8")
+        (rdef / "pages" / "p1" / "page.json").write_text(json.dumps({
+            "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/page/2.1.0/schema.json",
+            "name": "p1", "displayName": "Overview", "width": 1280, "height": 720,
+        }), encoding="utf-8")
+        (rdef / "pages" / "p1" / "visuals" / "card1" / "visual.json").write_text(json.dumps({
+            "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/visualContainer/2.10.0/schema.json",
+            "name": "card1",
+            "position": {"x": 10, "y": 10, "z": 0, "width": 200, "height": 100},
+            "visual": {
+                "visualType": "card",
+                "query": {"queryState": {"Values": {"projections": [{
+                    "field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Keep"}},
+                    "queryRef": "Sales.Keep",
+                }]}}},
+                "objects": {"general": [{"properties": {
+                    "title": {"expr": {"Literal": {"Value": f"'{title_secret}'"}}},
+                }}]},
+            },
+        }), encoding="utf-8")
+        (root / ".pbz").mkdir(exist_ok=True)
+        (root / ".pbz" / "policy.json").write_text(json.dumps({
+            "disclosure": "shape",
+            "sensitive_columns": ["Sales[Customer]"],
+            "category_columns": ["Sales[Status]"],
+        }), encoding="utf-8")
+        ws = common.Workspace(str(root))
+        project = ws.project("Gate")
+        if with_index:
+            def _fake_engine(verb, payload, timeout=30):
+                cols = {
+                    "Sales[Customer]": {"type": "string", "class": "pii"},
+                    "Sales[Status]": {"type": "string", "class": "category"},
+                    "Sales[Amount]": {"type": "double", "class": "numeric"},
+                }
+                Path(ws.private, "index.json").write_text(json.dumps({"columns": cols}), encoding="utf-8")
+                dpapi.load_key(ws.private)
+                dpapi.write_protected(
+                    str(Path(ws.private, "categories.bin")),
+                    json.dumps({"Sales[Status]": ["Active"]}).encode("utf-8"),
+                )
+                return {
+                    "ok": True,
+                    "tables": [{
+                        "table": "Sales",
+                        "rows_bucket": "1k-9k",
+                        "columns": [
+                            {"column": "Customer", "class": "pii", "card_bucket": "100-999", "blank_bucket": "<1%"},
+                            {"column": "Status", "class": "category", "card_bucket": "1-9", "blank_bucket": "none"},
+                            {"column": "Amount", "class": "numeric", "card_bucket": "10-99", "blank_bucket": "none"},
+                        ],
+                    }],
+                }
+
+            with patch("pbz.checks.desktop.require_port", return_value=1), \
+                 patch("pbz.checks.engine_call", _fake_engine):
+                checks.index(ws, project)
+        mirror.pull(ws, project)
+        return root, ws, project
+
+    def _run_cli(self, argv, *, human=True):
+        import contextlib
+        import io
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("pbz.consent._human_terminal", return_value=human), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as exc:
+                self.fail(f"cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}")
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+
+class UnsafeDescribeAndChangesTests(_UnsafeGateTestBase):
+    """PKG-N-18 chunk 2: unsafe describe/values/changes rendering and summary redaction."""
+
+    def test_unsafe_describe_and_values_detokenize_and_keep_buckets_safe_unchanged(self):
+        import inspect
+        if "unsafe" not in inspect.signature(describe.describe).parameters:
+            self.fail("describe.describe() does not accept unsafe parameter yet")
+        if "unsafe" not in inspect.signature(describe.values).parameters:
+            self.fail("describe.values() does not accept unsafe parameter yet")
+
+        _root, ws, project = self._sales_workspace("desc", with_index=True)
+        tm = tokens.TokenMap(ws.private)
+        opaque_tok = tm.opaque("Sales[Customer]", "cd" * 32)
+        tm.save()
+        sales_mirror = Path(project.mirror_model) / "definition" / "tables" / "Sales.tmdl"
+        sales_mirror.write_text(
+            sales_mirror.read_text(encoding="utf-8")
+            + f'\n\tmeasure ExtraOpaque = "{opaque_tok}"\n'
+              "\t\tlineageTag: 66666666-6666-6666-6666-666666666666\n",
+            encoding="utf-8",
+        )
+
+        with self.subTest(case="describe-measure-safe-vs-unsafe"):
+            safe_m = describe.describe(ws, project, "[Keep]", unsafe=False)
+            self.assertIn("«Sales[Customer]#", safe_m["dax"])
+            self.assertNotIn("CANARY_CUST_ALPHA", safe_m["dax"])
+            unsafe_m = describe.describe(ws, project, "[Keep]", unsafe=True)
+            self.assertIn("CANARY_CUST_ALPHA", unsafe_m["dax"])
+            self.assertNotIn("«Sales[Customer]#", unsafe_m["dax"])
+            safe_om = describe.describe(ws, project, "[ExtraOpaque]", unsafe=False)
+            self.assertIn(opaque_tok, safe_om["dax"])
+            unsafe_om = describe.describe(ws, project, "[ExtraOpaque]", unsafe=True)
+            self.assertIn(opaque_tok, unsafe_om["dax"])
+
+        with self.subTest(case="describe-table-and-column-keep-buckets"):
+            unsafe_t = describe.describe(ws, project, "Sales", unsafe=True)
+            self.assertEqual(unsafe_t.get("rows_bucket"), "1k-9k")
+            cust_col = next(c for c in unsafe_t["columns"] if c["column"] == "Sales[Customer]")
+            self.assertEqual(cust_col.get("card_bucket"), "100-999")
+            self.assertEqual(cust_col.get("blank_bucket"), "<1%")
+            unsafe_c = describe.describe(ws, project, "'Sales'[Customer]", unsafe=True)
+            self.assertEqual(unsafe_c.get("card_bucket"), "100-999")
+            self.assertEqual(unsafe_c.get("blank_bucket"), "<1%")
+
+        with self.subTest(case="values-safe-vs-unsafe-buckets-and-opaque-key"):
+            safe_v = describe.values(ws, project, "'Sales'[Customer]", unsafe=False)
+            safe_blob = json.dumps(safe_v)
+            self.assertEqual(safe_v.get("distinct_bucket"), "100-999")
+            self.assertNotIn("CANARY_CUST_ALPHA", safe_blob)
+            self.assertNotIn("CANARY_CUST_BETA", safe_blob)
+            self.assertTrue(any(t.startswith("«Sales[Customer]#") for t in safe_v.get("tokens_in_mirror", [])))
+
+            unsafe_v = describe.values(ws, project, "'Sales'[Customer]", unsafe=True)
+            unsafe_blob = json.dumps(unsafe_v, ensure_ascii=False)
+            self.assertEqual(unsafe_v.get("distinct_bucket"), "100-999")
+            self.assertIn("CANARY_CUST_ALPHA", unsafe_blob)
+            self.assertIn("CANARY_CUST_BETA", unsafe_blob)
+            self.assertIsNone(re.search(r"«Sales\[Customer\]#\d+»", unsafe_blob))
+            self.assertIn(opaque_tok, unsafe_blob)
+
+    def test_unsafe_changes_render_adds_old_new_literals_and_summarize_never_copies(self):
+        import inspect
+        from pbz import changes, evidence
+        root, ws, project = self._sales_workspace(
+            "changes", meas_extra=" + 123", cust_a="CANARY_OLD_LIT_111", cust_b="CANARY_NEW_LIT_222",
+        )
+        tm = tokens.TokenMap(ws.private)
+        old_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "CANARY_OLD_LIT_111")
+        new_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "CANARY_NEW_LIT_222")
+        sales_mirror = Path(project.mirror_model) / "definition" / "tables" / "Sales.tmdl"
+        text = sales_mirror.read_text(encoding="utf-8")
+        edited = text.replace(f'Sales[Customer] = "{old_tok}") + 123', f'Sales[Customer] = "{new_tok}") + 456', 1)
+        self.assertNotEqual(text, edited)
+        sales_mirror.write_text(edited, encoding="utf-8")
+
+        safe_res = changes.run(ws, project)
+        safe_keep = next(r for r in safe_res["model"] if r["name"] == "Keep")
+        safe_expr = safe_keep["expressions"][0]
+        self.assertEqual(set(safe_expr), {"part", "class", "literals_changed"})
+        self.assertEqual(safe_expr["class"], "literal_only")
+        self.assertEqual(safe_expr["literals_changed"], 2)
+        safe_blob = json.dumps(safe_res)
+        for hidden in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "123", "456"):
+            self.assertNotIn(hidden, safe_blob)
+
+        rc_safe, safe_cli, err_safe = self._run_cli(
+            ["--workspace", str(root), "--project", project.name, "changes"], human=True,
+        )
+        self.assertEqual(rc_safe, 0)
+        self.assertEqual(err_safe, "")
+        self.assertNotIn("unsafe", safe_cli)
+        self.assertNotIn("CANARY_OLD_LIT_111", json.dumps(safe_cli))
+        self.assertNotIn("CANARY_NEW_LIT_222", json.dumps(safe_cli))
+
+        rc_un, unsafe_cli, err_un = self._run_cli(
+            ["--unsafe", "--workspace", str(root), "--project", project.name, "changes"], human=True,
+        )
+        self.assertEqual(rc_un, 0)
+        self.assertIn("UNSAFE", err_un)
+        self.assertIs(unsafe_cli.get("unsafe"), True)
+        un_keep = next(r for r in unsafe_cli["model"] if r["name"] == "Keep")
+        un_expr = un_keep["expressions"][0]
+        self.assertEqual(un_expr["class"], "literal_only")
+        self.assertEqual(un_expr["literals_changed"], 2)
+        self.assertGreater(set(un_expr), {"part", "class", "literals_changed"})
+        un_blob = json.dumps(un_expr, ensure_ascii=False)
+        for expected in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "123", "456"):
+            self.assertIn(expected, un_blob)
+        self.assertNotIn(old_tok, un_blob)
+        self.assertNotIn(new_tok, un_blob)
+
+        if "unsafe" in inspect.signature(changes.run).parameters:
+            direct_un = changes.run(ws, project, unsafe=True)
+            self.assertIn("CANARY_OLD_LIT_111", json.dumps(direct_un))
+            self.assertIn("CANARY_NEW_LIT_222", json.dumps(direct_un))
+            # Safe default remains untouched after unsafe render.
+            self.assertNotIn("CANARY_OLD_LIT_111", json.dumps(changes.run(ws, project)))
+
+        with self.subTest(case="evidence-summarize-never-copies-detokenized-fields"):
+            self.assertIsNone(evidence.summarize("changes", None, unsafe_cli))
+            val_stage, val_sum = evidence.summarize(
+                "validate", None,
+                {"ok": True, "findings": [], **unsafe_cli, "patch": "CANARY_OLD_LIT_111"},
+            )
+            self.assertEqual(val_stage, "PARSED")
+            self.assertEqual(val_sum, {"errors": 0, "warnings": 0, "outcome": "PASS"})
+            self.assertNotIn("CANARY_OLD_LIT_111", json.dumps(val_sum))
+            b_stage, b_sum = evidence.summarize(
+                "push", None,
+                {"result": "PUSHED", "findings": [], "model": unsafe_cli["model"],
+                 "old": "CANARY_OLD_LIT_111", "new": "CANARY_NEW_LIT_222"},
+            )
+            self.assertEqual(b_stage, "BOUND")
+            self.assertNotIn("CANARY_OLD_LIT_111", json.dumps(b_sum))
+            self.assertNotIn("CANARY_NEW_LIT_222", json.dumps(b_sum))
+
+        with self.subTest(case="persisted-artifacts-stay-redacted-after-unsafe-changes-and-review"):
+            rc_rev, rev_out, rev_err = self._run_cli(
+                ["--unsafe", "--workspace", str(root), "--project", project.name, "review", "--accept"],
+                human=True,
+            )
+            self.assertEqual(rc_rev, 0, rev_out)
+            self.assertIn("UNSAFE", rev_err)
+            self.assertIs(rev_out.get("unsafe"), True)
+            self.assertEqual(rev_out.get("verb"), "review")
+            self.assertEqual(rev_out.get("outcome", {}).get("status"), "SUCCEEDED")
+            self.assertEqual(rev_out.get("file"), "pbz-workspace/REVIEW.md")
+            packet_rel = rev_out.get("packet")
+            self.assertTrue(isinstance(packet_rel, str) and packet_rel, rev_out)
+
+            required_artifacts = (
+                Path(ws.pbz_dir) / "evidence.jsonl",
+                Path(ws.mirror) / "REVIEW.md",
+                Path(ws.root) / packet_rel,
+            )
+            for artifact in required_artifacts:
+                self.assertTrue(artifact.is_file(), f"required artifact missing: {artifact}")
+                text_art = artifact.read_text(encoding="utf-8", errors="replace")
+                for secret in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "CANARY_TITLE_SECRET"):
+                    self.assertNotIn(secret, text_art)
+
+            # Optional handoff state: handoff has not run in this fixture, and UNSAFE_ACCEPTED
+            # must never create or advance handoff.json.
+            handoff_state = Path(ws.pbz_dir) / "handoff.json"
+            self.assertFalse(handoff_state.exists(), f"unexpected handoff.json created: {handoff_state}")
+
+
+class UnsafeParserMatrixAndUnchangedSurfacesTests(_UnsafeGateTestBase):
+    """PKG-N-18 chunk 2: closed render matrix over parser verbs and unchanged surface checks."""
+
+    DETOKENIZING_VERBS = frozenset({"diff", "describe", "values", "changes", "consent"})
+    UNCHANGED_DIAGNOSTIC_VERBS = frozenset({
+        "validate", "bpa", "health", "check", "probe", "smoke", "layout",
+        "unused", "suggest", "similar", "lineage", "find", "audit",
+        "perf", "perf-import", "doctor", "capabilities", "check-schema",
+        "review", "handoff", "docs",
+    })
+    UNCHANGED_OTHER_VERBS = frozenset({
+        "a11y", "add", "admin", "bookmark", "calendar", "consolidate",
+        "consumers", "copy", "culture", "desktop", "edit", "expand",
+        "filter", "format", "format-expr", "freshness", "function",
+        "get", "hierarchy", "image", "impact", "index", "init",
+        "interaction", "interactions", "kpi", "link", "m-lineage",
+        "mcp", "memscrub", "mobile", "move", "new", "perspective",
+        "preflight", "preview", "pull", "push", "recipe", "recover",
+        "refresh", "refresh-policy", "relationship", "rename", "repair",
+        "replace", "requirements", "revert", "rewrite", "role", "scan",
+        "script", "set", "snapshot", "status", "style", "synth",
+        "synth-test", "translate", "visual", "watch", "zip",
+    })
+    UNCHANGED_VERBS = UNCHANGED_DIAGNOSTIC_VERBS | UNCHANGED_OTHER_VERBS
+
+    def test_parser_tree_closed_detokenizing_matrix_and_no_file_output_options(self):
+        import argparse
+        ap = cli.argument_parser()
+        top_opts = {opt for act in ap._actions for opt in act.option_strings}
+        self.assertIn("--unsafe", top_opts)
+
+        sub_actions = [act for act in ap._actions if isinstance(act, argparse._SubParsersAction)]
+        self.assertEqual(len(sub_actions), 1)
+        verbs = sub_actions[0].choices
+        parser_verbs = set(verbs)
+
+        self.assertEqual(
+            self.DETOKENIZING_VERBS & self.UNCHANGED_VERBS,
+            set(),
+            "detokenizing and unchanged verb sets must be disjoint",
+        )
+        self.assertEqual(
+            self.UNCHANGED_DIAGNOSTIC_VERBS & self.UNCHANGED_OTHER_VERBS,
+            set(),
+            "unchanged diagnostic and other verb sets must be disjoint",
+        )
+        self.assertEqual(
+            self.DETOKENIZING_VERBS | self.UNCHANGED_VERBS,
+            parser_verbs,
+            "parser verb partition mismatch: "
+            f"unclassified={sorted(parser_verbs - (self.DETOKENIZING_VERBS | self.UNCHANGED_VERBS))}, "
+            f"missing={sorted((self.DETOKENIZING_VERBS | self.UNCHANGED_VERBS) - parser_verbs)}",
+        )
+
+        forbidden_file_opts = {
+            "--out", "--output", "--file", "--export", "--write", "--save",
+            "--sarif", "--junit", "--trx", "--ci", "--format", "-o", "-f",
+        }
+        for verb in sorted(self.DETOKENIZING_VERBS):
+            with self.subTest(detokenizing_verb=verb):
+                opts = {opt for act in verbs[verb]._actions for opt in act.option_strings}
+                bad = opts & forbidden_file_opts
+                self.assertEqual(bad, set(), f"{verb} exposes file-output options: {sorted(bad)}")
+                prefixed = [o for o in opts if o.startswith(("--out", "--output", "--file", "--export", "--write", "--save"))]
+                self.assertEqual(prefixed, [], f"{verb} exposes file-output options: {prefixed}")
+
+        for verb, parser in sorted(verbs.items()):
+            with self.subTest(classified_verb=verb):
+                opts = {opt for act in parser._actions for opt in act.option_strings}
+                self.assertNotIn("--unsafe", opts, f"{verb} should not define per-verb --unsafe")
+                self.assertNotEqual(verb in self.DETOKENIZING_VERBS, verb in self.UNCHANGED_VERBS)
+                if verb in self.UNCHANGED_VERBS:
+                    self.assertNotIn("--detokenize", opts)
+                    self.assertNotIn("--unsafe-render", opts)
+
+    def test_unchanged_surfaces_stay_redacted_under_unsafe(self):
+        root, ws, project = self._sales_workspace(
+            "unchanged", cust_a="CANARY_UNCHANGED_VAL", title_secret="CANARY_UNCHANGED_TITLE",
+        )
+        for verb, expected_rc, extra_patches in (
+            ("validate", 2, ()),
+            ("layout", 0, ()),
+            ("health", 1, (
+                patch("pbz.checks.desktop.require_port", return_value=99),
+                patch(
+                    "pbz.checks.engine_call",
+                    side_effect=lambda *_a, **_kw: {
+                        "ok": True,
+                        "errors": [{"object": "Sales", "message": 'bad "CANARY_UNCHANGED_VAL"'}],
+                        "unprocessed_tables": [],
+                    },
+                ),
+            )),
+        ):
+            with self.subTest(unchanged_verb=verb):
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    for p in extra_patches:
+                        stack.enter_context(p)
+                    safe_rc, safe_data, safe_err = self._run_cli(
+                        ["--workspace", str(root), "--project", project.name, verb],
+                        human=True,
+                    )
+                    rc, data, err = self._run_cli(
+                        ["--unsafe", "--workspace", str(root), "--project", project.name, verb],
+                        human=True,
+                    )
+                self.assertEqual(safe_rc, expected_rc, safe_data)
+                self.assertEqual(rc, safe_rc, data)
+                self.assertEqual(safe_err, "")
+                self.assertIn("UNSAFE", err)
+                self.assertIs(data.get("unsafe"), True)
+                self.assertEqual(
+                    {k: v for k, v in data.items() if k not in ("unsafe", "unsafe_source")},
+                    safe_data,
+                )
+                for blob in (json.dumps(data), json.dumps(data, ensure_ascii=False)):
+                    self.assertNotIn("CANARY_UNCHANGED_VAL", blob)
+                    self.assertNotIn("CANARY_UNCHANGED_TITLE", blob)
+                if verb == "health":
+                    self.assertIn("«Sales[Customer]#", data["errors"][0]["message"])
+
+
+class UnsafeEnvStripTests(_UnsafeGateTestBase):
+    """PKG-N-18 chunk 2: PBZ_UNSAFE stripped in pbz.common.child_env, mcp, and all spawn families."""
+
+    def test_common_child_env_strips_pbz_unsafe(self):
+        child_env = getattr(common, "child_env", None)
+        self.assertIsNotNone(child_env, "pbz.common.child_env helper is not implemented yet")
+        for val in ("1", "0", "yes", ""):
+            with self.subTest(PBZ_UNSAFE=val):
+                with patch.dict(os.environ, {"PBZ_UNSAFE": val, "PBZ_KEEP_TEST": "yes"}):
+                    out = child_env()
+                    self.assertFalse("PBZ_UNSAFE" in out, "PBZ_UNSAFE must be stripped by child_env")
+                    self.assertEqual(out.get("PBZ_KEEP_TEST"), "yes")
+                    self.assertEqual(os.environ.get("PBZ_UNSAFE"), val)
+
+    def test_mcp_subprocess_env_strips_pbz_unsafe(self):
+        from pbz import mcp
+        captured = {}
+
+        def fake_bounded(cmd, cwd, env, timeout, mid):
+            captured["env"] = dict(env)
+            return 0, b'{"ok": true}', None
+
+        with patch.dict(os.environ, {"PBZ_UNSAFE": "1", "PBZ_KEEP_MCP": "ok"}), \
+             patch("pbz.mcp._bounded_output", side_effect=fake_bounded):
+            res = mcp.call_tool("capabilities", {}, self.tmp.name, None)
+        self.assertFalse(res.get("isError"), res)
+        self.assertIn("env", captured)
+        self.assertFalse("PBZ_UNSAFE" in captured["env"], "PBZ_UNSAFE must be stripped from mcp subprocess env")
+        self.assertEqual(captured["env"].get("PYTHONUTF8"), "1")
+        self.assertEqual(captured["env"].get("PBZ_KEEP_MCP"), "ok")
+
+    def test_all_spawn_families_strip_pbz_unsafe(self):
+        from pbz import desktop, doctor, engine, validate
+
+        with patch.dict(os.environ, {"PBZ_UNSAFE": "1", "PBZ_KEEP_SPAWN": "1"}):
+            with self.subTest(family="doctor-git-env"):
+                genv = doctor._git_env()
+                self.assertFalse("PBZ_UNSAFE" in genv, "PBZ_UNSAFE must be stripped from doctor._git_env()")
+                self.assertEqual(genv.get("PBZ_KEEP_SPAWN"), "1")
+
+            with self.subTest(family="doctor-api-get"):
+                with patch("pbz.doctor.shutil.which", return_value="/usr/bin/gh"), \
+                     patch("pbz.doctor.subprocess.run",
+                           return_value=SimpleNamespace(returncode=0, stdout=b'{"ok": true}', stderr=b"")) as mrun:
+                    doctor._api_get("owner/repo", "branches/main")
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "doctor._api_get did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from doctor._api_get")
+
+            with self.subTest(family="doctor-api-get-bytes"):
+                from unittest.mock import MagicMock
+                proc = MagicMock()
+                proc.__enter__.return_value = proc
+                proc.__exit__.return_value = False
+                proc.returncode = 0
+                proc.communicate.return_value = (b"ZIP", b"")
+                with patch("pbz.doctor.shutil.which", return_value="/usr/bin/gh"), \
+                     patch("pbz.doctor.subprocess.Popen", return_value=proc) as mpopen:
+                    doctor._api_get_bytes("owner/repo", "actions/artifacts/1/zip")
+                env = mpopen.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "doctor._api_get_bytes did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from doctor._api_get_bytes")
+
+            with self.subTest(family="desktop-ps"):
+                with patch("pbz.desktop.subprocess.run",
+                           return_value=SimpleNamespace(returncode=0, stdout=b"[]")) as mrun:
+                    desktop._ps("Get-Date")
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "desktop._ps did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from desktop._ps")
+
+            with self.subTest(family="desktop-recover-ps"):
+                proc = SimpleNamespace(
+                    returncode=0,
+                    communicate=lambda timeout=None: (b"[]", b""),
+                    kill=lambda: None,
+                    poll=lambda: 0,
+                )
+                with patch("pbz.desktop._resolve_recovery_candidates", return_value=["pwsh.exe"]), \
+                     patch("pbz.desktop.subprocess.Popen", return_value=proc) as mpopen:
+                    desktop._recover_ps("Get-Date", 5, None)
+                env = mpopen.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "desktop._recover_ps did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from desktop._recover_ps")
+
+            with self.subTest(family="desktop-bridge-status"):
+                with patch("pbz.desktop.os.path.exists", return_value=True), \
+                     patch("pbz.desktop.subprocess.run",
+                           return_value=SimpleNamespace(returncode=0, stdout=b'{"instances": []}')) as mrun:
+                    desktop.bridge_status()
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "desktop.bridge_status did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from desktop.bridge_status")
+
+            with self.subTest(family="desktop-reload"):
+                with patch("pbz.desktop.find_instance", return_value={"pid": 1, "unsaved": False}), \
+                     patch("pbz.desktop.os.path.exists", return_value=True), \
+                     patch("pbz.desktop.subprocess.run",
+                           return_value=SimpleNamespace(returncode=0, stdout=b'{"ok": true}')) as mrun:
+                    desktop.reload(SimpleNamespace(name="Gate"))
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "desktop.reload did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from desktop.reload")
+
+            with self.subTest(family="engine-call"):
+                with patch("pbz.engine.Path.is_file", return_value=True), \
+                     patch("pbz.engine.subprocess.run",
+                           return_value=SimpleNamespace(
+                               returncode=0,
+                               stdout=b'{"ok": true, "verb": "health", "errors": [], "unprocessed_tables": []}',
+                           )) as mrun:
+                    engine.call("health", {})
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "engine.call did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from engine.call")
+
+            with self.subTest(family="validate-report-author"):
+                with patch("pbz.validate.os.path.isdir", return_value=True), \
+                     patch("pbz.validate.os.path.exists", return_value=True), \
+                     patch("pbz.validate.subprocess.run",
+                           return_value=SimpleNamespace(
+                               returncode=0,
+                               stdout=b'{"data": {"result": "PASS"}, "diagnostics": []}',
+                           )) as mrun:
+                    validate.report_author("stage", SimpleNamespace(name="Gate"), lambda x: x)
+                env = mrun.call_args.kwargs.get("env")
+                self.assertIsNotNone(env, "validate.report_author did not pass explicit stripped env")
+                self.assertFalse("PBZ_UNSAFE" in env, "PBZ_UNSAFE must be stripped from validate.report_author")
+
+
+class UnsafeGateFixRegressionTests(unittest.TestCase):
+    """PKG-N-18 green-gate fixes: escaping, argv=None, cross-workspace literals."""
+
+    def test_escape_line_separators_and_bidi(self):
+        from pbz import mirror as _mirror
+        for ch in ("\u2028", "\u2029", "\u202e", "\u200f"):
+            out = _mirror._escape_detokenized_text("a" + ch + "+forged")
+            self.assertNotIn(ch, out)
+            self.assertEqual(len(out.splitlines()), 1)
+
+    def test_engine_top_level_child_env_parity(self):
+        import importlib.util
+        from pbz import common as _common
+        spec = importlib.util.spec_from_file_location(
+            "pbz_engine_top", os.path.join(os.path.dirname(__file__), "..", "pbz", "engine.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = [
+            ({"PBZ_UNSAFE": "1", "A": "b"}, {}),
+            ({}, {"PBZ_UNSAFE": "1", "B": "c"}),
+            ({"A": "b", "C": "d"}, {"A": None}),
+            ({"pbz_unsafe": "1", "A": "b"}, {}),
+        ]
+        for base, updates in cases:
+            snapshot = dict(base)
+            self.assertEqual(mod.child_env(base, **updates),
+                             _common.child_env(base, **updates))
+            self.assertEqual(base, snapshot)
+
+    def test_cli_main_argv_none(self):
+        import contextlib, io as _io
+        from pbz import cli as _cli
+        buf, err = _io.StringIO(), _io.StringIO()
+        with patch.object(sys, "argv", ["pbz", "capabilities"]), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = _cli.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("verb", json.loads(buf.getvalue()))
+
+    def test_changes_identical_token_different_literals(self):
+        from pbz import changes as _changes
+        from pbz import tokens as _tokens
+        with tempfile.TemporaryDirectory() as td:
+            maps = []
+            for label, value in (("a", "Alpha"), ("b", "Beta")):
+                private = os.path.join(td, label)
+                os.makedirs(private)
+                tm = _tokens.TokenMap(private)
+                tok = tm.lit("Sales[Customer]", value, "text", "tmdl", '"' + value + '"')
+                tm.save()
+                maps.append((tm, tok))
+            (tm_a, tok_a), (tm_b, tok_b) = maps
+            self.assertEqual(tok_a, tok_b)
+            expr = 'Sales[Customer] = "' + tok_a + '"'
+            rec_a = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                 exprs={"expression": ("dax", expr)}, props={})
+            rec_b = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                 exprs={"expression": ("dax", expr)}, props={})
+            from pbz import deps as _deps
+            _empty = SimpleNamespace(tables={}, functions=[], expressions=[])
+            _Res = lambda: _deps.Resolver(_empty)
+            out = _changes._compare_model([rec_a], [rec_b], _Res(), _Res(),
+                                          tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob = json.dumps(out, ensure_ascii=False)
+            self.assertIn("Alpha", blob)
+            self.assertIn("Beta", blob)
+            rec_b2 = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr.replace(" = ", "  =  "))}, props={})
+            out2 = _changes._compare_model([rec_a], [rec_b2], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob2 = json.dumps(out2, ensure_ascii=False)
+            self.assertIn("Alpha", blob2)
+            self.assertIn("Beta", blob2)
+            rec_b3 = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", '"prefix" & ' + expr)}, props={})
+            out3 = _changes._compare_model([rec_a], [rec_b3], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            blob3 = json.dumps(out3, ensure_ascii=False)
+            self.assertIn("Alpha", blob3)
+            self.assertIn("Beta", blob3)
+            tok_u_a = tm_a.lit("Sales[Region]", "Gamma", "text", "tmdl", '"Gamma"')
+            tok_u_b = tm_b.lit("Sales[Region]", "Delta", "text", "tmdl", '"Delta"')
+            self.assertEqual(tok_u_a, tok_u_b)
+            expr_tu = '"' + tok_a + '" & "' + tok_u_a + '"'
+            expr_ut = '"' + tok_u_a + '" & "' + tok_a + '"'
+            rec_tu = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr_tu)}, props={})
+            rec_ut = _changes.Rec(kind="measure", table="Sales", name="M", file="f.tmdl", lt="", pkey=("measure","Sales","M"),
+                                  exprs={"expression": ("dax", expr_ut)}, props={})
+            out4 = _changes._compare_model([rec_tu], [rec_ut], _Res(), _Res(),
+                                           tm_a=tm_a, tm_b=tm_b, unsafe=True)
+            part4 = out4[0]["expressions"][0]
+            self.assertEqual(part4["literals_changed"], 2, out4)
+            self.assertEqual(sorted(part4["old_literals"]), ['""Alpha""', '""Gamma""'])
+            self.assertEqual(sorted(part4["new_literals"]), ['""Beta""', '""Delta""'])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

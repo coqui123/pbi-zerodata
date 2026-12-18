@@ -4,6 +4,7 @@ Run: python tests/test_policy_failclosed.py
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -890,6 +891,316 @@ class EngineUnionClosedTests(unittest.TestCase):
         self.assertIsNone(self._closed(None, typed))
         with self.assertRaises(ValueError):
             self._closed("abc", typed)
+
+
+class PolicyUnsafeRefusalTests(unittest.TestCase):
+    """PKG-N-18 chunk 1: policy refusal of `unsafe` key across readers/writers and admin repair."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-policy-unsafe-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+        self.root = os.path.join(self.tmp.name, "ws")
+        self.ws = self._workspace(self.root)
+        self.outside = tempfile.TemporaryDirectory(prefix="pbz-policy-outside-")
+        self.addCleanup(self.outside.cleanup)
+        _reset()
+        self.addCleanup(_reset)
+
+    def _workspace(self, root, body=None, pbip="X.pbip"):
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, pbip), "w", encoding="utf-8"):
+            pass
+        mirror = os.path.join(root, "pbz-workspace", "X.SemanticModel", "definition")
+        os.makedirs(mirror, exist_ok=True)
+        with open(os.path.join(mirror, "model.tmdl"), "w", encoding="utf-8") as handle:
+            handle.write("table T\n")
+        real = os.path.join(root, "X.SemanticModel", "definition")
+        os.makedirs(real, exist_ok=True)
+        with open(os.path.join(real, "model.tmdl"), "w", encoding="utf-8") as handle:
+            handle.write("table Secret\n")
+        if body is not None:
+            os.makedirs(os.path.join(root, ".pbz"), exist_ok=True)
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            with open(os.path.join(root, ".pbz", "policy.json"), "wb") as handle:
+                handle.write(data)
+        return Workspace(root)
+
+    def _write_policy(self, raw):
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        data = raw if isinstance(raw, bytes) else raw.encode("utf-8")
+        with open(self.ws.policy_path, "wb") as handle:
+            handle.write(data)
+        _reset()
+
+    def _read_policy_bytes(self):
+        with open(self.ws.policy_path, "rb") as handle:
+            return handle.read()
+
+    def _run_repair(self, *, human=True, root=None):
+        from pbz import cli
+        ws_root = root or self.ws.root
+        argv = ["--workspace", ws_root, "admin", "policy-repair-unsafe"]
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("pbz.consent._human_terminal", return_value=human), \
+             contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                self.fail(
+                    f"cli.main({argv!r}) exited via SystemExit({exc.code}); "
+                    f"stderr={err_buf.getvalue()!r}"
+                )
+        try:
+            payload = json.loads(out_buf.getvalue())
+        except ValueError as exc:
+            self.fail(f"admin policy-repair-unsafe stdout not JSON ({exc}): {out_buf.getvalue()!r}")
+        return rc, payload, err_buf.getvalue()
+
+    def test_unsafe_key_refused_by_validators_and_both_readers(self):
+        mirror = os.path.join(self.ws.mirror, "X.SemanticModel", "definition", "model.tmdl")
+        for val in (True, False, "yes"):
+            sample = {"version": 1, "unsafe": val}
+            with self.subTest(unsafe_value=val):
+                self.assertIs(policy.security_values_ok(sample), False)
+                self.assertIs(guard.security_values_ok(sample), False)
+                self._write_policy(json.dumps(sample))
+                with self.assertRaises(PbzError) as caught:
+                    policy.load(self.ws)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, MALFORMED)
+                _reset()
+                loaded_guard = guard.read_policy_file(self.ws.root)
+                self.assertTrue(loaded_guard.get("_pbz_lockdown"))
+                self.assertEqual(loaded_guard.get("disclosure"), "strict")
+                self.assertIs(loaded_guard.get("synthetic"), False)
+                _reset()
+                pol_guard = guard.load_policy(self.ws.root)
+                self.assertTrue(pol_guard.get("_pbz_lockdown"))
+                _reset()
+                self.assertEqual(guard.classify_path(mirror), "error")
+
+        self._write_policy(json.dumps({"version": 1, "unsafe": True, "synthetic": True}))
+        self.assertIs(guard.synthetic(self.ws.root), False)
+        self.assertEqual(guard.classify_path(mirror), "error")
+
+    def test_save_tighten_and_guard_refuse_writing_unsafe_key(self):
+        for val in (True, False, "yes"):
+            with self.subTest(save_unsafe=val):
+                with self.assertRaises(PbzError) as caught:
+                    policy.save(self.ws, {"version": 1, "unsafe": val})
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertFalse(os.path.exists(self.ws.policy_path))
+
+        with self.subTest(tighten_on_unsafe=True):
+            self._write_policy(json.dumps({"version": 1, "unsafe": False}))
+            before = self._read_policy_bytes()
+            with self.assertRaises(PbzError) as caught:
+                policy.tighten(self.ws, deny=["secret.csv"])
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(self._read_policy_bytes(), before)
+
+        with self.subTest(guard_write_unsafe=True):
+            _reset()
+            self.assertEqual(guard.decide({
+                "tool_name": "Write",
+                "cwd": self.ws.root,
+                "tool_input": {
+                    "file_path": self.ws.policy_path,
+                    "content": json.dumps({"version": 1, "unsafe": True}),
+                },
+            }), "policy")
+
+    def test_policy_loosened_treats_unsafe_key_and_bundled_loosening_as_loosened(self):
+        for val in (True, False, "yes"):
+            with self.subTest(unsafe_value=val):
+                self.assertIs(guard.policy_loosened({}, {"unsafe": val}), True)
+                self.assertIs(
+                    guard.policy_loosened({"version": 1, "disclosure": "strict"},
+                                          {"version": 1, "disclosure": "strict", "unsafe": val}),
+                    True,
+                )
+
+        self.assertIs(
+            guard.policy_loosened(
+                {"version": 1, "unsafe": True, "disclosure": "strict"},
+                {"version": 1, "disclosure": "shape"},
+            ),
+            True,
+        )
+        self._write_policy(json.dumps({"version": 1, "unsafe": True, "disclosure": "strict"}))
+        self.assertEqual(guard.decide({
+            "tool_name": "Write",
+            "cwd": self.ws.root,
+            "tool_input": {
+                "file_path": self.ws.policy_path,
+                "content": json.dumps({"version": 1, "disclosure": "shape"}),
+            },
+        }), "policy")
+
+    def test_admin_repair_unsafe_removes_key_and_preserves_other_settings_semantically(self):
+        rich = {
+            "version": 1,
+            "synthetic": False,
+            "disclosure": "strict",
+            "literals": "strict",
+            "deny": ["secret/*.csv", "data.xlsx"],
+            "allow": ["notes.md"],
+            "deny_scripts": ["pull_raw.py"],
+            "sensitive_hosts": ["corp.example.invalid"],
+            "category_columns": ["Sales[Channel]"],
+            "sensitive_columns": ["Person[SSN]"],
+            "reveal_columns": ["Sales[Region]"],
+            "memory_dirs": ["mem"],
+            "category_max": 25,
+            "budgets": {"session_checks": 120, "per_target": 20, "constants_per_target": 2},
+            "note": "kept",
+            "custom_ratio": 1.5,
+        }
+        for unsafe_val in (True, False, "yes"):
+            with self.subTest(unsafe_val=unsafe_val):
+                self._write_policy(json.dumps({**rich, "unsafe": unsafe_val}))
+                rc, payload, _err = self._run_repair(human=True)
+                self.assertEqual(rc, 0)
+                self.assertEqual(payload["verb"], "admin")
+                self.assertEqual(payload["outcome"]["status"], "SUCCEEDED")
+                repaired = json.loads(self._read_policy_bytes().decode("utf-8"))
+                self.assertNotIn("unsafe", repaired)
+                self.assertEqual(repaired, rich)
+                self.assertIs(type(repaired["version"]), int)
+                self.assertIs(type(repaired["synthetic"]), bool)
+                self.assertIs(type(repaired["category_max"]), int)
+                self.assertIs(type(repaired["budgets"]["session_checks"]), int)
+                self.assertIs(type(repaired["custom_ratio"]), float)
+                loaded = policy.load(self.ws)
+                self.assertEqual(loaded["disclosure"], "strict")
+                self.assertEqual(loaded["category_max"], 25)
+                self.assertEqual(loaded["budgets"], rich["budgets"])
+                self.assertEqual(loaded["note"], "kept")
+                _reset()
+                self.assertFalse(guard.read_policy_file(self.ws.root).get("_pbz_lockdown"))
+
+    def test_admin_repair_unsafe_requires_human_terminal(self):
+        self._write_policy(json.dumps({"version": 1, "unsafe": True, "disclosure": "strict"}))
+        before = self._read_policy_bytes()
+        rc, payload, _err = self._run_repair(human=False)
+        self.assertNotEqual(rc, 0)
+        self.assertIs(payload.get("ok"), False)
+        self.assertEqual(payload.get("error"), "HUMAN_ONLY")
+        self.assertEqual(self._read_policy_bytes(), before)
+
+    def test_admin_repair_unsafe_refuses_duplicate_members_malformed_doc_and_malformed_remainder(self):
+        bad_docs = (
+            ("dup-top-unsafe", '{"version": 1, "unsafe": true, "unsafe": false}'),
+            ("dup-top-other", '{"version": 1, "disclosure": "strict", "disclosure": "shape", "unsafe": true}'),
+            ("dup-nested-budgets", '{"version": 1, "unsafe": true, "budgets": {"session_checks": 100, "session_checks": 50}}'),
+            ("truncated-json", '{"version": 1, "unsafe": true'),
+            ("invalid-utf8", b"\xff\xfe"),
+            ("non-object-json", '["unsafe"]'),
+            ("malformed-remainder-disclosure", '{"version": 1, "unsafe": true, "disclosure": "open"}'),
+            ("malformed-remainder-budget", '{"version": 1, "unsafe": true, "budgets": {"session_checks": -1}}'),
+        )
+        for label, body in bad_docs:
+            with self.subTest(case=label):
+                self._write_policy(body)
+                before = self._read_policy_bytes()
+                rc, payload, _err = self._run_repair(human=True)
+                self.assertNotEqual(rc, 0)
+                self.assertIs(payload.get("ok"), False)
+                self.assertEqual(payload.get("error"), "REFUSED")
+                self.assertEqual(self._read_policy_bytes(), before)
+
+    def test_admin_repair_unsafe_noop_without_unsafe_key_does_not_write(self):
+        raw = b'{\n  "version": 1,   "disclosure": "strict"\n}'
+        self._write_policy(raw)
+        before_stat = os.lstat(self.ws.policy_path)
+        from pbz import common
+        real_replace = common.replace_bytes
+        real_save = policy.save
+        replaced_paths = []
+        save_calls = []
+
+        def spy_replace(path, data, *, root=None):
+            replaced_paths.append(path)
+            return real_replace(path, data, root=root)
+
+        def spy_save(ws, pol):
+            save_calls.append(pol)
+            return real_save(ws, pol)
+
+        with patch("pbz.common.replace_bytes", spy_replace), patch("pbz.policy.save", spy_save):
+            rc, payload, _err = self._run_repair(human=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["outcome"]["status"], "SUCCEEDED")
+        self.assertFalse(any(_same_path(p, self.ws.policy_path) for p in replaced_paths))
+        self.assertEqual(save_calls, [])
+        self.assertEqual(self._read_policy_bytes(), raw)
+        after_stat = os.lstat(self.ws.policy_path)
+        self.assertEqual((after_stat.st_dev, after_stat.st_ino, after_stat.st_mtime_ns),
+                         (before_stat.st_dev, before_stat.st_ino, before_stat.st_mtime_ns))
+
+        # Absent policy file is also a no-op with no file creation.
+        absent_root = os.path.join(self.tmp.name, "ws-absent")
+        absent_ws = self._workspace(absent_root)
+        rc2, payload2, _err2 = self._run_repair(human=True, root=absent_ws.root)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(payload2["outcome"]["status"], "SUCCEEDED")
+        self.assertFalse(os.path.exists(absent_ws.policy_path))
+
+    def test_admin_repair_unsafe_refuses_aliased_policy_paths(self):
+        ext_bytes = b'{"version": 1, "unsafe": true}'
+        with self.subTest(case="dir-alias"):
+            ws_dir_alias = self._workspace(os.path.join(self.tmp.name, "ws-dir-alias"))
+            ext_dir = os.path.join(self.outside.name, "ext-pbz")
+            os.makedirs(ext_dir, exist_ok=True)
+            ext_policy = os.path.join(ext_dir, "policy.json")
+            with open(ext_policy, "wb") as handle:
+                handle.write(ext_bytes)
+            if os.name == "nt":
+                from _junction import make_junction
+                make_junction(self, ws_dir_alias.pbz_dir, ext_dir)
+            else:
+                os.symlink(ext_dir, ws_dir_alias.pbz_dir, target_is_directory=True)
+            rc, payload, _err = self._run_repair(human=True, root=ws_dir_alias.root)
+            self.assertNotEqual(rc, 0)
+            self.assertIs(payload.get("ok"), False)
+            self.assertEqual(payload.get("error"), "UNSAFE_PATH")
+            with open(ext_policy, "rb") as handle:
+                self.assertEqual(handle.read(), ext_bytes)
+
+        with self.subTest(case="leaf-alias"):
+            ws_leaf_alias = self._workspace(os.path.join(self.tmp.name, "ws-leaf-alias"))
+            os.makedirs(ws_leaf_alias.pbz_dir, exist_ok=True)
+            ext_leaf = os.path.join(self.outside.name, "leaf-policy.json")
+            with open(ext_leaf, "wb") as handle:
+                handle.write(ext_bytes)
+            try:
+                os.symlink(ext_leaf, ws_leaf_alias.policy_path)
+            except OSError:
+                return  # File symlink unavailable; .pbz alias branch above already verified.
+            rc2, payload2, _err2 = self._run_repair(human=True, root=ws_leaf_alias.root)
+            self.assertNotEqual(rc2, 0)
+            self.assertIs(payload2.get("ok"), False)
+            self.assertEqual(payload2.get("error"), "UNSAFE_PATH")
+            with open(ext_leaf, "rb") as handle:
+                self.assertEqual(handle.read(), ext_bytes)
 
 
 if __name__ == "__main__":

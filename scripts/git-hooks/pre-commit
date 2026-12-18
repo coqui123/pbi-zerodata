@@ -1,6 +1,7 @@
 #!/bin/sh
 # PBZ owned offline checks v1
 # Refuse the git command unless the offline suites in .github/workflows/tests.yml pass.
+# The full gate tests the working tree, not the staged snapshot, and warns when the two diverge.
 set -e
 root=$(git rev-parse --show-toplevel) || exit 1
 # Resolve the interpreter once, up front, and reuse it for both the staged
@@ -22,10 +23,32 @@ git show :scripts/check_staged.py > "$checker"
 $interpreter "$checker"
 rm -f "$checker"
 trap - EXIT HUP INT TERM
+echo "pbz: fast checks passed on the staged snapshot"
 # Retain the full gate until hosted offline is verified required on main.
 if [ "$(git config --local --get pbz.requiredCI || true)" = "main-offline-required" ]; then
   exit 0
 fi
+echo "pbz: full gate: the engine build and the offline CI suites run on the working tree, not the staged snapshot"
+# Name divergence from the staged snapshot, never block: check before the unset below so a partial
+# commit's temporary index counts, and from $root so the whole repository counts. Staged changes
+# alone are not divergence.
+found= failed= rc=0
+git --no-optional-locks -C "$root" diff --no-ext-diff --quiet || rc=$?
+case $rc in
+  0) ;;
+  1) found="unstaged tracked changes" ;;
+  *) failed=1 ;;
+esac
+if others=$(git -C "$root" ls-files --others --exclude-standard); then
+  [ -z "$others" ] || found="${found:+$found and }untracked files"
+else
+  failed=1
+fi
+warn_divergence() {
+  [ -z "$found" ] || echo "pbz: warning: the working tree diverges from the staged snapshot: $found" >&2
+  [ -z "$failed" ] || echo "pbz: warning: divergence detection failed; the working tree may diverge from the staged snapshot" >&2
+}
+warn_divergence
 # Drop hook git variables so suite fixtures cannot commit into this repository.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
 unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
@@ -40,5 +63,10 @@ else
   exit "$status"
 fi
 echo "pbz: running the offline CI suites"
+# Run the suites as a child, not exec, so the closing label prints and their exit status is kept.
+status=0
 # shellcheck disable=SC2086 # interpreter is "python" or "py -3", resolved above
-exec $interpreter tests/run_offline.py
+$interpreter tests/run_offline.py || status=$?
+echo "pbz: full gate result (exit status $status) applies to the working tree, not the staged snapshot"
+warn_divergence
+exit "$status"

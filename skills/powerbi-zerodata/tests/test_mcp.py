@@ -1282,6 +1282,184 @@ class GitHookTests(unittest.TestCase):
             'KNOWN must contain the currently shipped hook digests '
             f'{sorted(current_digests)}; got {sorted(self.inst.KNOWN)}')
 
+    def test_full_gate_labels_working_tree_and_warns_on_divergence(self):
+        # R08-1: the full gate validates the working tree, not the staged snapshot. It says so before
+        # and after the runner, names each divergence (unstaged, untracked, or failed detection) at
+        # both points without blocking, and keeps the runner status.
+        repo = Path(SKILL).parents[1]
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        shutil.copy2(repo / 'scripts/check_staged.py', scripts)
+        tests = self.root / 'skills/powerbi-zerodata/tests'
+        tests.mkdir(parents=True)
+        # Only the full-gate runner prints the marker: output before it is the start, after it the close.
+        marker = 'pbz-runner-marker'
+        (tests / 'run_offline.py').write_text(
+            'import os, sys\n'
+            'if "--check" not in sys.argv:\n'
+            f'    print({marker!r}, flush=True)\n'
+            '    raise SystemExit(int(os.environ.get("PBZ_RUNNER_STATUS", "0")))\n', encoding='utf-8')
+        (tests / 'test_ci_registration.py').write_text('import smoke\n', encoding='utf-8')
+        (tests / 'test_plan_pure.py').write_text('assert True\n', encoding='utf-8')
+        smoke = tests / 'smoke.py'
+        smoke.write_text('assert True\n', encoding='utf-8')
+        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+        subprocess.run(['git', 'config', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
+        # Shims, the call record and the temporary index live outside the repository, so
+        # instrumentation is never untracked divergence.
+        tools_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tools_dir.cleanup)
+        tools = Path(tools_dir.name)
+        record = tools / 'dotnet-calls'
+        shim = tools / 'dotnet'
+        shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$PBZ_DOTNET_RECORD"\n', encoding='utf-8')
+        shim.chmod(0o755)
+        python = tools / 'python'
+        import shlex
+        python.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable.replace(chr(92), '/')) + ' "$@"\n', encoding='utf-8')
+        python.chmod(0o755)
+        # A git that exits 128 only for the subcommand named by PBZ_FAIL_GIT_SUBCMD (found past
+        # leading options and -C/-c values; unset or empty fails nothing) and passes every other call
+        # to the real git, so it is safe on PATH for every case. On the hosted Windows runner the hook
+        # never ran this shim from its own prepended PATH directory, yet it does run the dotnet and
+        # python shims here, so the git shim lives here too, in three forms. sh finds the extensionless
+        # script, written with LF endings since Windows text mode would add CRs. Windows lookups that
+        # need an extension find git.cmd or git.bat, identical batch files with the CRLF endings cmd
+        # labels need; cmd's %* keeps every original argument after shift.
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        git_shim = tools / 'git'
+        git_shim.write_text(
+            '#!/bin/sh\n'
+            'skip= sub=\n'
+            'for arg in "$@"; do\n'
+            '  if [ -n "$skip" ]; then skip=; continue; fi\n'
+            '  case "$arg" in -C|-c) skip=1 ;; -*) ;; *) sub=$arg; break ;; esac\n'
+            'done\n'
+            'if [ -n "$PBZ_FAIL_GIT_SUBCMD" ] && [ "$sub" = "$PBZ_FAIL_GIT_SUBCMD" ]; then\n'
+            '  echo "fatal: injected test failure" >&2; exit 128\n'
+            'fi\n'
+            'exec ' + shlex.quote(real_git.replace(chr(92), '/')) + ' "$@"\n', encoding='utf-8', newline='')
+        git_shim.chmod(0o755)
+        git_batch = (
+            '@echo off\r\n'
+            'setlocal\r\n'
+            ':scan\r\n'
+            'if "%~1"=="" goto delegate\r\n'
+            'if "%~1"=="-C" goto value\r\n'
+            'if "%~1"=="-c" goto value\r\n'
+            'set "arg=%~1"\r\n'
+            'if "%arg:~0,1%"=="-" goto next\r\n'
+            'if defined PBZ_FAIL_GIT_SUBCMD if "%~1"=="%PBZ_FAIL_GIT_SUBCMD%" goto fail\r\n'
+            'goto delegate\r\n'
+            ':value\r\n'
+            'shift\r\n'
+            ':next\r\n'
+            'shift\r\n'
+            'goto scan\r\n'
+            ':fail\r\n'
+            '>&2 echo fatal: injected test failure\r\n'
+            'exit /b 128\r\n'
+            ':delegate\r\n'
+            '"' + real_git + '" %*\r\n'
+            'exit /b %ERRORLEVEL%\r\n')
+        for name in ('git.cmd', 'git.bat'):
+            (tools / name).write_text(git_batch, encoding='utf-8', newline='')
+        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
+        hook = repo / 'scripts/git-hooks/pre-commit'
+        # The Git for Windows bin/sh.exe launcher prepends its own bin directories to PATH, putting
+        # the real git ahead of the shims above; usr/bin/sh.exe preserves the given PATH order.
+        shell = shutil.which('sh') or 'sh'
+        if os.name == 'nt':
+            candidate = Path(shell).parent.parent / 'usr' / 'bin' / 'sh.exe'
+            if candidate.exists():
+                shell = str(candidate)
+
+        def run_hook(**extra):
+            # One pipe for both streams keeps hook messages and the runner marker in emission order.
+            out = subprocess.run([shell, str(hook)], cwd=self.root, env={**env, **extra},
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return out.returncode, out.stdout.decode('utf-8', 'replace').lower()
+
+        def assert_full_gate(output, *phrases):
+            # The runner ran once; both labels and each given phrase appear before it and again after it.
+            self.assertEqual(output.count(marker), 1, output)
+            at = output.index(marker)
+            for phrase in ('working tree', 'not the staged snapshot', *phrases):
+                self.assertIn(phrase, output[:at], output)
+                self.assertIn(phrase, output[at + len(marker):], output)
+            # The fast check's 'staged snapshot' label must precede the first 'working tree'; the
+            # full-gate label puts 'not the staged snapshot' after 'working tree', so it cannot count.
+            self.assertIn('staged snapshot', output[:output.index('working tree')], output)
+
+        # Each case that edits the fixture restores it before asserting, so one failure cannot leak
+        # into the next. The partial-commit case runs last and does not restore.
+        # Edit text and file names avoid the asserted words, so only hook messages can satisfy them.
+        with self.subTest(case='attested fast path'):
+            code, output = run_hook()
+            self.assertEqual(code, 0, output)
+            self.assertFalse(record.exists())
+            self.assertIn('staged snapshot', output)
+            self.assertNotIn('working tree', output)
+            self.assertNotIn(marker, output)
+        subprocess.run(['git', 'config', '--local', '--unset', 'pbz.requiredCI'], cwd=self.root, check=True)
+        with self.subTest(case='clean tree'):
+            code, output = run_hook()
+            self.assertEqual(code, 0, output)
+            assert_full_gate(output)
+            for claim in ('diverg', 'differs', 'matches the staged', 'unstaged', 'untracked', 'detection'):
+                self.assertNotIn(claim, output)
+        with self.subTest(case='unstaged tracked change'):
+            smoke.write_text('assert True\n# local edit\n', encoding='utf-8')
+            code, output = run_hook()
+            smoke.write_text('assert True\n', encoding='utf-8')
+            self.assertEqual(code, 0, output)
+            assert_full_gate(output, 'diverg', 'unstaged')
+        with self.subTest(case='untracked file'):
+            scratch = self.root / 'scratch.txt'
+            scratch.write_text('scratch\n', encoding='utf-8')
+            code, output = run_hook()
+            scratch.unlink()
+            self.assertEqual(code, 0, output)
+            assert_full_gate(output, 'diverg', 'untracked')
+        with self.subTest(case='runner failure'):
+            code, output = run_hook(PBZ_RUNNER_STATUS='17')
+            self.assertEqual(code, 17, output)
+            assert_full_gate(output)
+        with self.subTest(case='diverged runner failure'):
+            smoke.write_text('assert True\n# local edit\n', encoding='utf-8')
+            code, output = run_hook(PBZ_RUNNER_STATUS='17')
+            smoke.write_text('assert True\n', encoding='utf-8')
+            self.assertEqual(code, 17, output)
+            assert_full_gate(output, 'diverg', 'unstaged')
+        with self.subTest(case='tracked detection error'):
+            # Clean tree, but the tracked check cannot run: the gate must still run the suites, keep
+            # their status, and report the failed detection without claiming unstaged changes.
+            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='diff')
+            self.assertEqual(code, 17, output)
+            assert_full_gate(output, 'diverg', 'detection')
+            self.assertNotIn('unstaged', output)
+        with self.subTest(case='untracked detection error'):
+            # Clean tree, but the untracked check cannot run: same, without claiming untracked files.
+            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='ls-files')
+            self.assertEqual(code, 17, output)
+            assert_full_gate(output, 'diverg', 'detection')
+            self.assertNotIn('untracked', output)
+        with self.subTest(case='partial commit index'):
+            # git commit <paths> hands the hook a temporary index. The default index holds the
+            # edit, so only checking against GIT_INDEX_FILE before it is unset can see divergence.
+            subprocess.run(['git', '-c', 'user.name=Hook Test', '-c', 'user.email=hooks@example.test',
+                            '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-verify', '-m', 'fixture'],
+                           cwd=self.root, check=True)
+            smoke.write_text('assert True\n# partially committed edit\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+            index = tools / 'partial-index'
+            subprocess.run(['git', 'read-tree', 'HEAD'], cwd=self.root,
+                           env={**os.environ, 'GIT_INDEX_FILE': str(index)}, check=True)
+            code, output = run_hook(GIT_INDEX_FILE=str(index))
+            self.assertEqual(code, 0, output)
+            assert_full_gate(output, 'diverg', 'unstaged')
+
     def install(self, chain=False):
         return self.inst.install(str(self.root), str(self.source), chain)
 
@@ -1594,16 +1772,31 @@ class GitHookTests(unittest.TestCase):
         self.install(chain=True)
 
     def test_shared_hooks_path_requires_opt_in(self):
+        # Any core.hooksPath is refused, with or without --chain, before a
+        # hook directory or file is created or changed.
         self.hooks = self.root / "shared-hooks"
         subprocess.run(["git", "-C", str(self.root), "config", "core.hooksPath", str(self.hooks)], check=True)
-        with self.assertRaises(ValueError):
-            self.install()
-        self.assertFalse(self.hooks.exists())
-        self.install(chain=True)
-        before = self.snapshot()
-        with self.assertRaises(ValueError):
-            self.install()
-        self.assertEqual(before, self.snapshot())
+        for chain in (False, True):
+            with self.assertRaises(ValueError, msg=f"chain={chain}") as caught:
+                self.install(chain=chain)
+            self.assertIn("core.hooksPath", str(caught.exception))
+            self.assertFalse(self.hooks.exists())
+        # A populated shared directory keeps exactly its two foreign hooks,
+        # byte- and mode-identical: no .pbz or .pbz-host sidecar, no lock.
+        self.hooks.mkdir()
+        for name in self.inst.NAMES:
+            (self.hooks / name).write_bytes(f"#!/bin/sh\n# foreign shared {name}\n".encode())
+            (self.hooks / name).chmod(0o755)
+
+        def state():
+            return {p.name: (p.read_bytes(), p.stat().st_mode & 0o777) for p in self.hooks.iterdir()}
+
+        before = state()
+        for chain in (False, True):
+            with self.assertRaises(ValueError, msg=f"chain={chain}") as caught:
+                self.install(chain=chain)
+            self.assertIn("core.hooksPath", str(caught.exception))
+            self.assertEqual(state(), before)
 
 
 def load_catalog():

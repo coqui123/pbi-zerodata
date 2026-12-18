@@ -548,5 +548,130 @@ class ChangesCollisionTests(unittest.TestCase):
         self.assertEqual(self.records(out, 'measure', 'M'), [])
 
 
+class UnsafePreviewTests(unittest.TestCase):
+    """PKG-N-18 chunk 2: preview PNG is never auto-granted under unsafe mode."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='pbz-preview-unsafe-')
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {'PBZ_PRIVATE_ROOT': os.path.join(self.tmp.name, 'private')}
+        if os.name != 'nt':
+            env_updates['PBZ_FAKE_DPAPI'] = '1'
+            env_updates['PBZ_TEST_HARNESS'] = '1'
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = 'PBZ_UNSAFE' in os.environ
+        prev_unsafe = os.environ.pop('PBZ_UNSAFE', None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ['PBZ_UNSAFE'] = prev_unsafe
+            else:
+                os.environ.pop('PBZ_UNSAFE', None)
+
+        self.addCleanup(_restore_unsafe)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from pbz import common
+        from test_consent import png
+
+        self.root = Path(self.tmp.name) / 'workspace'
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / 'Synthetic.pbip').write_text(
+            json.dumps({'version': '1.0', 'artifacts': [{'report': {'path': 'Synthetic.Report'}}]}),
+            encoding='utf-8',
+        )
+        self.mirror = self.root / 'pbz-workspace'
+        self.report = self.mirror / 'Synthetic.Report'
+        self.page = self.report / 'definition/pages/p1'
+        save(self.page / 'page.json', {'name': 'p1', 'displayName': 'Synthetic page', 'width': 400, 'height': 240})
+        save(self.page / 'visuals/card1/visual.json', {
+            'name': 'card1',
+            'position': {'x': 110, 'y': 20, 'width': 120, 'height': 80},
+            'visual': {'visualType': 'card', 'objects': {}, 'visualContainerObjects': {}},
+        })
+        self.asset = self.root / 'brand.png'
+        self.asset.write_bytes(png())
+        self.ws = common.Workspace(str(self.root))
+        self.project = self.ws.project('Synthetic')
+
+    def _run_cli(self, argv):
+        import contextlib
+        import io
+        from pbz import cli
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch('pbz.consent._human_terminal', return_value=True), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as exc:
+                self.fail(f'cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}')
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_cli_preview_under_unsafe_does_not_auto_grant_brand_asset(self):
+        pending = consent.request(self.ws, str(self.asset), 'brand-asset')
+        spec_json = json.dumps({'asset_receipt': pending['id'], 'regions': {'sidebar': [0, 0, 100, 240]}})
+
+        with self.subTest(case='pending-brand-asset-refuses-under-cli-unsafe'):
+            rc, data, err = self._run_cli([
+                '--unsafe', '--workspace', str(self.root), '--project', 'Synthetic',
+                'preview', '--spec', spec_json,
+            ])
+            self.assertNotEqual(rc, 0)
+            self.assertIn('UNSAFE', err)
+            self.assertIs(data.get('unsafe'), True)
+            self.assertIs(data.get('ok'), False)
+            self.assertNotEqual(data.get('error'), 'INTERNAL_ERROR')
+            previews_dir = self.mirror / 'previews'
+            if previews_dir.is_dir():
+                for svg_file in previews_dir.glob('*.svg'):
+                    self.assertNotIn('data:image/png', svg_file.read_text(encoding='utf-8'))
+            st = consent.status(self.ws, pending['id'])
+            self.assertEqual(st['status'], 'PENDING')
+            self.assertIs(st['attested_no_sensitive_data'], False)
+            self.assertNotIn('approved_by', st)
+            stored = consent._load(self.ws, pending['id'])
+            self.assertEqual(stored['status'], 'PENDING')
+            self.assertIs(stored['attested_no_sensitive_data'], False)
+            self.assertNotIn('approved_by', stored)
+
+        with self.subTest(case='signed-unsafe-mode-brand-asset-receipt-refused-by-preview'):
+            r_unsafe = consent.request(self.ws, str(self.asset), 'brand-asset')
+            stored = consent._load(self.ws, r_unsafe['id'])
+            stored['status'] = 'APPROVED'
+            stored['approved_by'] = 'UNSAFE_MODE'
+            stored['attested_no_sensitive_data'] = False
+            stored['signature'] = consent._signature(self.ws, stored)
+            consent._save(self.ws, stored)
+            spec_u = {'asset_receipt': r_unsafe['id'], 'regions': {'sidebar': [0, 0, 100, 240]}}
+            with self.assertRaises(PbzError):
+                preview.run(self.ws, self.project, spec=spec_u)
+            rc, data, err = self._run_cli([
+                '--unsafe', '--workspace', str(self.root), '--project', 'Synthetic',
+                'preview', '--spec', json.dumps(spec_u),
+            ])
+            self.assertNotEqual(rc, 0)
+            self.assertIn('UNSAFE', err)
+            self.assertIs(data.get('unsafe'), True)
+            self.assertIs(data.get('ok'), False)
+
+        with self.subTest(case='human-attested-brand-asset-still-works-under-cli-unsafe'):
+            r_human = consent.request(self.ws, str(self.asset), 'brand-asset')
+            with patch('pbz.consent._human_terminal', return_value=True):
+                approved = consent.approve(self.ws, r_human['id'], human=True, attested=True)
+            spec_h = json.dumps({'asset_receipt': r_human['id'], 'regions': {'sidebar': [0, 0, 100, 240]}})
+            rc, data, err = self._run_cli([
+                '--unsafe', '--workspace', str(self.root), '--project', 'Synthetic',
+                'preview', '--spec', spec_h,
+            ])
+            self.assertEqual(rc, 0, data)
+            self.assertIn('UNSAFE', err)
+            self.assertIs(data.get('unsafe'), True)
+            self.assertEqual(data['pages'][0]['images'], 'APPROVED_BACKGROUND_ONLY')
+            self.assertEqual(data['pages'][0]['background_sha256'], approved['sha256'])
+
+
 if __name__ == '__main__':
     unittest.main()

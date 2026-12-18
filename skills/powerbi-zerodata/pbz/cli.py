@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -297,8 +298,97 @@ def argument_parser():
 
 suppress_evidence = False
 
+_UNSAFE_CAP_TOKEN = object()
 
-def main(argv=None, *, parser_only: bool = False) -> int:
+
+class _UnsafeCapability:
+    __slots__ = ("_token", "source")
+
+    def __init__(self, source: str):
+        self._token = _UNSAFE_CAP_TOKEN
+        self.source = source
+
+
+def _valid_unsafe_cap(cap) -> bool:
+    return (
+        type(cap) is _UnsafeCapability
+        and getattr(cap, "_token", None) is _UNSAFE_CAP_TOKEN
+        and getattr(cap, "source", None) in ("flag", "env", "flag+env")
+    )
+
+
+def _scan_unsafe_request(argv: list[str]) -> tuple[bool, bool, bool, str | None]:
+    """Pre-scan effective argv before parse_args for global --unsafe spellings and PBZ_UNSAFE=1."""
+    invalid_flag = False
+    exact_flag = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            opt, has_eq, _val = tok.partition("=")
+            name = opt[2:]
+            if name and "unsafe".startswith(name):
+                if opt == "--unsafe" and not has_eq:
+                    exact_flag = True
+                else:
+                    invalid_flag = True
+                i += 1
+                continue
+            if name and ("project".startswith(name) or "workspace".startswith(name)):
+                if has_eq:
+                    i += 1
+                elif i + 1 < len(argv):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            i += 1
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        break
+    env_unsafe = os.environ.get("PBZ_UNSAFE") == "1"
+    flag_requested = exact_flag or invalid_flag
+    if flag_requested and env_unsafe:
+        source = "flag+env"
+    elif flag_requested:
+        source = "flag"
+    elif env_unsafe:
+        source = "env"
+    else:
+        source = None
+    return invalid_flag, exact_flag, env_unsafe, source
+
+
+def _emit_unsafe_banner(source: str) -> None:
+    sys.stderr.write(
+        f"WARNING: UNSAFE mode active/requested (source={source}): "
+        "redaction and safety gates are disabled for this run.\n"
+    )
+    sys.stderr.flush()
+
+
+def _accepts_unsafe(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "unsafe" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
+def _call_with_unsafe(fn, *args, unsafe: bool = False, **kwargs):
+    if unsafe and _accepts_unsafe(fn):
+        kwargs["unsafe"] = True
+    return fn(*args, **kwargs)
+
+
+def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     for stream in (sys.stdout, sys.stderr):  # tokens and arrows must survive cp1252 consoles
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -312,6 +402,8 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     ap = argparse.ArgumentParser(prog="pbz", description=__doc__)
     ap.add_argument("--project", help="project name when the workspace holds several .pbip files")
     ap.add_argument("--workspace", help="workspace root (default: discover from the current folder)")
+    ap.add_argument("--unsafe", action="store_true",
+                    help="owner terminal only: disable redaction and auto-approve local consent/checks for non-sensitive reports")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("capabilities", help="closed capability matrix: what pbz can and cannot certify")
     sub.add_parser("status", help="workspace, mirror, sync, Desktop and engine")
@@ -428,6 +520,13 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                                       "coverage (writes pbz-workspace/REVIEW.md)")
     p.add_argument("--accept", action="store_true", help="the reviewer accepts the current revision (terminal only)")
     p.add_argument("--interactions-spec", help="bind a static interaction contract to this spec's digest")
+    p.add_argument("--refresh-bound", action="store_true",
+                   help="revalidate the saved files and record BOUND at the current revision "
+                        "(after a Desktop rewrite and pull; never carries acceptance; "
+                        "see reference/workflow.md)")
+    p.add_argument("--migrate-legacy-evidence", action="store_true",
+                   help="bind legacy unchained evidence in this workspace with a migration manifest, then review "
+                        "(terminal only; back up .pbz first; see reference/workflow.md)")
     p = sub.add_parser("handoff")
     p.add_argument("--all", action="store_true")
     p = sub.add_parser("zip", help="write a zip archive of the mirror clone (a faithful copy of the current mirror tree), or of the real dashboard, or both; main and both contain real dashboard data")
@@ -818,18 +917,84 @@ def main(argv=None, *, parser_only: bool = False) -> int:
     p.add_argument("file")
     p.add_argument("--replay", action="store_true", help="replay the first query (human terminal only)")
     p = sub.add_parser("admin", help="human-only: reset the budget, allow a path, set a category, read the log")
-    p.add_argument("action", choices=["budget-reset", "allow", "category", "synthetic", "log", "consumer-remove"])
+    p.add_argument("action", choices=["budget-reset", "allow", "category", "synthetic", "log",
+                                      "consumer-remove", "policy-repair-unsafe"])
     p.add_argument("value", nargs="?")
     if parser_only:
         return ap
-    a = ap.parse_args(argv)
-    if a.cmd == "mcp":
-        from pbz import mcp
-        return mcp.serve(a.workspace, a.project)
+
+    def _emit_envelope(payload: dict, *, diagnostic: bool = False, mark_unsafe: bool = False,
+                       source: str | None = None) -> int:
+        from pbz.outcomes import envelope
+        env_out, rc = envelope(payload, diagnostic=diagnostic)
+        if mark_unsafe:
+            env_out["unsafe"] = True
+            env_out["unsafe_source"] = source
+        emit(env_out)
+        return rc
+
+    if _unsafe_cap is not None:
+        if not _valid_unsafe_cap(_unsafe_cap):
+            return _emit_envelope({"ok": False, "error": "BAD_REQUEST", "detail": "invalid unsafe capability"})
+        unsafe = True
+        unsafe_source = _unsafe_cap.source
+        a = ap.parse_args(argv)
+        if a.cmd == "mcp":
+            return _emit_envelope({
+                "ok": False,
+                "error": "UNSAFE_MCP_REFUSED",
+                "detail": "unsafe mode cannot be used with mcp",
+                "unsafe_requested": True,
+                "unsafe": False,
+                "unsafe_source": unsafe_source,
+            })
+    else:
+        invalid_flag, exact_flag, env_unsafe, source = _scan_unsafe_request(argv)
+        if invalid_flag:
+            _emit_unsafe_banner(source)
+            return _emit_envelope({
+                "ok": False,
+                "error": "UNSAFE_REQUEST_INVALID",
+                "detail": "invalid --unsafe spelling; pass exact --unsafe before the verb",
+                "unsafe_requested": True,
+                "unsafe": False,
+                "unsafe_source": source,
+            })
+        unsafe_requested = exact_flag or env_unsafe
+        if unsafe_requested:
+            _emit_unsafe_banner(source)
+        a = ap.parse_args(argv)
+        if a.cmd == "mcp":
+            if unsafe_requested:
+                return _emit_envelope({
+                    "ok": False,
+                    "error": "UNSAFE_MCP_REFUSED",
+                    "detail": "unsafe mode cannot be used with mcp",
+                    "unsafe_requested": True,
+                    "unsafe": False,
+                    "unsafe_source": source,
+                })
+            from pbz import mcp
+            return mcp.serve(a.workspace, a.project)
+        if unsafe_requested:
+            if not _is_human():
+                return _emit_envelope({
+                    "ok": False,
+                    "error": "UNSAFE_REQUIRES_HUMAN_TERMINAL",
+                    "detail": "unsafe mode requires the user's local interactive terminal",
+                    "unsafe_requested": True,
+                    "unsafe": False,
+                    "unsafe_source": source,
+                })
+            unsafe = True
+            unsafe_source = source
+        else:
+            unsafe = False
+            unsafe_source = None
+
     try:
         if a.cmd in ("check-schema", "doctor", "capabilities") or (a.cmd == "interactions" and a.action == "capabilities"):
             from pbz import interactiontest
-            from pbz.outcomes import envelope
             if a.cmd == "doctor":
                 if getattr(a, "offline", False) and getattr(a, "target", None) != "ci":
                     raise PbzError("BAD_ARGUMENTS", "--offline requires 'pbz doctor ci'")
@@ -857,15 +1022,11 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                 out = {"verb": "check-schema", "schema": checks.check_schema()}
             else:
                 out = interactiontest.capabilities()
-            out, rc = envelope(out)
-            emit(out)
-            return rc
+            return _emit_envelope(out, mark_unsafe=unsafe, source=unsafe_source)
         ws = find_workspace(a.workspace)
         if a.cmd == "snapshot" and a.snapshot_cmd not in ("save", "compare"):
             out = _dispatch_snapshot_command(ws, a)
-            out, rc = envelope(out)
-            emit(out)
-            return rc
+            return _emit_envelope(out, mark_unsafe=unsafe, source=unsafe_source)
         project = ws.project(a.project) if a.cmd not in ("scan", "admin", "memscrub") or ws.projects else None
         if a.cmd == "status":
             out = cmd_status(ws, project, a)
@@ -876,9 +1037,9 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         elif a.cmd == "pull":
             out = mirror.pull(ws, project, force=a.force, rebase=a.rebase)
         elif a.cmd == "diff":
-            out = mirror.diff(ws, project, patch=a.patch)
+            out = _call_with_unsafe(mirror.diff, ws, project, patch=a.patch, unsafe=unsafe)
         elif a.cmd == "push":
-            out = mirror.push(ws, project, reload=a.reload, dry_run=a.dry_run, only=a.only)
+            out = _call_with_unsafe(mirror.push, ws, project, reload=a.reload, dry_run=a.dry_run, only=a.only, unsafe=unsafe)
         elif a.cmd == "revert":
             out = mirror.revert(ws, project, a.paths or None, a.object)
         elif a.cmd == "rename":
@@ -896,16 +1057,16 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             else:
                 out = rename.rename(ws, project, a.kind, a.old, a.new, a.table)
         elif a.cmd == "describe":
-            out = describe.describe(ws, project, a.target)
+            out = _call_with_unsafe(describe.describe, ws, project, a.target, unsafe=unsafe)
         elif a.cmd == "values":
-            out = describe.values(ws, project, a.column)
+            out = _call_with_unsafe(describe.values, ws, project, a.column, unsafe=unsafe)
         elif a.cmd == "validate":
             findings = validate.run_mirror(ws, project)
             out = {"verb": "validate", "mode": "mirror (metadata only; push runs the full staged validation)",
                    "findings": findings}
             out = _attach_ci(ws, out, findings, a)
         elif a.cmd == "preflight":
-            out = mirror.preflight(ws, project, only=a.only)
+            out = _call_with_unsafe(mirror.preflight, ws, project, only=a.only, unsafe=unsafe)
         elif a.cmd == "recover":
             out = mirror.recover(ws, project, transaction_id=a.transaction)
         elif a.cmd == "check-schema":
@@ -934,11 +1095,11 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             if a.action == "request":
                 out = consent.request(ws, a.target, a.purpose)
             elif a.action == "status":
-                out = consent.status(ws, a.target)
+                out = consent.status(ws, a.target, unsafe=unsafe)
             elif a.action == "approve":
-                out = consent.approve(ws, a.target, human=_is_human(), attested=a.attested)
+                out = consent.approve(ws, a.target, human=_is_human(), attested=a.attested, unsafe=unsafe)
             else:
-                out = consent.read(ws, a.target)
+                out = consent.read(ws, a.target, unsafe=unsafe)
         elif a.cmd == "desktop":
             fn = {"status": desktop.status, "open": lambda p: desktop.open_(p, a.wait), "close": desktop.close,
                   "reload": lambda p: {"verb": "desktop", "reload": desktop.reload(p)}}[a.action]
@@ -982,12 +1143,30 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             out = zipdash.run(ws, project, a.target, a.out, a.force)
         elif a.cmd == "review":
             from pbz import evidence
+            if a.migrate_legacy_evidence and a.accept:
+                raise PbzError("BAD_REQUEST", "--migrate-legacy-evidence and --accept are separate steps: "
+                               "migrate, read the packet, then accept")
+            if a.refresh_bound and (a.accept or a.migrate_legacy_evidence):
+                raise PbzError("BAD_REQUEST", "--refresh-bound is a separate step from --accept and "
+                               "--migrate-legacy-evidence: refresh, read the packet, then accept")
+            if a.migrate_legacy_evidence and not _is_human():
+                raise PbzError("HUMAN_ONLY", "legacy evidence migration is the human's: run "
+                               "`pbz review --migrate-legacy-evidence` yourself in a terminal")
             digest = None
             if a.interactions_spec:
                 from pbz import interactiontest
                 loaded = _spec(a.interactions_spec, ws)
                 digest = interactiontest._spec_digest(loaded)
-            out = evidence.review(ws, project, a.accept, current_spec_digest=digest)
+            migration = evidence.migrate_legacy(ws) if a.migrate_legacy_evidence else None
+            # The migration covers the whole workspace ledger, not only the
+            # selected project; metadata reaches JSON and packet alike.
+            mig = {**migration, "scope": "workspace"} if migration else None
+            review_kwargs = {"legacy_migration": mig}
+            if digest is not None:
+                review_kwargs["current_spec_digest"] = digest
+            if a.refresh_bound:
+                review_kwargs["bound_refresh"] = evidence.refresh_bound(ws, project)
+            out = _call_with_unsafe(evidence.review, ws, project, a.accept, unsafe=unsafe, **review_kwargs)
         elif a.cmd == "memscrub":
             out = memscrub.run(ws, project, a.dir, apply=a.apply, show=a.show, human=_is_human())
         elif a.cmd == "unused":
@@ -1105,9 +1284,11 @@ def main(argv=None, *, parser_only: bool = False) -> int:
             if a.against:
                 if a.list or a.from_ != "last" or a.to != "mirror":
                     raise PbzError("BAD_REQUEST", "--against is not combined with --from, --to or --list")
-                out = changes.compare_against(ws, project, a.against)
+                out = _call_with_unsafe(changes.compare_against, ws, project, a.against, unsafe=unsafe)
             else:
-                out = changes.list_snapshots(ws, project) if a.list else changes.run(ws, project, a.from_, a.to)
+                out = changes.list_snapshots(ws, project) if a.list else _call_with_unsafe(
+                    changes.run, ws, project, a.from_, a.to, unsafe=unsafe,
+                )
         elif a.cmd == "docs":
             from pbz import docs
             out = docs.run(ws, project, a.format, a.dax)
@@ -1214,7 +1395,12 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                 out = {"verb": "recipe", "action": "check", "recipe": r.get("recipe", "unnamed"),
                        "steps": [s["verb"] for s in r["steps"]], "result": "VALID"}
             else:
-                out = recipes.run(ws, project, a.spec, params, dry_run=a.dry_run)
+                child_cap = _UnsafeCapability(unsafe_source) if unsafe else None
+                out = (
+                    recipes.run(ws, project, a.spec, params, dry_run=a.dry_run)
+                    if child_cap is None
+                    else recipes.run(ws, project, a.spec, params, dry_run=a.dry_run, unsafe_cap=child_cap)
+                )
         elif a.cmd in ("set", "get"):
             from pbz import props
             assigns = [x for x in a.items if "=" in x and x.split("=", 1)[0].strip() in props.PROPS]
@@ -1437,16 +1623,12 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         else:
             raise PbzError("BAD_REQUEST", a.cmd)
     except PbzError as e:
-        from pbz.outcomes import envelope
-        out, rc = envelope({"ok": False, "error": e.code, "detail": e.detail})
-        emit(out)
-        return rc
+        return _emit_envelope({"ok": False, "error": e.code, "detail": e.detail},
+                              mark_unsafe=unsafe, source=unsafe_source)
     except (OSError, ValueError, UnicodeError):
         # Paths, values and DPAPI internals must never leak through a Python traceback.
-        from pbz.outcomes import envelope
-        out, rc = envelope({"ok": False, "error": "LOCAL_STATE_UNAVAILABLE"})
-        emit(out)
-        return rc
+        return _emit_envelope({"ok": False, "error": "LOCAL_STATE_UNAVAILABLE"},
+                              mark_unsafe=unsafe, source=unsafe_source)
     except Exception:
         # Unexpected failures can quote document values. Keep diagnostics private.
         import traceback
@@ -1457,13 +1639,10 @@ def main(argv=None, *, parser_only: bool = False) -> int:
                                  traceback.format_exc().encode("utf-8"))
         except Exception:
             log_id = None
-        from pbz.outcomes import envelope
         error = {"ok": False, "error": "INTERNAL_ERROR"}
         if log_id:
             error["log_id"] = log_id
-        out, rc = envelope(error)
-        emit(out)
-        return rc
+        return _emit_envelope(error, mark_unsafe=unsafe, source=unsafe_source)
     if project is not None and not suppress_evidence:  # revision-bound evidence for `pbz review`
         from pbz import evidence
         try:
@@ -1471,15 +1650,17 @@ def main(argv=None, *, parser_only: bool = False) -> int:
         except (OSError, ValueError, TypeError, AttributeError, PbzError):
             if isinstance(out, dict):
                 out["evidence_status"] = "NOT_RECORDED"
-    from pbz.outcomes import envelope
-    out, rc = envelope(out, diagnostic=getattr(a, "diagnostic", False))
-    emit(out)
-    return rc
+    return _emit_envelope(out, diagnostic=getattr(a, "diagnostic", False),
+                          mark_unsafe=unsafe, source=unsafe_source)
 
 
 def admin(ws, a) -> dict:
     if not _is_human():
         raise PbzError("HUMAN_ONLY", "run `pbz admin` yourself in a terminal")
+    if a.action == "policy-repair-unsafe":
+        if getattr(a, "value", None) is not None:
+            raise PbzError("BAD_REQUEST", "policy-repair-unsafe takes no value")
+        return policy.repair_unsafe(ws)
     pol = policy.load(ws)
     if a.action == "budget-reset":
         p = os.path.join(ws.private, "state.json")

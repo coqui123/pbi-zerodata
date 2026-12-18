@@ -5,8 +5,9 @@ Run: python tests/test_mirror.py
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -292,6 +294,11 @@ def main() -> int:
     grow_to_fit_scenarios(check)
     scoped_edit_guard_scenarios(check)
     scan_disclosure(check)
+    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+        res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        for test_case, tb in res.failures + res.errors:
+            fails.append(f"{test_case.id()}: {tb}")
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
@@ -3690,6 +3697,746 @@ def test_grow_to_fit_scenarios():
 
     grow_to_fit_scenarios(check)
     assert not failures, "\n".join(failures)
+
+
+class _UnsafeMirrorTestBase(unittest.TestCase):
+    """Shared synthetic workspace and environment isolation for PKG-N-18 mirror tests."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-unsafe-mirror-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+
+    def _pulled_mini(self, name="ws"):
+        root = os.path.join(self.tmp.name, name)
+        build(root)
+        ws = common.Workspace(root)
+        project = ws.project()
+        mirror.pull(ws, project)
+        return root, ws, project
+
+    def _edit_model(self, ws, project, suffix="\n\t// model edit\n"):
+        path = os.path.join(project.mirror_model, "definition", "tables", "Person.tmdl")
+        with open(path, encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text.replace("formatString: #,0", "formatString: #,0.0") + suffix)
+
+    def _edit_report(self, ws, project):
+        path = os.path.join(project.mirror_report, "definition", "pages", "p1", "page.json")
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        doc["width"] = 1281
+        write(path, json.dumps(doc, indent=2))
+
+    def _run_cli(self, argv, *, human=True):
+        from pbz import cli
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("pbz.consent._human_terminal", return_value=human), \
+             redirect_stdout(out_buf), \
+             redirect_stderr(err_buf):
+            try:
+                rc = cli.main(list(argv))
+            except SystemExit as exc:
+                self.fail(f"cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}")
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+
+class UnsafePushWaiverTests(_UnsafeMirrorTestBase):
+    """PKG-N-18 chunk 2: push/preflight reason-level waivers and retained refusals."""
+
+    def _require_unsafe_params(self):
+        if "unsafe" not in inspect.signature(mirror.push).parameters:
+            self.fail("mirror.push() does not accept unsafe parameter yet")
+        if "unsafe" not in inspect.signature(mirror.preflight).parameters:
+            self.fail("mirror.preflight() does not accept unsafe parameter yet")
+
+    def test_desktop_open_waived_and_retained_desktop_pq_refusals(self):
+        self._require_unsafe_params()
+        cases = (
+            ("safe-desktop-open", False, "model", {"unsaved": False}, False, False, "DESKTOP_OPEN", None),
+            ("unsafe-desktop-open-waived", True, "model", {"unsaved": False}, False, False, "PUSHED", ["DESKTOP_OPEN"]),
+            ("unsafe-desktop-closed-clean", True, "model", None, False, False, "PUSHED", None),
+            ("unsafe-desktop-open-report-reload-clean", True, "report", {"unsaved": False}, True, False, "PUSHED", None),
+            ("unsafe-desktop-dirty-model", True, "model", {"unsaved": True}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-unknown-dirty-model", True, "model", {"unsaved": None}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-unknown-dirty-report", True, "report", {"unsaved": None}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-missing-dirty-report", True, "report", {"pid": 1}, False, False, "DESKTOP_DIRTY", None),
+            ("unsafe-desktop-dirty-report-reload", True, "report", {"unsaved": True}, True, False, "DESKTOP_DIRTY", None),
+            ("unsafe-pending-pq-closed", True, "model", None, False, True, "PENDING_PQ_CHANGES", None),
+            ("unsafe-pending-pq-also-open", True, "model", {"unsaved": False}, False, True, "PENDING_PQ_CHANGES", None),
+        )
+        for label, use_unsafe, edit_kind, inst, reload_flag, pending_pq, expected_res, expected_waivers in cases:
+            with self.subTest(case=label):
+                root, ws, project = self._pulled_mini(label)
+                if edit_kind == "model":
+                    self._edit_model(ws, project)
+                else:
+                    self._edit_report(ws, project)
+                if pending_pq:
+                    write(os.path.join(project.model_dir, ".pbi", "unappliedChanges.json"), "{}")
+                before_real = read_tree(project.model_dir)
+                before_report = read_tree(project.report_dir)
+                with patch("pbz.mirror.desktop.find_instance", return_value=inst), \
+                     patch("pbz.mirror.validate.run_stage", return_value=[]):
+                    res = mirror.push(ws, project, reload=reload_flag, unsafe=use_unsafe)
+                self.assertEqual(res.get("result"), expected_res, res)
+                if expected_waivers is None:
+                    self.assertNotIn("unsafe_waivers", res)
+                else:
+                    self.assertEqual(res.get("unsafe_waivers"), expected_waivers)
+                if expected_res != "PUSHED":
+                    self.assertEqual(read_tree(project.model_dir), before_real)
+                    self.assertEqual(read_tree(project.report_dir), before_report)
+                else:
+                    if edit_kind == "model":
+                        self.assertNotEqual(read_tree(project.model_dir), before_real)
+                    else:
+                        self.assertNotEqual(read_tree(project.report_dir), before_report)
+
+    def test_scoped_extra_paths_waived_and_retained_scoped_and_push_refusals(self):
+        self._require_unsafe_params()
+
+        def _scoped_doc():
+            return visual_text(ledger_visual())
+
+        with self.subTest(case="safe-scoped-extra-paths-refuses"):
+            with ledger_workspace({"k_tbl": _scoped_doc()}) as (root, ws, project):
+                mirror.pull(ws, project)
+                doc = json.loads(published_visual(ws))
+                doc["position"]["width"] = 880.25
+                doc["position"]["height"] = 301.5
+                write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+                before = (root / scoped_rel()).read_bytes()
+                res = push_visual(ws, project)
+                self.assertEqual(res.get("result"), "UNSUPPORTED")
+                self.assertEqual(res.get("paths"), ["position.height"])
+                self.assertNotIn("unsafe_waivers", res)
+                self.assertEqual((root / scoped_rel()).read_bytes(), before)
+
+        for desktop_inst, expected_waivers in (
+            (None, ["scoped_extra_paths"]),
+            ({"unsaved": False}, ["DESKTOP_OPEN", "scoped_extra_paths"]),
+        ):
+            with self.subTest(case="unsafe-scoped-extra-paths-waived", open=bool(desktop_inst)):
+                with ledger_workspace({"k_tbl": _scoped_doc()}) as (root, ws, project):
+                    mirror.pull(ws, project)
+                    doc = json.loads(published_visual(ws))
+                    doc["position"]["width"] = 880.25
+                    doc["position"]["height"] = 301.5
+                    write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+                    with patch("pbz.mirror.desktop.find_instance", return_value=desktop_inst), \
+                         patch("pbz.mirror.validate.run_stage", return_value=[]):
+                        res = mirror.push(ws, project, unsafe=True)
+                    self.assertEqual(res.get("result"), "PUSHED", res)
+                    self.assertEqual(res.get("unsafe_waivers"), expected_waivers)
+                    real_doc = json.loads((root / scoped_rel()).read_bytes().decode("utf-8"))
+                    self.assertEqual(real_doc["position"]["width"], 880.25)
+                    self.assertEqual(real_doc["position"]["height"], 301.5)
+
+        with self.subTest(case="retained-malformed-scoped-shape"):
+            bad_pos = ledger_visual()
+            bad_pos["position"] = None
+            with ledger_workspace({"k_tbl": visual_text(bad_pos)}) as (root, ws, project):
+                mirror.pull(ws, project)
+                doc = json.loads(published_visual(ws))
+                doc["position"] = {"width": 250}
+                write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+                before = (root / scoped_rel()).read_bytes()
+                with patch("pbz.mirror.desktop.find_instance", return_value=None), \
+                     patch("pbz.mirror.validate.run_stage", return_value=[]):
+                    res = mirror.push(ws, project, unsafe=True)
+                self.assertEqual(res.get("result"), "UNSUPPORTED")
+                self.assertEqual(res.get("reason"), "malformed_scoped_shape")
+                self.assertEqual((root / scoped_rel()).read_bytes(), before)
+
+        with self.subTest(case="retained-scoped-guard-internal"):
+            with ledger_workspace({"k_tbl": _scoped_doc()}) as (root, ws, project):
+                mirror.pull(ws, project)
+                doc = json.loads(published_visual(ws))
+                doc["position"]["width"] = 880.25
+                write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+                before = (root / scoped_rel()).read_bytes()
+                with patch("pbz.mirror.desktop.find_instance", return_value=None), \
+                     patch("pbz.mirror.validate.run_stage", return_value=[]), \
+                     patch.object(mirror, "_scoped_py", side_effect=RuntimeError("forced")):
+                    res = mirror.push(ws, project, unsafe=True)
+                self.assertEqual(res.get("result"), "UNSUPPORTED")
+                self.assertEqual(res.get("reason"), "scoped_guard_internal")
+                self.assertEqual((root / scoped_rel()).read_bytes(), before)
+
+        with self.subTest(case="retained-unparseable-and-schema-mismatch"):
+            for kind in ("unparseable", "schema"):
+                with ledger_workspace({"k_tbl": _scoped_doc()}) as (root, ws, project):
+                    mirror.pull(ws, project)
+                    pub = published_visual(ws)
+                    mut = pub[:-1] if kind == "unparseable" else pub.replace("/2.13.0/", "/2.10.0/")
+                    write(str(Path(ws.mirror) / scoped_rel()), mut)
+                    before = (root / scoped_rel()).read_bytes()
+                    with patch("pbz.mirror.desktop.find_instance", return_value=None), \
+                         patch("pbz.mirror.validate.run_stage", return_value=[]):
+                        res = mirror.push(ws, project, unsafe=True)
+                    self.assertEqual(res.get("result"), "UNSUPPORTED")
+                    if kind == "unparseable":
+                        self.assertEqual(res.get("reason"), "unparseable_candidate")
+                    else:
+                        self.assertEqual(res.get("paths"), ["$schema"])
+                    self.assertEqual((root / scoped_rel()).read_bytes(), before)
+
+        for retained in ("conflict", "unknown_token", "added_exists", "staged_invalid"):
+            with self.subTest(retained_push_refusal=retained):
+                root, ws, project = self._pulled_mini(f"ret-{retained}")
+                if retained == "conflict":
+                    self._edit_model(ws, project)
+                    real_p = os.path.join(project.model_dir, "definition", "tables", "Person.tmdl")
+                    with open(real_p, "ab") as handle:
+                        handle.write(b"\n")
+                    expected = "CONFLICT"
+                elif retained == "unknown_token":
+                    self._edit_model(ws, project, suffix='\n\tmeasure Bad = "«unknown#99999»"\n')
+                    expected = "UNKNOWN_TOKEN"
+                elif retained == "added_exists":
+                    rel = f"{project.name}.SemanticModel/definition/tables/Extra.tmdl"
+                    write(os.path.join(ws.mirror, *rel.split("/")), "table Extra\n")
+                    write(os.path.join(ws.root, *rel.split("/")), "table Extra\n")
+                    expected = "CONFLICT"
+                else:
+                    self._edit_model(ws, project)
+                    expected = "INVALID"
+                findings = [{"severity": "error", "code": "TOM_BAD", "where": "model", "message": "bad"}] \
+                    if retained == "staged_invalid" else []
+                with patch("pbz.mirror.desktop.find_instance", return_value={"unsaved": False}), \
+                     patch("pbz.mirror.validate.run_stage", return_value=findings):
+                    res = mirror.push(ws, project, unsafe=True)
+                self.assertEqual(res.get("result"), expected, res)
+
+    def test_unsafe_preflight_parity_and_safe_preflight_unchanged(self):
+        self._require_unsafe_params()
+        safe_cases = (
+            ("safe-open", {"unsaved": False}, False),
+            ("safe-dirty", {"unsaved": True}, False),
+            ("safe-pending-pq", None, True),
+        )
+        for label, inst, pq in safe_cases:
+            with self.subTest(case=label):
+                root, ws, project = self._pulled_mini(label)
+                self._edit_model(ws, project)
+                if pq:
+                    write(os.path.join(project.model_dir, ".pbi", "unappliedChanges.json"), "{}")
+                with patch("pbz.mirror.desktop.find_instance", return_value=inst), \
+                     patch("pbz.mirror.validate.run_stage", return_value=[]):
+                    res = mirror.preflight(ws, project, unsafe=False)
+                self.assertEqual(res.get("result"), "PREFLIGHT_OK")
+                self.assertNotIn("unsafe_waivers", res)
+                self.assertNotIn("unsafe", res)
+
+        unsafe_cases = (
+            ("unsafe-closed-clean", None, False, "PREFLIGHT_OK", None),
+            ("unsafe-open-waived", {"unsaved": False}, False, "PREFLIGHT_OK", ["DESKTOP_OPEN"]),
+            ("unsafe-dirty-refuses", {"unsaved": True}, False, "DESKTOP_DIRTY", None),
+            ("unsafe-pending-pq-closed-refuses", None, True, "PENDING_PQ_CHANGES", None),
+            ("unsafe-pending-pq-open-refuses", {"unsaved": False}, True, "PENDING_PQ_CHANGES", None),
+        )
+        for label, inst, pq, expected_res, expected_waivers in unsafe_cases:
+            with self.subTest(case=label):
+                root, ws, project = self._pulled_mini(label)
+                self._edit_model(ws, project)
+                if pq:
+                    write(os.path.join(project.model_dir, ".pbi", "unappliedChanges.json"), "{}")
+                with patch("pbz.mirror.desktop.find_instance", return_value=inst), \
+                     patch("pbz.mirror.validate.run_stage", return_value=[]):
+                    res = mirror.preflight(ws, project, unsafe=True)
+                self.assertEqual(res.get("result"), expected_res, res)
+                if expected_res == "PREFLIGHT_OK":
+                    self.assertIs(res.get("unsafe"), True)
+                if expected_waivers is None:
+                    self.assertNotIn("unsafe_waivers", res)
+                else:
+                    self.assertEqual(res.get("unsafe_waivers"), expected_waivers)
+                self.assertFalse(os.path.exists(os.path.join(ws.pbz_dir, "evidence.jsonl")))
+                self.assertFalse(os.path.exists(os.path.join(ws.pbz_dir, "push-log.jsonl")))
+
+        for inst, expected_waivers in (
+            (None, ["scoped_extra_paths"]),
+            ({"unsaved": False}, ["DESKTOP_OPEN", "scoped_extra_paths"]),
+        ):
+            with self.subTest(case="unsafe-preflight-scoped-extra-paths", open=bool(inst)):
+                with ledger_workspace({"k_tbl": visual_text(ledger_visual())}) as (_root, ws, project):
+                    mirror.pull(ws, project)
+                    doc = json.loads(published_visual(ws))
+                    doc["position"]["width"] = 880.25
+                    doc["position"]["height"] = 301.5
+                    write(str(Path(ws.mirror) / scoped_rel()), json.dumps(doc, indent=2))
+                    only = [str(scoped_rel("k_tbl")).replace("\\", "/")]
+                    with patch("pbz.mirror.desktop.find_instance", return_value=inst), \
+                         patch("pbz.mirror.validate.run_stage", return_value=[]):
+                        res = mirror.preflight(ws, project, only=only, unsafe=True)
+                    self.assertEqual(res.get("result"), "PREFLIGHT_OK", res)
+                    self.assertIs(res.get("unsafe"), True)
+                    self.assertEqual(res.get("unsafe_waivers"), expected_waivers)
+
+
+class UnsafeProvenanceAndArtifactTests(_UnsafeMirrorTestBase):
+    """PKG-N-18 chunk 2: push-log unsafe_waivers, handoff/docs readers, and persistence outcomes."""
+
+    def test_handoff_and_docs_waived_absent_malformed_and_missing_log_readers(self):
+        from pbz import docs, dpapi, evidence
+
+        with self.subTest(case="valid-waived-entry-labeled-by-handoff-and-docs"):
+            root, ws, project = self._pulled_mini("reader-valid")
+            os.makedirs(ws.pbz_dir, exist_ok=True)
+            with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "stamp": "20260101_000001_aaaaaaaa",
+                    "project": project.name,
+                    "objects": ["~ measure Owner Hours"],
+                    "unsafe_waivers": ["DESKTOP_OPEN"],
+                }) + "\n")
+            ho = handoff.build(ws, project)
+            self.assertIn("waived", ho["checklist"].lower())
+            self.assertIn("DESKTOP_OPEN", ho["checklist"])
+            doc = docs.collect(ws, project)
+            self.assertEqual(doc["changelog_status"], "COMPLETE")
+            self.assertEqual(len(doc["changelog"]), 1)
+            self.assertEqual(doc["changelog"][0].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+            md = docs.render_md(doc)
+            ht = docs.render_html(doc)
+            self.assertIn("waived", md.lower())
+            self.assertIn("DESKTOP_OPEN", md)
+            self.assertIn("waived", ht.lower())
+            self.assertIn("DESKTOP_OPEN", ht)
+
+        with self.subTest(case="absent-field-neither-waived-nor-asserted-clean"):
+            root, ws, project = self._pulled_mini("reader-absent")
+            os.makedirs(ws.pbz_dir, exist_ok=True)
+            with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "stamp": "20260101_000001_aaaaaaaa",
+                    "project": project.name,
+                    "objects": ["~ measure Owner Hours"],
+                }) + "\n")
+            ho = handoff.build(ws, project)
+            self.assertNotIn("waived", ho["checklist"].lower())
+            self.assertNotIn("clean", ho["checklist"].lower())
+            doc = docs.collect(ws, project)
+            self.assertEqual(doc["changelog_status"], "COMPLETE")
+            self.assertNotIn("unsafe_waivers", doc["changelog"][0])
+            self.assertNotIn("waived", docs.render_md(doc).lower())
+            self.assertNotIn("clean", docs.render_md(doc).lower())
+
+        malformed_cases = (
+            ("empty-list", []),
+            ("duplicates", ["DESKTOP_OPEN", "DESKTOP_OPEN"]),
+            ("unsorted", ["scoped_extra_paths", "DESKTOP_OPEN"]),
+            ("unknown-reason", ["DESKTOP_DIRTY"]),
+            ("non-list-str", "DESKTOP_OPEN"),
+            ("non-list-int", 42),
+        )
+        for label, bad_val in malformed_cases:
+            with self.subTest(malformed_waivers=label):
+                root, ws, project = self._pulled_mini(f"reader-bad-{label}")
+                os.makedirs(ws.pbz_dir, exist_ok=True)
+                with open(os.path.join(ws.pbz_dir, "push-log.jsonl"), "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps({
+                        "stamp": "20260101_000002_bbbbbbbb",
+                        "project": project.name,
+                        "objects": ["~ measure Owner Hours"],
+                        "unsafe_waivers": bad_val,
+                    }) + "\n")
+                with self.assertRaises(common.PbzError) as caught:
+                    handoff.build(ws, project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                doc = docs.collect(ws, project)
+                self.assertEqual(doc["changelog"], [])
+                self.assertEqual(doc["changelog_status"], "INCOMPLETE")
+                self.assertEqual(doc["changelog_skipped"], 1)
+                self.assertNotIn("DESKTOP_DIRTY", docs.render_md(doc))
+                self.assertNotIn("DESKTOP_DIRTY", docs.render_html(doc))
+
+        with self.subTest(case="missing-log-beside-waived-bound-evidence"):
+            root, ws, project = self._pulled_mini("reader-missing-log")
+            os.makedirs(ws.pbz_dir, exist_ok=True)
+            key = dpapi.load_key(ws.private)
+            prev = evidence._anchor(ws)
+            rec = {
+                "ts": "2026-01-02T03:04:05",
+                "project": project.name,
+                "verb": "push",
+                "mirror_rev": evidence.mirror_rev(ws, project),
+                "real_rev": evidence.real_rev(ws, project),
+                "stage": "BOUND",
+                "scope": "push",
+                "summary": {
+                    "result": "PUSHED", "errors": 0, "tom": True,
+                    "validation": {"tom": "PASS", "report_schema": "PASS"},
+                    "outcome": "PASS", "unsafe_waivers": ["DESKTOP_OPEN"],
+                },
+                "chain_prev": prev,
+            }
+            rec["chain_mac"] = evidence._mac(key, prev, rec)
+            with open(os.path.join(ws.pbz_dir, "evidence.jsonl"), "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(rec) + "\n")
+            ho = handoff.build(ws, project)
+            self.assertEqual(ho.get("result"), "NOTHING_NEW")
+            self.assertNotIn("waived", json.dumps(ho).lower())
+            self.assertNotIn("clean", json.dumps(ho).lower())
+
+    def test_waived_push_writes_push_log_and_safe_readers_label_it(self):
+        from pbz import docs
+        if "unsafe" not in inspect.signature(mirror.push).parameters:
+            self.fail("mirror.push() does not accept unsafe parameter yet")
+        root, ws, project = self._pulled_mini("waived-e2e")
+        self._edit_model(ws, project)
+        with patch("pbz.mirror.desktop.find_instance", return_value={"unsaved": False}), \
+             patch("pbz.mirror.validate.run_stage", return_value=[]):
+            pushed = mirror.push(ws, project, unsafe=True)
+        self.assertEqual(pushed.get("result"), "PUSHED")
+        self.assertEqual(pushed.get("unsafe_waivers"), ["DESKTOP_OPEN"])
+        log_path = os.path.join(ws.pbz_dir, "push-log.jsonl")
+        with open(log_path, encoding="utf-8") as handle:
+            entries = [json.loads(ln) for ln in handle if ln.strip()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+        ho = handoff.build(ws, project)
+        self.assertIn("waived", ho["checklist"].lower())
+        self.assertIn("DESKTOP_OPEN", ho["checklist"])
+        doc = docs.collect(ws, project)
+        self.assertEqual(doc["changelog"][0].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+        self.assertIn("waived", docs.render_md(doc).lower())
+        self.assertIn("waived", docs.render_html(doc).lower())
+
+    def test_four_persistence_outcomes_and_cli_not_recorded(self):
+        from pbz import evidence
+        outcomes = (
+            ("both-recorded", False, False),
+            ("evidence-only-missing-log", True, False),
+            ("log-only-evidence-not-recorded", False, True),
+            ("both-missing", True, True),
+        )
+        for label, fail_log, fail_ev in outcomes:
+            with self.subTest(outcome=label):
+                root, ws, project = self._pulled_mini(f"cli-{label}")
+                self._edit_model(ws, project)
+                with ExitStack() as stack:
+                    stack.enter_context(patch("pbz.mirror.desktop.find_instance", return_value={"unsaved": False}))
+                    stack.enter_context(patch("pbz.mirror.validate.run_stage", return_value=[]))
+                    if fail_log:
+                        stack.enter_context(patch("pbz.mirror._log_push", side_effect=OSError("log fail")))
+                    if fail_ev:
+                        stack.enter_context(patch("pbz.evidence.record", side_effect=OSError("ev fail")))
+                    rc, data, err = self._run_cli(["--unsafe", "--workspace", root, "push"], human=True)
+
+                self.assertEqual(rc, 0, data)
+                self.assertIn("UNSAFE", err)
+                self.assertIs(data.get("unsafe"), True)
+                self.assertEqual(data.get("result"), "PUSHED")
+                self.assertEqual(data.get("unsafe_waivers"), ["DESKTOP_OPEN"])
+
+                ev_path = os.path.join(ws.pbz_dir, "evidence.jsonl")
+                log_path = os.path.join(ws.pbz_dir, "push-log.jsonl")
+                if fail_log:
+                    codes = [w.get("code") for w in data.get("warnings", [])]
+                    self.assertIn("POST_COMMIT_HISTORY", codes)
+                    self.assertFalse(os.path.exists(log_path))
+                else:
+                    self.assertTrue(os.path.exists(log_path))
+
+                if fail_ev:
+                    self.assertEqual(data.get("evidence_status"), "NOT_RECORDED")
+                    self.assertFalse(os.path.exists(ev_path))
+                else:
+                    self.assertNotEqual(data.get("evidence_status"), "NOT_RECORDED")
+                    self.assertTrue(os.path.exists(ev_path))
+                    with open(ev_path, encoding="utf-8") as handle:
+                        ev_lines = [json.loads(ln) for ln in handle if ln.strip()]
+                    bound = [r for r in ev_lines if r.get("stage") == "BOUND"]
+                    self.assertEqual(len(bound), 1)
+                    self.assertEqual(bound[0]["summary"].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+
+                ho = handoff.build(ws, project)
+                if fail_log:
+                    self.assertEqual(ho.get("result"), "NOTHING_NEW")
+                    self.assertNotIn("waived", json.dumps(ho).lower())
+                    self.assertNotIn("clean", json.dumps(ho).lower())
+                else:
+                    self.assertIn("waived", ho["checklist"].lower())
+                    self.assertIn("DESKTOP_OPEN", ho["checklist"])
+
+                with patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+                     patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+                     patch("pbz.handoff.write_packet", return_value="pbz-workspace/REVIEW.md"):
+                    rev = evidence.review(ws, project)
+                bound_stage = next(s for s in rev["evidence"] if s["stage"] == "BOUND")
+                if fail_ev:
+                    self.assertEqual(bound_stage["status"], "NOT_RUN")
+                else:
+                    self.assertEqual(bound_stage["status"], "CURRENT")
+
+
+class UnsafeDiffRenderTests(_UnsafeMirrorTestBase):
+    """PKG-N-18 chunk 2: unsafe diff patch detokenization, hygiene, and artifact redaction."""
+
+    def test_unsafe_diff_patch_detokenizes_both_sides_missing_opaque_and_hygiene(self):
+        if "unsafe" not in inspect.signature(mirror.diff).parameters:
+            self.fail("mirror.diff() does not accept unsafe parameter yet")
+        root, ws, project = self._pulled_mini("diff-render")
+        pt = os.path.join(project.mirror_model, "definition", "tables", "Person.tmdl")
+        with open(pt, encoding="utf-8", newline="") as handle:
+            mirror_text = handle.read()
+        tm = tokens.TokenMap(ws.private)
+        jane_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "Jane Doe")
+        zed_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "Zed Quill")
+        payload_tok = next(t for t in tokens.TOKEN_RE.findall(mirror_text) if t.startswith("«payload:Person#"))
+        opaque_tok = tm.opaque("Person[Name]", "ab" * 32)
+        multi_val = "line1\n-FAKE_REMOVED\n+FAKE_ADDED\r\x1b[31m\x00end"
+        multi_tok = tm.lit("Person[Name]", multi_val, "string", "tmdl", multi_val)
+        tm.save()
+
+        edited = mirror_text.replace(f'Person[Name] = "{jane_tok}"', f'Person[Name] = "{zed_tok}"', 1)
+        edited += (
+            f'\n\tmeasure ExtraDiff = "{opaque_tok}" & "{multi_tok}" & "«lit#999999»" & "{payload_tok}"\n'
+            f'\t\tlineageTag: eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee\n'
+        )
+        with open(pt, "w", encoding="utf-8", newline="") as handle:
+            handle.write(edited)
+
+        safe = mirror.diff(ws, project, patch=True, unsafe=False)
+        self.assertIn(jane_tok, safe["patch"])
+        self.assertIn(zed_tok, safe["patch"])
+        self.assertNotIn("Jane Doe", safe["patch"])
+        self.assertNotIn("Zed Quill", safe["patch"])
+        self.assertNotIn(BLOB, safe["patch"])
+
+        un = mirror.diff(ws, project, patch=True, unsafe=True)
+        patch_text = un["patch"]
+        self.assertIn("Jane Doe", patch_text)
+        self.assertIn("Zed Quill", patch_text)
+        self.assertNotIn(jane_tok, patch_text)
+        self.assertNotIn(zed_tok, patch_text)
+        self.assertIn("«lit#999999»", patch_text)
+        self.assertIn(opaque_tok, patch_text)
+        self.assertIn(BLOB, patch_text)
+        for line in patch_text.splitlines():
+            self.assertFalse(line.startswith("-FAKE_REMOVED"), patch_text)
+            self.assertFalse(line.startswith("+FAKE_ADDED"), patch_text)
+        self.assertNotIn("\x1b", patch_text)
+        self.assertNotIn("\x00", patch_text)
+        self.assertNotIn("\r", patch_text)
+        with open(pt, encoding="utf-8", newline="") as handle:
+            disk_after = handle.read()
+        self.assertIn(zed_tok, disk_after)
+        self.assertNotIn("Zed Quill", disk_after)
+
+    def test_persisted_artifacts_stay_redacted_after_unsafe_runs(self):
+        root, ws, project = self._pulled_mini("persist-redacted")
+        pt = os.path.join(project.mirror_model, "definition", "tables", "Person.tmdl")
+        with open(pt, encoding="utf-8", newline="") as handle:
+            mirror_text = handle.read()
+        tm = tokens.TokenMap(ws.private)
+        jane_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "Jane Doe")
+        zed_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "Zed Quill")
+        with open(pt, "w", encoding="utf-8", newline="") as handle:
+            handle.write(mirror_text.replace(f'Person[Name] = "{jane_tok}"', f'Person[Name] = "{zed_tok}"', 1))
+
+        with patch("pbz.mirror.desktop.find_instance", return_value={"unsaved": False}), \
+             patch("pbz.mirror.validate.run_stage", return_value=[]):
+            safe_val_rc, safe_val_data, safe_val_err = self._run_cli(
+                ["--workspace", root, "validate"], human=True,
+            )
+            self.assertEqual(safe_val_err, "")
+            cmds = (
+                ["--unsafe", "--workspace", root, "diff", "--patch"],
+                ["--unsafe", "--workspace", root, "describe", "[Owner Hours]"],
+                ["--unsafe", "--workspace", root, "values", "Person[Name]"],
+                ["--unsafe", "--workspace", root, "changes"],
+                ["--unsafe", "--workspace", root, "validate"],
+                ["--unsafe", "--workspace", root, "push"],
+                ["--unsafe", "--workspace", root, "review", "--accept"],
+                ["--unsafe", "--workspace", root, "handoff"],
+                ["--unsafe", "--workspace", root, "docs", "--format", "json", "--dax"],
+            )
+            for argv in cmds:
+                rc, data, err = self._run_cli(argv, human=True)
+                self.assertIn("UNSAFE", err, argv)
+                self.assertIs(data.get("unsafe"), True, argv)
+                if argv[-1] == "validate":
+                    self.assertEqual(rc, safe_val_rc, data)
+                    self.assertEqual(
+                        {k: v for k, v in data.items() if k not in ("unsafe", "unsafe_source")},
+                        safe_val_data,
+                    )
+                else:
+                    self.assertEqual(rc, 0, argv)
+
+        for secret in ("Jane Doe", "Zed Quill", "Ana Ruiz", "jane.doe@example.invalid"):
+            for base_dir in (ws.pbz_dir, ws.mirror):
+                for cur, _dirs, files in os.walk(base_dir):
+                    for fname in files:
+                        fpath = os.path.join(cur, fname)
+                        with open(fpath, encoding="utf-8", errors="replace") as handle:
+                            content = handle.read()
+                        self.assertNotIn(secret, content, f"canary {secret!r} leaked into {fpath}")
+
+
+
+class PersistedLoaderShapeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = common.Workspace(os.path.join(tmp.name, "ws"))
+        self.ws.private = os.path.join(tmp.name, "private")
+        self.project = common.Project(self.ws, "Mini")
+        os.makedirs(self.ws.mirror)
+        self.manifest = mirror.manifest_path(self.ws, self.project)
+
+    def test_load_manifest_refuses_malformed_content(self):
+        for case, text in (
+            ("invalid-json", "{not json"),
+            ("array-root", "[1, 2]"),
+            ("string-root", '"x"'),
+            ("files-list", '{"files": []}'),
+            ("entry-non-dict", '{"files": {"sample.tmdl": 42}}'),
+            ("empty-entry", '{"files": {"sample.tmdl": {}}}'),
+            ("mirror-missing", json.dumps({"files": {"sample.tmdl": {"real": common.sha(b"sample")}}})),
+            ("real-wrong-type", '{"files": {"sample.tmdl": {"real": 42, "mirror": null}}}'),
+        ):
+            with self.subTest(case=case):
+                write(self.manifest, text)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror.load_manifest(self.ws, self.project)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+
+    def test_load_manifest_preserves_empty_and_missing(self):
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+        write(self.manifest, "{}")
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+
+    def test_load_manifest_accepts_mirror_only_entries(self):
+        digest = common.sha(b"table Sample\n")
+        for case, entry in (("real-absent", {"mirror": digest}),
+                            ("real-null", {"real": None, "mirror": digest})):
+            with self.subTest(case=case):
+                manifest = {"files": {"sample.tmdl": entry}}
+                write(self.manifest, json.dumps(manifest))
+                self.assertEqual(mirror.load_manifest(self.ws, self.project), manifest)
+
+    def test_load_manifest_refuses_excessive_json_nesting(self):
+        depth = max(10_000, sys.getrecursionlimit() + 1)
+        raw = '{"files": {}, "nested": ' + "[" * depth + "0" + "]" * depth + "}"
+        with self.assertRaises(RecursionError):
+            json.loads(raw)
+        write(self.manifest, raw)
+        path = Path(self.manifest)
+        before = path.read_bytes()
+        with self.assertRaises(common.PbzError) as caught:
+            mirror.load_manifest(self.ws, self.project)
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         ("REFUSED", "manifest is malformed"))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_mirror_changes_observed_validates_manifest_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        write(path, "table Sample\n")
+        before = path.read_bytes()
+        for case, entry in (
+            ("empty-entry", {}),
+            ("mirror-missing", {"real": common.sha(before)}),
+            ("real-wrong-type", {"real": 42, "mirror": common.sha(before)}),
+            ("lossy-wrong-type", {"mirror": common.sha(before), "lossy": "shape-probe"}),
+        ):
+            with self.subTest(case=case):
+                manifest = {"files": {rel: entry}}
+                original = json.dumps(manifest, sort_keys=True)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(json.dumps(manifest, sort_keys=True), original)
+                self.assertEqual(path.read_bytes(), before)
+        for manifest in ({"unexpected": True}, {"version": 1}):
+            with self.subTest(manifest=manifest):
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(path.read_bytes(), before)
+        manifest = {}
+        changes, _observed = mirror._mirror_changes_observed(self.ws, self.project, manifest)
+        self.assertEqual(changes, {"changed": [], "added": [rel], "deleted": []})
+        self.assertEqual(manifest, {})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_push_preview_accepts_changed_and_deleted_mirror_only_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        original = "table Sample\n"
+        manifest = {"files": {rel: {"mirror": common.sha(original.encode("utf-8"))}}}
+        write(self.manifest, json.dumps(manifest))
+        for change in ("changed", "deleted"):
+            with self.subTest(change=change):
+                write(path, original)
+                if change == "changed":
+                    write(path, original + "\n\tmeasure Amount = 1\n")
+                else:
+                    path.unlink()
+                for verb, result, preview in (
+                    ("preflight", "PREFLIGHT_OK", preflight_visual),
+                    ("push", "DRY_RUN_OK", lambda ws, project: push_visual(ws, project, dry_run=True)),
+                ):
+                    with self.subTest(verb=verb):
+                        out = preview(self.ws, self.project)
+                        self.assertEqual((out["verb"], out["project"], out["result"]),
+                                         (verb, self.project.name, result))
+                        self.assertIsInstance(out["objects"], list)
+                        self.assertEqual(out["findings"], [])
+                        if verb == "preflight":
+                            self.assertEqual(out["scope"], "saved files plus selected mirror changes")
+
+    def test_persisted_loaders_refuse_array_roots_and_nested_strings(self):
+        from pbz import requirements, synthtest, unused
+
+        ws, project = self.ws, self.project
+        loaders = (
+            ("mirror", self.manifest, "files", lambda: mirror.load_manifest(ws, project),
+             ("REFUSED", "manifest is malformed")),
+            ("unused", os.path.join(ws.mirror, unused.TRASH, "shape-probe", "manifest.json"),
+             "files", lambda: unused.restore(ws, project, "shape-probe"),
+             ("INVALID", "restore point is unreadable")),
+            ("synth-test", synthtest._path(ws, "shape-probe"), "synth", lambda: synthtest.list_(ws), None),
+            ("requirements", requirements._path(ws, project), "tasks", lambda: requirements.status(ws, project),
+             ("REFUSED", "requirement ledger is malformed")),
+        )
+        for name, path, member, load, refusal in loaders:
+            for case, doc in (("array-root", [{"shape": "probe"}]),
+                              ("nested-string", {member: "shape-probe"})):
+                with self.subTest(loader=name, case=case):
+                    write(path, json.dumps(doc))
+                    if refusal is None:
+                        self.assertEqual(load(), {"verb": "synth-test", "action": "list",
+                                                  "tests": [{"name": "shape-probe", "error": "unreadable"}]})
+                    else:
+                        with self.assertRaises(common.PbzError) as caught:
+                            load()
+                        self.assertEqual((caught.exception.code, caught.exception.detail), refusal)
 
 
 if __name__ == "__main__":

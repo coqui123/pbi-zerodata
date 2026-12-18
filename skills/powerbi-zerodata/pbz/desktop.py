@@ -2,12 +2,20 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import subprocess
 import time
 
-from .common import TOOLS_BIN, PbzError, Project, engine_call
+from .common import TOOLS_BIN, PbzError, Project, child_env, engine_call
+
+
+def _env_kwargs() -> dict[str, dict[str, str]]:
+    """Pass stripped child env when PBZ_UNSAFE is present, preserving default-off test doubles."""
+    if any(k == "PBZ_UNSAFE" or (os.name == "nt" and k.upper() == "PBZ_UNSAFE") for k in os.environ):
+        return {"env": child_env()}
+    return {}
 
 BRIDGE = os.path.join(TOOLS_BIN, "powerbi-desktop.cmd")
 
@@ -46,6 +54,159 @@ def _timeout_for(default: float, deadline: float | None) -> tuple[float, bool]:
     return min(default, remaining), remaining <= default
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+_LAUNCH_WINERRORS = {2, 3, 5, 193, 1920, 267}
+
+
+def _is_launch_failure(exc: BaseException) -> bool:
+    """True only for a classified pre-execution CreateProcess failure.
+
+    A present winerror in the creation-code set is the only qualifying
+    shape, at baseline recovery entry and candidate advancement alike.
+    Errno-only errors and TimeoutExpired-context errors (the subprocess
+    kill path after a started script timed out) never qualify.
+    """
+    if not isinstance(exc, OSError):
+        return False
+    if isinstance(exc.__context__, subprocess.TimeoutExpired):
+        return False
+    return getattr(exc, "winerror", None) in _LAUNCH_WINERRORS
+
+
+def _eligible_candidate(path: str) -> str | None:
+    """Normalized fully qualified non-alias candidate path, or None."""
+    cleaned = path.strip().strip('"').strip()
+    if not cleaned:
+        return None
+    drive, tail = ntpath.splitdrive(cleaned)
+    if not drive or not tail.startswith(("\\", "/")):
+        return None
+    if drive.startswith("\\\\"):
+        if len([part for part in drive.split("\\") if part]) < 2:
+            return None
+    elif not (len(drive) == 2 and drive[1] == ":"):
+        return None
+    normalized = ntpath.normpath(cleaned)
+    parts = [part.lower() for part in normalized.replace("/", "\\").split("\\")]
+    if "windowsapps" in parts:
+        return None
+    return normalized
+
+
+def _resolve_recovery_candidates(environ, isfile) -> list[str]:
+    """Explicit real PowerShell executables for recovery, in defined order.
+
+    Pure function of injected inputs plus ntpath. Never raises; each
+    filesystem probe is individually guarded. No cache, no lock:
+    discovery runs per recovery entry on the failure path only.
+    """
+    env = {}
+    try:
+        for key, value in dict(environ).items():
+            env.setdefault(str(key).lower(), value)
+    except Exception:
+        return []
+
+    def roots(name):
+        value = env.get(name.lower())
+        return [value] if isinstance(value, str) and value else []
+
+    path_entries = [entry.strip().strip('"').strip()
+                    for entry in str(env.get("path") or "").split(";") if entry.strip()]
+    groups = []
+    groups.append([ntpath.join(entry, "pwsh.exe") for entry in path_entries])
+    fixed = []
+    for root_name in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        for root in roots(root_name):
+            fixed.append(ntpath.join(root, "PowerShell", "7", "pwsh.exe"))
+    groups.append(fixed)
+    groups.append([ntpath.join(entry, "powershell.exe") for entry in path_entries])
+    system = []
+    for root in roots("SystemRoot") or roots("WINDIR"):
+        system.append(ntpath.join(root, "System32", "WindowsPowerShell", "v1.0",
+                                  "powershell.exe"))
+    groups.append(system)
+
+    candidates = []
+    seen = set()
+    for group in groups:
+        for raw in group:
+            candidate = _eligible_candidate(raw)
+            if candidate is None:
+                continue
+            key = ntpath.normcase(candidate)
+            if key in seen:
+                continue
+            try:
+                if not isfile(candidate):
+                    continue
+            except Exception:
+                continue
+            seen.add(key)
+            candidates.append(candidate)
+    return candidates
+
+
+def _bounded_cleanup(proc) -> None:
+    """Kill and reap with a bounded wait; never block indefinitely."""
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        pass
+
+
+def _recover_ps(script: str, timeout: int, deadline: float | None) -> str | None:
+    """Explicit-path recovery after a classified baseline launch failure."""
+    candidates = _resolve_recovery_candidates(os.environ, os.path.isfile)
+    _check_deadline(deadline)
+    for exe in candidates:
+        try:
+            effective, capped = _timeout_for(timeout, deadline)
+        except _DeadlineBeforeProbe:
+            raise _DeadlineExceeded from None
+        start = time.monotonic()
+        try:
+            proc = subprocess.Popen([exe, "-NoProfile", "-NonInteractive",
+                                     "-Command", script],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    **_env_kwargs())
+        except OSError as exc:
+            if _is_launch_failure(exc) and time.monotonic() - start < effective:
+                continue
+            _check_deadline(deadline)
+            return None
+        refreshed = effective - (time.monotonic() - start)
+        if refreshed <= 0:
+            _bounded_cleanup(proc)
+            _check_deadline(deadline)
+            return None
+        try:
+            stdout, _stderr = proc.communicate(timeout=refreshed)
+        except subprocess.TimeoutExpired:
+            _bounded_cleanup(proc)
+            if capped:
+                raise _DeadlineExceeded from None
+            _check_deadline(deadline)
+            return None
+        except Exception:
+            _bounded_cleanup(proc)
+            _check_deadline(deadline)
+            return None
+        _check_deadline(deadline)
+        if proc.returncode != 0:
+            return None
+        return stdout.decode("utf-8", errors="replace")
+    _check_deadline(deadline)
+    return None
+
+
 def _ps(script: str, timeout: int = 60, deadline: float | None = None) -> str | None:
     """Run a PowerShell snippet. None when PowerShell is missing or the process fails.
 
@@ -54,30 +215,42 @@ def _ps(script: str, timeout: int = 60, deadline: float | None = None) -> str | 
     so the pwsh-to-powershell fallback cannot consume the budget twice; a
     probe expiring at or past the deadline raises _DeadlineExceeded instead
     of returning None, while an ordinary failure before it still returns None.
+
+    The baseline bare-name sequence runs first, exactly as before. Only a
+    classified pre-execution launch failure on Windows (present winerror
+    creation code, surfacing before the attempt effective timeout elapsed)
+    enters explicit-path recovery; every other outcome is terminal.
     """
     attempted = False
     for exe in ("pwsh", "powershell"):
         try:
             effective, capped = _timeout_for(timeout, deadline)
         except _DeadlineBeforeProbe:
-            # Exhaustion after an executable attempt already started is
-            # expiration during this logical probe, not pre-probe
-            # exhaustion; prior evidence does not carry through it.
             if attempted:
                 raise _DeadlineExceeded from None
             raise
         attempted = True
+        start = time.monotonic()
         try:
             p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
-                               capture_output=True, timeout=effective)
-        except FileNotFoundError:
-            continue
+                               capture_output=True, timeout=effective, **_env_kwargs())
+        except FileNotFoundError as exc:
+            if exe == "pwsh":
+                continue
+            if _is_windows() and _is_launch_failure(exc) \
+                    and time.monotonic() - start < effective:
+                return _recover_ps(script, timeout, deadline)
+            _check_deadline(deadline)
+            return None
         except subprocess.TimeoutExpired:
             if capped:
                 raise _DeadlineExceeded from None
             _check_deadline(deadline)
             return None
-        except OSError:
+        except OSError as exc:
+            if _is_windows() and _is_launch_failure(exc) \
+                    and time.monotonic() - start < effective:
+                return _recover_ps(script, timeout, deadline)
             _check_deadline(deadline)
             return None
         _check_deadline(deadline)
@@ -125,7 +298,7 @@ def bridge_status(deadline: float | None = None) -> list[dict]:
         return []
     effective, capped = _timeout_for(60, deadline)
     try:
-        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=effective)
+        p = subprocess.run([BRIDGE, "status"], capture_output=True, timeout=effective, **_env_kwargs())
     except subprocess.TimeoutExpired:
         if capped:
             raise _DeadlineExceeded from None
@@ -391,7 +564,8 @@ def reload(project: Project) -> str:
     if inst.get("unsaved") is not False:
         return "DESKTOP_STATE_UNKNOWN"
     try:
-        p = subprocess.run([BRIDGE, "reload", "--pid", str(inst["pid"])], capture_output=True, timeout=180)
+        p = subprocess.run([BRIDGE, "reload", "--pid", str(inst["pid"])], capture_output=True, timeout=180,
+                           **_env_kwargs())
         data = json.loads(p.stdout.decode("utf-8", errors="replace") or "{}")
     except (ValueError, subprocess.SubprocessError, OSError):
         return "RELOAD_FAILED"

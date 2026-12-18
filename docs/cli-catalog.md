@@ -57,7 +57,7 @@ Deep docs are linked per group. For flags not listed here, run `pbz <verb> -h`.
 | `freshness` | Refresh provenance contracts | `capture` \| `compare` | improvements |
 | `requirements` | Revision-bound requirement checks | `import` \| `status` \| `verify` \| `accept` | improvements |
 | `consent` | Human file approval receipts | `request` \| `status` \| `approve` \| `read` | improvements |
-| `review` | Review packet + evidence | `--accept` (human-only), `--interactions-spec` | [workflow.md](../skills/powerbi-zerodata/reference/workflow.md) |
+| `review` | Review packet + evidence | `--accept` (human-only), `--interactions-spec`, `--refresh-bound` (revalidate saved files, record BOUND; not with `--accept` or `--migrate-legacy-evidence`), `--migrate-legacy-evidence` (human-only, workspace-wide, not with `--accept`) | [workflow.md](../skills/powerbi-zerodata/reference/workflow.md) |
 | `handoff` | Human visual checklist | `--all` | workflow |
 | `zip` | Zip archive of the mirror clone or the real dashboard | `[target]`, `--out`, `--force` | workspace |
 | `recipe` | Transactional JSON edit batches | `run` \| `check` | workflow |

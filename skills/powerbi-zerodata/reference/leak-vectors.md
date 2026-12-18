@@ -32,12 +32,55 @@ native Windows (hooks, deny rules, a broker CLI), not an OS security boundary.
 | Screenshots, UI automation, browser page reads | guard denies in workspaces; no twin |
 | Memory / notes / transcripts | memory-write guard + `pbz memscrub`; SKILL.md rule 4 |
 | Agent rewriting the guard or policy | self-protection: skill, hooks, settings and rule files read-only from workspace sessions; policy edits may only tighten |
+| Unsafe mode (`--unsafe` / `PBZ_UNSAFE=1`) | human interactive terminal only (`UNSAFE_REQUIRES_HUMAN_TERMINAL` otherwise, `UNSAFE_MCP_REFUSED` on `mcp`, blocked by `pbz guard`, `PBZ_UNSAFE` stripped by `child_env()`); never persisted in `.pbz/policy.json` |
 
 Residual risks: a novel indirect script can dodge pattern checks; hooks have had firing bugs;
 Desktop auto-updates may move folders or bump schemas (rerun the canary tests); table and column
 names derived from pivoted data stay visible as metadata; heuristic classification can miss a
 lone first name until `pbz index` runs; answers to many allowed checks can still narrow facts
 about the data over time (the ledger slows this, it cannot make it impossible).
+
+## Unsafe mode boundary (human terminal only)
+
+`pbz` supports an opt-in, single-invocation unsafe mode (`--unsafe` before the verb or
+`PBZ_UNSAFE=1`) for the human owner working directly in a local terminal. It does not widen agent
+or MCP access and leaves persisted workspace files redacted.
+
+- **Agent and MCP isolation**: `pbz mcp` unconditionally refuses (`UNSAFE_MCP_REFUSED`) and exposes
+  no unsafe parameter; agent and non-TTY sessions refuse (`UNSAFE_REQUIRES_HUMAN_TERMINAL`);
+  non-exact spellings before the verb refuse (`UNSAFE_REQUEST_INVALID`); `pbz guard` denies agent
+  commands passing `--unsafe` (or prefix spellings) or setting `PBZ_UNSAFE=1`;
+  `pbz.common.child_env()` strips `PBZ_UNSAFE` from every spawned child process (`mcp`, `validate`,
+  `engine`, `desktop`, `doctor`). Every active or refused unsafe call emits a loud banner on
+  stderr (`WARNING: UNSAFE mode active/requested (source=...): redaction and safety gates are
+  disabled for this run.`).
+- **No policy persistence**: `.pbz/policy.json` rejects any top-level `unsafe` key (`REFUSED`),
+  `guard.py` treats adding `"unsafe"` to policy as loosening, and human-only
+  `pbz admin policy-repair-unsafe` removes a stranded `unsafe` key.
+- **Detokenizing vs. unchanged surfaces**: only `diff --patch`, `describe`, `values`, `changes`,
+  and `consent read` detokenize returned text (escaping control characters, leaving opaque/HMAC and
+  missing tokens tokenized, and exposing no file-output options). Unchanged verbs (`validate`,
+  `bpa`, `health`, `check`, `probe`, `smoke`, `audit`, `audit memory` storage bands, `layout`,
+  `review`, `handoff`, `docs`) and all persisted artifacts (`.pbz/evidence.jsonl`,
+  `.pbz/push-log.jsonl`, `.pbz/handoff.json`, `pbz-workspace/REVIEW.md`,
+  `pbz-workspace/HANDOFF.md`, mirror files) stay redacted with identical exit codes.
+- **Approvals, preview PNGs, review, push waivers, and recipes**: `consent approve` auto-grants
+  `utf8-text` and `worksheet-cell-text` without `--attested` using `approved_by: "UNSAFE_MODE"`
+  and `attested_no_sensitive_data: false` (`consent read` surfaces `privacy_basis:
+  "UNSAFE_MODE_NO_ATTESTATION"`), while `metadata-only` (`UNSUPPORTED`) and
+  `synthetic-brand-asset` PNG (`ATTESTATION_REQUIRED`) refuse auto-approval and `pbz preview`
+  brand PNG embedding refuses `UNSAFE_MODE` receipts (`CONSENT_REQUIRED`). `review --accept`
+  records `UNSAFE_ACCEPTED` (never counted as human review, never displaces `HUMAN_ACCEPTED`, does
+  not advance `.pbz/handoff.json`). `push` and `preflight` waive only `DESKTOP_OPEN` and
+  `scoped_extra_paths`, while `DESKTOP_DIRTY`, `PENDING_PQ_CHANGES`, `CONFLICT`, `UNKNOWN_TOKEN`,
+  `RECOVERY_REQUIRED`, `REFUSED`, and `UNSAFE_PATH` still refuse. `recipe run` forwards a
+  process-internal capability to steps (marking step records `"unsafe": true`) while forbidding
+  `--unsafe` in recipe step args (`BAD_REQUEST`).
+- **Provenance markers**: CLI envelopes (`unsafe`, `unsafe_source`, `unsafe_requested`), consent
+  receipts (`approved_by: "UNSAFE_MODE"`, `privacy_basis: "UNSAFE_MODE_NO_ATTESTATION"`), evidence
+  (`UNSAFE_ACCEPTED`, `BOUND` `unsafe_waivers`), `REVIEW.md` (`(unsafe, not human review)`,
+  `(waived: ...)`, `Push waivers (not clean proof)`), `.pbz/push-log.jsonl`, `HANDOFF.md`
+  (`Waived push`), and `pbz docs` (`[waived: ...]`) label every unsafe action and waiver.
 
 ## Hardening tier: OS-level isolation (for the user to set up)
 

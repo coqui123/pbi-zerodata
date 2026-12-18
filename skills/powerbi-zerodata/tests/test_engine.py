@@ -1321,7 +1321,7 @@ if (seam != null)
     Check(!seam.Scrub("The measure [__pbz_c_] failed").Contains("pbz_c_"), "M2: the bare suffix form stays masked");
     Check(!seam.Scrub("The measure [__pbz_c_1a] failed").Contains("pbz_c_1a"), "M3: the extended suffix stays masked");
     Check(!seam.Scrub("The measure [__pbz_cx] failed").Contains("pbz_cx"), "M4: the lookalike name stays masked");
-    Check(!seam.Scrub("token __pbz_c here").Contains("__pbz_c"), "M5: unquoted default name stays masked under the suffixed scrubber");
+    Check(seam.Scrub("token __pbz_c here") == "token __pbz_c here", "M5: unquoted default engine name preserved under the suffixed scrubber (E07-4)");
     var defSeam = TryItemScrub(modelNames, "__pbz_c");
     var plain = new Scrubber(modelNames);
     Check(defSeam != null, "seam: ItemScrubber exists for the default branch");
@@ -1369,6 +1369,302 @@ Console.WriteLine("compiles probe acceptance passed");
                {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
                 "stderr": proc.stderr.decode("utf-8", "replace")})
         _expect_sources_unchanged(f"compiles probe build {attempt + 1}: source trees unchanged", source_manifests)
+
+
+def test_scrub_truncation_unicode(tmp: Path) -> None:
+    """Offline .NET acceptance: the scrubber's final truncation is Unicode-safe (E07-3).
+
+    Scrubber.Scrub caps its output at Scrubber.MaxLength (300) UTF-16 code
+    units. When the cut falls between the halves of a surrogate pair inside
+    a kept known name, the base keeps the lone high surrogate; the fix must
+    drop it, so the result is one unit shorter and stays well-formed. Cases
+    1-2 (R1 bracketed, R2 quoted: a known name whose pair straddles the cap)
+    fail on the base; controls 3-7 (a pair inside the cap, a pair beyond
+    the cap, exactly 300 units, the incomplete-marker repair, a short
+    message) pass on the base and after. Every case asserts the exact
+    output of the public Scrubber on synthetic inputs, and failing labels
+    are collected before reporting. Requires the Windows .NET SDK; no
+    Desktop connection.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-truncation-unicode"
+    helper.mkdir()
+    artifacts = tmp / "scrub-truncation-unicode-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubTruncation.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+// RED on the base, green after the fix: the 300-unit cut lands between the
+// halves of a surrogate pair inside a kept known name, so the 300th unit is a
+// lone high surrogate that must be dropped (299 units remain).
+string name = new string('x', 298) + "\U0001F600" + "yyyy";
+var known = new Scrubber(new[] { name });
+Check(known.Scrub("[" + name + "]") == "[" + new string('x', 298),
+    "E07-3 R1: a bracketed known name cut inside a surrogate pair drops the lone high surrogate");
+Check(known.Scrub("'" + name + "'") == "'" + new string('x', 298),
+    "E07-3 R2: a quoted known name cut inside a surrogate pair drops the lone high surrogate");
+
+// Controls (green on base and after).
+string name2 = new string('x', 290) + "\U0001F600" + "yy";
+Check(new Scrubber(new[] { name2 }).Scrub("[" + name2 + "]") == "[" + name2 + "]",
+    "E07-3 C3: a pair fully inside the cap is kept whole");
+string name3 = new string('x', 305) + "\U0001F600";
+Check(new Scrubber(new[] { name3 }).Scrub("[" + name3 + "]") == "[" + new string('x', 299),
+    "E07-3 C4: a pair fully beyond the cap leaves the exact 300-unit cut");
+string name4 = new string('x', 298);
+Check(new Scrubber(new[] { name4 }).Scrub("[" + name4 + "]") == "[" + name4 + "]",
+    "E07-3 C5: exactly 300 units are unchanged");
+string the73 = string.Concat(Enumerable.Repeat("the ", 73));
+Check(new Scrubber(Array.Empty<string>()).Scrub(the73 + "a zzz,zzz") == the73 + "a «w»,",
+    "E07-3 C6: the cap cuts the second marker and the repair removes the fragment");
+Check(new Scrubber(new[] { "Sales" }).Scrub("The measure [Sales] failed") == "The measure [Sales] failed",
+    "E07-3 C7: a short message is unchanged");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub truncation unicode acceptance passed");
+''', "utf-8")
+    label = "offline scrub truncation: surrogate-safe 300 cap"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubTruncation.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub truncation unicode build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub truncation unicode acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub truncation unicode build {attempt + 1}: source trees unchanged", source_manifests)
+
+
+def test_scrub_engine_names(tmp: Path) -> None:
+    """Offline .NET acceptance: fixed engine identifiers are preserved unquoted (E07-4).
+
+    The Scrubber keeps the five fixed engine identifiers (__pbz_c, __pbz_l,
+    __pbz_r, __pbz_v, __pbz_x) when quoted or bracketed but masks them
+    unquoted: the constructor adds them to the quoted/bracketed name set
+    only, while caller-supplied known names are also tokenized into the
+    unquoted allowlist. The approved fix adds the five identifiers to the
+    unquoted allowlist too. The five unquoted
+    cases and the case-insensitive case (original casing kept) fail on the
+    base, as does case M5 in test_compiles_probe, amended for E07-4 (the
+    unquoted default name under the suffixed scrubber). The controls pass
+    on the base and after: quoted and bracketed forms stay preserved,
+    unquoted lookalikes stay masked, and an independent witness name is
+    masked unquoted until it is supplied as a known name, to a plain
+    Scrubber or through Compiles.ItemScrubber (internal, reached by
+    reflection). Requires the Windows .NET SDK; no Desktop connection;
+    synthetic inputs only. Failing labels are collected before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-engine-names"
+    helper.mkdir()
+    artifacts = tmp / "scrub-engine-names-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubEngineNames.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+var itemScrubM = typeof(Compiles).GetMethod("ItemScrubber", BindingFlags.NonPublic | BindingFlags.Static);
+Scrubber? TryItemScrub(IEnumerable<string> names, string probe) =>
+    itemScrubM == null ? null : (Scrubber)itemScrubM.Invoke(null, new object[] { names, probe })!;
+
+var noNames = new Scrubber(new List<string>());
+// Fail on the base: the fixed engine identifiers are masked unquoted.
+foreach (var id in new[] { "__pbz_c", "__pbz_l", "__pbz_r", "__pbz_v", "__pbz_x" })
+    Check(noNames.Scrub("token " + id + " here") == "token " + id + " here", "E07-4: unquoted " + id + " preserved");
+Check(noNames.Scrub("token __PBZ_C here") == "token __PBZ_C here",
+    "E07-4: unquoted preservation is case-insensitive and keeps the original casing");
+
+// Controls (green on base and after).
+Check(noNames.Scrub("The measure '__pbz_c' failed") == "The measure '__pbz_c' failed",
+    "E07-4 control: quoted engine name preserved");
+Check(noNames.Scrub("The measure [__pbz_c] failed") == "The measure [__pbz_c] failed",
+    "E07-4 control: bracketed engine name preserved");
+foreach (var lookalike in new[] { "__pbz_c_1", "__pbz_cx", "__pbz_q" })
+    Check(noNames.Scrub("token " + lookalike + " here") == "token «w» here",
+        "E07-4 control: unquoted lookalike " + lookalike + " stays masked");
+// The witness is not an engine name, a lookalike, or an allowlist word.
+var witnessNames = new List<string> { "__model_only_731" };
+Check(noNames.Scrub("token __model_only_731 here") == "token «w» here",
+    "E07-4 control: unquoted witness masked without known names");
+Check(new Scrubber(witnessNames).Scrub("token __model_only_731 here") == "token __model_only_731 here",
+    "E07-4 control: unquoted witness preserved as a known name by a plain scrubber");
+var seam = TryItemScrub(witnessNames, "__pbz_c_1");
+Check(seam != null, "E07-4 seam: ItemScrubber exists");
+if (seam != null)
+    Check(seam.Scrub("token __model_only_731 here") == "token __model_only_731 here",
+        "E07-4 control: unquoted witness preserved as a known name through ItemScrubber");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub engine names acceptance passed");
+''', "utf-8")
+    label = "offline scrub engine names: fixed identifiers preserved unquoted"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubEngineNames.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub engine names build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub engine names acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub engine names build {attempt + 1}: source trees unchanged", source_manifests)
+
+
+def test_scrub_approved_names(tmp: Path) -> None:
+    """Offline .NET acceptance: approved names keep their interiors verbatim (E07-2).
+
+    Scrubber.Scrub appends an approved quoted or bracketed known name
+    verbatim, then runs the whitespace collapse and the word and number
+    marker collapses over the whole output, so an approved name's interior
+    (a doubled space, tabs, literal marker text) is rewritten. The fix
+    makes the post-processing segment-aware: approved segments stay
+    verbatim and normalization applies only to the unprotected runs
+    between them. The equivalence is bounded: before truncation, text
+    outside approved interiors is normalized exactly as before, but the
+    global 300-character cap still applies to the joined output, so a
+    preserved interior can cut a protected name or displace the text that
+    follows it. R1-R11 are red (fail on the base, pass after the fix) and
+    pin exact outputs, including a displaced suffix (R6) and a number
+    marker pushed across the cap (R7); C1-C5 are controls that pass on
+    both (unprotected collapse, unapproved masking, doubled delimiters, a
+    long name cut at the cap, and the provenance-blind incomplete-marker
+    repair, pinned rather than redesigned). Requires the Windows .NET SDK;
+    no Desktop connection; synthetic inputs only. The harness calls the
+    public Scrubber surface; failing labels are collected before reporting.
+    """
+    import xml.etree.ElementTree as ET
+    helper = tmp / "scrub-approved-names"
+    helper.mkdir()
+    artifacts = tmp / "scrub-approved-names-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ScrubApprovedNames.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+// Red cases: the base normalizes the whole output and rewrites approved
+// interiors; the segment-aware fix keeps them verbatim.
+var spaced = new Scrubber(new[] { "Sales  Actual" });
+Check(spaced.Scrub("The [Sales  Actual] failed") == "The [Sales  Actual] failed",
+    "E07-2 R1: a bracketed approved name keeps its double space");
+Check(spaced.Scrub("The 'Sales  Actual' failed") == "The 'Sales  Actual' failed",
+    "E07-2 R2: a quoted approved name keeps its double space");
+Check(new Scrubber(new[] { "«w»-«w»" }).Scrub("The [«w»-«w»] failed") == "The [«w»-«w»] failed",
+    "E07-2 R3: literal word markers inside an approved name are not collapsed");
+Check(new Scrubber(new[] { "«n».«n»" }).Scrub("The [«n».«n»] failed") == "The [«n».«n»] failed",
+    "E07-2 R4: literal number markers inside an approved name are not collapsed");
+Check(new Scrubber(new[] { "Sales\t\tActual" }).Scrub("The [Sales\t\tActual] failed") == "The [Sales\t\tActual] failed",
+    "E07-2 R5: both tabs inside an approved name are kept");
+// R6: the preserved double space makes the joined output 301 characters, so
+// the cap cuts the final "!".
+string dots = new string('.', 294);
+Check(new Scrubber(new[] { "A  B" }).Scrub("[A  B]" + dots + "!") == "[A  B]" + dots,
+    "E07-2 R6: the preserved interior displaces the suffix at the cap");
+// R7: the preserved double space pushes the generated number marker across
+// the cap; the incomplete-marker repair removes the fragment and Trim
+// removes the space before it.
+string longName = new string('x', 292) + "  y";
+Check(new Scrubber(new[] { longName }).Scrub("[" + longName + "] 123") == "[" + longName + "]",
+    "E07-2 R7: the preserved interior pushes the number marker across the cap");
+Check(spaced.Scrub("The [Sales  Actual] SELECT secret FROM t failed", new[] { "SELECT secret FROM t" })
+        == "The [Sales  Actual] «q» failed",
+    "E07-2 R8: an echo beside an approved name is masked and the name stays verbatim");
+Check(spaced.Scrub("[Sales  Actual] failed") == "[Sales  Actual] failed",
+    "E07-2 R9: an approved name at the start keeps its interior");
+Check(spaced.Scrub("The [Sales  Actual]") == "The [Sales  Actual]",
+    "E07-2 R9: an approved name at the end keeps its interior");
+// R10/R11 pin the segment-aware half: normalization still applies to the
+// unprotected runs around an approved segment, so skipping all
+// post-processing when an approved name is present would fail these.
+Check(spaced.Scrub("The   [Sales  Actual]   failed") == "The [Sales  Actual] failed",
+    "E07-2 R10: whitespace outside an approved name still collapses");
+Check(spaced.Scrub("zzz-zzz [Sales  Actual] 123.456") == "«w» [Sales  Actual] «n»",
+    "E07-2 R11: markers outside an approved name still collapse");
+
+// Controls (green on the base and after the fix).
+var none = new Scrubber(Array.Empty<string>());
+Check(none.Scrub("the   the") == "the the", "E07-2 C1: unprotected whitespace still collapses");
+Check(none.Scrub("zzz-zzz") == "«w»", "E07-2 C1: unprotected word markers still collapse");
+Check(none.Scrub("123.456") == "«n»", "E07-2 C1: unprotected number markers still collapse");
+Check(none.Scrub("[Secret Name]") == "«q»", "E07-2 C2: an unapproved bracketed name is still masked");
+Check(new Scrubber(new[] { "A]B" }).Scrub("The [A]]B] failed") == "The [A]]B] failed",
+    "E07-2 C3: a doubled closing bracket is re-escaped");
+Check(new Scrubber(new[] { "O'Brien" }).Scrub("The 'O''Brien' failed") == "The 'O''Brien' failed",
+    "E07-2 C3: a doubled quote is re-escaped");
+string over = new string('x', 305);
+Check(new Scrubber(new[] { over }).Scrub("[" + over + "]") == "[" + new string('x', 299),
+    "E07-2 C4: a long approved name is cut at the cap");
+// C5: the existing incomplete-marker repair is provenance-blind: at the
+// cutoff it also removes from a literal « inside an approved name. Pinned,
+// not redesigned.
+string markerTail = new string('x', 297) + "«w";
+Check(new Scrubber(new[] { markerTail }).Scrub("[" + markerTail + "]") == "[" + new string('x', 297),
+    "E07-2 C5: an incomplete literal marker at the cutoff is removed");
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("scrub approved names acceptance passed");
+''', "utf-8")
+    label = "offline scrub approved names: protected interiors verbatim"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ScrubApprovedNames.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"scrub approved names build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"scrub approved names acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"scrub approved names build {attempt + 1}: source trees unchanged", source_manifests)
 
 
 def test_index_stamp_binding(tmp: Path) -> None:
@@ -4765,6 +5061,9 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_index_stamp_binding(tmp)
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
+    test_scrub_truncation_unicode(tmp)
+    test_scrub_engine_names(tmp)
+    test_scrub_approved_names(tmp)
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
@@ -6112,6 +6411,9 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
             (test_word_index_flags, "word index flags"),
             (test_emit_terminal, "emit terminal"),
             (test_compiles_probe, "compiles probe"),
+            (test_scrub_truncation_unicode, "scrub truncation unicode"),
+            (test_scrub_engine_names, "scrub engine names"),
+            (test_scrub_approved_names, "scrub approved names"),
             (test_index_stamp_binding, "index stamp binding"),
             (test_snapshot_core, "snapshot core"),
             (test_numeric_precision, "numeric precision"),
@@ -7148,6 +7450,7 @@ class CanaryScanTests(unittest.TestCase):
             result = scan([tmp], excluded=[])
             self.assertTrue(result['ok'])
             self.assertEqual(result['files'], 1)
+            self.assertTrue(result['completed'])
 
     def test_fixture_prefix_sibling_is_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -7170,8 +7473,23 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('injected')
             result = scan([tmp], read=denied)
             self.assertFalse(result['ok'])
-            self.assertTrue(result['completed'])
+            self.assertFalse(result['completed'])
             self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'][0]['reason'], 'read error')
+
+    def test_read_error_marks_scan_incomplete_with_partial_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'clean.txt').write_text('safe metadata')
+            Path(tmp, 'blocked.txt').touch()
+            def selective(path):
+                if path.name == 'blocked.txt':
+                    raise OSError('injected')
+                return path.read_bytes()
+            result = scan([tmp], excluded=[], read=selective)
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 1)
+            self.assertEqual(len(result['failures']), 1)
             self.assertEqual(result['failures'][0]['reason'], 'read error')
 
     def test_missing_root_and_enumeration_error(self):
@@ -7188,6 +7506,331 @@ class CanaryScanTests(unittest.TestCase):
             def raised(root, onerror):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
+
+    def test_excluded_root_is_not_traversed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            calls = []
+            def recording(walk_root, onerror):
+                calls.append(walk_root)
+                onerror(OSError(5, 'injected', str(walk_root)))
+                return []
+            result = scan([excluded], excluded=[excluded], walk=recording)
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            self.assertEqual(calls, [])
+            sub = excluded / 'sub'
+            sub.mkdir()
+            sub_result = scan([sub], excluded=[excluded], walk=recording)
+            self.assertTrue(sub_result['ok'], sub_result['failures'])
+            self.assertTrue(sub_result['completed'])
+            self.assertEqual(sub_result['files'], 0)
+            self.assertEqual(sub_result['failures'], [])
+            self.assertEqual(calls, [])
+
+    def test_excluded_missing_root_and_mixed_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            absent = root / 'absent'
+            result = scan([absent], excluded=[absent])
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            flagged = root / 'flagged'
+            flagged.mkdir()
+            (flagged / 'value.txt').write_text(CAN['canary-strings'][0])
+            mixed = scan([excluded, flagged], excluded=[excluded])
+            self.assertFalse(mixed['ok'])
+            self.assertTrue(mixed['completed'])
+            self.assertEqual(mixed['files'], 1)
+            self.assertEqual(len(mixed['failures']), 1)
+            self.assertEqual(mixed['failures'][0]['reason'], 'canary')
+            self.assertIn('flagged', mixed['failures'][0]['path'])
+
+    def test_missing_root_symlink_dotdot_escape_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded').mkdir()
+            (root / 'outside' / 'sub').mkdir(parents=True)
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'excluded' / 'link'),
+                              str(root / 'outside' / 'sub'))
+            else:
+                os.symlink(root / 'outside' / 'sub',
+                           root / 'excluded' / 'link')
+            result = scan([root / 'excluded' / 'link' / '..' / 'absent'],
+                          excluded=[root / 'excluded'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(len(result['failures']), 1)
+            self.assertEqual(result['failures'][0]['reason'], 'missing root')
+
+    def test_missing_root_dangling_link_escape_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded').mkdir()
+            (root / 'outside').mkdir()
+            if os.name == 'nt':
+                from _junction import make_junction
+                (root / 'outside' / 'missing').mkdir()
+                make_junction(self, str(root / 'excluded' / 'link'),
+                              str(root / 'outside' / 'missing'))
+                os.rmdir(root / 'outside' / 'missing')
+            else:
+                os.symlink(root / 'outside' / 'missing',
+                           root / 'excluded' / 'link')
+            for supplied in (root / 'excluded' / 'link' / '..' / 'absent',
+                             root / 'excluded' / 'link' / 'child'):
+                with self.subTest(supplied=supplied.name):
+                    result = scan([supplied], excluded=[root / 'excluded'])
+                    self.assertFalse(result['ok'])
+                    self.assertFalse(result['completed'])
+                    self.assertEqual(result['files'], 0)
+                    self.assertEqual(len(result['failures']), 1)
+                    self.assertEqual(result['failures'][0]['reason'],
+                                     'missing root')
+
+    def test_missing_root_inverse_link_disagreement_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded' / 'sub').mkdir(parents=True)
+            (root / 'outside').mkdir()
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'outside' / 'link2'),
+                              str(root / 'excluded' / 'sub'))
+            else:
+                os.symlink(root / 'excluded' / 'sub',
+                           root / 'outside' / 'link2')
+            result = scan([root / 'outside' / 'link2' / '..' / 'absent'],
+                          excluded=[root / 'excluded'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(len(result['failures']), 1)
+            self.assertEqual(result['failures'][0]['reason'], 'missing root')
+
+    def test_excluded_and_root_paths_resolve_consistently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'x').mkdir()
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'value.txt').write_text(CAN['canary-strings'][0])
+            (root / 'clean.txt').write_text('safe metadata')
+            alias_root = scan([root / 'x' / '..'], excluded=[fixture])
+            self.assertTrue(alias_root['ok'], alias_root['failures'])
+            self.assertTrue(alias_root['completed'])
+            self.assertEqual(alias_root['files'], 1)
+            equivalent = scan([root, root / 'x' / '..'], excluded=[fixture])
+            self.assertTrue(equivalent['ok'], equivalent['failures'])
+            self.assertEqual(equivalent['files'], 1)
+            alias_excluded = scan([root], excluded=[root / 'x' / '..' / 'fixture'])
+            self.assertTrue(alias_excluded['ok'], alias_excluded['failures'])
+            self.assertTrue(alias_excluded['completed'])
+            self.assertEqual(alias_excluded['files'], 1)
+
+    def test_missing_intermediate_root_never_scans_resolved_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'clean.txt').write_text('safe metadata')
+            invalid = root / 'nope' / '..' / 'fixture'
+            result = scan([invalid], excluded=[])
+            if os.name == 'nt':
+                self.assertTrue(result['ok'], result['failures'])
+                self.assertTrue(result['completed'])
+                self.assertEqual(result['files'], 1)
+            else:
+                self.assertFalse(result['ok'])
+                self.assertFalse(result['completed'])
+                self.assertEqual(result['files'], 0)
+                self.assertEqual(len(result['failures']), 1)
+                self.assertEqual(result['failures'][0]['reason'], 'missing root')
+                self.assertEqual(result['failures'][0]['path'], str(invalid))
+            for roots in ([fixture, invalid], [invalid, fixture]):
+                mixed = scan(roots, excluded=[])
+                if os.name == 'nt':
+                    self.assertTrue(mixed['ok'], mixed['failures'])
+                    self.assertTrue(mixed['completed'])
+                    self.assertEqual(mixed['files'], 1)
+                    self.assertEqual(mixed['failures'], [])
+                else:
+                    self.assertFalse(mixed['ok'])
+                    self.assertFalse(mixed['completed'])
+                    self.assertEqual(mixed['files'], 1)
+                    self.assertEqual(len(mixed['failures']), 1)
+                    self.assertEqual(mixed['failures'][0]['reason'], 'missing root')
+
+    def test_resolution_failures_fail_closed(self):
+        real_resolve = Path.resolve
+        def guarded(self, strict=False):
+            if self.name == 'resolve-marker':
+                raise OSError('injected resolution failure')
+            return real_resolve(self, strict)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            with patch.object(Path, 'resolve', guarded):
+                excluded_result = scan([root], excluded=[root / 'resolve-marker'])
+            self.assertFalse(excluded_result['ok'])
+            self.assertFalse(excluded_result['completed'])
+            self.assertEqual(excluded_result['files'], 0)
+            self.assertEqual([f['reason'] for f in excluded_result['failures']],
+                             ['resolution error'])
+            with patch.object(Path, 'resolve', guarded):
+                root_result = scan([root / 'resolve-marker', root], excluded=[])
+            self.assertFalse(root_result['ok'])
+            self.assertFalse(root_result['completed'])
+            self.assertEqual(root_result['files'], 1)
+            self.assertEqual([f['reason'] for f in root_result['failures']],
+                             ['resolution error'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            (root / 'resolve-marker').write_text('safe metadata')
+            read_paths = []
+            def recording(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            with patch.object(Path, 'resolve', guarded):
+                file_result = scan([root], excluded=[], read=recording)
+            self.assertFalse(file_result['ok'])
+            self.assertFalse(file_result['completed'])
+            self.assertEqual(file_result['files'], 1)
+            self.assertEqual(read_paths, ['clean.txt'])
+            self.assertEqual([f['reason'] for f in file_result['failures']],
+                             ['resolution error'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            marker_dir = root / 'resolve-marker'
+            marker_dir.mkdir()
+            (marker_dir / 'inner.txt').write_text('safe metadata')
+            read_paths = []
+            def recording_dir(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            with patch.object(Path, 'resolve', guarded):
+                dir_result = scan([root], excluded=[], read=recording_dir)
+            self.assertFalse(dir_result['ok'])
+            self.assertFalse(dir_result['completed'])
+            self.assertEqual(dir_result['files'], 1)
+            self.assertEqual(read_paths, ['clean.txt'])
+            self.assertEqual([f['reason'] for f in dir_result['failures']],
+                             ['resolution error'])
+
+    def test_alias_into_excluded_content_is_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'value.txt').write_text(CAN['canary-strings'][0])
+            (root / 'clean.txt').write_text('safe metadata')
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'alias'), str(fixture))
+            else:
+                os.symlink(fixture / 'value.txt', root / 'alias.txt')
+            result = scan([root], excluded=[fixture])
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 1)
+
+    def test_excluded_root_outward_alias_is_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            (fixture / 'sub').mkdir(parents=True)
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'value.txt').write_text('safe metadata')
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(fixture / 'alias'), str(outside))
+                make_junction(self, str(fixture / 'sub' / 'alias'),
+                              str(outside))
+            else:
+                os.symlink(outside / 'value.txt', fixture / 'alias.txt')
+                os.symlink(outside / 'value.txt',
+                           fixture / 'sub' / 'alias.txt')
+            read_paths = []
+            def recording(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            for supplied in (fixture, fixture / 'sub'):
+                result = scan([supplied], excluded=[fixture], read=recording)
+                self.assertTrue(result['ok'], result['failures'])
+                self.assertTrue(result['completed'])
+                self.assertEqual(result['files'], 0)
+            self.assertEqual(read_paths, [])
+
+    def test_real_resolution_failure_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            missing_excluded = scan([root], excluded=[root / 'no-such-dir'])
+            self.assertFalse(missing_excluded['ok'])
+            self.assertFalse(missing_excluded['completed'])
+            self.assertEqual(missing_excluded['files'], 0)
+            self.assertEqual(
+                [f['reason'] for f in missing_excluded['failures']],
+                ['resolution error'])
+            if os.name == 'nt':
+                control = scan([root], excluded=[root / 'clean.txt'])
+                self.assertTrue(control['ok'], control['failures'])
+                self.assertEqual(control['files'], 0)
+            else:
+                os.symlink(root / 'loop-b', root / 'loop-a')
+                os.symlink(root / 'loop-a', root / 'loop-b')
+                loop_excluded = scan([root], excluded=[root / 'loop-a'])
+                self.assertFalse(loop_excluded['ok'])
+                self.assertFalse(loop_excluded['completed'])
+                self.assertEqual(loop_excluded['files'], 0)
+                self.assertEqual(
+                    [f['reason'] for f in loop_excluded['failures']],
+                    ['resolution error'])
+
+    def test_hex_canary_matching_is_case_insensitive(self):
+        from canary_scan import redact
+        # Built from code points: fragment concatenation constant-folds into
+        # the compiled bytecode, where the scanner would flag its own test.
+        tokens = [''.join(map(chr, codes)) for codes in
+                  ([55, 70, 51, 65, 50], [53, 66, 57, 68, 49],
+                   [55, 70, 51, 97, 50], [53, 66, 57, 100, 49])]
+        for token in tokens:
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertFalse(result['ok'])
+                    self.assertTrue(result['completed'])
+                    self.assertEqual(result['failures'][0]['reason'], 'canary')
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix <<REDACTED>> suffix')
+        embedded = 'a' + tokens[0] + 'b'
+        out_of_class = ''.join(map(chr, [55, 70, 51, 65, 53]))
+        for token in (embedded, out_of_class):
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertTrue(result['ok'])
+                    self.assertTrue(result['completed'])
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix ' + token + ' suffix')
 
     def test_canary_fails_shard_without_engine_and_aggregate(self):
         import copy

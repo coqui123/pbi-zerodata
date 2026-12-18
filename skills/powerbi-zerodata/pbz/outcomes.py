@@ -60,7 +60,8 @@ def _smoke_incomplete(out: dict) -> bool:
     if out.get("verb") != "smoke":
         return False
     rows = [r for r in out.get("visuals") or [] if isinstance(r, dict)]
-    if any(r.get("coverage") not in (None, "FULL") or r.get("note") for r in rows):
+    if any(r.get("coverage") not in (None, "FULL") or r.get("note")
+           or r.get("status") == "EMPTY" for r in rows):
         return True
     summary = out.get("summary")
     skipped = summary.get("not_executed") if isinstance(summary, dict) else None

@@ -29,7 +29,7 @@ public sealed class Scrubber
     public Scrubber(IEnumerable<string> knownNames)
     {
         foreach (var w in Allowlist.Words) _words.Add(w);
-        foreach (var n in EngineNames) _names.Add(n);
+        foreach (var n in EngineNames) { _names.Add(n); _words.Add(n); }
         foreach (var n in knownNames)
         {
             if (string.IsNullOrEmpty(n)) continue;
@@ -52,37 +52,51 @@ public sealed class Scrubber
         if (echoes != null)
             foreach (var e in echoes.Where(e => !string.IsNullOrEmpty(e) && e.Length >= 4).OrderByDescending(e => e.Length))
                 s = s.Replace(e, " " + EchoMark + " ");
+        // Approved quoted/bracketed names (delimiters re-doubled) are protected parts, appended to sb verbatim;
+        // all other output collects in run, which Flush collapses before each protected part and at the end.
+        // A protected interior is never rewritten; Trim and the cap still apply to the joined text.
         var sb = new StringBuilder();
+        var run = new StringBuilder();
         foreach (var seg in Segments(s))
         {
             switch (seg.Kind)
             {
                 case SegKind.Double:
-                    sb.Append("«q»");
+                    run.Append("«q»");
                     break;
                 case SegKind.Single:
-                    if (seg.Terminated && _names.Contains(seg.Text)) sb.Append('\'').Append(seg.Text.Replace("'", "''")).Append('\'');
-                    else sb.Append("«q»");
+                    if (seg.Terminated && _names.Contains(seg.Text)) Flush(run, sb).Append('\'').Append(seg.Text.Replace("'", "''")).Append('\'');
+                    else run.Append("«q»");
                     break;
                 case SegKind.Bracket:
-                    if (seg.Terminated && _names.Contains(seg.Text)) sb.Append('[').Append(seg.Text.Replace("]", "]]")).Append(']');
-                    else sb.Append("«q»");
+                    if (seg.Terminated && _names.Contains(seg.Text)) Flush(run, sb).Append('[').Append(seg.Text.Replace("]", "]]")).Append(']');
+                    else run.Append("«q»");
                     break;
                 default:
-                    ScrubPlain(seg.Text, sb);
+                    ScrubPlain(seg.Text, run);
                     break;
             }
         }
-        string outText = Spaces.Replace(sb.ToString(), " ").Trim();
-        outText = CollapseW.Replace(outText, "«w»");
-        outText = CollapseN.Replace(outText, "«n»");
+        string outText = Flush(run, sb).ToString().Trim();
         if (outText.Length > MaxLength)
         {
             outText = outText.Substring(0, MaxLength);
+            // prevents truncation from splitting a valid surrogate pair (not a general malformed-input sanitizer)
+            if (char.IsHighSurrogate(outText[^1])) outText = outText.Substring(0, MaxLength - 1);
             int open = outText.LastIndexOf('«');
             if (open >= 0 && outText.IndexOf('»', open) < 0) outText = outText.Substring(0, open);
         }
         return outText.Trim();
+    }
+
+    /// <summary>Appends the unprotected run to sb with whitespace and markers collapsed, then clears the run.</summary>
+    static StringBuilder Flush(StringBuilder run, StringBuilder sb)
+    {
+        string text = Spaces.Replace(run.ToString(), " ");
+        text = CollapseW.Replace(text, "«w»");
+        text = CollapseN.Replace(text, "«n»");
+        run.Clear();
+        return sb.Append(text);
     }
 
     void ScrubPlain(string text, StringBuilder sb)

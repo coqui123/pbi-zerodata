@@ -15,6 +15,7 @@ pbz-workspace/
 *.bak-*
 *.pbz-tmp
 .pbz/evidence.jsonl
+.pbz/evidence.legacy-migration.json
 .pbz/snapshots/
 .pbz/synth-tests/
 .pbz/private/

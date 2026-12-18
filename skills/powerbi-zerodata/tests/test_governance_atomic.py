@@ -72,6 +72,28 @@ class GovernanceAtomicTests(unittest.TestCase):
             _write(os.path.join(mdef, "model.tmdl"), MODEL)
         return ws, project, mdef
 
+    def test_load_token_map_propagates_refusal_unchanged(self):
+        ws, _project, _mdef = self._project()
+        refusal = PbzError("REFUSED", "token map shape refused")
+        with patch.object(governance, "TokenMap", side_effect=refusal):
+            with self.assertRaises(PbzError) as caught:
+                governance._load_token_map(ws)
+        self.assertIs(caught.exception, refusal)
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         ("REFUSED", "token map shape refused"))
+
+    def test_load_token_map_wraps_other_errors_without_echoing_values(self):
+        ws, _project, _mdef = self._project()
+        marker = "synthetic-token-map-value"
+        for error in (PbzError("INVALID", marker), RuntimeError(marker)):
+            with self.subTest(error_type=type(error).__name__):
+                with patch.object(governance, "TokenMap", side_effect=error):
+                    with self.assertRaises(PbzError) as caught:
+                        governance._load_token_map(ws)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("FAILED", "token map could not be loaded"))
+                self.assertNotIn(marker, str(caught.exception))
+
     def test_second_write_rolls_back(self):
         ws, project, mdef = self._project()
         before = _bytes(ws.mirror)

@@ -1102,5 +1102,2755 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(evidence.prune(self.ws)["pruned_segments"], 0)
 
 
+class LegacyMigrationTests(unittest.TestCase):
+    """PKG-N-10: documented migration path for legacy unchained evidence."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ,
+                         {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(self.root)
+        open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8").close()
+        self.ws = Workspace(self.root)
+        self.project = Project(self.ws, "Canary")
+        os.makedirs(self.ws.mirror, exist_ok=True)
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        self.packets = []
+
+    # -- helpers ---------------------------------------------------------
+    def _legacy(self, verb="validate", stage="PARSED", scope="validate",
+                summary=None, project="Canary"):
+        return _line(verb, stage, scope,
+                     summary if summary is not None
+                     else {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                     project=project)
+
+    def _active(self) -> str:
+        return os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+
+    def _manifest(self) -> str:
+        return os.path.join(self.ws.pbz_dir, "evidence.legacy-migration.json")
+
+    def _write_active(self, data: bytes) -> str:
+        with open(self._active(), "wb") as handle:
+            handle.write(data)
+        return self._active()
+
+    def _write_segment(self, name: str, data: bytes) -> str:
+        directory = os.path.join(self.ws.pbz_dir, "evidence.d")
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def _chained(self, prev=None, verb="validate", stage="PARSED", scope="validate",
+                 summary=None, project="Canary"):
+        from pbz import dpapi
+        key = dpapi.load_key(self.ws.private)
+        obj = json.loads(_line(verb, stage, scope,
+                               summary if summary is not None
+                               else {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                               project=project))
+        obj["chain_prev"] = prev if prev is not None else evidence.GENESIS
+        obj["chain_mac"] = evidence._mac(key, obj["chain_prev"], obj)
+        return obj
+
+    def _migrate(self):
+        with patch("pbz.cli._is_human", return_value=True):
+            return evidence.migrate_legacy(self.ws)
+
+    def _review(self, accept=False):
+        def packet(ws, alias, text, folder):
+            self.packets.append(text)
+            return "pbz-workspace/REVIEW.md"
+        with patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet", side_effect=packet), \
+             patch("pbz.handoff.accept_generated", return_value=False), \
+             patch("pbz.cli._is_human", return_value=True):
+            return evidence.review(self.ws, self.project, accept=accept)
+
+    def _stage(self, out, stage):
+        return [item for item in out["evidence"] if item["stage"] == stage][0]
+
+    # -- core migration --------------------------------------------------
+    def test_legacy_only_migrates_preserving_bytes(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        out = self._migrate()
+        self.assertEqual(out["result"], "MIGRATED")
+        self.assertEqual(out["legacy_records"], 1)
+        self.assertEqual(out["files"], 1)
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertTrue(os.path.isfile(self._manifest()))
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "OK")
+        self.assertEqual(checked["legacy_records"], 1)
+        self.assertTrue(checked["legacy_migrated"])
+        self.assertIn("files", checked)
+        review = self._review()
+        self.assertNotEqual(review.get("result"), "INCOMPLETE")
+        parsed = self._stage(review, "PARSED")
+        self.assertEqual(parsed["status"], "LEGACY_MIGRATED")
+        self.assertEqual(parsed["items"][0]["status"], "LEGACY_MIGRATED")
+
+    def test_repeat_migration_is_already_migrated_unchanged(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        before = open(self._manifest(), "rb").read()
+        out = self._migrate()
+        self.assertEqual(out["result"], "ALREADY_MIGRATED")
+        self.assertEqual(open(self._manifest(), "rb").read(), before)
+
+    def test_current_format_is_nothing_to_migrate(self):
+        record = self._chained()
+        body = (json.dumps(record) + "\n").encode()
+        self._write_active(body)
+        out = self._migrate()
+        self.assertEqual(out["result"], "NOTHING_TO_MIGRATE")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_no_legacy_noop_despite_pending_malformed_index_broken_mac(self):
+        record = self._chained()
+        record["chain_mac"] = "f" * 64
+        self._write_active((json.dumps(record) + "\n").encode())
+        for index in ({"anchor": evidence.GENESIS, "pending": ["0001.jsonl"],
+                       "cutoff": "2021-01-01"}, b"not json"):
+            path = os.path.join(self.ws.pbz_dir, "evidence.chain.json")
+            with open(path, "wb") as handle:
+                handle.write(index if isinstance(index, bytes)
+                             else (json.dumps(index) + "\n").encode())
+            out = self._migrate()
+            self.assertEqual(out["result"], "NOTHING_TO_MIGRATE")
+            self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_non_human_migration_refuses_and_writes_nothing(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        with patch("pbz.cli._is_human", return_value=False):
+            with self.assertRaises(PbzError) as caught:
+                evidence.migrate_legacy(self.ws)
+        self.assertEqual(caught.exception.code, "HUMAN_ONLY")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "key.bin")))
+
+    def test_legacy_plus_chained_suffix_and_checkpoint(self):
+        legacy = self._legacy()
+        chained = self._chained()
+        body = (legacy + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        out = self._migrate()
+        self.assertEqual(out["result"], "MIGRATED")
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        # Truncating the migration-time chained suffix is detected.
+        self._write_active((legacy + "\n").encode())
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+
+    def test_tampered_legacy_byte_detected_after_migration(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        tampered = body.replace(b'"errors": 0', b'"errors": 1')
+        self.assertNotEqual(tampered, body)
+        self._write_active(tampered)
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        review = self._review()
+        self.assertEqual(review["result"], "INCOMPLETE")
+        entries, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+        self.assertGreaterEqual(skipped, 1)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+
+    def test_deleted_legacy_beside_manifest_is_incomplete(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        os.remove(self._active())
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+
+    def test_junk_partial_chain_and_post_chain_refuse(self):
+        chained = self._chained()
+        cases = [
+            b"not json\n",
+            (json.dumps({**json.loads(self._legacy()), "chain_mac": "a" * 64}) + "\n").encode(),
+            (json.dumps({**json.loads(self._legacy()), "chain_prev": "zz",
+                         "chain_mac": "a" * 64}) + "\n").encode(),
+            (json.dumps(chained) + "\n" + self._legacy() + "\n").encode(),
+            (self._legacy(project="   ") + "\n").encode(),
+            (self._legacy(project="") + "\n").encode(),
+        ]
+        for body in cases:
+            with self.subTest(body=body[:60]):
+                self._write_active(body)
+                with self.assertRaises(PbzError) as caught:
+                    self._migrate()
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_non_genesis_anchor_with_candidates_refuses(self):
+        self._write_active((self._legacy() + "\n").encode())
+        index = {"anchor": "a" * 64, "pending": [], "cutoff": "2021-01-01"}
+        with open(os.path.join(self.ws.pbz_dir, "evidence.chain.json"), "w") as handle:
+            handle.write(json.dumps(index) + "\n")
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_pending_prune_with_candidates_refuses(self):
+        self._write_active((self._legacy() + "\n").encode())
+        index = {"anchor": evidence.GENESIS, "pending": ["0001.jsonl"],
+                 "cutoff": "2021-01-01"}
+        with open(os.path.join(self.ws.pbz_dir, "evidence.chain.json"), "w") as handle:
+            handle.write(json.dumps(index) + "\n")
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_multi_file_prefix_and_intermediate_remainder(self):
+        seg_body = (self._legacy() + "\n").encode()
+        active_body = (self._legacy() + "\n").encode()
+        seg = self._write_segment("0001.jsonl", seg_body)
+        self._write_active(active_body)
+        out = self._migrate()
+        self.assertEqual(open(seg, "rb").read(), seg_body)
+        self.assertEqual(open(self._active(), "rb").read(), active_body)
+        self.assertEqual(out["legacy_records"], 2)
+        self.assertEqual(out["files"], 2)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(seg, "ab") as handle:
+            handle.write(b"\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_missing_final_lf_append_separator(self):
+        body = self._legacy().encode()
+        self._write_active(body)
+        self._migrate()
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        data = open(self._active(), "rb").read()
+        self.assertTrue(data.startswith(body + b"\n"))
+        suffix = [line for line in data[len(body) + 1:].split(b"\n") if line.strip()]
+        self.assertEqual(len(suffix), 1)
+        appended = json.loads(suffix[0])
+        self.assertEqual(appended["verb"], "validate")
+        self.assertIn("chain_prev", appended)
+        self.assertIn("chain_mac", appended)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_separator_only_interruption_survives_rotation(self):
+        body = self._legacy().encode()
+        self.assertFalse(body.endswith(b"\n"))
+        self._write_active(body)
+        self._migrate()
+        # Interrupted append: only the separator after the unterminated
+        # bound prefix reached the active log.
+        with open(self._active(), "ab") as handle:
+            handle.write(b"\n")
+        with open(self._active(), "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        segment = evidence._rotate(self.ws)
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+        review = self._review()
+        self.assertNotIn("result", review)
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        self.assertEqual(review["legacy_evidence"]["items"][0]["status"],
+                         "LEGACY_MIGRATED")
+        self.assertEqual(self._migrate()["result"], "ALREADY_MIGRATED")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(segment, "rb") as handle:
+            self.assertEqual(handle.read(), body + b"\n")
+
+    def test_blank_remainder_beyond_separator_invalid_after_rotation(self):
+        # (terminated, remainder, chain after rotation). The single
+        # separator after an unterminated prefix is the control: same
+        # sequence, valid. Everything else stays invalid, including a
+        # prefix already LF-terminated, which gets no separator allowance.
+        cases = [(False, b"\n", "OK")]
+        cases += [(False, remainder, "BROKEN") for remainder in
+                  (b"\n\n", b" \n", b"\n ", b" ", b"\r\n")]
+        cases.append((True, b"\n", "BROKEN"))
+        for terminated, remainder, chain in cases:
+            with self.subTest(remainder=remainder, terminated=terminated):
+                self.setUp()
+                body = self._legacy().encode()
+                if terminated:
+                    body += b"\n"
+                self._write_active(body)
+                self.assertEqual(self._migrate()["result"], "MIGRATED")
+                self.assertEqual(evidence.verify_chain(self.ws)["chain"],
+                                 "OK")
+                with open(self._active(), "ab") as handle:
+                    handle.write(remainder)
+                evidence._rotate(self.ws)
+                # An empty active log makes the rotated segment a non-last
+                # file, the state the blank-remainder rule governs; the
+                # control case proves the empty log alone stays valid.
+                with open(self._active(), "wb") as handle:
+                    handle.write(b"")
+                checked = evidence.verify_chain(self.ws)
+                self.assertEqual(checked["chain"], chain)
+                if chain == "BROKEN":
+                    self.assertEqual(checked["reason"],
+                                     "LEGACY_MIGRATION_MISMATCH")
+
+    def test_legacy_never_proof_and_redacted_display(self):
+        canary = "CANARY-ID|pipe`tick<script>"
+        legacy = self._legacy(
+            verb="check", stage="EXECUTED", scope="check:" + canary,
+            summary={"checks": {"PASS": 1}, "ids": [canary],
+                     "outcome": "PASS", "executed": True})
+        accept = self._legacy(verb="review", stage="HUMAN_ACCEPTED", scope=None,
+                              summary={"accepted": True})
+        self._write_active((legacy + "\n" + accept + "\n").encode())
+        self._migrate()
+        review = self._review()
+        self.assertTrue(self.packets)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn(canary, rendered)
+        self.assertNotIn("CANARY-ID", rendered)
+        self.assertNotIn("<script>", rendered)
+        self.assertEqual(self._stage(review, "EXECUTED")["status"], "LEGACY_MIGRATED")
+        self.assertEqual(review["coverage"]["human_visual_review"], "LEGACY_MIGRATED")
+        entries, _skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+
+    def test_append_after_migration_and_accept_recognized(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        review = self._review(accept=True)
+        self.assertEqual(review["coverage"]["human_visual_review"], "CURRENT")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        self.assertTrue(evidence._accepted_macs(self.ws))
+
+    def test_invalid_manifest_append_refuses_before_key_creation(self):
+        self._write_active((self._legacy() + "\n").encode())
+        with open(self._manifest(), "w") as handle:
+            handle.write('{"version": 1}\n')
+        with self.assertRaises(PbzError) as caught:
+            evidence.record(self.ws, self.project, "validate", None,
+                            {"findings": [], "ok": True})
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "key.bin")))
+
+    def test_record_fingerprint_failure_cannot_bypass_invalid_manifest(self):
+        self._write_active((self._legacy() + "\n").encode())
+        with open(self._manifest(), "w") as handle:
+            handle.write('{"version": 1}\n')
+        before = open(self._active(), "rb").read()
+        for error in (OSError("x"), ValueError("x"), PbzError("REFUSED", "x")):
+            with self.subTest(error=type(error).__name__):
+                with patch("pbz.evidence.mirror_rev", side_effect=error) as mirror:
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.record(self.ws, self.project, "validate", None,
+                                        {"findings": [], "ok": True})
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertIsNot(caught.exception, error)
+                mirror.assert_not_called()
+                self.assertEqual(open(self._active(), "rb").read(), before)
+                self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "key.bin")))
+
+    def test_invalid_manifest_fails_closed_everywhere(self):
+        chained = self._chained()
+        self._write_active((self._legacy() + "\n" + json.dumps(chained) + "\n").encode())
+        for manifest in (b"not json\n", b'{"version": 1}\n'):
+            with open(self._manifest(), "wb") as handle:
+                handle.write(manifest)
+            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+            self.assertEqual(self._review()["result"], "INCOMPLETE")
+            entries, skipped = evidence._load_entries(self.ws, self.project)
+            self.assertEqual(entries, [])
+            self.assertGreaterEqual(skipped, 1)
+            self.assertEqual(evidence._accepted_macs(self.ws), set())
+            with self.assertRaises(PbzError) as caught:
+                self._migrate()
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(open(self._manifest(), "rb").read(), manifest)
+            ledger_before = open(self._active(), "rb").read()
+            key_before = open(os.path.join(self.ws.private, "key.bin"), "rb").read()
+            with self.assertRaises(PbzError) as caught:
+                evidence.record(self.ws, self.project, "validate", None,
+                                {"findings": [], "ok": True})
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertEqual(open(self._active(), "rb").read(), ledger_before)
+            self.assertEqual(open(self._manifest(), "rb").read(), manifest)
+            self.assertEqual(open(os.path.join(self.ws.private, "key.bin"), "rb").read(),
+                             key_before)
+
+    def test_tampered_manifest_mac_detected(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        original = json.loads(open(self._manifest(), "rb").read())
+        mac = original["manifest_mac"]
+        flipped = ("0" if mac[0] != "0" else "1") + mac[1:]
+        modified = {**original, "manifest_mac": flipped}
+        self.assertEqual({k: v for k, v in modified.items() if k != "manifest_mac"},
+                         {k: v for k, v in original.items() if k != "manifest_mac"})
+        with open(self._manifest(), "w") as handle:
+            handle.write(json.dumps(modified) + "\n")
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+
+    def test_semantics_preserving_whitespace_tamper_detected(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        tampered = body.replace(b'"errors": 0', b'"errors":\t0')
+        self.assertNotEqual(tampered, body)
+        self.assertEqual(len(tampered), len(body))
+        self.assertEqual(json.loads(tampered), json.loads(body))
+        self._write_active(tampered)
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+
+    def test_no_manifest_legacy_behavior_unchanged(self):
+        chained = self._chained()
+        self._write_active((self._legacy() + "\n" + json.dumps(chained) + "\n").encode())
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "UNCHAINED")
+        entries, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+        self.assertEqual(skipped, 2)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+
+    def test_bad_suffix_mac_or_prev_with_legacy_refuses(self):
+        for mutate in ("mac", "prev"):
+            chained = self._chained()
+            if mutate == "mac":
+                chained["chain_mac"] = "f" * 64
+            else:
+                chained["chain_prev"] = "e" * 64
+                from pbz import dpapi
+                key = dpapi.load_key(self.ws.private)
+                chained["chain_mac"] = evidence._mac(key, chained["chain_prev"], chained)
+            body = (self._legacy() + "\n" + json.dumps(chained) + "\n").encode()
+            self._write_active(body)
+            with self.assertRaises(PbzError) as caught:
+                self._migrate()
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertFalse(os.path.lexists(self._manifest()))
+            self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_acceptance_revoked_by_manifest_or_prefix_tamper(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        self._review(accept=True)
+        self.assertTrue(evidence._accepted_macs(self.ws))
+        manifest = open(self._manifest(), "rb").read()
+        with open(self._manifest(), "wb") as handle:
+            handle.write(b'{"version": 1}\n')
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        with open(self._manifest(), "wb") as handle:
+            handle.write(manifest)
+        self.assertTrue(evidence._accepted_macs(self.ws))
+        data = open(self._active(), "rb").read()
+        self._write_active(data.replace(b'"errors": 0', b'"errors": 1', 1))
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+
+    def test_combined_legacy_spellings_migrate_and_never_accept(self):
+        accept = self._legacy(verb="review", stage="HUMAN_ACCEPTED",
+                              scope="review:historical note",
+                              summary={"accepted": True})
+        self._write_active((accept + "\n").encode())
+        out = self._migrate()
+        self.assertEqual(out["result"], "MIGRATED")
+        review = self._review()
+        self.assertEqual(review["coverage"]["human_visual_review"], "LEGACY_MIGRATED")
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn("historical note", rendered)
+
+    def test_tip_no_manifest_key_error_propagates(self):
+        self._write_active((self._legacy() + "\n").encode())
+        with patch("pbz.evidence._chain_key", side_effect=OSError("unusable key")):
+            with self.assertRaises(OSError):
+                evidence._tip(self.ws)
+
+    def test_duplicate_legacy_keys_refuse_before_writes(self):
+        line = self._legacy()
+        dup = line.replace('"verb": "validate"', '"verb": "validate", "verb": "validate"', 1)
+        self.assertNotEqual(dup, line)
+        body = (dup + "\n").encode()
+        self._write_active(body)
+        before = sorted(os.listdir(self.ws.pbz_dir))
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        # The evidence lock file is existing maintenance, not a migration write.
+        self.assertEqual(sorted(set(os.listdir(self.ws.pbz_dir)) - {"evidence.lock"}),
+                         sorted(set(before) - {"evidence.lock"}))
+        with open(self._active(), "rb") as handle:
+            self.assertEqual(handle.read(), body)
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "key.bin")))
+
+    def test_blank_remainder_in_bound_segment_is_mismatch(self):
+        seg = self._write_segment("0001.jsonl", (self._legacy() + "\n").encode())
+        chained = self._chained()
+        self._write_active((json.dumps(chained) + "\n").encode())
+        self._migrate()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(seg, "ab") as handle:
+            handle.write(b"\n")
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+
+    def test_manifest_whitespace_reformat_keeps_mac_valid(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        with open(self._manifest(), "rb") as handle:
+            original = handle.read()
+        doc = json.loads(original)
+        reformatted = (json.dumps(doc, indent=4, sort_keys=True) + "\n").encode("utf-8")
+        self.assertNotEqual(reformatted, original)
+        self.assertEqual(json.loads(reformatted), doc)
+        with open(self._manifest(), "wb") as handle:
+            handle.write(reformatted)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_conflicting_scope_prefix_refuses_and_matched_suffix_migrates(self):
+        summary = {"action": "open", "ready": True, "outcome": "PASS"}
+        bad = self._legacy(verb="desktop open", stage="LOADED",
+                           scope="desktop:reload:historical note", summary=summary)
+        self._write_active((bad + "\n").encode())
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        good = self._legacy(verb="desktop open", stage="LOADED",
+                            scope="desktop:open:historical note", summary=summary)
+        self._write_active((good + "\n").encode())
+        self.assertEqual(self._migrate()["result"], "MIGRATED")
+        review = self._review()
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn("historical note", rendered)
+
+    def test_legacy_history_lists_every_record_beside_chained(self):
+        first = _line("validate", "PARSED", "validate",
+                      {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                      ts="2026-01-05T03:04:05")
+        second = _line("validate", "PARSED", "validate",
+                       {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                       ts="2026-01-06T03:04:05")
+        chained = self._chained()
+        body = (first + "\n" + second + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        review = self._review()
+        self.assertEqual(review["legacy_evidence"]["records"], 2)
+        items = review["legacy_evidence"]["items"]
+        self.assertEqual(sorted(i["when"] for i in items),
+                         ["2026-01-05T03:04:05", "2026-01-06T03:04:05"])
+        self.assertTrue(all(i["status"] == "LEGACY_MIGRATED" for i in items))
+        parsed = self._stage(review, "PARSED")
+        self.assertTrue(any(i["status"] == "CURRENT" for i in parsed["items"]))
+        self.assertEqual(parsed["status"], "PARTIAL")
+        packet = "\n".join(self.packets)
+        self.assertRegex(packet, r"\b2 migrated legacy records\b")
+        self.assertEqual(packet.count("2026-01-05T03:04:05"), 1)
+        self.assertEqual(packet.count("2026-01-06T03:04:05"), 1)
+
+    def test_no_manifest_transient_key_error_looks_up_once(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self.assertFalse(os.path.lexists(self._manifest()))
+        for reader, locked in ((evidence._tip, False),
+                               (evidence._accepted_macs, True),
+                               (evidence.verify_chain, True)):
+            calls = []
+            def flaky(ws, _calls=calls):
+                _calls.append(1)
+                if len(_calls) == 1:
+                    raise OSError("unusable key")
+                return b"k" * 32
+            with patch("pbz.evidence._chain_key", side_effect=flaky):
+                if locked:
+                    # Locked readers convert the OSError to REFUSED, as on
+                    # the parent.
+                    with self.assertRaises(PbzError) as caught:
+                        reader(self.ws)
+                    self.assertEqual(caught.exception.code, "REFUSED", reader.__name__)
+                else:
+                    with self.assertRaises(OSError):
+                        reader(self.ws)
+            self.assertEqual(len(calls), 1, reader.__name__)
+
+    def test_legacy_beside_stale_and_distinct_scope_freshness(self):
+        from pbz import dpapi
+        legacy = self._legacy()
+        key = dpapi.load_key(self.ws.private)
+        stale = {"ts": TS, "project": "Canary", "verb": "validate",
+                 "mirror_rev": "m" + "b" * 12, "real_rev": R, "stage": "PARSED",
+                 "scope": "validate",
+                 "summary": {"errors": 0, "warnings": 0, "outcome": "PASS"}}
+        stale["chain_prev"] = evidence.GENESIS
+        stale["chain_mac"] = evidence._mac(key, stale["chain_prev"], stale)
+        body = (legacy + "\n" + json.dumps(stale) + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        review = self._review()
+        parsed = self._stage(review, "PARSED")
+        self.assertEqual(parsed["status"], "STALE")
+        # Same scope: the chained item supersedes the legacy item in the
+        # stage view; the migrated record is present in legacy history.
+        self.assertEqual({i["status"] for i in parsed["items"]}, {"STALE"})
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        self.assertEqual(review["legacy_evidence"]["items"][0]["status"],
+                         "LEGACY_MIGRATED")
+        # Distinct scope: legacy desktop:open beside current chained
+        # desktop:reload at the same LOADED stage.
+        legacy2 = self._legacy(verb="desktop open", stage="LOADED", scope="desktop:open",
+                               summary={"action": "open", "ready": True, "outcome": "PASS"})
+        chained = self._chained(verb="desktop reload", stage="LOADED", scope="desktop:reload",
+                                summary={"action": "reload", "ready": True, "outcome": "PASS"})
+        body = (legacy2 + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        os.remove(self._manifest())
+        self._migrate()
+        loaded = self._stage(self._review(), "LOADED")
+        self.assertEqual(loaded["status"], "PARTIAL")
+        self.assertEqual({(i["scope"], i["status"]) for i in loaded["items"]},
+                         {("desktop:open", "LEGACY_MIGRATED"),
+                          ("desktop:reload", "CURRENT")})
+
+    def test_cli_flag_dispatches_migration_and_human_gate(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        argv = ["--workspace", self.root, "review", "--migrate-legacy-evidence"]
+        # cli.main catches PbzError and returns a nonzero exit code.
+        with patch("pbz.cli._is_human", return_value=False), \
+             patch("pbz.evidence.review", return_value={"verb": "review"}) as review:
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        review.assert_not_called()
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+        def review_after_migration(ws, project, accept=False,
+                                   legacy_migration=None):
+            self.assertTrue(os.path.lexists(self._manifest()))
+            self.assertEqual(evidence.verify_chain(ws)["chain"], "OK")
+            self.assertEqual(legacy_migration["result"], "MIGRATED")
+            self.assertEqual(legacy_migration["scope"], "workspace")
+            return {"verb": "review"}
+
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.review", side_effect=review_after_migration) as review:
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        review.assert_called_once()
+
+    # -- amendment 6: post-checkpoint corruption and section 7 fixtures --
+    def _key_path(self) -> str:
+        return os.path.join(self.ws.private, "key.bin")
+
+    def _assert_invalid_everywhere(self, active_before, manifest_before, key_before):
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        review = self._review()
+        self.assertEqual(review["result"], "INCOMPLETE")
+        self.assertEqual(review["evidence_integrity"], evidence.LEGACY_INTEGRITY)
+        self.assertTrue(all(not stage["items"] for stage in review["evidence"]))
+        entries, skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+        self.assertGreaterEqual(skipped, 1)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        for error in (OSError("x"), ValueError("x"), PbzError("REFUSED", "x")):
+            with self.subTest(fingerprint=type(error).__name__):
+                with patch("pbz.evidence.mirror_rev", side_effect=error) as mirror:
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.record(self.ws, self.project, "validate", None,
+                                        {"findings": [], "ok": True})
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertIsNot(caught.exception, error)
+                mirror.assert_not_called()
+        self.assertEqual(open(self._active(), "rb").read(), active_before)
+        if manifest_before is None:
+            self.assertFalse(os.path.lexists(self._manifest()))
+        else:
+            self.assertEqual(open(self._manifest(), "rb").read(), manifest_before)
+        if key_before is None:
+            self.assertFalse(os.path.lexists(self._key_path()))
+        else:
+            self.assertEqual(open(self._key_path(), "rb").read(), key_before)
+
+    def _corrupt_last_mac(self, data: bytes) -> bytes:
+        lines = data.split(b"\n")
+        index = max(i for i, line in enumerate(lines) if line.strip())
+        obj = json.loads(lines[index])
+        mac = obj["chain_mac"]
+        obj["chain_mac"] = ("0" if mac[0] != "0" else "1") + mac[1:]
+        lines[index] = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        return b"\n".join(lines)
+
+    def test_post_checkpoint_corruption_zero_checkpoint_fails_closed(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        self._review(accept=True)
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        self.assertTrue(evidence._accepted_macs(self.ws))
+        good = open(self._active(), "rb").read()
+        manifest = open(self._manifest(), "rb").read()
+        key = open(self._key_path(), "rb").read()
+        variants = {
+            "corrupt_mac": self._corrupt_last_mac(good),
+            "malformed_appended": good + b"not json\n",
+            "unchained_appended": good + (self._legacy() + "\n").encode(),
+        }
+        for name, data in variants.items():
+            with self.subTest(variant=name):
+                self._write_active(data)
+                self._assert_invalid_everywhere(data, manifest, key)
+                self._write_active(good)
+                self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_post_checkpoint_corruption_nonzero_checkpoint_fails_closed(self):
+        chained = self._chained()
+        body = (self._legacy() + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        self._review(accept=True)
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        self.assertTrue(evidence._accepted_macs(self.ws))
+        good = open(self._active(), "rb").read()
+        manifest = open(self._manifest(), "rb").read()
+        key = open(self._key_path(), "rb").read()
+        variants = {
+            "corrupt_mac": self._corrupt_last_mac(good),
+            "malformed_appended": good + b"not json\n",
+            "unchained_appended": good + (self._legacy() + "\n").encode(),
+        }
+        for name, data in variants.items():
+            with self.subTest(variant=name):
+                self._write_active(data)
+                self._assert_invalid_everywhere(data, manifest, key)
+                self._write_active(good)
+                self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_crlf_multibyte_trailing_blanks_bind_exact_bytes(self):
+        import hashlib
+        legacy = self._legacy(
+            verb="check", stage="EXECUTED", scope="check",
+            summary={"checks": {"PASS": 1}, "ids": ["café-☃|x"],
+                     "outcome": "PASS", "executed": True})
+        body = (legacy + "\r\n\r\n").encode("utf-8")
+        self._write_active(body)
+        self.assertEqual(self._migrate()["result"], "MIGRATED")
+        doc = json.loads(open(self._manifest(), "rb").read())
+        self.assertEqual(doc["files"][0]["prefix_bytes"], len(body))
+        self.assertGreater(len(body), len(body.decode("utf-8")))
+        self.assertEqual(doc["files"][0]["prefix_sha256"],
+                         hashlib.sha256(body).hexdigest())
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        tampered = body.replace("é".encode("utf-8"), "è".encode("utf-8"))
+        self.assertEqual(len(tampered), len(body))
+        self.assertNotEqual(tampered, body)
+        self._write_active(tampered)
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        self._write_active(body)
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        data = open(self._active(), "rb").read()
+        self.assertTrue(data.startswith(body))
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        review = self._review()
+        self.assertNotIn("café", json.dumps(review, ensure_ascii=False))
+        self.assertNotIn("café", "\n".join(self.packets))
+
+    def test_bom_legacy_refuses_without_writes(self):
+        body = b"\xef\xbb\xbf" + (self._legacy() + "\n").encode()
+        self._write_active(body)
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertFalse(os.path.lexists(self._key_path()))
+
+    def test_leading_blank_segment_and_numbering_gap(self):
+        self._write_segment("0002.jsonl", b"\n\n")
+        seg = self._write_segment("0005.jsonl", (self._legacy() + "\n").encode())
+        chained = self._chained()
+        self._write_active((json.dumps(chained) + "\n").encode())
+        out = self._migrate()
+        self.assertEqual(out["result"], "MIGRATED")
+        self.assertEqual(out["legacy_records"], 1)
+        self.assertEqual(out["files"], 1)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence._rotate(self.ws)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        self.assertEqual(open(seg, "rb").read(), (self._legacy() + "\n").encode())
+
+    def test_rotation_repeated_rotation_and_prune_attempt_keep_prefix(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        active_before = open(self._active(), "rb").read()
+        self.assertTrue(active_before.startswith(body))
+        self.assertGreater(len(active_before), len(body))
+        with patch("os.replace", side_effect=OSError("injected")):
+            with self.assertRaises(OSError):
+                evidence._rotate(self.ws)
+        self.assertEqual(open(self._active(), "rb").read(), active_before)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        first = evidence._rotate(self.ws)
+        # Interrupted rotation: segment moved, no active log yet.
+        self.assertFalse(os.path.lexists(self._active()))
+        self.assertEqual(open(first, "rb").read(), active_before)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        second = evidence._rotate(self.ws)
+        self.assertNotEqual(first, second)
+        evidence.record(self.ws, self.project, "validate", None,
+                        {"findings": [], "ok": True})
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        before = {path: open(path, "rb").read()
+                  for path in evidence._log_files(self.ws)}
+        from pbz.checks import LEDGER_DAYS
+        legacy_day = dt.date.fromisoformat(TS[:10])
+        today = legacy_day + dt.timedelta(days=LEDGER_DAYS + 1)
+        # Cutoff is past every fixture record, so an old chained segment
+        # would prune (control: test_prune_invalid_pending_genesis_segment);
+        # the legacy-bearing segment must not.
+        self.assertGreater((today - dt.timedelta(days=LEDGER_DAYS)).isoformat(),
+                           TS[:10])
+        pruned = evidence.prune(self.ws, today=today)
+        self.assertEqual(pruned["pruned_segments"], 0)
+        self.assertEqual({path: open(path, "rb").read()
+                          for path in evidence._log_files(self.ws)}, before)
+        self.assertTrue(open(first, "rb").read().startswith(body))
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_dangling_manifest_link_is_invalid_state(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        self._review(accept=True)
+        good_active = open(self._active(), "rb").read()
+        manifest = open(self._manifest(), "rb").read()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        os.remove(self._manifest())
+        try:
+            os.symlink(os.path.join(self.ws.pbz_dir, "no-such-manifest.json"),
+                       self._manifest())
+        except OSError:
+            self.skipTest("file symlink is unavailable")
+        self.assertTrue(os.path.lexists(self._manifest()))
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        with patch("pbz.evidence.mirror_rev") as mirror:
+            with self.assertRaises(PbzError) as caught:
+                evidence.record(self.ws, self.project, "validate", None,
+                                {"findings": [], "ok": True})
+        self.assertEqual(caught.exception.code, "REFUSED")
+        mirror.assert_not_called()
+        self.assertEqual(open(self._active(), "rb").read(), good_active)
+        os.remove(self._manifest())
+        with open(self._manifest(), "wb") as handle:
+            handle.write(manifest)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+
+    def test_missing_key_malformed_index_over_cap_beside_manifest(self):
+        self._write_active((self._legacy() + "\n").encode())
+        self._migrate()
+        self._review(accept=True)
+        good_active = open(self._active(), "rb").read()
+        manifest = open(self._manifest(), "rb").read()
+        key = open(self._key_path(), "rb").read()
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+        os.remove(self._key_path())
+        self._assert_invalid_everywhere(good_active, manifest, None)
+        with open(self._key_path(), "wb") as handle:
+            handle.write(key)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+        index = os.path.join(self.ws.pbz_dir, "evidence.chain.json")
+        for payload in (b"junk\n", b'{"anchor": "' + b"f" * 64 + b'"}\n'):
+            with open(index, "wb") as handle:
+                handle.write(payload)
+            checked = evidence.verify_chain(self.ws)
+            self.assertEqual(checked["chain"], "BROKEN")
+            self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+            self.assertEqual(self._review()["result"], "INCOMPLETE")
+            self.assertEqual(evidence._accepted_macs(self.ws), set())
+            with patch("pbz.evidence.mirror_rev") as mirror:
+                with self.assertRaises(PbzError) as caught:
+                    evidence.record(self.ws, self.project, "validate", None,
+                                    {"findings": [], "ok": True})
+            self.assertEqual(caught.exception.code, "REFUSED")
+            mirror.assert_not_called()
+            os.remove(index)
+            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+        with open(self._manifest(), "wb") as handle:
+            handle.write(b"x" * (evidence._MIGRATION_CAP + 1))
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        with open(self._manifest(), "wb") as handle:
+            handle.write(manifest)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_exact_cap_manifest_validates_over_cap_refuses_before_key(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        self._migrate()
+        size = len(open(self._manifest(), "rb").read())
+        os.remove(self._manifest())
+        os.remove(self._key_path())
+        with patch.object(evidence, "_MIGRATION_CAP", size):
+            self.assertEqual(self._migrate()["result"], "MIGRATED")
+            self.assertEqual(len(open(self._manifest(), "rb").read()), size)
+            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+        os.remove(self._manifest())
+        os.remove(self._key_path())
+        with patch.object(evidence, "_MIGRATION_CAP", size - 1):
+            with self.assertRaises(PbzError) as caught:
+                self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertFalse(os.path.lexists(self._key_path()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_manifest_write_failure_after_key_creation_retries_same_key(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        with patch("pbz.evidence.write_text", side_effect=OSError("disk")):
+            with self.assertRaises(PbzError) as caught:
+                self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertTrue(os.path.lexists(self._key_path()))
+        key = open(self._key_path(), "rb").read()
+        self.assertEqual(self._migrate()["result"], "MIGRATED")
+        self.assertEqual(open(self._key_path(), "rb").read(), key)
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_concurrent_migration_serializes(self):
+        import threading
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        results, errors = [], []
+        entered, release = threading.Event(), threading.Event()
+        second_attempt = threading.Event()
+        real_write = evidence.write_text
+        from pbz import checks
+        real_lock_fd = checks._lock_fd
+
+        def slow_write(*args, **kwargs):
+            entered.set()
+            if not release.wait(30):
+                raise AssertionError("publication release timed out")
+            return real_write(*args, **kwargs)
+
+        def signalling_lock_fd(fd):
+            # Acquisition level: the second worker is inside _lock_fd,
+            # about to block on the flock the first worker holds.
+            if threading.current_thread().name == "second-migration":
+                second_attempt.set()
+            return real_lock_fd(fd)
+
+        def run():
+            try:
+                results.append(evidence.migrate_legacy(self.ws)["result"])
+            except Exception as err:  # noqa: BLE001 - asserted below
+                errors.append(err)
+
+        first = threading.Thread(target=run, name="first-migration")
+        second = threading.Thread(target=run, name="second-migration")
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.write_text", side_effect=slow_write), \
+             patch("pbz.checks._lock_fd", side_effect=signalling_lock_fd):
+            try:
+                first.start()
+                self.assertTrue(entered.wait(30),
+                                "first migration never reached publication")
+                second.start()
+                self.assertTrue(second_attempt.wait(30),
+                                "second migration never reached lock acquisition")
+                # Controlled probe: the evidence lock cannot be acquired
+                # nonblocking while the first migration holds it inside
+                # publication, so the second acquisition cannot complete.
+                lock_path = evidence.pbz_state_path(self.ws, "evidence.lock")
+                probe_fd = os.open(lock_path, os.O_RDWR)
+                try:
+                    os.lseek(probe_fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+                        with self.assertRaises(OSError):
+                            msvcrt.locking(probe_fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe_fd,
+                                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe_fd)
+                self.assertTrue(second.is_alive())
+                self.assertEqual(results, [])
+            finally:
+                release.set()
+                if first.ident is not None:
+                    first.join(30)
+                if second.ident is not None:
+                    second.join(30)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), ["ALREADY_MIGRATED", "MIGRATED"])
+        self.assertEqual(open(self._active(), "rb").read(), body)
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_legacy_static_contract_never_static_proof(self):
+        digest = "s" + "1" * 12
+        legacy = self._legacy(
+            verb="interactions", stage="STATIC_CONTRACT", scope="interactions",
+            summary={"ids": ["CANARY-ID"], "counts": {"MATCH": 1},
+                     "spec_digest": digest, "outcome": "INCOMPLETE",
+                     "executed": False, "native_executed": False})
+        self._write_active((legacy + "\n").encode())
+        self._migrate()
+        entries, _skipped, _state = evidence._review_entries(self.ws, self.project)
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(evidence.static_proof_ok(
+            entries, mirror_rev=M, spec_digest=digest))
+        unmarked = [{k: v for k, v in entries[0].items()
+                     if k != "_legacy_migrated"}]
+        self.assertTrue(evidence.static_proof_ok(
+            unmarked, mirror_rev=M, spec_digest=digest))
+        review = self._review()
+        self.assertEqual(self._stage(review, "STATIC_CONTRACT")["status"],
+                         "LEGACY_MIGRATED")
+        self.assertFalse(review["coverage"]["static_contract"])
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn("CANARY-ID", rendered)
+
+    def test_cli_accept_combination_and_spec_prevalidation(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence", "--accept"]
+        out = io.StringIO()
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.review") as review, \
+             patch("sys.stdout", out):
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("BAD_REQUEST", out.getvalue())
+        review.assert_not_called()
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence",
+                "--interactions-spec", "no-such-spec.json"]
+        out = io.StringIO()
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.migrate_legacy") as migrate, \
+             patch("pbz.evidence.review") as review, \
+             patch("sys.stdout", out):
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("BAD_REQUEST", out.getvalue())
+        migrate.assert_not_called()
+        review.assert_not_called()
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+        bad_spec = os.path.join(self.root, "bad-spec.json")
+        with open(bad_spec, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        argv[-1] = bad_spec
+        out = io.StringIO()
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.migrate_legacy") as migrate, \
+             patch("pbz.evidence.review") as review, \
+             patch("sys.stdout", out):
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("BAD_REQUEST", out.getvalue())
+        migrate.assert_not_called()
+        review.assert_not_called()
+        self.assertFalse(os.path.lexists(self._manifest()))
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_other_project_and_unknown_field_canaries_never_render(self):
+        canary = "CANARY-OTHER|pipe`tick<script>"
+        other = self._legacy(
+            verb="check", stage="EXECUTED", scope="check:" + canary,
+            summary={"checks": {"PASS": 1}, "ids": [canary],
+                     "outcome": "PASS", "executed": True},
+            project="OtherCanary")
+        mine = self._legacy()
+        self._write_active((other + "\n" + mine + "\n").encode())
+        out = self._migrate()
+        self.assertEqual(out["legacy_records"], 2)
+        self.assertNotIn(canary, json.dumps(out))
+        review = self._review()
+        self.assertEqual(review["legacy_evidence"]["records"], 1)
+        rendered = json.dumps(review) + "\n".join(self.packets)
+        self.assertNotIn(canary, rendered)
+        self.assertNotIn("CANARY-OTHER", rendered)
+        self.assertNotIn("OtherCanary", rendered)
+        self.assertNotIn("<script>", rendered)
+
+        for bad in (
+                self._legacy(summary={"errors": 0, "warnings": 0,
+                                      "outcome": "PASS", "note": canary}),
+                _line("validate", "PARSED", "validate",
+                      {"errors": 0, "warnings": 0, "outcome": "PASS"},
+                      extra={"note": canary}),
+                self._legacy(summary={"errors": 0, "warnings": 0,
+                                      "outcome": canary})):
+            self._write_active((bad + "\n").encode())
+            if os.path.lexists(self._manifest()):
+                os.remove(self._manifest())
+            with self.assertRaises(PbzError) as caught:
+                self._migrate()
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertNotIn(canary, caught.exception.detail)
+            self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_redaction_helpers_fail_closed(self):
+        # Every case in its own subTest: no parent failure can short-circuit
+        # the remaining fixtures.
+        with self.subTest(case="scope"):
+            self.assertEqual(evidence._legacy_scope("CANARYPREFIX:secret"),
+                             "[redacted]")
+            self.assertEqual(evidence._legacy_scope("synth-test:golden name"),
+                             "synth-test:[redacted]")
+            self.assertEqual(evidence._legacy_scope("review:historical note"),
+                             "review:[redacted]")
+            self.assertEqual(evidence._legacy_scope("check:CANARY-ID"),
+                             "check:[redacted]")
+            self.assertEqual(evidence._legacy_scope("validate"), "validate")
+        with self.subTest(case="summary_values_and_count_map"):
+            summary = {"outcome": "CANARY|X", "result": "CANARY",
+                       "status": "CANARY", "action": "CANARY",
+                       "coverage": "CANARY", "file": "CANARY",
+                       "validation": {"tom": "PASS", "report_schema": "FAIL",
+                                      "CANARYKEY": "PASS"},
+                       "checks": {"CANARY": 1},
+                       "ids": ["CANARY-ID"]}
+            rendered = json.dumps(evidence._redact_summary(summary))
+            self.assertNotIn("CANARY", rendered)
+        # Isolated so redacted-key collisions cannot mask a leak.
+        for case, hostile in (
+                ("nested_unknown_key", {"nested": {"CANARYKEY": "value"}}),
+                ("unknown_top_level_key", {"CANARYKEY": "value"})):
+            with self.subTest(case=case):
+                redacted = evidence._redact_summary(hostile)
+                self.assertNotIn("CANARY", json.dumps(redacted))
+                self.assertIn("[redacted]", redacted)
+        with self.subTest(case="closed_vocabulary_kept"):
+            kept = evidence._redact_summary(
+                {"outcome": "PASS", "action": "open", "coverage": "QUERY_ONLY",
+                 "file": "HANDOFF.md",
+                 "validation": {"tom": "PASS", "report_schema": "NOT_RUN"}})
+            self.assertEqual(kept["outcome"], "PASS")
+            self.assertEqual(kept["action"], "open")
+            self.assertEqual(kept["coverage"], "QUERY_ONLY")
+            self.assertEqual(kept["file"], "HANDOFF.md")
+            self.assertEqual(kept["validation"],
+                             {"tom": "PASS", "report_schema": "NOT_RUN"})
+
+    def test_mixed_stage_legacy_summary_cell_escaped(self):
+        canary = "CANARY-ID|pipe`tick<script>"
+        legacy = self._legacy(
+            verb="check", stage="EXECUTED", scope="check",
+            summary={"checks": {"PASS": 1}, "ids": [canary],
+                     "outcome": "PASS", "executed": True})
+        chained = self._chained(
+            verb="health", stage="EXECUTED", scope="health",
+            summary={"health_errors": 0, "unprocessed_tables": 0,
+                     "outcome": "PASS", "executed": True})
+        self._write_active((legacy + "\n" + json.dumps(chained) + "\n").encode())
+        self._migrate()
+        review = self._review()
+        executed = self._stage(review, "EXECUTED")
+        self.assertEqual(executed["status"], "PARTIAL")
+        packet = "\n".join(self.packets)
+        self.assertNotIn(canary, packet)
+        self.assertNotIn("CANARY-ID", packet)
+        self.assertNotIn("<script>", packet)
+        self.assertIn("| check | LEGACY_MIGRATED | PASS |", packet)
+        out = {"revision": {"mirror": M, "real": R}, "pending_edits": False,
+               "edits_unknown": False, "suggested_tests": [],
+               "coverage": {"external_consumers": "none registered",
+                            "human_visual_review": "LEGACY_MIGRATED"},
+               "evidence": [{"stage": "EXECUTED", "status": "PARTIAL",
+                             "verb": "check", "when": TS,
+                             "summary": {"note": "a|b`c<d>"},
+                             "items": [
+                                 {"scope": "check", "status": "LEGACY_MIGRATED",
+                                  "verb": "check", "when": TS,
+                                  "summary": {"outcome": "PASS"}},
+                                 {"scope": "health", "status": "CURRENT",
+                                  "verb": "health", "when": TS,
+                                  "summary": {"outcome": "PASS"}}]}]}
+        rendered = evidence._markdown(out, self.ws, self.project, [])
+        self.assertIn(r'{"note": "a\|b\`c&lt;d&gt;"}', rendered)
+        self.assertNotIn('{"note": "a|b`c<d>"}', rendered)
+        self.assertEqual(evidence._md("a\\b|c"), r"a\\b\|c")
+
+    # -- amendment 8: Unicode blankness, segment position, section 7 gaps --
+    def _evidence_snapshot(self):
+        state = {}
+        for base, _dirs, names in os.walk(self.ws.pbz_dir):
+            for name in names:
+                if name == "evidence.lock":
+                    continue
+                path = os.path.join(base, name)
+                with open(path, "rb") as handle:
+                    state[os.path.relpath(path, self.ws.pbz_dir)] = \
+                        handle.read()
+        state["key"] = (open(self._key_path(), "rb").read()
+                        if os.path.lexists(self._key_path()) else None)
+        state["active_exists"] = os.path.lexists(self._active())
+        return state
+
+    def _assert_rejected_everywhere(self, before):
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "LEGACY_MIGRATION_MISMATCH")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertEqual(self._review()["result"], "INCOMPLETE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        entries, _skipped = evidence._load_entries(self.ws, self.project)
+        self.assertEqual(entries, [])
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertEqual(evidence._accepted_macs(self.ws), set())
+        self.assertEqual(self._evidence_snapshot(), before)
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+        with self.assertRaises(PbzError) as caught:
+            evidence.record(self.ws, self.project, "validate", None,
+                            {"findings": [], "ok": True})
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+
+    def test_unicode_blank_remainder_invalid_in_rotated_segment(self):
+        remainders = ["\u00a0".encode("utf-8"), b"\x1c",
+                      "\u2003".encode("utf-8")]
+        for terminated in (True, False):
+            for remainder in remainders:
+                if not terminated:
+                    remainder = b"\n" + remainder
+                for active in ("empty", "missing", "later"):
+                    with self.subTest(terminated=terminated,
+                                      remainder=remainder, active=active):
+                        self.setUp()
+                        body = self._legacy().encode()
+                        if terminated:
+                            body += b"\n"
+                        self._write_active(body)
+                        self.assertEqual(self._migrate()["result"],
+                                         "MIGRATED")
+                        with open(self._active(), "ab") as handle:
+                            handle.write(remainder)
+                        segment = evidence._rotate(self.ws)
+                        if active == "empty":
+                            with open(self._active(), "wb") as handle:
+                                handle.write(b"")
+                        elif active == "later":
+                            # Migrated segment is neither only nor last.
+                            self._write_segment("0009.jsonl", b"\n")
+                            with open(self._active(), "wb") as handle:
+                                handle.write(b"")
+                        else:
+                            self.assertFalse(os.path.lexists(self._active()))
+                        with open(segment, "rb") as handle:
+                            self.assertEqual(handle.read(), body + remainder)
+                        self._assert_rejected_everywhere(
+                            self._evidence_snapshot())
+
+    def test_blank_remainder_missing_active_and_separator_control(self):
+        # Terminated prefix plus extra LF, rotated, no active log yet:
+        # still invalid everywhere. Separator control: valid.
+        for terminated, chain in ((True, "BROKEN"), (False, "OK")):
+            with self.subTest(terminated=terminated):
+                self.setUp()
+                body = self._legacy().encode()
+                if terminated:
+                    body += b"\n"
+                self._write_active(body)
+                self.assertEqual(self._migrate()["result"], "MIGRATED")
+                with open(self._active(), "ab") as handle:
+                    handle.write(b"\n")
+                evidence._rotate(self.ws)
+                self.assertFalse(os.path.lexists(self._active()))
+                if chain == "BROKEN":
+                    self._assert_rejected_everywhere(
+                        self._evidence_snapshot())
+                else:
+                    self.assertEqual(
+                        evidence.verify_chain(self.ws)["chain"], "OK")
+
+    def test_nothing_to_migrate_empty_and_rotated_current_format(self):
+        self._write_active(b"")
+        before = self._evidence_snapshot()
+        self.assertEqual(self._migrate()["result"], "NOTHING_TO_MIGRATE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+        self.setUp()
+        first = self._chained()
+        second = self._chained(prev=first["chain_mac"])
+        self._write_segment("0001.jsonl",
+                            (json.dumps(first) + "\n").encode())
+        self._write_active((json.dumps(second) + "\n").encode())
+        before = self._evidence_snapshot()
+        self.assertEqual(self._migrate()["result"], "NOTHING_TO_MIGRATE")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_migration_commits_then_review_fails_retry_already(self):
+        body = (self._legacy() + "\n").encode()
+        self._write_active(body)
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence"]
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.review",
+                   side_effect=PbzError("REFUSED", "packet failed")) as rev:
+            rc = cli.main(argv)
+        self.assertNotEqual(rc, 0)
+        rev.assert_called_once()
+        self.assertTrue(os.path.lexists(self._manifest()))
+        manifest_before = open(self._manifest(), "rb").read()
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry",
+                   return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.handoff.accept_generated", return_value=False):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        self.assertIn("Migration result: ALREADY_MIGRATED",
+                      "\n".join(self.packets).splitlines())
+        self.assertEqual(open(self._manifest(), "rb").read(),
+                         manifest_before)
+        self.assertEqual(open(self._active(), "rb").read(), body)
+
+    def test_missing_key_chained_suffix_refuses_without_writes(self):
+        chained = self._chained()
+        body = (self._legacy() + "\n" + json.dumps(chained) + "\n").encode()
+        self._write_active(body)
+        os.remove(self._key_path())
+        before = self._evidence_snapshot()
+        with self.assertRaises(PbzError) as caught:
+            self._migrate()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._evidence_snapshot(), before)
+        self.assertFalse(os.path.lexists(self._manifest()))
+
+    def test_cli_migration_metadata_reaches_packet(self):
+        self._write_active((self._legacy() + "\n").encode())
+        argv = ["--workspace", self.root, "review",
+                "--migrate-legacy-evidence"]
+        with patch("pbz.cli._is_human", return_value=True), \
+             patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry",
+                   return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.handoff.accept_generated", return_value=False):
+            rc = cli.main(argv)
+        self.assertEqual(rc, 0)
+        lines = "\n".join(self.packets).splitlines()
+        self.assertIn("Migration result: MIGRATED", lines)
+        self.assertIn("Migration scope: workspace", lines)
+
+    def test_cli_flag_registered(self):
+        # parser_only returns the argument parser without dispatching.
+        args = cli.main(parser_only=True).parse_args(
+            ["review", "--migrate-legacy-evidence"])
+        self.assertTrue(args.migrate_legacy_evidence)
+
+
+class UnsafeEvidenceTests(unittest.TestCase):
+    """PKG-N-18 chunk 2: UNSAFE_ACCEPTED evidence variant and BOUND unsafe_waivers."""
+
+    SPEC_DIGEST = "s" + "a" * 12
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pbz-unsafe-ev-")
+        self.addCleanup(self.tmp.cleanup)
+        env_updates = {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")}
+        if os.name != "nt":
+            env_updates["PBZ_FAKE_DPAPI"] = "1"
+            env_updates["PBZ_TEST_HARNESS"] = "1"
+        env_patch = patch.dict(os.environ, env_updates)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        had_unsafe = "PBZ_UNSAFE" in os.environ
+        prev_unsafe = os.environ.pop("PBZ_UNSAFE", None)
+
+        def _restore_unsafe():
+            if had_unsafe:
+                os.environ["PBZ_UNSAFE"] = prev_unsafe
+            else:
+                os.environ.pop("PBZ_UNSAFE", None)
+
+        self.addCleanup(_restore_unsafe)
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(self.root)
+        with open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        self.ws = Workspace(self.root)
+        self.project = Project(self.ws, "Canary")
+        os.makedirs(self.ws.mirror, exist_ok=True)
+        self.packets = []
+
+    def _active_path(self) -> str:
+        return os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+
+    def _read_records(self) -> list[dict]:
+        path = self._active_path()
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def _write_chained(self, records: list[dict]) -> None:
+        from pbz import dpapi
+        key = dpapi.load_key(self.ws.private)
+        prev = evidence._anchor(self.ws)
+        lines = []
+        for rec in records:
+            clean = evidence._nocr(dict(rec))
+            clean.pop("chain_mac", None)
+            clean["chain_prev"] = prev
+            clean["chain_mac"] = evidence._mac(key, prev, clean)
+            prev = clean["chain_mac"]
+            lines.append(json.dumps(clean, ensure_ascii=False))
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._active_path(), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + ("\n" if lines else ""))
+
+    def _seed_pending_handoff(self) -> str:
+        import hashlib
+        from pbz import handoff
+        body = "# Visual review checklist: Canary\n\n- [ ] Overview: check\n"
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:20]
+        rel = f"pbz-workspace/handoffs/{digest}.md"
+        hdir = os.path.join(self.ws.mirror, "handoffs")
+        os.makedirs(hdir, exist_ok=True)
+        with open(os.path.join(hdir, f"{digest}.md"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(body)
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        hstate = os.path.join(self.ws.pbz_dir, "handoff.json")
+        state = {
+            "version": 2,
+            "projects": {
+                "Canary": {
+                    "generated": "20260102_030405_aaaaaaaa",
+                    "packet": rel,
+                    "revision": {"mirror": M, "real": R},
+                }
+            },
+        }
+        with open(hstate, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(state))
+        return hstate
+
+    def _review_via_api(self, *, accept=False, unsafe=None, pending=False,
+                        edits_unknown=False, cur_m=M, cur_r=R):
+        import inspect
+        if unsafe is not None and "unsafe" not in inspect.signature(evidence.review).parameters:
+            self.fail("evidence.review() does not accept unsafe parameter yet")
+        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "NO_HISTORY"}
+        kwargs = {"accept": accept}
+        if unsafe is not None:
+            kwargs["unsafe"] = unsafe
+        with patch("pbz.evidence.mirror_rev", return_value=cur_m), \
+             patch("pbz.evidence.real_rev", return_value=cur_r), \
+             patch("pbz.changes.run", side_effect=PbzError("NO_HISTORY", "x") if edits_unknown else (lambda *a, **k: ch)), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.consent._human_terminal", return_value=True):
+            return evidence.review(self.ws, self.project, **kwargs)
+
+    def _run_cli_review(self, argv):
+        import contextlib
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             patch("pbz.consent._human_terminal", return_value=True), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                self.fail(f"cli.main({argv!r}) exited via SystemExit({exc.code}): stderr={err_buf.getvalue()!r}")
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_review_output_omits_empty_unsafe_accepted_stage(self):
+        rev = self._review_via_api(accept=False)
+        stages = [e["stage"] for e in rev["evidence"]]
+        self.assertNotIn("UNSAFE_ACCEPTED", stages)
+        self.assertIn("HUMAN_ACCEPTED", stages)
+
+    def test_cli_review_accept_under_unsafe_and_plain_review_records_nothing(self):
+        with self.subTest(case="plain-review-safe"):
+            rc, data, _ = self._run_cli_review(["--workspace", self.root, "review"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("unsafe", data)
+            self.assertFalse(os.path.exists(self._active_path()))
+
+        with self.subTest(case="plain-review-unsafe"):
+            rc, data, err = self._run_cli_review(["--unsafe", "--workspace", self.root, "review"])
+            self.assertEqual(rc, 0)
+            self.assertIs(data.get("unsafe"), True)
+            self.assertIn("UNSAFE", err)
+            self.assertFalse(os.path.exists(self._active_path()))
+
+        with self.subTest(case="review-accept-unsafe"):
+            self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+            rc, data, err = self._run_cli_review(["--unsafe", "--workspace", self.root, "review", "--accept"])
+            self.assertEqual(rc, 0)
+            self.assertIs(data.get("unsafe"), True)
+            self.assertIn("UNSAFE", err)
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            rec = recs[0]
+            self.assertEqual(rec["stage"], "UNSAFE_ACCEPTED")
+            self.assertEqual(rec["verb"], "review --accept")
+            self.assertEqual(rec["summary"], {"accepted": True})
+            self.assertEqual(rec["scope"], "review:--accept")
+            self.assertEqual(rec["mirror_rev"], M)
+            self.assertEqual(rec["real_rev"], R)
+            self.assertEqual(rec["project"], "Canary")
+            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+            self.assertEqual(data["coverage"]["human_visual_review"], "NOT_RUN")
+
+        with self.subTest(case="safe-review-accept-control"):
+            if os.path.exists(self._active_path()):
+                os.remove(self._active_path())
+            rc, data, err = self._run_cli_review(["--workspace", self.root, "review", "--accept"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertNotIn("unsafe", data)
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["stage"], "HUMAN_ACCEPTED")
+            self.assertEqual(data["coverage"]["human_visual_review"], "CURRENT")
+
+    def test_unsafe_accepted_exclusions_staleness_non_displacement_and_review_md(self):
+        from pbz import handoff
+        self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+        hstate = self._seed_pending_handoff()
+        with patch("pbz.handoff.accept_generated", wraps=handoff.accept_generated) as accept_spy:
+            out = self._review_via_api(accept=True, unsafe=True)
+        with self.subTest(case="handoff-cursor-not-advanced"):
+            accept_spy.assert_not_called()
+            with open(hstate, encoding="utf-8") as handle:
+                saved_handoff = json.load(handle)
+            self.assertNotIn("accepted", saved_handoff["projects"]["Canary"])
+        with self.subTest(case="coverage-and-review-md-distinct"):
+            self.assertEqual(out["coverage"]["human_visual_review"], "NOT_RUN")
+            unsafe_stage = next(s for s in out["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+            self.assertEqual(unsafe_stage["status"], "CURRENT")
+            human_stage = next(s for s in out["evidence"] if s["stage"] == "HUMAN_ACCEPTED")
+            self.assertEqual(human_stage["status"], "NOT_RUN")
+            md = self.packets[-1]
+            self.assertIn("UNSAFE_ACCEPTED", md)
+            self.assertIn("Human visual review: NOT_RUN", md)
+            self.assertNotIn("Human visual review: CURRENT", md)
+
+        unsafe_entry = _line("review --accept", "UNSAFE_ACCEPTED", "review:--accept", {"accepted": True})
+        static_entry = json.loads(_line(
+            "interactions", "STATIC_CONTRACT", "interactions",
+            {"ids": ["i1"], "counts": {"MATCH": 1}, "spec_digest": self.SPEC_DIGEST,
+             "outcome": "INCOMPLETE", "executed": False, "native_executed": False},
+        ))
+        unsafe_dict = json.loads(unsafe_entry)
+        with self.subTest(case="static-proof-ok-exclusion"):
+            self.assertFalse(evidence.static_proof_ok([unsafe_dict], mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            self.assertTrue(evidence.static_proof_ok([static_entry, unsafe_dict],
+                                                     mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            consumed = evidence.consume_static([static_entry, unsafe_dict],
+                                               mirror_rev=M, spec_digest=self.SPEC_DIGEST)
+            self.assertFalse(consumed["human_accepted"])
+
+        for label, kw, expected_stage, expected_item in (
+            ("current", {}, "CURRENT", "CURRENT"),
+            ("stale-mirror", {"cur_m": "m" + "f" * 12}, "STALE", "STALE"),
+            ("stale-real", {"cur_r": "r" + "f" * 12}, "STALE", "STALE"),
+            ("stale-pending", {"pending": True}, "STALE", "STALE (pending edits not pushed)"),
+            ("stale-edits-unknown", {"edits_unknown": True}, "STALE", "STALE"),
+        ):
+            with self.subTest(staleness=label):
+                rev = self._review_via_api(accept=False, **kw)
+                st = next(s for s in rev["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+                self.assertEqual(st["status"], expected_stage)
+                self.assertEqual(len(st["items"]), 1)
+                self.assertEqual(st["items"][0]["status"], expected_item)
+
+        for label, human_m, expected_human in (
+            ("current-human-not-displaced", M, "CURRENT"),
+            ("stale-human-not-displaced", "m" + "0" * 12, "STALE"),
+        ):
+            with self.subTest(non_displacement=label):
+                human_rec = json.loads(_line(
+                    "review --accept", "HUMAN_ACCEPTED", "review:--accept", {"accepted": True},
+                ))
+                human_rec["mirror_rev"] = human_m
+                unsafe_rec = json.loads(unsafe_entry)
+                self._write_chained([human_rec, unsafe_rec])
+                rev = self._review_via_api(accept=False)
+                self.assertEqual(rev["coverage"]["human_visual_review"], expected_human)
+                u_stage = next(s for s in rev["evidence"] if s["stage"] == "UNSAFE_ACCEPTED")
+                self.assertEqual(u_stage["status"], "CURRENT")
+
+    def test_unsafe_accepted_closed_shapes_and_legacy_exclusion(self):
+        self.assertIn("UNSAFE_ACCEPTED", evidence.STAGES)
+        base = {"ts": TS, "project": "Canary", "verb": "review --accept",
+                "mirror_rev": M, "real_rev": R, "stage": "UNSAFE_ACCEPTED",
+                "scope": "review:--accept", "summary": {"accepted": True}}
+        with self.subTest(case="valid-closed-shape"):
+            self.assertEqual(evidence._summary_scope("review --accept", "UNSAFE_ACCEPTED",
+                                                     "review:--accept", {"accepted": True}),
+                             "review:--accept")
+            self.assertEqual(evidence._summary_scope("review --accept", "UNSAFE_ACCEPTED",
+                                                     None, {"accepted": True}),
+                             "review:--accept")
+            self.assertIsNotNone(evidence._validate_payload(dict(base), "Canary"))
+
+        bad_cases = (
+            ("accepted-false", {"summary": {"accepted": False}}),
+            ("accepted-int", {"summary": {"accepted": 1}}),
+            ("accepted-str", {"summary": {"accepted": "true"}}),
+            ("empty-summary", {"summary": {}}),
+            ("extra-summary-key", {"summary": {"accepted": True, "unsafe": True}}),
+            ("extra-summary-note", {"summary": {"accepted": True, "note": "x"}}),
+            ("wrong-verb", {"verb": "review"}),
+            ("wrong-verb-unsafe", {"verb": "review --unsafe"}),
+            ("wrong-scope", {"scope": "review:--unsafe"}),
+            ("free-scope", {"scope": "review:notes"}),
+            ("empty-scope", {"scope": ""}),
+        )
+        for label, overrides in bad_cases:
+            with self.subTest(invalid=label):
+                cand = {**base, **overrides}
+                self.assertIsNone(evidence._summary_scope(cand["verb"], cand["stage"], cand["scope"], cand["summary"]))
+                self.assertIsNone(evidence._validate_payload(cand, "Canary"))
+
+        legacy_cases = (
+            ("legacy-review-verb", {**base, "verb": "review", "scope": None}),
+            ("legacy-review-prefix", {**base, "scope": "review:legacy"}),
+            ("exact-unsafe-in-legacy", dict(base)),
+        )
+        for label, cand in legacy_cases:
+            with self.subTest(legacy=label):
+                self.assertIsNone(evidence._legacy_payload(cand))
+
+        human_legacy = {**base, "stage": "HUMAN_ACCEPTED", "verb": "review", "scope": None}
+        migrated = evidence._legacy_payload(human_legacy)
+        self.assertIsNotNone(migrated)
+        self.assertEqual(migrated["stage"], "HUMAN_ACCEPTED")
+
+    def test_bound_unsafe_waivers_closed_shapes_summarize_and_review_rendering(self):
+        base_summary = {
+            "result": "PUSHED", "errors": 0, "tom": True,
+            "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS",
+        }
+        base_rec = {
+            "ts": TS, "project": "Canary", "verb": "push", "mirror_rev": M, "real_rev": R,
+            "stage": "BOUND", "scope": "push", "summary": base_summary,
+        }
+        for waivers in (["DESKTOP_OPEN"], ["scoped_extra_paths"], ["DESKTOP_OPEN", "scoped_extra_paths"]):
+            with self.subTest(valid_waivers=waivers):
+                s = {**base_summary, "unsafe_waivers": list(waivers)}
+                self.assertEqual(evidence._summary_scope("push", "BOUND", "push", s), "push")
+                self.assertIsNotNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        bad_waivers = (
+            ("empty-list", []),
+            ("duplicates", ["DESKTOP_OPEN", "DESKTOP_OPEN"]),
+            ("unsorted", ["scoped_extra_paths", "DESKTOP_OPEN"]),
+            ("unknown-dirty", ["DESKTOP_DIRTY"]),
+            ("unknown-pq", ["PENDING_PQ_CHANGES"]),
+            ("unknown-str", ["other"]),
+            ("non-list-str", "DESKTOP_OPEN"),
+            ("non-list-dict", {"DESKTOP_OPEN": True}),
+            ("non-list-int", 1),
+            ("none", None),
+            ("int-item", [1]),
+        )
+        for label, bad in bad_waivers:
+            with self.subTest(invalid_waivers=label):
+                s = {**base_summary, "unsafe_waivers": bad}
+                self.assertIsNone(evidence._summary_scope("push", "BOUND", "push", s))
+                self.assertIsNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        with self.subTest(invalid="extra-key-with-waivers"):
+            s = {**base_summary, "unsafe_waivers": ["DESKTOP_OPEN"], "extra": 1}
+            self.assertIsNone(evidence._summary_scope("push", "BOUND", "push", s))
+            self.assertIsNone(evidence._validate_payload({**base_rec, "summary": s}, "Canary"))
+
+        with self.subTest(case="summarize-safe-vs-waived"):
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            safe_stage, safe_sum = evidence.summarize("push", None, {"result": "PUSHED", "findings": findings})
+            self.assertEqual(safe_stage, "BOUND")
+            self.assertNotIn("unsafe_waivers", safe_sum)
+            w_stage, w_sum = evidence.summarize("push", None, {
+                "result": "PUSHED", "findings": findings, "unsafe_waivers": ["DESKTOP_OPEN"],
+            })
+            self.assertEqual(w_stage, "BOUND")
+            self.assertEqual(w_sum.get("unsafe_waivers"), ["DESKTOP_OPEN"])
+
+        with self.subTest(case="review-md-waived-and-not-clean-proof"):
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            with patch("pbz.evidence.mirror_rev", return_value=M), \
+                 patch("pbz.evidence.real_rev", return_value=R):
+                evidence.record(self.ws, self.project, "push", None, {
+                    "result": "PUSHED", "findings": findings, "unsafe_waivers": ["DESKTOP_OPEN"],
+                })
+            recs = self._read_records()
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["summary"].get("unsafe_waivers"), ["DESKTOP_OPEN"])
+            rev = self._review_via_api(accept=False)
+            bound_stage = next(s for s in rev["evidence"] if s["stage"] == "BOUND")
+            self.assertEqual(bound_stage["status"], "CURRENT")
+            md = self.packets[-1]
+            self.assertIn("waived", md.lower())
+            self.assertIn("DESKTOP_OPEN", md)
+            self.assertFalse(evidence.static_proof_ok(recs, mirror_rev=M, spec_digest=self.SPEC_DIGEST))
+            self.assertIs(rev["coverage"]["static_contract"], False)
+            self.assertEqual(rev["coverage"]["human_visual_review"], "NOT_RUN")
+            self.assertIs(rev["coverage"]["runtime_from_static"], False)
+            self.assertIs(rev["coverage"]["human_from_static"], False)
+
+        with self.subTest(case="clean-bound-control-not-labeled-waived"):
+            os.remove(self._active_path())
+            self.packets.clear()
+            findings = [{"code": "TOM_PASSED", "severity": "info"}, {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
+            with patch("pbz.evidence.mirror_rev", return_value=M), \
+                 patch("pbz.evidence.real_rev", return_value=R):
+                evidence.record(self.ws, self.project, "push", None, {"result": "PUSHED", "findings": findings})
+            self._review_via_api(accept=False)
+            self.assertNotIn("waived", self.packets[-1].lower())
+
+
+class BoundRefreshTests(unittest.TestCase):
+    """PKG-N-11: refresh BOUND evidence after external rewrites."""
+
+    PASS_FINDINGS = [{"severity": "info", "code": "TOM_PASSED"},
+                     {"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]
+
+    def setUp(self):
+        from test_mirror_writers_root import _tiny
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
+        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(self.root)
+        _tiny(self.root)
+        self.ws = Workspace(self.root)
+        self.project = self.ws.project()
+        self.packets = []
+
+    # -- helpers ---------------------------------------------------------
+    def _pull(self):
+        from pbz import mirror
+        return mirror.pull(self.ws, self.project)
+
+    def _revs(self):
+        return evidence.mirror_rev(self.ws, self.project), evidence.real_rev(self.ws, self.project)
+
+    def _ledger_path(self):
+        return os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+
+    def _ledger_bytes(self):
+        path = self._ledger_path()
+        return open(path, "rb").read() if os.path.exists(path) else b""
+
+    def _entries(self):
+        return [json.loads(line) for line in self._ledger_bytes().decode("utf-8").splitlines() if line.strip()]
+
+    def _seed(self, entries):
+        """Append chained entries (dicts without chain fields) via _append_lines."""
+        evidence._append_lines(self.ws, [dict(e) for e in entries])
+
+    def _bound(self, revs, outcome="PASS", result="PUSHED", verb="push", errors=0,
+               tom="PASS", schema="PASS"):
+        return {"ts": TS, "project": "Canary", "verb": verb, "stage": "BOUND", "scope": "push",
+                "mirror_rev": revs[0], "real_rev": revs[1],
+                "summary": {"result": result, "errors": errors,
+                            "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+                            "validation": {"tom": tom, "report_schema": schema},
+                            "outcome": outcome}}
+
+    def _accept(self, revs):
+        return {"ts": TS, "project": "Canary", "stage": "HUMAN_ACCEPTED",
+                "verb": "review --accept", "mirror_rev": revs[0], "real_rev": revs[1],
+                "summary": {"accepted": True}}
+
+    def _rewrite_and_pull(self):
+        """Simulate a Desktop rewrite: change a real file, then pull."""
+        path = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "T.tmdl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("table T\n\tmeasure M = 2\n")
+        self._pull()
+        return self._revs()
+
+    def _preflight_stub(self, result="PREFLIGHT_OK", findings=None):
+        return patch("pbz.mirror.preflight",
+                     return_value={"verb": "preflight", "project": "Canary", "result": result,
+                                   "findings": list(self.PASS_FINDINGS if findings is None else findings)})
+
+    def _review_out(self, **kwargs):
+        def packet(ws, alias, text, folder):
+            self.packets.append(text)
+            return "pbz-workspace/REVIEW.md"
+        with patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet", side_effect=packet):
+            return evidence.review(self.ws, self.project, **kwargs)
+
+    def _packet_spy(self):
+        return patch("pbz.handoff.write_packet",
+                     side_effect=lambda ws, alias, text, folder:
+                     self.packets.append(text) or "pbz-workspace/REVIEW.md")
+
+    def _tree_bytes(self, base):
+        out = {}
+        for cur, _dirs, files in os.walk(base):
+            for name in files:
+                path = os.path.join(cur, name)
+                out[os.path.relpath(path, base)] = open(path, "rb").read()
+        return out
+
+    def _state_snapshot(self):
+        from pbz import mirror
+        manifest = mirror.manifest_path(self.ws, self.project)
+        # .pbz/evidence.lock is a coordination file any evidence read creates;
+        # it is not project state and is excluded from the snapshot.
+        real = {rel: data for rel, data in self._tree_bytes(self.root).items()
+                if rel != os.path.join(".pbz", "evidence.lock")}
+        return {
+            "ledger": self._ledger_bytes(),
+            "real": real,
+            "mirror": self._tree_bytes(self.ws.mirror) if os.path.isdir(self.ws.mirror) else {},
+            "manifest": open(manifest, "rb").read() if os.path.exists(manifest) else None,
+            "packets": len(self.packets),
+        }
+
+    def _assert_state(self, snapshot):
+        self.assertEqual(self._state_snapshot(), snapshot)
+
+    def _stage_item(self, out, stage):
+        return next(e for e in out["evidence"] if e["stage"] == stage)
+
+    def _real_report_json(self):
+        return os.path.join(self.root, "Canary.Report", "definition", "report.json")
+
+    def _register_image_and_pull(self, item="pic123456.png"):
+        data = {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                      "items": [{"name": item, "path": item, "type": "Image"}]}]}
+        with open(self._real_report_json(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data) + "\n")
+        self._pull()
+        return item
+
+    def _stage_pending_image(self, item):
+        pending = os.path.join(self.ws.private, "pending-images", "Canary")
+        os.makedirs(pending, exist_ok=True)
+        with open(os.path.join(pending, item), "wb") as handle:
+            handle.write(b"\x89PNG synthetic")
+
+    def _register_visual_and_pull(self, guid="SyntheticVisual1"):
+        data = {"resourcePackages": [{"name": guid, "type": "CustomVisual", "items": []}]}
+        with open(self._real_report_json(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data) + "\n")
+        self._pull()
+        return guid
+
+    def _stage_pending_visual(self, guid):
+        pending = os.path.join(self.ws.private, "visual-packages", guid)
+        os.makedirs(pending, exist_ok=True)
+        with open(os.path.join(pending, "package.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+
+    # -- fixture 1 and 13 -------------------------------------------------
+    def test_refresh_appends_bound_at_new_revision_acceptance_stays_stale(self):
+        self._pull()
+        revs_a = self._revs()
+        self._seed([self._bound(revs_a), self._accept(revs_a)])
+        revs_b = self._rewrite_and_pull()
+        self.assertNotEqual(revs_a, revs_b)
+        coverage_before = self._review_out()["coverage"]["human_visual_review"]
+        before = self._ledger_bytes()
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta, {"result": "REFRESHED",
+                                "previous": {"mirror": revs_a[0], "real": revs_a[1]},
+                                "revision": {"mirror": revs_b[0], "real": revs_b[1]},
+                                "errors": 0,
+                                "validation": {"tom": "PASS", "report_schema": "PASS"},
+                                "outcome": "PASS"})
+        entries = self._entries()
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(self._ledger_bytes().startswith(before))
+        new = entries[-1]
+        self.assertEqual((new["verb"], new["stage"], new["scope"]),
+                         ("review --refresh-bound", "BOUND", "push"))
+        self.assertEqual((new["mirror_rev"], new["real_rev"]), revs_b)
+        self.assertEqual(new["summary"], {"result": "REFRESHED", "errors": 0, "tom": True,
+                                          "validation": {"tom": "PASS", "report_schema": "PASS"},
+                                          "outcome": "PASS"})
+        out = self._review_out(bound_refresh=meta)
+        self.assertEqual(out["bound_refresh"], meta)
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "CURRENT")
+        self.assertEqual(bound["items"][0]["status"], "CURRENT")
+        accepted = self._stage_item(out, "HUMAN_ACCEPTED")
+        self.assertEqual(accepted["status"], "STALE")
+        self.assertEqual(out["coverage"]["human_visual_review"], coverage_before)
+        packet = "\n".join(self.packets)
+        self.assertIn("Bound refresh: REFRESHED", packet)
+        self.assertIn(revs_b[0], packet)
+        self.assertIn(revs_b[1], packet)
+        after_first = self._ledger_bytes()
+        # Fixture 13: refresh again; exactly one acceptance, ledger grew by one line total.
+        with self._preflight_stub() as stub:
+            meta2 = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(meta2["result"], "UNCHANGED")
+        self.assertEqual(meta2["outcome"], "PASS")
+        self.assertEqual(meta2["errors"], 0)
+        self.assertEqual(meta2["validation"], {"tom": "PASS", "report_schema": "PASS"})
+        self.assertEqual(self._ledger_bytes(), after_first)
+        out2 = self._review_out(bound_refresh=meta2)
+        self.assertEqual(self._stage_item(out2, "BOUND")["status"], "CURRENT")
+        self.assertEqual(self._stage_item(out2, "HUMAN_ACCEPTED")["status"], "STALE")
+        entries = self._entries()
+        self.assertEqual(len(entries), 3)
+        accepts = [e for e in entries if e["stage"] == "HUMAN_ACCEPTED"]
+        self.assertEqual(len(accepts), 1)
+        self.assertEqual((accepts[0]["mirror_rev"], accepts[0]["real_rev"]), revs_a)
+
+    # -- fixture 2 and 3 --------------------------------------------------
+    def test_unchanged_pass_and_fail_echo_without_append(self):
+        self._pull()
+        revs = self._revs()
+        for outcome, result, errors in (("PASS", "PUSHED", 0), ("FAIL", "INVALID", 2)):
+            with self.subTest(outcome=outcome):
+                path = self._ledger_path()
+                if os.path.exists(path):
+                    os.remove(path)
+                self._seed([self._bound(revs, outcome=outcome, result=result, errors=errors)])
+                before = self._ledger_bytes()
+                with self._preflight_stub() as stub:
+                    meta = evidence.refresh_bound(self.ws, self.project)
+                    stub.assert_not_called()
+                self.assertEqual(meta["result"], "UNCHANGED")
+                self.assertEqual(meta["outcome"], outcome)
+                self.assertEqual(meta["errors"], errors)
+                self.assertEqual(meta["previous"], {"mirror": revs[0], "real": revs[1]})
+                self.assertEqual(self._ledger_bytes(), before)
+
+    def test_incomplete_reruns_and_appends_only_on_changed_summary(self):
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs, outcome="INCOMPLETE", tom="NOT_RUN", schema="PASS")])
+        before = self._ledger_bytes()
+        with self._preflight_stub(findings=[{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]) as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_called_once()
+        self.assertEqual(meta["result"], "UNCHANGED")
+        self.assertEqual(meta["outcome"], "INCOMPLETE")
+        self.assertEqual(self._ledger_bytes(), before)
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_called_once()
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertEqual(meta["outcome"], "PASS")
+        self.assertEqual(len(self._entries()), 2)
+
+    # -- fixture 4 --------------------------------------------------------
+    def test_first_bound_and_latest_chained_governs(self):
+        self._pull()
+        revs = self._revs()
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertIsNone(meta["previous"])
+        self.assertEqual(len(self._entries()), 1)
+        # Historical entries: latest chained governs the UNCHANGED decision.
+        path = self._ledger_path()
+        os.remove(path)
+        stale = ("m" + "c" * 12, "r" + "d" * 12)
+        self._seed([self._bound(stale), self._bound(revs, outcome="FAIL", result="INVALID", errors=1)])
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual((meta["result"], meta["outcome"]), ("UNCHANGED", "FAIL"))
+
+    def test_migrated_legacy_bound_never_governs_and_aggregate_partial(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            migration = evidence.migrate_legacy(self.ws)
+        self.assertEqual(migration["result"], "MIGRATED")
+        # Legacy PASS at the current revision must not produce UNCHANGED.
+        with self._preflight_stub():
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "REFRESHED")
+        self.assertIsNone(meta["previous"])
+        out = self._review_out(bound_refresh=meta)
+        bound = self._stage_item(out, "BOUND")
+        chained = [i for i in bound["items"] if i["status"] != "LEGACY_MIGRATED"]
+        self.assertEqual([i["status"] for i in chained], ["CURRENT"])
+        self.assertEqual(bound["status"], "PARTIAL")
+
+    def test_migrated_plus_multiple_chained_latest_governs(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
+        stale = ("m" + "c" * 12, "r" + "d" * 12)
+        self._seed([self._bound(stale),
+                    self._bound(revs, outcome="FAIL", result="INVALID", errors=1)])
+        before = self._ledger_bytes()
+        with self._preflight_stub() as stub:
+            meta = evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual((meta["result"], meta["outcome"]), ("UNCHANGED", "FAIL"))
+        self.assertEqual(self._ledger_bytes(), before)
+        out = self._review_out(bound_refresh=meta)
+        bound = self._stage_item(out, "BOUND")
+        chained = [i for i in bound["items"] if i["status"] != "LEGACY_MIGRATED"]
+        self.assertEqual([i["status"] for i in chained], ["CURRENT"])
+        self.assertEqual(bound["status"], "PARTIAL")
+
+    # -- fixture 5 --------------------------------------------------------
+    def test_invalid_recorded_fail_and_not_run_incomplete(self):
+        self._pull()
+        cases = [
+            ("INVALID", [{"severity": "error", "code": "PBIR"},
+                         {"severity": "info", "code": "TOM_PASSED"}], "INVALID", "FAIL", 1),
+            ("INVALID", list(self.PASS_FINDINGS), "INVALID", "FAIL", 0),
+            ("PREFLIGHT_OK", [{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}],
+             "REFRESHED", "INCOMPLETE", 0),
+            ("PREFLIGHT_OK", [{"severity": "info", "code": "TOM_PASSED"}],
+             "REFRESHED", "INCOMPLETE", 0),
+        ]
+        for result, findings, want_result, want_outcome, want_errors in cases:
+            with self.subTest(result=result, outcome=want_outcome, errors=want_errors):
+                path = self._ledger_path()
+                if os.path.exists(path):
+                    os.remove(path)
+                with self._preflight_stub(result=result, findings=findings):
+                    meta = evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(meta["result"], want_result)
+                self.assertEqual(meta["outcome"], want_outcome)
+                self.assertEqual(meta["errors"], want_errors)
+                entry = self._entries()[-1]
+                self.assertEqual(entry["summary"]["result"], want_result)
+                self.assertEqual(entry["summary"]["outcome"], want_outcome)
+
+    # -- fixture 6 --------------------------------------------------------
+    def test_preflight_refusals_append_nothing(self):
+        self._pull()
+        for result in ("REFUSED", "CONFLICT", "UNKNOWN_TOKEN", "RECOVERY_REQUIRED",
+                       "UNSUPPORTED", "DESKTOP_BUSY", "SOMETHING_ELSE"):
+            with self.subTest(result=result):
+                before = self._ledger_bytes()
+                packets_before = len(self.packets)
+                with self._preflight_stub(result=result, findings=[]), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(self._ledger_bytes(), before)
+                self.assertEqual(len(self.packets), packets_before)
+        for malformed in (None, {}, {"result": 123}, {"result": "PREFLIGHT_OK", "findings": "x"}):
+            with self.subTest(malformed=repr(malformed)):
+                snapshot = self._state_snapshot()
+                with patch("pbz.mirror.preflight", return_value=malformed), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        evidence.refresh_bound(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self._assert_state(snapshot)
+
+    # -- fixture 7 --------------------------------------------------------
+    def test_preconditions_refuse(self):
+        # Missing manifest.
+        snapshot = self._state_snapshot()
+        with self._preflight_stub() as stub, self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(caught.exception.code, "NO_MIRROR")
+        self._assert_state(snapshot)
+        self._pull()
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original_mirror = open(mirror_file, encoding="utf-8").read()
+        original_real = open(real_file, encoding="utf-8").read()
+        added = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "U.tmdl")
+
+        def arrange_pending_edit():
+            with open(mirror_file, "w", encoding="utf-8") as handle:
+                handle.write(original_mirror.replace("M = 1", "M = 9"))
+
+        def restore_pending_edit():
+            with open(mirror_file, "w", encoding="utf-8") as handle:
+                handle.write(original_mirror)
+
+        def arrange_drift_modify():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real.replace("M = 1", "M = 3"))
+
+        def restore_drift_modify():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real)
+
+        def arrange_drift_add():
+            with open(added, "w", encoding="utf-8") as handle:
+                handle.write("table U\n")
+
+        def restore_drift_add():
+            os.remove(added)
+
+        def arrange_drift_delete():
+            os.remove(real_file)
+
+        def restore_drift_delete():
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write(original_real)
+
+        cases = [
+            ("pending mirror edit", arrange_pending_edit, restore_pending_edit),
+            ("real drift modify", arrange_drift_modify, restore_drift_modify),
+            ("real drift add", arrange_drift_add, restore_drift_add),
+            ("real drift delete", arrange_drift_delete, restore_drift_delete),
+        ]
+        for name, arrange, restore in cases:
+            with self.subTest(case=name):
+                arrange()
+                try:
+                    snapshot = self._state_snapshot()
+                    with self._preflight_stub() as stub, self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            evidence.refresh_bound(self.ws, self.project)
+                        stub.assert_not_called()
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    self._assert_state(snapshot)
+                finally:
+                    restore()
+        self.assertEqual(self._ledger_bytes(), b"")
+
+    def test_invalid_migration_state_refuses(self):
+        self._pull()
+        revs = self._revs()
+        legacy = {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+                  "mirror_rev": revs[0], "real_rev": revs[1],
+                  "summary": {"result": "PUSHED", "errors": 0, "tom": True,
+                              "validation": {"tom": "PASS", "report_schema": "PASS"},
+                              "outcome": "PASS"}}
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self._ledger_path(), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        with patch("pbz.cli._is_human", return_value=True):
+            self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
+        # Tamper with the bound legacy prefix: migration state becomes invalid.
+        tampered = json.dumps({**legacy, "ts": "2026-01-02T03:04:06"}) + "\n"
+        with open(self._ledger_path(), "wb") as handle:
+            handle.write(tampered.encode("utf-8"))
+        real_before = self._tree_bytes(self.root)
+        mirror_before = self._tree_bytes(self.ws.mirror)
+        with self._preflight_stub() as stub, self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                evidence.refresh_bound(self.ws, self.project)
+            stub.assert_not_called()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._ledger_bytes(), tampered.encode("utf-8"))
+        self.assertEqual(self.packets, [])
+        self.assertEqual(self._tree_bytes(self.root), real_before)
+        self.assertEqual(self._tree_bytes(self.ws.mirror), mirror_before)
+
+    def test_unchanged_fast_path_guards(self):
+        import shutil
+        self._pull()
+        for outcome, result, errors in (("PASS", "PUSHED", 0), ("FAIL", "INVALID", 1)):
+            for guard in ("visual", "image", "recovery", "excluded"):
+                with self.subTest(outcome=outcome, guard=guard):
+                    shutil.rmtree(os.path.join(self.ws.private, "visual-packages"),
+                                  ignore_errors=True)
+                    shutil.rmtree(os.path.join(self.ws.private, "pending-images"),
+                                  ignore_errors=True)
+                    patches = []
+                    if guard == "visual":
+                        guid = self._register_visual_and_pull()
+                        self._stage_pending_visual(guid)
+                    elif guard == "image":
+                        item = self._register_image_and_pull()
+                        self._stage_pending_image(item)
+                    elif guard == "recovery":
+                        patches.append(patch(
+                            "pbz.mirror.pending_recovery",
+                            return_value=[{"id": "x", "state": "PENDING"}]))
+                    else:
+                        patches.append(patch(
+                            "pbz.mirror.excluded_mirror_additions",
+                            return_value=["Canary.Report/.pbi/x.json"]))
+                    revs = self._revs()
+                    if os.path.exists(self._ledger_path()):
+                        os.remove(self._ledger_path())
+                    self._seed([self._bound(revs, outcome=outcome, result=result,
+                                            errors=errors)])
+                    before = self._ledger_bytes()
+                    packets_before = len(self.packets)
+                    for item in patches:
+                        item.start()
+                        self.addCleanup(item.stop)
+                    with self._preflight_stub() as stub, self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            evidence.refresh_bound(self.ws, self.project)
+                        stub.assert_not_called()
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    self.assertEqual(self._ledger_bytes(), before)
+                    self.assertEqual(len(self.packets), packets_before)
+                    for item in patches:
+                        item.stop()
+
+    # -- fixture 8 --------------------------------------------------------
+    def _unstubbed_refresh(self, **patches):
+        stack = [patch("pbz.mirror.desktop.processes", return_value=[])]
+        for target, kwargs in patches.items():
+            stack.append(patch(target, **kwargs))
+        for item in stack:
+            item.start()
+            self.addCleanup(item.stop)
+        return evidence.refresh_bound(self.ws, self.project)
+
+    def _copy_boundary_case(self, inject, restore):
+        import shutil
+        real_copytree = shutil.copytree
+        state = {"fired": False}
+
+        def wrapper(src, dst, *args, **kwargs):
+            if not state["fired"] and isinstance(src, str) and src.endswith(".SemanticModel"):
+                state["fired"] = True
+                inject()
+                try:
+                    return real_copytree(src, dst, *args, **kwargs)
+                finally:
+                    restore()
+            return real_copytree(src, dst, *args, **kwargs)
+
+        snapshot = self._state_snapshot()
+        from pbz import validate
+        with patch("pbz.mirror.shutil.copytree", side_effect=wrapper), \
+             patch("pbz.mirror.validate.run_stage", wraps=validate.run_stage) as run_stage, \
+             self._packet_spy():
+            with self.assertRaises(PbzError) as caught:
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self.assertTrue(state["fired"])
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self._assert_state(snapshot)
+
+    def test_transient_real_rewrite_at_copy_boundary_refuses(self):
+        self._pull()
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original = open(real_file, "rb").read()
+        self._copy_boundary_case(
+            lambda: open(real_file, "wb").write(b"table T\n\tmeasure M = 99\n"),
+            lambda: open(real_file, "wb").write(original))
+        self.assertEqual(open(real_file, "rb").read(), original)
+
+    def test_transient_real_addition_at_copy_boundary_refuses(self):
+        self._pull()
+        added = os.path.join(self.root, "Canary.SemanticModel", "definition", "tables", "U.tmdl")
+        self._copy_boundary_case(
+            lambda: open(added, "w", encoding="utf-8").write("table U\n"),
+            lambda: os.remove(added))
+        self.assertFalse(os.path.exists(added))
+
+    def test_transient_real_deletion_at_copy_boundary_refuses(self):
+        self._pull()
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        original = open(real_file, "rb").read()
+        self._copy_boundary_case(
+            lambda: os.remove(real_file),
+            lambda: open(real_file, "wb").write(original))
+        self.assertEqual(open(real_file, "rb").read(), original)
+
+    def test_post_validation_staged_mutation_refuses(self):
+        from pbz import validate
+        self._pull()
+        real_run_stage = validate.run_stage
+        for mode in ("modify", "add", "delete"):
+            with self.subTest(mode=mode):
+                state = {"fired": False}
+
+                def mutating_run_stage(ws, project, stage, tm, mode=mode, state=state):
+                    findings = real_run_stage(ws, project, stage, tm)
+                    state["fired"] = True
+                    target = os.path.join(stage, "Canary.SemanticModel", "definition",
+                                          "tables", "T.tmdl")
+                    if mode == "modify":
+                        with open(target, "w", encoding="utf-8") as handle:
+                            handle.write("table T\n\tmeasure M = 42\n")
+                    elif mode == "add":
+                        added = os.path.join(stage, "Canary.SemanticModel", "definition",
+                                             "tables", "U.tmdl")
+                        with open(added, "w", encoding="utf-8") as handle:
+                            handle.write("table U\n")
+                    else:
+                        os.remove(target)
+                    return findings
+
+                snapshot = self._state_snapshot()
+                revs = self._revs()
+                with patch("pbz.mirror.validate.run_stage",
+                           side_effect=mutating_run_stage), self._packet_spy():
+                    with self.assertRaises(PbzError) as caught:
+                        self._unstubbed_refresh()
+                self.assertTrue(state["fired"])
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self._assert_state(snapshot)
+                self.assertEqual(self._revs(), revs)
+
+    def test_pending_resources_refuse_before_validation_unstubbed(self):
+        import hashlib
+        import shutil
+        from pbz import mirror
+        # Pending binary image: refresh precondition and in-_push guard both refuse.
+        item = self._register_image_and_pull()
+        self._stage_pending_image(item)
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+        with patch("pbz.mirror.validate.run_stage") as run_stage, self._packet_spy():
+            with self.assertRaises(PbzError):
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self._assert_state(snapshot)
+        # Pending custom visual: same pair of witnesses.
+        shutil.rmtree(os.path.join(self.ws.private, "pending-images"), ignore_errors=True)
+        guid = self._register_visual_and_pull()
+        self._stage_pending_visual(guid)
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+        with patch("pbz.mirror.validate.run_stage") as run_stage, self._packet_spy():
+            with self.assertRaises(PbzError):
+                self._unstubbed_refresh()
+            run_stage.assert_not_called()
+        self._assert_state(snapshot)
+        # Pending image deletion via direct preflight: mirror edit unregisters
+        # the image, so _push would delete it in stage. Expected inventory
+        # reflects the staged report.json, isolating the deletion guard.
+        shutil.rmtree(os.path.join(self.ws.private, "visual-packages"), ignore_errors=True)
+        item = self._register_image_and_pull()
+        man = mirror.load_manifest(self.ws, self.project)
+        expected = {rel: info["real"] for rel, info in man["files"].items()}
+        expected["Canary.Report/definition/report.json"] = hashlib.sha256(b"{}\n").hexdigest()
+        mirror_rj = os.path.join(self.ws.mirror, "Canary.Report", "definition", "report.json")
+        with open(mirror_rj, "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        snapshot = self._state_snapshot()
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage") as run_stage:
+            out = mirror.preflight(self.ws, self.project, expected_inventory=expected)
+            run_stage.assert_not_called()
+        self.assertEqual(out["result"], "CONFLICT")
+        self._assert_state(snapshot)
+
+    def test_live_mutation_during_validation_refuses(self):
+        from pbz import validate
+        self._pull()
+        real_run_stage = validate.run_stage
+        real_file = os.path.join(self.root, "Canary.SemanticModel", "definition",
+                                 "tables", "T.tmdl")
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        for target in (real_file, mirror_file):
+            with self.subTest(target="real" if target == real_file else "mirror"):
+                original = open(target, "rb").read()
+                mutated = original.replace(b"M = 1", b"M = 7")
+                snapshot = self._state_snapshot()
+                revs_before = self._revs()
+                state = {"fired": False}
+
+                def mutating_run_stage(ws, project, stage, tm, target=target,
+                                       mutated=mutated, state=state):
+                    findings = real_run_stage(ws, project, stage, tm)
+                    state["fired"] = True
+                    with open(target, "wb") as handle:
+                        handle.write(mutated)
+                    return findings
+
+                try:
+                    with patch("pbz.mirror.validate.run_stage",
+                               side_effect=mutating_run_stage), self._packet_spy():
+                        with self.assertRaises(PbzError) as caught:
+                            self._unstubbed_refresh()
+                    self.assertTrue(state["fired"])
+                    self.assertEqual(caught.exception.code, "REFUSED")
+                    # Expected state: only the injected target mutation differs.
+                    expected = self._state_snapshot()
+                    rel = os.path.relpath(target, self.root)
+                    self.assertEqual(expected["real"][rel], mutated)
+                    expected["real"][rel] = snapshot["real"][rel]
+                    if target == mirror_file:
+                        mrel = os.path.relpath(target, self.ws.mirror)
+                        self.assertEqual(expected["mirror"][mrel], mutated)
+                        expected["mirror"][mrel] = snapshot["mirror"][mrel]
+                    self.assertEqual(expected, snapshot)
+                    revs_after = self._revs()
+                    if target == real_file:
+                        # Manifest-derived real revision is unchanged by live drift.
+                        self.assertEqual(revs_after, revs_before)
+                    else:
+                        self.assertNotEqual(revs_after[0], revs_before[0])
+                        self.assertEqual(revs_after[1], revs_before[1])
+                finally:
+                    with open(target, "wb") as handle:
+                        handle.write(original)
+
+    # -- fixture 9 and CLI -------------------------------------------------
+    def test_cli_flag_combinations_and_agent_refresh(self):
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs), self._accept(revs)])
+        revs_b = self._rewrite_and_pull()
+        args = cli.main(parser_only=True).parse_args(["review", "--refresh-bound"])
+        self.assertTrue(args.refresh_bound)
+        for argv in (["--workspace", self.root, "review", "--refresh-bound", "--accept"],
+                     ["--workspace", self.root, "review", "--refresh-bound",
+                      "--migrate-legacy-evidence"]):
+            with self.subTest(argv=argv):
+                buf = io.StringIO()
+                import contextlib
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(argv)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("BAD_REQUEST", buf.getvalue())
+        self.assertEqual(len(self._entries()), 2)
+        # Agent (non-human) refresh is permitted through the CLI.
+        import contextlib
+        buf = io.StringIO()
+        with self._preflight_stub(), \
+             patch("pbz.cli._is_human", return_value=False), \
+             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
+             patch("pbz.handoff.write_packet",
+                   side_effect=lambda ws, alias, text, folder:
+                   self.packets.append(text) or "pbz-workspace/REVIEW.md"), \
+             contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--refresh-bound"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["bound_refresh"]["result"], "REFRESHED")
+        self.assertEqual(out["bound_refresh"]["revision"],
+                         {"mirror": revs_b[0], "real": revs_b[1]})
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "CURRENT")
+        accepted = self._stage_item(out, "HUMAN_ACCEPTED")
+        self.assertEqual(accepted["status"], "STALE")
+        self.assertIn("Bound refresh: REFRESHED", "\n".join(self.packets))
+        # CLI refusal: pending mirror edit prevents review rendering and packet.
+        mirror_file = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition",
+                                   "tables", "T.tmdl")
+        original_mirror = open(mirror_file, encoding="utf-8").read()
+        with open(mirror_file, "w", encoding="utf-8") as handle:
+            handle.write(original_mirror.replace("M = 2", "M = 9"))
+        ledger_before = self._ledger_bytes()
+        packets_before = len(self.packets)
+        buf = io.StringIO()
+        with self._packet_spy(), contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--refresh-bound"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("REFUSED", buf.getvalue())
+        self.assertEqual(len(self.packets), packets_before)
+        self.assertEqual(self._ledger_bytes(), ledger_before)
+        with open(mirror_file, "w", encoding="utf-8") as handle:
+            handle.write(original_mirror)
+        # Agent accept still HUMAN_ONLY.
+        buf = io.StringIO()
+        with patch("pbz.cli._is_human", return_value=False), contextlib.redirect_stdout(buf):
+            rc = cli.main(["--workspace", self.root, "review", "--accept"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("HUMAN_ONLY", buf.getvalue())
+
+    # -- fixture 10 --------------------------------------------------------
+    def test_unflagged_review_has_no_bound_refresh(self):
+        # Byte-identical pin against output captured on the approved parent.
+        self._pull()
+        revs = self._revs()
+        self._seed([self._bound(revs)])
+        before = self._ledger_bytes()
+        out = self._review_out()
+        self.assertNotIn("bound_refresh", out)
+        # Revision fingerprints differ by platform line endings in the
+        # synthetic fixture; normalize them, everything else is byte-exact.
+        rendered = json.dumps(out, sort_keys=True).replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        packet = self.packets[-1].replace(
+            revs[0], "m25cff153894b").replace(revs[1], "rd4171d314513")
+        self.assertEqual(rendered, '{"changes": [], "changes_total": 0, "changes_truncated": false, "classes": {}, "coverage": {"external_consumers": "none registered", "human_from_static": false, "human_visual_review": "NOT_RUN", "runtime_from_static": false, "static_contract": false}, "edits_unknown": false, "evidence": [{"items": [], "stage": "PARSED", "status": "NOT_RUN"}, {"items": [{"scope": "push", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}], "stage": "BOUND", "status": "CURRENT", "summary": {"errors": 0, "outcome": "PASS", "result": "PUSHED", "tom": true, "validation": {"report_schema": "PASS", "tom": "PASS"}}, "verb": "push", "when": "2026-01-02T03:04:05"}, {"items": [], "stage": "LOADED", "status": "NOT_RUN"}, {"items": [], "stage": "EXECUTED", "status": "NOT_RUN"}, {"items": [], "stage": "STATIC_CONTRACT", "status": "NOT_RUN"}, {"items": [], "stage": "SYNTHETIC", "status": "NOT_RUN"}, {"items": [], "stage": "HANDOFF", "status": "NOT_RUN"}, {"items": [], "stage": "HUMAN_ACCEPTED", "status": "NOT_RUN"}], "file": "pbz-workspace/REVIEW.md", "next": [], "packet": "pbz-workspace/REVIEW.md", "pending_edits": false, "project": "Canary", "revision": {"mirror": "m25cff153894b", "real": "rd4171d314513"}, "suggested_tests": [], "verb": "review"}')
+        self.assertEqual(packet, '# Review packet: Canary\n\nRevision: mirror `m25cff153894b`, real files `rd4171d314513`. Pending edits: no.\n\nNo pending edits since the last pull or push.\n\n## Evidence\n\n| Stage | Status | Verb | When | Summary |\n|---|---|---|---|---|\n| PARSED | NOT_RUN |  |  |  |\n| BOUND | CURRENT | push | 2026-01-02T03:04:05 | {"result": "PUSHED", "errors": 0, "tom": true, "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"} |\n| LOADED | NOT_RUN |  |  |  |\n| EXECUTED | NOT_RUN |  |  |  |\n| STATIC_CONTRACT | NOT_RUN |  |  |  |\n| SYNTHETIC | NOT_RUN |  |  |  |\n| HANDOFF | NOT_RUN |  |  |  |\n| HUMAN_ACCEPTED | NOT_RUN |  |  |  |\n\n### Evidence by scope\n\n| Stage | Scope | Freshness | Outcome |\n|---|---|---|---|\n| BOUND | push | CURRENT | PASS |\n\n## Coverage\n\n- External consumers: none registered\n- Human visual review: NOT_RUN (`pbz review --accept` in a terminal)\n\nReal-data evidence above is verdicts only (counts and ids); values never enter this packet.\n')
+        self.assertEqual(self._ledger_bytes(), before)
+
+    # -- fixture 11 --------------------------------------------------------
+    def test_unstubbed_zero_change_validation_on_fixture_project(self):
+        import shutil
+        fixture = os.path.join(SKILL, "tests", "fixture")
+        root = os.path.join(self.tmp.name, "fixture-ws")
+        shutil.copytree(fixture, root)
+
+        def write(rel, data):
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+        write("Canary.SemanticModel/.pbi/localSettings.json", "{}")
+        write("Canary.SemanticModel/DAXQueries/q.dax", "EVALUATE 1")
+        write("Canary.Report/TMDLScripts/s.tmdls", "x")
+        write("Canary.Report/StaticResources/RegisteredResources/pic.png", b"\x89PNG")
+        write("Canary.Report/definition/odd.json", "{}")
+        ws = Workspace(root)
+        project = ws.project()
+        from pbz import mirror, validate
+        mirror.pull(ws, project)
+        self.assertEqual(mirror.mirror_changes(ws, project, mirror.load_manifest(ws, project)), {"changed": [], "added": [], "deleted": []})
+        revs = (evidence.mirror_rev(ws, project), evidence.real_rev(ws, project))
+        captured = {}
+        real_run_stage = validate.run_stage
+
+        def capturing_run_stage(ws_, project_, stage, tm):
+            findings = real_run_stage(ws_, project_, stage, tm)
+            captured["findings"] = findings
+            return findings
+
+        with patch("pbz.mirror.desktop.processes", return_value=[]), \
+             patch("pbz.mirror.validate.run_stage", side_effect=capturing_run_stage):
+            meta = evidence.refresh_bound(ws, project)
+        self.assertIn("findings", captured)
+        findings = captured["findings"]
+        errors = sum(1 for f in findings if f.get("severity") == "error")
+        codes = {str(f.get("code", "")) for f in findings}
+        tom_failed = any(str(f.get("code", "")).startswith(("TOM_", "TMDL_"))
+                         and f.get("severity") == "error" for f in findings)
+        tom = "FAIL" if tom_failed else "PASS" if "TOM_PASSED" in codes else "NOT_RUN"
+        schema = "PASS" if "REPORT_SCHEMA_PASSED" in codes else "FAIL" if any(
+            f.get("code") == "PBIR" and f.get("severity") == "error" for f in findings) else "NOT_RUN"
+        self.assertIn(tom, ("PASS", "FAIL"))
+        want_result = "INVALID" if errors else "REFRESHED"
+        want_outcome = ("FAIL" if errors else
+                        "PASS" if tom == schema == "PASS" else "INCOMPLETE")
+        self.assertEqual(meta["result"], want_result)
+        self.assertEqual(meta["outcome"], want_outcome)
+        self.assertEqual(meta["errors"], errors)
+        self.assertEqual(meta["validation"], {"tom": tom, "report_schema": schema})
+        self.assertEqual(meta["revision"], {"mirror": revs[0], "real": revs[1]})
+        self.assertIsNone(meta["previous"])
+        ledger = os.path.join(ws.pbz_dir, "evidence.jsonl")
+        lines = [json.loads(line) for line in open(ledger, encoding="utf-8") if line.strip()]
+        self.assertEqual(len(lines), 1)
+        entry = lines[0]
+        self.assertEqual((entry["verb"], entry["stage"], entry["scope"]),
+                         ("review --refresh-bound", "BOUND", "push"))
+        self.assertEqual((entry["mirror_rev"], entry["real_rev"]), revs)
+        self.assertEqual(entry["summary"],
+                         {"result": want_result, "errors": errors,
+                          "tom": True if tom == "PASS" else False if tom == "FAIL" else None,
+                          "validation": {"tom": tom, "report_schema": schema},
+                          "outcome": want_outcome})
+
+    # -- fixture 12 --------------------------------------------------------
+    def test_forged_refresh_entries_skipped_and_canary_absent(self):
+        self._pull()
+        revs = self._revs()
+        good_summary = {"result": "REFRESHED", "errors": 0, "tom": True,
+                        "validation": {"tom": "PASS", "report_schema": "PASS"},
+                        "outcome": "PASS"}
+        forged = [
+            # REFRESHED under verb push.
+            {"ts": TS, "project": "Canary", "verb": "push", "stage": "BOUND", "scope": "push",
+             "mirror_rev": revs[0], "real_rev": revs[1], "summary": dict(good_summary)},
+            # Refresh verb with wrong scope.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "other", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": dict(good_summary)},
+            # Refresh verb with PUSHED result.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "result": "PUSHED"}},
+            # Malformed summary: missing outcome.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {k: v for k, v in good_summary.items() if k != "outcome"}},
+            # Malformed validation shape.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "validation": {"tom": "MAYBE",
+                                                        "report_schema": "PASS"}}},
+            # Malformed field type.
+            {"ts": TS, "project": "Canary", "verb": "review --refresh-bound", "stage": "BOUND",
+             "scope": "push", "mirror_rev": revs[0], "real_rev": revs[1],
+             "summary": {**good_summary, "errors": "0"}},
+        ]
+        self._seed(forged)
+        out = self._review_out()
+        bound = self._stage_item(out, "BOUND")
+        self.assertEqual(bound["status"], "NOT_RUN")
+        # Canary findings text never enters ledger or packet.
+        findings = [{"severity": "error", "code": "PBIR", "where": SENTINEL,
+                     "message": SENTINEL},
+                    {"severity": "info", "code": "TOM_PASSED"}]
+        with self._preflight_stub(result="INVALID", findings=findings):
+            meta = evidence.refresh_bound(self.ws, self.project)
+        self.assertEqual(meta["result"], "INVALID")
+        self.assertNotIn(SENTINEL, self._ledger_bytes().decode("utf-8"))
+        out = self._review_out(bound_refresh=meta)
+        self.assertNotIn(SENTINEL, json.dumps(out))
+        self.assertNotIn(SENTINEL, "\n".join(self.packets))
+
+    # -- fixture 14 --------------------------------------------------------
+    def test_push_summaries_pinned(self):
+        cases = [
+            ({"result": "PUSHED", "findings": list(self.PASS_FINDINGS)},
+             {"result": "PUSHED", "errors": 0, "tom": True,
+              "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "PASS"}),
+            ({"result": "INVALID", "findings": list(self.PASS_FINDINGS)},
+             {"result": "INVALID", "errors": 0, "tom": True,
+              "validation": {"tom": "PASS", "report_schema": "PASS"}, "outcome": "FAIL"}),
+            ({"result": "DRY_RUN_OK",
+              "findings": [{"severity": "info", "code": "REPORT_SCHEMA_PASSED"}]},
+             {"result": "DRY_RUN_OK", "errors": 0, "tom": None,
+              "validation": {"tom": "NOT_RUN", "report_schema": "PASS"},
+              "outcome": "INCOMPLETE"}),
+        ]
+        for out, want in cases:
+            with self.subTest(result=out["result"]):
+                self.assertEqual(evidence.summarize("push", None, out), ("BOUND", want))
+        self._pull()
+        evidence.record(self.ws, self.project, "push", None,
+                        {"result": "PUSHED", "findings": list(self.PASS_FINDINGS)})
+        entry = self._entries()[-1]
+        self.assertEqual((entry["stage"], entry["scope"], entry["verb"]),
+                         ("BOUND", "push", "push"))
+        self.assertEqual(entry["summary"], cases[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()
