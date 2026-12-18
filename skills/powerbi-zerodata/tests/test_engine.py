@@ -6937,6 +6937,7 @@ class CanaryScanTests(unittest.TestCase):
             result = scan([tmp], excluded=[])
             self.assertTrue(result['ok'])
             self.assertEqual(result['files'], 1)
+            self.assertTrue(result['completed'])
 
     def test_fixture_prefix_sibling_is_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -6959,8 +6960,23 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('injected')
             result = scan([tmp], read=denied)
             self.assertFalse(result['ok'])
-            self.assertTrue(result['completed'])
+            self.assertFalse(result['completed'])
             self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'][0]['reason'], 'read error')
+
+    def test_read_error_marks_scan_incomplete_with_partial_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'clean.txt').write_text('safe metadata')
+            Path(tmp, 'blocked.txt').touch()
+            def selective(path):
+                if path.name == 'blocked.txt':
+                    raise OSError('injected')
+                return path.read_bytes()
+            result = scan([tmp], excluded=[], read=selective)
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 1)
+            self.assertEqual(len(result['failures']), 1)
             self.assertEqual(result['failures'][0]['reason'], 'read error')
 
     def test_missing_root_and_enumeration_error(self):
