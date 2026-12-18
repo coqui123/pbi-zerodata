@@ -6994,6 +6994,120 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_excluded_root_is_not_traversed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            calls = []
+            def recording(walk_root, onerror):
+                calls.append(walk_root)
+                onerror(OSError(5, 'injected', str(walk_root)))
+                return []
+            result = scan([excluded], excluded=[excluded], walk=recording)
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            self.assertEqual(calls, [])
+            sub = excluded / 'sub'
+            sub.mkdir()
+            sub_result = scan([sub], excluded=[excluded], walk=recording)
+            self.assertTrue(sub_result['ok'], sub_result['failures'])
+            self.assertTrue(sub_result['completed'])
+            self.assertEqual(sub_result['files'], 0)
+            self.assertEqual(sub_result['failures'], [])
+            self.assertEqual(calls, [])
+
+    def test_excluded_missing_root_and_mixed_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            absent = root / 'absent'
+            result = scan([absent], excluded=[absent])
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            flagged = root / 'flagged'
+            flagged.mkdir()
+            (flagged / 'value.txt').write_text(CAN['canary-strings'][0])
+            mixed = scan([excluded, flagged], excluded=[excluded])
+            self.assertFalse(mixed['ok'])
+            self.assertTrue(mixed['completed'])
+            self.assertEqual(mixed['files'], 1)
+            self.assertEqual(len(mixed['failures']), 1)
+            self.assertEqual(mixed['failures'][0]['reason'], 'canary')
+            self.assertIn('flagged', mixed['failures'][0]['path'])
+
+    def test_missing_root_symlink_dotdot_escape_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded').mkdir()
+            (root / 'outside' / 'sub').mkdir(parents=True)
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'excluded' / 'link'),
+                              str(root / 'outside' / 'sub'))
+            else:
+                os.symlink(root / 'outside' / 'sub',
+                           root / 'excluded' / 'link')
+            result = scan([root / 'excluded' / 'link' / '..' / 'absent'],
+                          excluded=[root / 'excluded'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(len(result['failures']), 1)
+            self.assertEqual(result['failures'][0]['reason'], 'missing root')
+
+    def test_missing_root_dangling_link_escape_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded').mkdir()
+            (root / 'outside').mkdir()
+            if os.name == 'nt':
+                from _junction import make_junction
+                (root / 'outside' / 'missing').mkdir()
+                make_junction(self, str(root / 'excluded' / 'link'),
+                              str(root / 'outside' / 'missing'))
+                os.rmdir(root / 'outside' / 'missing')
+            else:
+                os.symlink(root / 'outside' / 'missing',
+                           root / 'excluded' / 'link')
+            for supplied in (root / 'excluded' / 'link' / '..' / 'absent',
+                             root / 'excluded' / 'link' / 'child'):
+                with self.subTest(supplied=supplied.name):
+                    result = scan([supplied], excluded=[root / 'excluded'])
+                    self.assertFalse(result['ok'])
+                    self.assertFalse(result['completed'])
+                    self.assertEqual(result['files'], 0)
+                    self.assertEqual(len(result['failures']), 1)
+                    self.assertEqual(result['failures'][0]['reason'],
+                                     'missing root')
+
+    def test_missing_root_inverse_link_disagreement_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'excluded' / 'sub').mkdir(parents=True)
+            (root / 'outside').mkdir()
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'outside' / 'link2'),
+                              str(root / 'excluded' / 'sub'))
+            else:
+                os.symlink(root / 'excluded' / 'sub',
+                           root / 'outside' / 'link2')
+            result = scan([root / 'outside' / 'link2' / '..' / 'absent'],
+                          excluded=[root / 'excluded'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(len(result['failures']), 1)
+            self.assertEqual(result['failures'][0]['reason'], 'missing root')
+
     def test_excluded_and_root_paths_resolve_consistently(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
