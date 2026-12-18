@@ -99,39 +99,75 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     patterns = scan_patterns(True) if patterns is None else patterns
     read = (lambda p: p.read_bytes()) if read is None else read
     walk = os.walk if walk is None else walk
-    excluded = [Path(p).absolute() for p in excluded]
     result = {'completed': True, 'files': 0, 'failures': []}
 
     def fail(path, reason):
-        if reason in ('missing root', 'enumeration error'):
+        if reason in ('missing root', 'enumeration error', 'resolution error'):
             result['completed'] = False
         result['failures'].append({'path': str(path), 'reason': reason})
 
-    def ignored(path):
-        return any(path == x or x in path.parents for x in excluded)
-
-    for root in dict.fromkeys(Path(r).absolute() for r in roots):
-        if not root.is_dir():
-            fail(root, 'missing root')
-            continue
+    excluded_resolved = []
+    for entry in excluded:
         try:
-            for directory, dirs, files in walk(root, onerror=lambda e: fail(e.filename, 'enumeration error')):
+            excluded_resolved.append(Path(entry).resolve())
+        except (OSError, RuntimeError):
+            fail(entry, 'resolution error')
+            result['ok'] = False
+            return result
+
+    def classify(path):
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, RuntimeError):
+            return None
+        return any(resolved == x or x in resolved.parents
+                   for x in excluded_resolved)
+
+    walked = set()
+    for supplied in dict.fromkeys(Path(r).absolute() for r in roots):
+        try:
+            resolved = supplied.resolve()
+        except (OSError, RuntimeError):
+            fail(supplied, 'resolution error')
+            continue
+        if not supplied.is_dir():
+            fail(supplied, 'missing root')
+            continue
+        if resolved in walked:
+            continue
+        walked.add(resolved)
+        try:
+            for directory, dirs, files in walk(
+                    supplied,
+                    onerror=lambda e: fail(e.filename, 'enumeration error')):
                 base = Path(directory)
-                dirs[:] = [d for d in dirs if not ignored(base / d)]
+                kept = []
+                for name in dirs:
+                    verdict = classify(base / name)
+                    if verdict is None:
+                        fail(base / name, 'resolution error')
+                    elif not verdict:
+                        kept.append(name)
+                dirs[:] = kept
                 for name in files:
                     path = base / name
-                    if ignored(path):
+                    verdict = classify(path)
+                    if verdict is None:
+                        fail(path, 'resolution error')
+                        continue
+                    if verdict:
                         continue
                     try:
                         data = read(path)
                         result['files'] += 1
                         if any(p.search(t) for p in patterns for t in
-                               (data.decode('latin-1'), data.decode('utf-16-le', 'ignore'))):
+                               (data.decode('latin-1'),
+                                data.decode('utf-16-le', 'ignore'))):
                             fail(path, 'canary')
                     except OSError:
                         fail(path, 'read error')
         except OSError as error:
-            fail(error.filename or root, 'enumeration error')
+            fail(error.filename or supplied, 'enumeration error')
     result['ok'] = not result['failures']
     return result
 
