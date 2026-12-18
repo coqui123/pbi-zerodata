@@ -7121,6 +7121,7 @@ class CanaryScanTests(unittest.TestCase):
             self.assertTrue(result['ok'], result['failures'])
             self.assertTrue(result['completed'])
             self.assertEqual(result['files'], 1)
+
     def test_excluded_root_outward_alias_is_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -7135,8 +7136,9 @@ class CanaryScanTests(unittest.TestCase):
                 make_junction(self, str(fixture / 'sub' / 'alias'),
                               str(outside))
             else:
-                os.symlink(outside, fixture / 'alias')
-                os.symlink(outside, fixture / 'sub' / 'alias')
+                os.symlink(outside / 'value.txt', fixture / 'alias.txt')
+                os.symlink(outside / 'value.txt',
+                           fixture / 'sub' / 'alias.txt')
             read_paths = []
             def recording(path):
                 read_paths.append(path.name)
