@@ -723,6 +723,100 @@ class InstallerConfigLookupTests(unittest.TestCase):
         self._assert_attestation_captured()
 
 
+# R08-1: scripts/git-hooks/pre-commit exactly as shipped before R08-1.
+PREVIOUS_PRE_COMMIT_SHA256 = '260c6477be7f69e2ec8ef7ef641ac2166758193569e064fabd44bf5cf4891ae4'
+PREVIOUS_PRE_COMMIT = rb'''#!/bin/sh
+# PBZ owned offline checks v1
+# Refuse the git command unless the offline suites in .github/workflows/tests.yml pass.
+set -e
+root=$(git rev-parse --show-toplevel) || exit 1
+# Always inspect staged content; a passing working tree is not evidence for the index.
+export PYTHONDONTWRITEBYTECODE=1
+checker=$(mktemp "${TMPDIR:-/tmp}/pbz-check-staged.XXXXXX")
+trap 'rm -f "$checker"' EXIT HUP INT TERM
+git show :scripts/check_staged.py > "$checker"
+if command -v python >/dev/null 2>&1; then
+  python "$checker"
+else
+  py -3 "$checker"
+fi
+rm -f "$checker"
+trap - EXIT HUP INT TERM
+# Retain the full gate until hosted offline is verified required on main.
+if [ "$(git config --local --get pbz.requiredCI || true)" = "main-offline-required" ]; then
+  exit 0
+fi
+# Drop hook git variables so suite fixtures cannot commit into this repository.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
+cd "$root/skills/powerbi-zerodata" || exit 1
+export PYTHONIOENCODING=utf-8
+echo "pbz: building the engine, then running the offline CI suites"
+dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
+if command -v python >/dev/null 2>&1; then
+  exec python tests/run_offline.py
+fi
+if command -v py >/dev/null 2>&1; then
+  exec py -3 tests/run_offline.py
+fi
+echo "python is required to run the offline CI suites" >&2
+exit 1
+'''
+
+
+class InstallerKnownDigestTests(unittest.TestCase):
+    """R08-1: the pre-R08-1 shipped pre-commit stays known, so installed copies upgrade."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.hooks = self.root / 'hooks'
+        self.hooks.mkdir()
+        import importlib.util
+        repo_root = SKILL.parents[1]
+        self.source = repo_root / 'scripts' / 'git-hooks'
+        spec = importlib.util.spec_from_file_location(
+            'install_git_hooks', repo_root / 'scripts' / 'install_git_hooks.py')
+        self.installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.installer)
+        hooks = self.hooks
+
+        def run(cmd, **kwargs):
+            if list(cmd[:4]) == ['git', 'config', '--get', 'core.hooksPath']:
+                return SimpleNamespace(returncode=1, stdout='', stderr='')
+            return subprocess.run(cmd, **kwargs)
+
+        def check_output(cmd, **kwargs):
+            if list(cmd[:3]) == ['git', 'rev-parse', '--git-path']:
+                return str(hooks) + '\n'
+            return subprocess.check_output(cmd, **kwargs)
+
+        real_subprocess = self.installer.subprocess
+        self.installer.subprocess = SimpleNamespace(run=run, check_output=check_output)
+        self.addCleanup(setattr, self.installer, 'subprocess', real_subprocess)
+
+    def test_previous_pre_commit_digest_known(self):
+        self.assertEqual(hashlib.sha256(PREVIOUS_PRE_COMMIT).hexdigest(), PREVIOUS_PRE_COMMIT_SHA256)
+        self.assertIn(PREVIOUS_PRE_COMMIT_SHA256, self.installer.KNOWN)
+
+    def test_previous_pre_commit_upgrades_direct(self):
+        (self.hooks / 'pre-commit').write_bytes(PREVIOUS_PRE_COMMIT)
+        self.installer.install(str(self.root), str(self.source), False)
+        self.assertEqual((self.hooks / 'pre-commit').read_bytes(), (self.source / 'pre-commit').read_bytes())
+
+    def test_previous_pre_commit_upgrades_chain(self):
+        wrapper = self.installer.wrapper('pre-commit')
+        host = b'#!/bin/sh\n# host pre-commit\n'
+        (self.hooks / 'pre-commit').write_bytes(wrapper)
+        (self.hooks / 'pre-commit.pbz').write_bytes(PREVIOUS_PRE_COMMIT)
+        (self.hooks / 'pre-commit.pbz-host').write_bytes(host)
+        self.installer.install(str(self.root), str(self.source), True)
+        self.assertEqual((self.hooks / 'pre-commit').read_bytes(), wrapper)
+        self.assertEqual((self.hooks / 'pre-commit.pbz').read_bytes(), (self.source / 'pre-commit').read_bytes())
+        self.assertEqual((self.hooks / 'pre-commit.pbz-host').read_bytes(), host)
+
+
 # PKG-T1-11: assembly note: the committed file also adds `import shutil` and
 # `import xml.etree.ElementTree as ET` to the header imports.
 PROGRAM_CS = r'''using PbzEngine;
