@@ -6978,6 +6978,55 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_excluded_root_is_not_traversed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            calls = []
+            def recording(walk_root, onerror):
+                calls.append(walk_root)
+                onerror(OSError(5, 'injected', str(walk_root)))
+                return []
+            result = scan([excluded], excluded=[excluded], walk=recording)
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            self.assertEqual(calls, [])
+            sub = excluded / 'sub'
+            sub.mkdir()
+            sub_result = scan([sub], excluded=[excluded], walk=recording)
+            self.assertTrue(sub_result['ok'], sub_result['failures'])
+            self.assertTrue(sub_result['completed'])
+            self.assertEqual(sub_result['files'], 0)
+            self.assertEqual(sub_result['failures'], [])
+            self.assertEqual(calls, [])
+
+    def test_excluded_missing_root_and_mixed_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            absent = root / 'absent'
+            result = scan([absent], excluded=[absent])
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'], [])
+            excluded = root / 'excluded'
+            excluded.mkdir()
+            (excluded / 'value.txt').write_text(CAN['canary-strings'][0])
+            flagged = root / 'flagged'
+            flagged.mkdir()
+            (flagged / 'value.txt').write_text(CAN['canary-strings'][0])
+            mixed = scan([excluded, flagged], excluded=[excluded])
+            self.assertFalse(mixed['ok'])
+            self.assertTrue(mixed['completed'])
+            self.assertEqual(mixed['files'], 1)
+            self.assertEqual(len(mixed['failures']), 1)
+            self.assertEqual(mixed['failures'][0]['reason'], 'canary')
+            self.assertIn('flagged', mixed['failures'][0]['path'])
+
     def test_canary_fails_shard_without_engine_and_aggregate(self):
         import copy
         import ci_equivalence
