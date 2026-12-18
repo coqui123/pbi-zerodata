@@ -785,10 +785,20 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(self.ws.pbz_dir, "evidence.jsonl")))
 
     def test_crlf_batch_is_stored_as_lf(self):
-        evidence.record.__doc__
         evidence._append_lines(self.ws, [{"k": "a\r\nb"}])
-        body = open(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), "rb").read()
+        with open(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), "rb") as handle:
+            body = handle.read()
         self.assertNotIn(b"\r", body)
+        # LF record framing, asserted separately from the byte check: exactly
+        # one LF-terminated line.
+        self.assertTrue(body.endswith(b"\n"))
+        self.assertEqual(body.count(b"\n"), 1)
+        # Semantic normalization: JSON escaping alone would also hide the CR
+        # byte, so decode the stored record and require the _nocr contract
+        # value "a\nb" with no CR surviving in the decoded string.
+        record = json.loads(body.decode("utf-8"))
+        self.assertEqual(record["k"], "a\nb")
+        self.assertNotIn("\r", record["k"])
 
     def test_verify_chain_breaks_on_object_without_chain_mac(self):
         good = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})

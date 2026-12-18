@@ -119,7 +119,11 @@ def add_page(ws, project, name: str, width: int | None = None, height: int | Non
     page_path = os.path.join(pdir, pid, "page.json")
     order = list(meta.get("pageOrder") or [])
     anchor = _find_page(pages, after) if after else None
-    pos = order.index(anchor) + 1 if anchor is not None else len(order)
+    # A-author-2: an anchor page that exists but is absent from pageOrder
+    # (PAGE_NOT_IN_ORDER) appends the new page at the end; the anchor stays
+    # out of pageOrder until repair. A missing anchor already refused
+    # NOT_FOUND above.
+    pos = order.index(anchor) + 1 if anchor is not None and anchor in order else len(order)
     order.insert(pos, pid)
     meta["pageOrder"] = order
     _t, bom = read_definition_text(meta_p) if os.path.exists(meta_p) else ("", b"")

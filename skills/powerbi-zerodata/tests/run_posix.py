@@ -177,6 +177,120 @@ def _bound(text):
     return redact(text)[-2000:]
 
 
+def execute_declared(expected, loader_factory=None):
+    """Run declared IDs and return the schema-1 posix report dict.
+
+    Every row carries execution_status in {recorded, load_error, not_run,
+    execution_error}, partitioning the declared IDs: recorded means a
+    completed invocation record exists (including one preserved from a run
+    that later raised), load_error means the loader failed or raised and
+    nothing ran, execution_error means suite.run raised with no completed
+    record for that ID, and not_run means declared but never recorded.
+    'recorded' is always present and lists only completed invocation
+    records (duplicate and unexpected IDs included, synthesized rows
+    excluded). A raising loader factory, loader, or suite.run sets the
+    additive runner_error/runner_error_detail fields (both _bound-redacted),
+    preserves records completed before the raise, fabricates no duplicate
+    row, and execution continues with the next declared ID. A loader that
+    reports errors without raising also sets runner_error/runner_error_detail
+    with its diagnostic, so the failure (and passed=false) survives even when
+    a completed record for that ID exists and the row stays recorded. Legacy
+    error/error_detail keep their fixture, skip, and raising-run meanings.
+    passed is true only when the recorded ID counter equals the declared
+    counter exactly, every outcome is passed, every execution_status is
+    recorded, and no runner or legacy error exists.
+    """
+    started = time.monotonic()
+    expected = list(expected)
+    if loader_factory is None:
+        loader_factory = unittest.TestLoader
+    records = []
+    details = []  # aligned with records
+    # Per declared ID, the synthesized-row status/detail to use when no
+    # completed record for that ID exists.
+    unrecorded = {}
+    error = None
+    error_detail = None
+    runner_errors = []
+    runner_details = []
+    for test_id in expected:
+        phase = "load"
+        result = None
+        try:
+            # R01-1: loader construction is part of the protected load phase,
+            # so a factory raise classifies as load_error, preserves records
+            # completed for earlier IDs, and continues with the next ID,
+            # exactly like a raising loadTestsFromName.
+            loader = loader_factory()
+            suite = loader.loadTestsFromName(test_id)
+            if loader.errors:
+                # Tracked as a runner error too, so a completed record for
+                # this ID from an earlier suite cannot hide the failure.
+                detail = "\n".join(str(e) for e in loader.errors)
+                unrecorded[test_id] = ("load_error", detail)
+                runner_errors.append(f"test load failed: {test_id}: {detail}")
+                runner_details.append(detail)
+                continue
+            result = RecordingResult()
+            phase = "run"
+            suite.run(result)
+        except Exception as exc:
+            # Capture the traceback inside the except block, preserve any
+            # records completed before the raise, and continue.
+            detail = traceback.format_exc()
+            if result is not None:
+                records.extend(result.records)
+                details.extend(result.details)
+            unrecorded[test_id] = (
+                "load_error" if phase == "load" else "execution_error", detail)
+            runner_errors.append(str(exc))
+            runner_details.append(detail)
+            error = _bound(f"test execution failed: {exc}")
+            error_detail = _bound(detail)
+            continue
+        records.extend(result.records)
+        details.extend(result.details)
+        # Class/module fixture failures may have no startTest/stopTest pair.
+        if result.errors and not any(outcome == "error" for _, outcome in result.records):
+            error = "test fixture error"
+            error_detail = _bound(result.errors[0][1])
+        if result.skipped:
+            error = "test or fixture skipped"
+            error_detail = _bound(result.skipped[0][1])
+
+    outcomes = defaultdict(deque)
+    for (test_id, outcome), detail in zip(records, details):
+        outcomes[test_id].append((outcome, detail))
+    rows = []
+    for test_id in expected:
+        if outcomes[test_id]:
+            outcome, detail = outcomes[test_id].popleft()
+            status = "recorded"
+        else:
+            outcome = "error"
+            status, detail = unrecorded.get(test_id, ("not_run", None))
+        row = {"id": test_id, "outcome": outcome, "execution_status": status}
+        if outcome != "passed" and detail is not None:
+            row["detail"] = _bound(detail)
+        rows.append(row)
+    passed = (bool(expected) and error is None and not runner_errors
+              and Counter(i for i, _ in records) == Counter(expected)
+              and all(outcome == "passed" for _, outcome in records)
+              and all(row["outcome"] == "passed"
+                      and row["execution_status"] == "recorded" for row in rows))
+    report = {"schema": 1, "lane": "posix", "python": platform.python_version(),
+              "os": platform.platform(), "seconds": time.monotonic() - started,
+              "tests": rows, "passed": passed,
+              "recorded": [{"id": i, "outcome": outcome} for i, outcome in records]}
+    if runner_errors:
+        report["runner_error"] = _bound("; ".join(runner_errors))
+        report["runner_error_detail"] = _bound("\n".join(runner_details))
+    if error is not None:
+        report["error"] = error
+        report["error_detail"] = error_detail
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", default="ci-results/posix.json")
@@ -184,8 +298,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     started = time.monotonic()
     expected = []
-    records = []
-    details = []  # aligned with records
+    report = None
     error = None
     error_detail = None
     cleanup_error = None
@@ -213,30 +326,7 @@ def main(argv=None):
         expected = declared
         if Counter(expected) != Counter(REQUIRED_IDS):
             raise ValueError("tests must contain exactly the required POSIX test IDs declared in REQUIRED_IDS, once each")
-        for test_id in expected:
-            loader = unittest.TestLoader()
-            try:
-                suite = loader.loadTestsFromName(test_id)
-                if loader.errors:
-                    records.append((test_id, "error"))
-                    details.append("\n".join(str(e) for e in loader.errors))
-                    continue
-                result = RecordingResult()
-                suite.run(result)
-                records.extend(result.records)
-                details.extend(result.details)
-                # Class/module fixture failures may have no startTest/stopTest pair.
-                if result.errors and not any(outcome == "error" for _, outcome in result.records):
-                    error = "test fixture error"
-                    error_detail = _bound(result.errors[0][1])
-                if result.skipped:
-                    error = "test or fixture skipped"
-                    error_detail = _bound(result.skipped[0][1])
-            except Exception as exc:
-                records.append((test_id, "error"))
-                details.append(None)
-                error = f"test execution failed: {exc}"
-                error_detail = _bound(traceback.format_exc())
+        report = execute_declared(expected)
     except Exception as exc:
         error = str(exc)
         error_detail = _bound(traceback.format_exc())
@@ -247,32 +337,26 @@ def main(argv=None):
             except OSError as exc:
                 cleanup_error = f"shim cleanup failed: {exc}"
                 cleanup_detail = _bound(traceback.format_exc())
-    if cleanup_error is not None:
-        error = cleanup_error if error is None else error + "; " + cleanup_error
-        if error_detail is None:
-            error_detail = cleanup_detail
-
-    passed = (error is None and bool(expected)
-              and Counter(i for i, _ in records) == Counter(expected)
-              and all(outcome == "passed" for _, outcome in records))
-    outcomes = defaultdict(deque)
-    for (test_id, outcome), detail in zip(records, details):
-        outcomes[test_id].append((outcome, detail))
-    rows = []
-    for test_id in expected:
-        outcome, detail = outcomes[test_id].popleft() if outcomes[test_id] else ("error", None)
-        row = {"id": test_id, "outcome": outcome}
-        if outcome != "passed" and detail is not None:
-            row["detail"] = _bound(detail)
-        rows.append(row)
-    report = {"schema": 1, "lane": "posix", "python": platform.python_version(),
-              "os": platform.platform(), "seconds": time.monotonic() - started,
-              "tests": rows, "passed": passed}
+    if report is None:
+        report = {"schema": 1, "lane": "posix", "python": platform.python_version(),
+                  "os": platform.platform(), "seconds": time.monotonic() - started,
+                  "tests": [{"id": test_id, "outcome": "error",
+                             "execution_status": "not_run"} for test_id in expected],
+                  "passed": False, "recorded": []}
     if error is not None:
         report["error"] = error
         report["error_detail"] = error_detail
-    if Counter(i for i, _ in records) != Counter(expected):
-        report["recorded"] = [{"id": i, "outcome": outcome} for i, outcome in records]
+        report["passed"] = False
+    if cleanup_error is not None:
+        if "error" not in report:
+            report["error"] = cleanup_error
+        else:
+            report["error"] = report["error"] + "; " + cleanup_error
+        if report.get("error_detail") is None:
+            report["error_detail"] = cleanup_detail
+        report["passed"] = False
+    passed = report["passed"]
+    records = [(entry["id"], entry["outcome"]) for entry in report["recorded"]]
     report_path = Path(args.report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     _publish_report(report_path, json.dumps(report, indent=2) + "\n")

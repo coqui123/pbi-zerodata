@@ -82,7 +82,7 @@ class PreviewTests(unittest.TestCase):
         svg = Path(record['svg']).read_text(encoding='utf-8')
         metadata = Path(record['metadata']).read_text(encoding='utf-8')
         self.assertIn('SYNTHETIC PREVIEW', svg)
-        self.assertIn('123', svg)
+        self.assertIn('>123</text>', svg)
         self.assertFalse(_svg_privacy_problems(svg, metadata, result))
         ET.fromstring(svg)
         self.assertIn('ASSET_PREVIEW_UNSUPPORTED', self.codes(result))
@@ -130,6 +130,9 @@ class PreviewTests(unittest.TestCase):
         self.assertIn('CUSTOM_VISUAL_RENDER_UNSUPPORTED', self.codes(result))
         self.assertIn('BACKGROUND_ASSET_WITHHELD', self.codes(result))
         self.assertEqual(result['pages'][0]['custom_visual_rendering'], 'UNSUPPORTED')
+        svg = Path(result['pages'][0]['svg']).read_text(encoding='utf-8')
+        self.assertNotIn('CANARY', svg)
+        self.assertNotIn('CANARY', json.dumps(result))
 
     def test_page_selection_and_deterministic_output(self):
         self.visual('card', 'card', [100,20,200,100])
@@ -137,8 +140,11 @@ class PreviewTests(unittest.TestCase):
         first = Path(result['pages'][0]['svg']).read_bytes()
         second = preview.run(self.ws, self.project, page='p1')
         self.assertEqual(first, Path(second['pages'][0]['svg']).read_bytes())
-        with self.assertRaises(PbzError):
+        # A traversal page name matches no page: pinned as NOT_FOUND (the
+        # current contract), not merely any PbzError.
+        with self.assertRaises(PbzError) as raised:
             preview.run(self.ws, self.project, page='../outside')
+        self.assertEqual(raised.exception.code, 'NOT_FOUND')
 
     def test_contract_rejects_data_assets_unknown_keys_and_bad_types(self):
         self.visual('card', 'card', [100,20,200,100])
@@ -146,8 +152,9 @@ class PreviewTests(unittest.TestCase):
                {'regions':{'x':[0,0,float('nan'),2]}}, {'assignments':{'card':'missing'}},
                {'allow_overlaps':[['one']]}, {'min_font_pt':True}, {'version':2}, {'version':True}]
         for spec in bad:
-            with self.subTest(spec=spec), self.assertRaises(PbzError):
+            with self.subTest(spec=spec), self.assertRaises(PbzError) as raised:
                 preview.run(self.ws, self.project, spec=spec)
+            self.assertEqual(raised.exception.code, 'BAD_REQUEST')
 
     def test_contract_path_must_be_inside_mirror(self):
         outside = Path(self.tmp.name)/'contract.json'
@@ -236,12 +243,16 @@ class PreviewTests(unittest.TestCase):
         self.visual('card','card',[100,20,200,100])
         self.ws.private=str(Path(self.tmp.name)/'private')
         asset=self.root/'brand.png';asset.write_bytes(png())
+        # Canary precondition: the source asset really carries the marker, so
+        # its absence from the embedded copy below is not vacuous.
+        self.assertIn(b'CANARY_PNG_METADATA', asset.read_bytes())
         with patch('pbz.consent.dpapi.load_key',return_value=b'fake-preview-key'), \
                 patch('pbz.consent.dpapi.protect',side_effect=lambda b:b), \
                 patch('pbz.consent.dpapi.unprotect',side_effect=lambda b:b):
             receipt=consent.request(self.ws,str(asset),'brand-asset')
             spec={'asset_receipt':receipt['id'],'regions':{'sidebar':[0,0,100,240]}}
-            with self.assertRaises(PbzError):preview.run(self.ws,self.project,spec=spec)
+            with self.assertRaises(PbzError) as unapproved:preview.run(self.ws,self.project,spec=spec)
+            self.assertEqual(unapproved.exception.code,'CONSENT_REQUIRED')
             with patch('pbz.consent._human_terminal',return_value=True):
                 approved=consent.approve(self.ws,receipt['id'],human=True,attested=True)
             result=preview.run(self.ws,self.project,spec=spec)
@@ -252,7 +263,11 @@ class PreviewTests(unittest.TestCase):
             embedded=base64.b64decode(image.attrib['href'].split(',',1)[1])
             self.assertNotIn(b'CANARY_PNG_METADATA',embedded)
             asset.write_bytes(png(False))
-            with self.assertRaises(PbzError):preview.run(self.ws,self.project,spec=spec)
+            with self.assertRaises(PbzError) as tampered:preview.run(self.ws,self.project,spec=spec)
+            self.assertEqual(tampered.exception.code,'CONSENT_REQUIRED')
+            # Unapproved and tampered are indistinguishable by design: same
+            # code and same detail, so neither leaks which check refused.
+            self.assertEqual(tampered.exception.detail,unapproved.exception.detail)
 
     def test_capability_labels_do_not_claim_native_fit_or_interaction(self):
         self.visual('card', 'card', [20, 20, 100, 80])

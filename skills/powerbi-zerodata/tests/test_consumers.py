@@ -7,12 +7,15 @@ Run: python tests/test_consumers.py
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 import zipfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -146,7 +149,124 @@ def make_composite(root: str) -> str:
     return mdir
 
 
-def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
+def shown(obj) -> str:
+    """Render captured output for an assertion message only after canary-checking it."""
+    text = json.dumps(obj, ensure_ascii=False, default=str)
+    return "<withheld: a canary is present>" if any(c in text for c in CANARIES) else text
+
+
+def canary_trees(ws) -> tuple[str, str, str]:
+    """The three on-disk trees a consumer operation may write: private cache, .pbz, mirror."""
+    return (os.path.join(ws.private, consumers.CACHE), os.path.join(ws.root, ".pbz"), ws.mirror)
+
+
+def legacy_canary_leaks(outputs, ws) -> list[str]:
+    """The pre-T40-5 aggregate scan: kept outputs plus the three trees, once, at the end."""
+    blobs = [json.dumps(outputs, ensure_ascii=False)]
+    for base in canary_trees(ws):
+        for cur, _d, fs in os.walk(base):
+            for fn in fs:
+                with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
+                    blobs.append(h.read())
+    text = "\n".join(blobs)
+    return [c for c in CANARIES if c in text]
+
+
+class CanaryAudit:
+    """T40-5: every channel a consumer operation can reach, scanned at each audit point.
+
+    Channels: kept outputs, captured stdout/stderr, recorded exception text and details,
+    usage graphs, and the three on-disk trees of the audited workspace. Findings name the
+    canary index and the channel or file, never the captured text.
+    """
+
+    def __init__(self, check, ws=None):
+        self.check, self.ws = check, ws
+        self.outputs: list = []
+        self.errors: list[dict] = []
+        self.graphs: list[str] = []
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        self.reported: set = set()
+
+    def keep(self, res):
+        self.outputs.append(res)
+        return res
+
+    def graph(self, g):
+        self.graphs.append(repr(vars(g)))
+        return g
+
+    def refused(self, fn, *args, **kw):
+        """Run an expected refusal; record the exception text and detail; None if it was accepted."""
+        try:
+            self.keep(fn(*args, **kw))
+        except PbzError as e:
+            self.errors.append({"code": e.code, "text": str(e), "detail": e.detail})
+            return e
+        return None
+
+    @contextlib.contextmanager
+    def capture(self):
+        with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
+            yield
+
+    def channels(self, ws):
+        yield "outputs", json.dumps(self.outputs, ensure_ascii=False, default=str)
+        yield "stdout", self.stdout.getvalue()
+        yield "stderr", self.stderr.getvalue()
+        yield "exceptions", json.dumps(self.errors, ensure_ascii=False, default=str)
+        yield "usage graphs", "\n".join(self.graphs)
+        for base in canary_trees(ws):
+            for cur, _d, fs in os.walk(base):
+                for fn in fs:
+                    path = os.path.join(cur, fn)
+                    with open(path, encoding="utf-8", errors="replace") as h:
+                        yield os.path.relpath(path, ws.root), h.read()
+
+    def assert_no_canaries(self, label, ws=None):
+        for where, text in self.channels(ws or self.ws):
+            for i, canary in enumerate(CANARIES):
+                if canary in text and (i, where) not in self.reported:
+                    self.reported.add((i, where))
+                    safe_where = "<withheld path>" if any(c in where for c in CANARIES) else where
+                    self.check(False, f"canary #{i} leaked into {safe_where} (audit point: {label})")
+
+
+def audit_witness_findings() -> tuple[list[str], list[str]]:
+    """One sensitive registration, a usage graph and the removal on an isolated workspace.
+
+    Returns (CanaryAudit findings, legacy aggregate scan leaks). Clean code gives two empty
+    lists; each T40-5 witness double must show up in the first and stay out of the second.
+    """
+    found: list[str] = []
+
+    def collect(cond, msg):
+        if not cond:
+            found.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="pbzcons-audit-") as tmp:
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws2 = common.Workspace(root)
+        ws2.private = os.path.join(tmp, "private")
+        project2 = ws2.project()
+        mirror.pull(ws2, project2)
+        audit = CanaryAudit(collect, ws2)
+        xl = os.path.join(tmp, "Audit pack.xlsx")
+        make_xlsx(xl)
+        with audit.capture():
+            r = audit.keep(consumers.add(ws2, project2, xl))
+            audit.assert_no_canaries("witness add")
+            audit.graph(usage.build(ws2, project2))
+            audit.assert_no_canaries("witness registration")
+            audit.keep(consumers.remove(ws2, r["id"]))
+        legacy = legacy_canary_leaks(audit.outputs, ws2)
+        audit.assert_no_canaries("witness after removal")
+    return found, legacy
+
+
+def removal_safety_problems(ws, project, rdl, audit) -> list[str]:
+    keep = audit.keep
     problems: list[str] = []
     with tempfile.TemporaryDirectory(prefix="pbzcons-removal-") as tmp:
         root = os.path.join(tmp, "ws")
@@ -154,7 +274,8 @@ def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
         ws2 = common.Workspace(root)
         ws2.private = os.path.join(tmp, "private")
         project2 = ws2.project()
-        mirror.pull(ws2, project2)
+        keep(mirror.pull(ws2, project2))
+        audit.assert_no_canaries("isolated initial pull", ws2)
 
         rep = keep(unused.report(ws2, project2))
         if not any(o["state"] == "unused" for o in rep["objects"]):
@@ -163,7 +284,11 @@ def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
         xl = os.path.join(tmp, "Finance pack.xlsx")
         make_xlsx(xl)
         keep(consumers.add(ws2, project2, xl))
+        audit.assert_no_canaries("isolated workbook add", ws2)
+        audit.graph(usage.build(ws2, project2))
+        audit.assert_no_canaries("isolated workbook registration", ws2)
         rep = keep(unused.report(ws2, project2))
+        audit.assert_no_canaries("isolated workbook refresh", ws2)
         control = next((o for o in rep["objects"]
                         if o["state"] == "unused" and o["kind"] in ("column", "measure", "table")), None)
         plan = keep(unused.remove(ws2, project2, dry_run=True))
@@ -175,76 +300,137 @@ def removal_safety_problems(ws, project, rdl, keep) -> list[str]:
         else:
             obj = usage.Obj(control["kind"], control["table"], control["name"])
             if f"{obj.kind} {obj.label()}" not in removed:
-                problems.append(f"isolated removal plan omits unused control: {obj.label()}")
+                problems.append(f"isolated removal plan omits unused control: {shown(obj.label())}")
         if {"measure [Top Unused]", "measure [Base Unused]"}.intersection(removed):
             problems.append("isolated removal plan includes an externally kept measure")
 
         rdl2 = shutil.copyfile(rdl, os.path.join(tmp, os.path.basename(rdl)))
         keep(consumers.add(ws2, project2, rdl2))
+        audit.assert_no_canaries("isolated paged report add", ws2)
         rep = keep(unused.report(ws2, project2))
+        audit.assert_no_canaries("isolated paged report refresh", ws2)
         if not (rep["analysis"] == "incomplete" and rep["scope"]["external_coverage"] == "incomplete"):
-            problems.append(f"isolated rdl gap: {rep['scope']}")
-        try:
-            unused.remove(ws2, project2, dry_run=True)
+            problems.append(f"isolated rdl gap: {shown(rep['scope'])}")
+        e = audit.refused(unused.remove, ws2, project2, dry_run=True)
+        if e is None:
             problems.append("isolated removal allowed with an opaque consumer")
-        except PbzError as e:
-            if e.code != "INCOMPLETE":
-                problems.append(f"isolated removal with gap: {e.code}")
+        elif e.code != "INCOMPLETE":
+            problems.append(f"isolated removal with gap: {shown(e.code)}")
+        audit.assert_no_canaries("isolated paged report registration", ws2)
 
     r = keep(consumers.add(ws, project, rdl))
+    audit.assert_no_canaries("paged report add", ws)
     if not (r["kind"] == "rdl" and r.get("gaps") == {"expression_query": 1}):
-        problems.append(f"rdl add: {r}")
+        problems.append(f"rdl add: {shown(r)}")
     rep = keep(unused.report(ws, project))
+    audit.assert_no_canaries("paged report refresh", ws)
     if not (rep["analysis"] == "incomplete" and rep["scope"]["external_coverage"] == "incomplete"):
-        problems.append(f"rdl gap: {rep['scope']}")
-    try:
-        unused.remove(ws, project, dry_run=True)
+        problems.append(f"rdl gap: {shown(rep['scope'])}")
+    e = audit.refused(unused.remove, ws, project, dry_run=True)
+    if e is None:
         problems.append("removal allowed with an opaque consumer")
-    except PbzError as e:
-        if e.code != "INCOMPLETE":
-            problems.append(f"removal with gap: {e.code}")
+    elif e.code != "INCOMPLETE":
+        problems.append(f"removal with gap: {shown(e.code)}")
+    audit.assert_no_canaries("paged report registration", ws)
     keep(consumers.remove(ws, r["id"]))
     return problems
 
 
-def main() -> int:
-    fails: list[str] = []
-    outputs: list = []
+def audit_witness_problems() -> list[str]:
+    """T40-5 witnesses: three leak doubles modeled on the T40-1 double. Each wraps the real
+    function; the CanaryAudit must report it in the named channel while the legacy aggregate
+    scan stays blind to it. Findings are canary indexes and channels, never captured text."""
+    problems: list[str] = []
+    found, legacy = audit_witness_findings()
+    if found or legacy:
+        problems.append(f"T40-5 control: a clean audit scenario reported {found} / legacy count {len(legacy)}")
 
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
+    real_add, real_remove, real_build = consumers.add, consumers.remove, usage.build
+    transient_name = "transient-debug.txt"
 
-    def keep(res):
-        outputs.append(res)
-        return res
+    def diagnostic_leak_add(ws_, project_, *args, **kw):
+        out = real_add(ws_, project_, *args, **kw)
+        print(f"consumer diagnostic: {CANARIES[0]}", file=sys.stderr)
+        return out
 
+    def transient_add(ws_, project_, *args, **kw):
+        out = real_add(ws_, project_, *args, **kw)
+        path = os.path.join(ws_.private, consumers.CACHE, transient_name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as h:
+            h.write(CANARIES[1])
+        return out
+
+    def transient_remove(ws_, cid):
+        path = os.path.join(ws_.private, consumers.CACHE, transient_name)
+        if os.path.exists(path):
+            os.remove(path)
+        return real_remove(ws_, cid)
+
+    def uncollected_graph_build(*args, **kw):
+        g = real_build(*args, **kw)
+        g.debug_trace = CANARIES[2]
+        return g
+
+    witnesses = (
+        (0, "diagnostic leak", "into stderr", {"add": diagnostic_leak_add}),
+        (1, "transient persistence deleted on removal", transient_name,
+         {"add": transient_add, "remove": transient_remove}),
+        (2, "uncollected result", "into usage graphs", {"build": uncollected_graph_build}),
+    )
+    for index, label, channel, doubles in witnesses:
+        with contextlib.ExitStack() as stack:
+            if "add" in doubles:
+                stack.enter_context(patch.object(consumers, "add", doubles["add"]))
+            if "remove" in doubles:
+                stack.enter_context(patch.object(consumers, "remove", doubles["remove"]))
+            if "build" in doubles:
+                stack.enter_context(patch.object(usage, "build", doubles["build"]))
+            found, legacy = audit_witness_findings()
+        if not any(m.startswith(f"canary #{index} leaked into ") and channel in m for m in found):
+            problems.append(f"T40-5 witness ({label}): the audit did not report it in {channel!r}: {found}")
+        if legacy:
+            problems.append(f"T40-5 witness ({label}): the legacy scan already saw it, so the double proves nothing")
+    return problems
+
+
+def run(audit, check) -> None:
     tmp = tempfile.mkdtemp(prefix="pbzcons-")
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
-    mirror.pull(ws, project)
+    audit.ws = ws
+
+    def keep(result):
+        audit.keep(result)
+        audit.assert_no_canaries("consumer operation result")
+        return result
+
+    keep(mirror.pull(ws, project))
+    audit.assert_no_canaries("initial pull")
     files = os.path.join(tmp, "consumer-files")
     os.makedirs(files)
 
     def state(kind, table, name):
-        g = usage.build(ws, project)
+        g = audit.graph(usage.build(ws, project))
+        audit.assert_no_canaries("usage graph refresh")
         return g.state.get(usage.key(kind, table, name))
 
     check(state("measure", "Sales", "Top Unused") == "unused", "baseline: Top Unused should start unused")
     none = keep(consumers.list_(ws, project))
-    check(none["consumers"] == [] and "none registered" in none["note"], f"empty registry: {none}")
+    check(none["consumers"] == [] and "none registered" in none["note"], f"empty registry: {shown(none)}")
     rep = keep(unused.report(ws, project))
-    check(rep["scope"]["external_coverage"].startswith("none registered"), f"coverage note: {rep['scope']}")
+    check(rep["scope"]["external_coverage"].startswith("none registered"), f"coverage note: {shown(rep['scope'])}")
 
     # ---------------------------------------------------------------- Excel
     xl = os.path.join(files, "Finance pack.xlsx")
     make_xlsx(xl)
     r = keep(consumers.add(ws, project, xl))
-    check(r["kind"] == "xlsx" and r["status"] == "ok" and r["binding"] == "model name", f"xlsx add: {r}")
-    g = usage.build(ws, project)
+    g = audit.graph(usage.build(ws, project))
+    audit.assert_no_canaries("workbook registration")
+    check(r["kind"] == "xlsx" and r["status"] == "ok" and r["binding"] == "model name", f"xlsx add: {shown(r)}")
     st = lambda k, t, n: g.state.get(usage.key(k, t, n))  # noqa: E731
     check(st("measure", "Sales", "Top Unused") == "used_external", "pivot measure not kept")
     check(st("measure", "Sales", "Base Unused") == "used_external", "dependency of a kept measure not kept")
@@ -256,44 +442,51 @@ def main() -> int:
     check(st("measure", "Sales", "Named Sales") == "unused", "the workbook's own data model counted as this model")
     rep = keep(unused.report(ws, project))
     top = next(o for o in rep["objects"] if o["name"] == "Top Unused")
-    check(top["state"] == "used_external" and top.get("consumers") == ["c1"], f"report record: {top}")
-    check(rep["scope"]["external_coverage"] == "registered consumers complete", f"scope: {rep['scope']}")
+    check(top["state"] == "used_external" and top.get("consumers") == ["c1"], f"report record: {shown(top)}")
+    check(rep["scope"]["external_coverage"] == "registered consumers complete", f"scope: {shown(rep['scope'])}")
     plan = keep(unused.remove(ws, project, dry_run=True))
-    check(not any("Top Unused" in x or "Sales Copy" in x for x in plan.get("removed", [])), f"removal plan: {plan}")
+    check(not any("Top Unused" in x or "Sales Copy" in x for x in plan.get("removed", [])), f"removal plan: {shown(plan)}")
     lin = keep(unused.lineage(ws, project, "[Top Unused]"))
-    check("used_externally" in json.dumps(lin), f"lineage shows no external use: {lin}")
-    shown = keep(consumers.show(ws, project, "c1"))
-    objs = {u["object"] for u in shown["uses"]}
-    check({"[Top Unused]", "[Sales Copy]", "Sales[Comment]"} <= objs, f"show: {sorted(objs)}")
+    check("used_externally" in json.dumps(lin), f"lineage shows no external use: {shown(lin)}")
+    show_out = keep(consumers.show(ws, project, "c1"))
+    objs = {u["object"] for u in show_out["uses"]}
+    check({"[Top Unused]", "[Sales Copy]", "Sales[Comment]"} <= objs, f"show: {shown(sorted(objs))}")
+    audit.assert_no_canaries("workbook refresh")
 
     # ---------------------------------------------------------------- thin reports, composite, queries, manual
     pbix = os.path.join(files, "Thin pbix.pbix")
     make_pbix(pbix)
     r = keep(consumers.add(ws, project, pbix))
-    check(r["kind"] == "pbix" and r["status"] == "ok", f"pbix add: {r}")
+    check(r["kind"] == "pbix" and r["status"] == "ok", f"pbix add: {shown(r)}")
     check(state("column", "Customer", "Unused Col") == "used_external", "legacy layout field (via alias) not kept")
+    audit.assert_no_canaries("pbix registration")
     r = keep(consumers.add(ws, project, make_thin_pbir(os.path.join(files, "git-export"))))
-    check(r["kind"] == "pbir" and r["status"] == "ok", f"pbir add: {r}")
+    check(r["kind"] == "pbir" and r["status"] == "ok", f"pbir add: {shown(r)}")
     check(state("column", "Orphan", "Code") == "used_external", "thin PBIR field not kept")
+    audit.assert_no_canaries("thin PBIR registration")
     r = keep(consumers.add(ws, project, make_composite(files)))
-    check(r["kind"] == "model" and r["binding"] == "composite", f"composite add: {r}")
+    check(r["kind"] == "model" and r["binding"] == "composite", f"composite add: {shown(r)}")
     check(state("column", "Sales", "DueDateKey") == "used_external", "composite model column not kept")
+    audit.assert_no_canaries("composite model registration")
     log = os.path.join(files, "queries.csv")
     with open(log, "w", encoding="utf-8", newline="") as f:
         f.write("ApplicationName,EventText\n")
         f.write(f"Microsoft Excel,\"{Q} SUMMARIZECOLUMNS('Date'[Year], \"\"v\"\", [Named Sales], "
                 f"FILTER(ALL('Customer'[Name]), 'Customer'[Name] = \"\"Zorblax Industries\"\"))\"\n")
     r = keep(consumers.add(ws, project, log))
-    check(r["kind"] == "queries" and r["coverage"] == "observed", f"queries add: {r}")
+    check(r["kind"] == "queries" and r["coverage"] == "observed", f"queries add: {shown(r)}")
     check(state("measure", "Sales", "Named Sales") == "used_external", "query-log measure not kept")
+    audit.assert_no_canaries("query registration")
     r = keep(consumers.add(ws, project, objects=["'Customer'[SortOrder]", "[No Such Measure]"], label="Board pack"))
-    check(r["kind"] == "manual", f"manual add: {r}")
+    check(r["kind"] == "manual", f"manual add: {shown(r)}")
     rep = keep(unused.report(ws, project))
     left = [o for o in rep["objects"] if o["state"] == "unused" and o["kind"] in ("column", "measure", "table")]
-    check(not left, f"objects still unused after every consumer: {left}")
+    check(not left, f"objects still unused after every consumer: {shown(left)}")
     lst = keep(consumers.list_(ws, project))
     man = next(c for c in lst["consumers"] if c["kind"] == "manual")
-    check(man.get("unresolved") == 1, f"manual unresolved count: {man}")
+    check(man.get("unresolved") == 1, f"manual unresolved count: {shown(man)}")
+    audit.assert_no_canaries("manual registration and refresh")
+
     def registry_snapshot():
         # The registry file and every file and directory of the private consumer cache, by content.
         snap = {}
@@ -313,19 +506,21 @@ def main() -> int:
 
     before = registry_snapshot()
     check("registry" in before, "the registry is missing before the refused adds")
-    try:
-        consumers.add(ws, project, pbix)
+    e = audit.refused(consumers.add, ws, project, pbix)
+    if e is None:
         check(False, "duplicate consumer accepted")
-    except PbzError as e:
-        check(e.code == "NAME_TAKEN", f"duplicate: {e.code}")
+    else:
+        check(e.code == "NAME_TAKEN", f"duplicate: {shown(e.code)}")
     check(registry_snapshot() == before, "a refused duplicate consumer changed the registry or the cache")
+    audit.assert_no_canaries("duplicate refusal")
     before = registry_snapshot()
-    try:
-        consumers.add(ws, project, os.path.join(ws.mirror, "Parity.Report"))
+    e = audit.refused(consumers.add, ws, project, os.path.join(ws.mirror, "Parity.Report"))
+    if e is None:
         check(False, "mirror registered as a consumer")
-    except PbzError as e:
-        check(e.code == "BAD_REQUEST", f"mirror consumer: {e.code}")
+    else:
+        check(e.code == "BAD_REQUEST", f"mirror consumer: {shown(e.code)}")
     check(registry_snapshot() == before, "a refused mirror consumer changed the registry or the cache")
+    audit.assert_no_canaries("refused registrations")
 
     # ---------------------------------------------------------------- missing coverage blocks removal
     rdl = os.path.join(files, "Paged.rdl")
@@ -340,7 +535,7 @@ def main() -> int:
                 "<DataSet Name='b'><Query><DataSourceName>ds</DataSourceName><CommandText>=Code.BuildQuery()</CommandText></Query>"
                 "</DataSet></DataSets><ReportParameters><ReportParameter Name='p'><DefaultValue><Values><Value>Glimmerfen</Value>"
                 "</Values></DefaultValue></ReportParameter></ReportParameters></Report>")
-    for problem in removal_safety_problems(ws, project, rdl, keep):
+    for problem in removal_safety_problems(ws, project, rdl, audit):
         check(False, problem)
 
     real_remove = unused.remove
@@ -349,12 +544,11 @@ def main() -> int:
         out = real_remove(ws_, project_, *args, **kw)
         return {"removed": []}
 
-    unused.remove = empty_plan_double
-    try:
-        witness_problems = removal_safety_problems(ws, project, rdl, keep)
-    finally:
-        unused.remove = real_remove
+    with patch.object(unused, "remove", side_effect=empty_plan_double):
+        witness_problems = removal_safety_problems(ws, project, rdl, audit)
     check(bool(witness_problems), "T40-1 witness: removal safety accepts an always-empty plan")
+    for problem in audit_witness_problems():
+        check(False, problem)
     scan = os.path.join(files, "scan.json")
     with open(scan, "w", encoding="utf-8") as f:
         json.dump({"workspaces": [{"id": "w1", "users": [{"emailAddress": "zara.secret@example.com"}],
@@ -362,39 +556,43 @@ def main() -> int:
                                    "reports": [{"id": "R-1", "datasetId": "D1", "name": "Thin pbix"},
                                                {"id": "R-2", "datasetId": "D1", "name": "Mystery"}]}]}, f)
     r = keep(consumers.add(ws, project, scan))
-    check(r["kind"] == "scan", f"scan add: {r}")
+    check(r["kind"] == "scan", f"scan add: {shown(r)}")
     lst = keep(consumers.list_(ws, project))
     sc = next(c for c in lst["consumers"] if c["kind"] == "scan")
     check(sc.get("gaps") == {"service_report": 1} and lst["coverage"] == "incomplete",
-          f"scanner gaps (R-1 is covered by the pbix): {sc}")
+          f"scanner gaps (R-1 is covered by the pbix): {shown(sc)}")
+    audit.assert_no_canaries("scanner registration")
     keep(consumers.remove(ws, sc["id"]))
     rep = keep(unused.report(ws, project))
-    check(rep["analysis"] == "complete", f"coverage back after removing the gaps: {rep['analysis']}")
+    check(rep["analysis"] == "complete", f"coverage back after removing the gaps: {shown(rep['analysis'])}")
     gone = os.path.join(files, "gone.xlsx")
     make_xlsx(gone)
     r = keep(consumers.add(ws, project, gone))
+    audit.assert_no_canaries("missing workbook registration")
     os.remove(gone)
     rep = keep(unused.report(ws, project))
     check(rep["analysis"] == "incomplete", "a missing consumer file did not block the analysis")
+    audit.assert_no_canaries("missing workbook refresh")
     keep(consumers.remove(ws, r["id"]))
     bad = os.path.join(files, "broken.xlsx")
     with open(bad, "w", encoding="utf-8") as f:
         f.write("Zorblax Industries is not a workbook")
     r = keep(consumers.add(ws, project, bad))
-    check(r["status"] == "unreadable" and r.get("error") and "Zorblax" not in json.dumps(r), f"broken file: {r}")
+    check(r["status"] == "unreadable" and r.get("error") and "Zorblax" not in json.dumps(r), f"broken file: {shown(r)}")
     check(keep(unused.report(ws, project))["analysis"] == "incomplete", "an unreadable consumer did not block the analysis")
+    audit.assert_no_canaries("broken workbook refresh")
     keep(consumers.remove(ws, r["id"]))
 
     # ---------------------------------------------------------------- rename warning, guard
     rn = keep(rename.rename(ws, project, "measure", "Sales Copy", "Sales Copy 2"))
     check(any(w["code"] == "USED_EXTERNALLY" and "c1" in w["consumers"] for w in rn.get("warnings", [])),
-          f"rename of an externally used measure did not warn: {rn}")
+          f"rename of an externally used measure did not warn: {shown(rn)}")
     gw = os.path.join(tmp, "realws")
     os.makedirs(os.path.join(gw, ".pbz"))
     open(os.path.join(gw, "Real.pbip"), "w").close()
     reg_path = guard.norm(os.path.join(gw, ".pbz", "consumers.json"))
     why = guard.check_write(reg_path, "Write", {"file_path": reg_path, "content": "{}"}, guard.norm(gw))
-    check(why == "consumers", f"guard let an agent edit the consumer registry: {why}")
+    check(why == "consumers", f"guard let an agent edit the consumer registry: {shown(why)}")
 
     # ---------------------------------------------------------------- discovery (connection parts only)
     share = os.path.join(files, "share")
@@ -421,23 +619,37 @@ def main() -> int:
     d = keep(consumers.discover(ws, project, share))
     cands = {c["path"]: c["match"] for c in d["candidates"]}
     check(cands == {"Team pack.xlsx": "model name", "sub/paged2.rdl": "model name", "git/Thin.Report": "model name",
-                    "sub/byid.pbix": "dataset id (unverified)"} and d["other"] == 1, f"discover: {d}")
+                    "sub/byid.pbix": "dataset id (unverified)"} and d["other"] == 1, f"discover: {shown(d)}")
     d = keep(consumers.discover(ws, project, share, add_matches=True))
-    check(len(d.get("added", [])) == 3, f"discover --register: {d}")
+    check(len(d.get("added", [])) == 3, f"discover --register: {shown(d)}")
+    audit.assert_no_canaries("discovery registration")
     d = keep(consumers.discover(ws, project, share))
     check(all(c.get("registered") for c in d["candidates"] if c["match"] == "model name") and "added" not in d,
-          f"rediscover: {d}")
+          f"rediscover: {shown(d)}")
 
     # ---------------------------------------------------------------- canaries
-    blobs = [json.dumps(outputs, ensure_ascii=False)]
+    audit.assert_no_canaries("final aggregate")
+    blobs = [json.dumps(audit.outputs, ensure_ascii=False)]
     for base in (os.path.join(ws.private, consumers.CACHE), os.path.join(root, ".pbz"), ws.mirror):
         for cur, _d, fs in os.walk(base):
             for fn in fs:
                 with open(os.path.join(cur, fn), encoding="utf-8", errors="replace") as h:
                     blobs.append(h.read())
     text = "\n".join(blobs)
-    for c in CANARIES:
-        check(c not in text, f"canary leaked: {c}")
+    for i, c in enumerate(CANARIES):
+        check(c not in text, f"canary #{i} leaked in final aggregate")
+
+
+def main() -> int:
+    fails = []
+
+    def check(cond, msg):
+        if not cond:
+            fails.append(msg)
+
+    audit = CanaryAudit(check)
+    with audit.capture():
+        run(audit, check)
 
     if fails:
         print("\n".join("FAIL " + f for f in fails))

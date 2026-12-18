@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -39,6 +40,13 @@ VISUAL = {
          "queryRef": "Sales.Copy"}
     ]}}}}
 }
+
+
+def _visual_path_token(detail: str) -> str:
+    """The whitespace/punctuation-delimited token in `detail` naming visual.json."""
+    tokens = [t for t in re.split(r"[\s,;:'\"()\[\]{}<>]+", detail) if "visual.json" in t]
+    assert tokens, detail
+    return tokens[0]
 
 
 def _bytes(root: str) -> dict[str, bytes]:
@@ -196,7 +204,11 @@ class ConsolidateAtomicTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(ws, project, "Copy", "Keep")
         self.assertEqual(caught.exception.code, "REFUSED")
+        # Diagnostic paths are forward-slash by contract (consolidate normalizes
+        # them before reporting), so the raw assertion is intentional, not a
+        # Windows oversight; the extracted path token must carry no backslash.
         self.assertIn("v_broken/visual.json", caught.exception.detail)
+        self.assertNotIn("\\", _visual_path_token(caught.exception.detail))
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_merge_dry_run_unchanged(self):
@@ -235,7 +247,10 @@ class ConsolidateAtomicTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             consolidate.calc_group(ws, project, measures=["[A YTD]", "[B YTD]", "[C YTD]"], name="Time Variants")
         self.assertEqual(caught.exception.code, "REFUSED")
+        # Forward-slash diagnostic contract, as above: raw path, no backslash
+        # in the extracted visual.json path token.
         self.assertIn("v_broken/visual.json", caught.exception.detail)
+        self.assertNotIn("\\", _visual_path_token(caught.exception.detail))
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).glob("consolidate-*.check.json")), [])
 
@@ -246,7 +261,9 @@ class ConsolidateAtomicTests(unittest.TestCase):
             consolidate.calc_group(ws, project, measures=["[A YTD]", "[B YTD]", "[C YTD]"], name="Time Variants")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertNotIsInstance(caught.exception, OSError)
+        # Forward-slash diagnostic contract, as above.
         self.assertIn("v_bad/visual.json", caught.exception.detail)
+        self.assertNotIn("\\", _visual_path_token(caught.exception.detail))
         self.assertEqual(_bytes(ws.mirror), before)
 
     def test_calc_group_dry_run_unchanged(self):

@@ -153,22 +153,59 @@ class QualifyRunValidationTests(unittest.TestCase):
             self.assertEqual(calls[0][3], "SUM(Sales[Amount])")
         self.assertEqual(self._tree_bytes(self.ws.mirror), before)
 
-    def test_passing_candidate_validation_writes(self):
+    def _recording_candidate(self, status, calls):
+        def candidate(*args):
+            calls.append(args)
+            return {"status": status}
+
+        return candidate
+
+    def _assert_candidate_invoked_once(self, calls):
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], (self.ws, self.project))
+        self.assertEqual(calls[0][2].name, "Qual Target")
+        self.assertEqual(calls[0][3], "SUM(Sales[Amount])")
+
+    def test_passing_candidate_invoked_and_done_compile_disclosed(self):
+        # Candidate invocation plus post-write compile disclosure: a PASS
+        # candidate is compiled exactly once before the write, and a DONE
+        # post-write compile note is reported with its counts.
         self._insert_measure("Qual Target", "SUM([Amount])", "10000000-0000-0000-0000-0000000001a3")
+        calls, note_calls = [], []
+        counts = {"PASS": 2, "ERROR": 1}
+
+        def done_note(*args):
+            note_calls.append(args)
+            return {"status": "DONE", "counts": counts}
+
         with self._closed_desktop(), patch.object(
-            rewrite, "compile_candidate", return_value={"status": "PASS"}, create=True
-        ):
+            rewrite, "compile_candidate",
+            side_effect=self._recording_candidate("PASS", calls), create=True
+        ), patch.object(rewrite, "compile_note", side_effect=done_note, create=True):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
+        self._assert_candidate_invoked_once(calls)
+        self.assertEqual(len(note_calls), 1)
+        self.assertEqual(note_calls[0][:2], (self.ws, self.project))
         self.assertEqual(out["result"], "CHANGED")
+        self.assertEqual(out["compile"], "DONE")
+        self.assertEqual(out["compile_counts"], counts)
         self.assertEqual(self._model().measure("Qual Target").expression.strip(), "SUM(Sales[Amount])")
 
-    def test_unavailable_validation_proceeds_and_reports_not_compiled(self):
+    def test_not_run_candidate_invoked_and_not_compiled_disclosed(self):
+        # Candidate invocation plus post-write compile disclosure: a NOT_RUN
+        # candidate verdict is still obtained exactly once, the write proceeds,
+        # and unavailable compilation is disclosed as NOT_COMPILED.
         self._insert_measure("Qual Target", "SUM([Amount])", "10000000-0000-0000-0000-0000000001a2")
+        calls = []
         with self._closed_desktop(), patch.object(
-            rewrite, "compile_candidate", return_value={"status": "NOT_RUN"}, create=True
+            rewrite, "compile_candidate",
+            side_effect=self._recording_candidate("NOT_RUN", calls), create=True
         ):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
+        self._assert_candidate_invoked_once(calls)
         self.assertEqual(out["result"], "CHANGED")
+        self.assertEqual(out["compile"], "NOT_COMPILED")
+        self.assertNotIn("compile_counts", out)
         self.assertEqual(self._model().measure("Qual Target").expression.strip(), "SUM(Sales[Amount])")
 
 

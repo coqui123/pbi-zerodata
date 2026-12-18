@@ -247,6 +247,7 @@ class FollowupAuthorTests(unittest.TestCase):
         with open(path, encoding="utf-8") as handle:
             doc = json.load(handle)
         padded = next(item for item in doc["measures"] if item["name"] == "Padded")
+        padded_expression = padded["expression"]
         self.assertFalse(padded["expression"].startswith("\t"))
         self.assertIn("SUM(Sales[Amount])", padded["expression"])
         doc["measures"].append(dict(padded))
@@ -266,8 +267,21 @@ class FollowupAuthorTests(unittest.TestCase):
         updated = scripts.apply(self.ws, self.project, path)
         self.assertEqual(updated["result"], "CHANGED")
         self.assertEqual(updated["measures"], ["Total Sales"])
+        # A CHANGED report alone proves nothing: only the Sales table file may
+        # differ in the mirror, and re-export must read back the exact edited
+        # expression with Padded unchanged (a report-only apply fails here).
+        after = _bytes(self.project.mirror_model)
+        changed_files = {name for name in set(before) | set(after)
+                         if before.get(name) != after.get(name)}
+        self.assertEqual(changed_files,
+                         {os.path.join("definition", "tables", "Sales.tmdl")})
         again = scripts.export(self.ws, self.project, path)
         self.assertGreater(again["measures"], 0)
+        with open(path, encoding="utf-8") as handle:
+            exported_doc = json.load(handle)
+        by_name = {item["name"]: item["expression"] for item in exported_doc["measures"]}
+        self.assertEqual(by_name["Total Sales"], "SUM(Sales[Amount]) + 0")
+        self.assertEqual(by_name["Padded"], padded_expression)
         quiet = scripts.apply(self.ws, self.project, path)
         self.assertEqual(quiet["result"], "NOTHING_TO_CHANGE")
 
