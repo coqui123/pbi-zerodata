@@ -223,8 +223,42 @@ class MirrorReaderLinks(unittest.TestCase):
         self.assertTrue(_reader_bypasses("open(path, encoding='utf-8')"))
         self.assertFalse(_reader_bypasses("read_definition_text(path)"))
         self.assertFalse(_reader_bypasses("read_text_checked(path, root=root)"))
-        self.assertFalse(_reader_bypasses("open(path, 'rb')"))
+        self.assertTrue(_reader_bypasses("open(path, 'rb')"))
         self.assertFalse(_reader_bypasses("open(path, encoding='utf-8')  # pbz-allow-open: packaged rules file"))
+
+    def test_scan_is_structural(self):
+        # T26-2: AST scanner fixtures. Each flagged form evaded or was
+        # misjudged by the substring scanner.
+        flagged = [
+            "open(path, 'rb')",
+            "open(path,\n     encoding='utf-8')",
+            "s = 'pbz-allow-open: x'; open(path, encoding='utf-8')",
+            "a = open(p1, encoding='utf-8'); b = open(p2, encoding='utf-8')  # pbz-allow-open: packaged rules file",
+            "from .common import read_text as rt\nrt(path)",
+            "f = open",
+            "list(map(read_text, paths))",
+            "import io\nio.open(path, encoding='utf-8')",
+            "os.open(path, os.O_RDONLY)",
+            "os.fdopen(fd)",
+            "open(path, mode)",
+            "Path(path).open()",
+            "def broken(:",
+        ]
+        for source in flagged:
+            with self.subTest(source=source, expected="flagged"):
+                self.assertTrue(_reader_bypasses(source), source)
+        clean = [
+            "open(path, 'wb')",
+            "open(path, 'w', encoding='utf-8')",
+            "os.fdopen(fd, 'wb')",
+            "read_definition_text(path)",
+            "x = read_checked(path, root=root)",
+            "with open(path, encoding='utf-8') as f:  # pbz-allow-open: packaged rules file\n    pass",
+            "# read_definition_text( mentioned in a comment only\nx = 1",
+        ]
+        for source in clean:
+            with self.subTest(source=source, expected="clean"):
+                self.assertFalse(_reader_bypasses(source), source)
 
     def test_preview_and_page_load_refuse_hardlink(self):
         from pathlib import Path
