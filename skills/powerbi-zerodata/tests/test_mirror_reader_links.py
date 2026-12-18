@@ -335,9 +335,12 @@ def _reader_hits(text: str) -> list[tuple]:
 
     Trust contract: a checked attribute is trusted only on an untainted Name
     or a dotted chain rooted at an untainted Name; a bare checked name is
-    trusted only when imported as a checked helper and not shadowed.
-    Reflection and dynamic access (getattr, globals mutation) are out of
-    scope for this scanner.
+    trusted when imported as a checked helper and not shadowed, and an
+    unresolved bare checked spelling is also accepted by the scanner
+    (helper presence in gated modules is asserted separately by
+    _calls_helper). Reflection, dynamic access (getattr, globals mutation),
+    and reader primitives outside the flagged name set are out of scope for
+    this scanner.
     """
     text = textwrap.dedent(text)
     try:
