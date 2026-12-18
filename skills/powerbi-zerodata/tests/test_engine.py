@@ -6978,6 +6978,32 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_hex_canary_matching_is_case_insensitive(self):
+        from canary_scan import redact
+        tokens = [('7f' + '3a' + '2').upper(), ('5b' + '9d' + '1').upper(),
+                  '7F' + '3a' + '2', '5B' + '9d' + '1']
+        for token in tokens:
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertFalse(result['ok'])
+                    self.assertTrue(result['completed'])
+                    self.assertEqual(result['failures'][0]['reason'], 'canary')
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix <<REDACTED>> suffix')
+        embedded = 'a' + tokens[0] + 'b'
+        out_of_class = ('7f' + '3a' + '5').upper()
+        for token in (embedded, out_of_class):
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertTrue(result['ok'])
+                    self.assertTrue(result['completed'])
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix ' + token + ' suffix')
+
     def test_canary_fails_shard_without_engine_and_aggregate(self):
         import copy
         import ci_equivalence
