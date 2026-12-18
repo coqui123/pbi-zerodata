@@ -29,6 +29,12 @@ KNOWN = {
     # phase-diagnostic plus working-tree-label pre-commit.
     "526a1caba9a383ecda33ac147be527359c41b141f07574cb2ccb43c06bdb0906",
     "ba9bfb9d68725cd4eb262b2ca602b0626ab4d495c914eb0e8b8d40e3dfdefde1",
+    # Hosted Windows checkouts materialize hooks with CRLF (text=auto), so
+    # LF and CRLF digests of base and current shipped hooks are both known.
+    "4d2042b3fc75a705e121a135876751e7cdec00540dda54a78c6c75274407af94",  # base pre-commit CRLF
+    "d6245989a8964efcf6b1cc9e8eaf31ef0521ab506a55ac1781b00fa9db169410",  # base pre-push CRLF
+    "01c3264afcc9baa5772ac26af556cc436588a963719580e09ad0d137dfd6e61b",  # current pre-commit CRLF
+    "bc17b3c8c70228940ecfbc23dd5a5a3498b412b8dd135ec71ec9dd1ee0c0e2cd",  # current pre-push CRLF
 }
 
 

@@ -2920,7 +2920,8 @@ class LifecycleReportTests(unittest.TestCase):
             self.assertFalse(report["passed"])
             self.assertEqual(
                 report["tests"],
-                [{"id": i, "outcome": "passed"}
+                [{"id": i, "outcome": "passed",
+                  "execution_status": "recorded"}
                  for i in run_posix.REQUIRED_IDS])
             self.assertEqual(report["error"],
                              "shim cleanup failed: rmtree boom")
