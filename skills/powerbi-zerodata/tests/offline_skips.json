@@ -198,6 +198,10 @@
     "reason": "POSIX shell drain probe"
    },
    {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_33_posix_readline_deadline_bounds_stall_eof_and_cleanup",
+    "reason": "POSIX readiness helper"
+   },
+   {
     "test": "__main__.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable",
     "reason": "needs a non-root POSIX process so journal read permission is enforced"
    }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,18 @@ from pbz.common import PbzError  # noqa: E402
 def _visual(name, y=0):
     return {"name": name, "position": {"x": 0, "y": y, "z": 0, "width": 100, "height": 40, "tabOrder": 0},
             "visual": {"visualType": "card"}}
+
+
+def _visual_path_token(detail: str) -> str:
+    """The whitespace/punctuation-delimited token in `detail` naming v_next/visual.json.
+
+    Scoped to the v_next token specifically, so another visual.json path in
+    the same detail cannot satisfy (or mask) the separator check.
+    """
+    tokens = [t for t in re.split(r"[\s,;:'\"()\[\]{}<>]+", detail)
+              if "v_next" in t and "visual.json" in t]
+    assert tokens, detail
+    return tokens[0]
 
 
 def _bytes(root: str) -> dict[str, bytes]:
@@ -149,7 +162,11 @@ class ComponentsAtomicTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             components.copy_page(ws, project, "Page", "Copy")
         self.assertEqual(caught.exception.code, "REFUSED")
-        self.assertIn("v_next/visual.json", caught.exception.detail.replace("\\", "/"))
+        # Diagnostic paths are forward-slash by contract (components normalizes
+        # them before reporting); the extracted path token must carry no
+        # backslash, so this does not silently tolerate a separator regression.
+        self.assertIn("v_next/visual.json", caught.exception.detail)
+        self.assertNotIn("\\", _visual_path_token(caught.exception.detail))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
 

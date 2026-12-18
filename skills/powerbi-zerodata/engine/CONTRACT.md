@@ -49,6 +49,7 @@ found", "doesn't exist", "not found", "failed to resolve" -> UNKNOWN_OBJECT; "ca
 "type mismatch", "of type" -> TYPE_MISMATCH or CONVERSION; "circular dependency" -> CIRCULAR;
 "duplicate value" -> DUPLICATE_KEY; timeout -> TIMEOUT; socket/connection -> ENGINE_UNAVAILABLE).
 Anything unrecognized -> OTHER.
+Among ENGINE_UNAVAILABLE (transport/socket), UNKNOWN_OBJECT, and TYPE_MISMATCH/CONVERSION, precedence is ENGINE_UNAVAILABLE first, then UNKNOWN_OBJECT, then TYPE_MISMATCH/CONVERSION; the order patterns are listed above is not precedence.
 
 The raw exception text is appended to `private_dir\logs\engine.log` as
 `<log_id>\t<base64(DPAPI(utf8 text))>` and only the `log_id` is returned.

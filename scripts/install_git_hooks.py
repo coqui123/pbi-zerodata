@@ -20,6 +20,21 @@ KNOWN = {
     "5ae2b12c872881f0dc7e0eba43efb7f6afffb8ea189d4401faf6f0344baa057a",
     "8e473fe563a3328033763cdf5b5670a557746765aa8a21fae3eea62e1a790523",
     "942acbd400b0fad2be01ee84ee7a4b6c52eb7d2b16cde8703ab68b3ebaafa944",
+    # R08-8/R09-4: base shipped hooks, then the phase-diagnostic hooks.
+    "260c6477be7f69e2ec8ef7ef641ac2166758193569e064fabd44bf5cf4891ae4",
+    "ee4de5dcf8d7fe076883ca2d255c45b5b033a1b4ca06d19b00275446042cf037",
+    "c598635ac66b73a1fd5ecdac3a3d4dc7dcc1eda98323e63f7d643af15f0df795",
+    "d2d2d7c95241d4cbfb46d24bf8cc689667bcb7f5a0677cd69cae8d35380671af",
+    # Absorb of main into PKG-T2-04: main shipped pre-commit, then the merged
+    # phase-diagnostic plus working-tree-label pre-commit.
+    "526a1caba9a383ecda33ac147be527359c41b141f07574cb2ccb43c06bdb0906",
+    "ba9bfb9d68725cd4eb262b2ca602b0626ab4d495c914eb0e8b8d40e3dfdefde1",
+    # Hosted Windows checkouts materialize hooks with CRLF (text=auto), so
+    # LF and CRLF digests of base and current shipped hooks are both known.
+    "4d2042b3fc75a705e121a135876751e7cdec00540dda54a78c6c75274407af94",  # base pre-commit CRLF
+    "d6245989a8964efcf6b1cc9e8eaf31ef0521ab506a55ac1781b00fa9db169410",  # base pre-push CRLF
+    "01c3264afcc9baa5772ac26af556cc436588a963719580e09ad0d137dfd6e61b",  # current pre-commit CRLF
+    "bc17b3c8c70228940ecfbc23dd5a5a3498b412b8dd135ec71ec9dd1ee0c0e2cd",  # current pre-push CRLF
 }
 
 

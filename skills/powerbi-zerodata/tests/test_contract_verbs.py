@@ -622,7 +622,7 @@ class ContractVerbTests(unittest.TestCase):
             response = {"ok": True, "verb": "probe", "table": "Sales", "rows_bucket": "1-9",
                         "columns": [valid, bad]}
             with patch.object(engine, "ENGINE_EXE", __file__), patch.object(engine.subprocess, "run",
-                    return_value=SimpleNamespace(stdout=json.dumps(response).encode())):
+                    return_value=SimpleNamespace(stdout=json.dumps(response).encode(), returncode=0)):
                 out = engine.call("probe", req)
             self.assertEqual(out["columns"], [valid])
             strict = engine._project("probe", response, {**req, "disclosure": "strict"})

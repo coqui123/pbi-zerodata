@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from unittest.mock import patch
@@ -81,6 +83,209 @@ def _public_budget(private_root: str, workspace: str) -> int:
         return 0
     doc = json.loads(path.read_text(encoding="utf-8"))
     return int(doc.get("snapshot_queries") or 0)
+
+
+# POSIX child helpers: children run with start_new_session=True and binary pipes,
+# so the leader pid is the process group id. Signaling goes through os.killpg only.
+def _spawn_state(proc) -> dict:
+    return {"pgid": proc.pid, "signaling_disabled": False, "done": False,
+            "output": b"", "stderr": b"", "errors": [], "limitations": []}
+
+
+def _proc_stat_fields(pid: int):
+    """Fields after the command name in /proc/<pid>/stat: state, ppid, pgrp, ..."""
+    with open(f"/proc/{pid}/stat", "rb") as handle:
+        stat = handle.read()
+    return stat[stat.rfind(b")") + 2:].split()
+
+
+def _live_group_members(pgid: int):
+    """Pids in the group that are not zombies, or None when /proc is unavailable."""
+    if not os.path.isdir("/proc/self"):
+        return None
+    live = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            fields = _proc_stat_fields(int(name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if int(fields[2]) == pgid and fields[0] not in (b"Z", b"X"):
+            live.append(int(name))
+    return live
+
+
+def _scan_group(pgid: int, timeout: float):
+    deadline = time.monotonic() + timeout
+    while True:
+        members = _live_group_members(pgid)
+        if not members or time.monotonic() >= deadline:
+            return members
+        time.sleep(0.02)
+
+
+def _drain_pipes(proc, state, timeout):
+    """Read stdout and stderr to EOF or the deadline; never reaps."""
+    import select
+
+    deadline = time.monotonic() + timeout
+    open_fds = {}
+    for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if stream is not None and not stream.closed:
+            open_fds[stream.fileno()] = name
+    data = {"stdout": b"", "stderr": b""}
+    while open_fds:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select(list(open_fds), [], [], remaining)
+        for fd in ready:
+            chunk = os.read(fd, 65536)
+            if chunk:
+                data[open_fds[fd]] += chunk
+            else:
+                del open_fds[fd]
+    state["output"] += data["stdout"]
+    state["stderr"] += data["stderr"]
+    return data["stdout"], data["stderr"], not open_fds
+
+
+def _anchor_lost(state, message):
+    state["signaling_disabled"] = True
+    state["errors"].append(message)
+
+
+def _reap(proc, state):
+    """Kill the child's process group, prove termination, and reap the leader once."""
+    if state["done"]:
+        return state
+    errors = state["errors"]
+    pgid = state["pgid"]
+    if proc.returncode is not None and not state["signaling_disabled"]:
+        _anchor_lost(state, f"anchor lost: leader {proc.pid} was reaped (returncode {proc.returncode})"
+                            f" before group cleanup, so pgid {pgid} no longer names it")
+    cleared = False
+    # eof keeps the last drain result, so a final unsuccessful drain is reported
+    # in the finally block even when a later scan raises or killpg finds no group.
+    eof = None
+    try:
+        if not state["signaling_disabled"]:
+            members = None
+            for round_no in (1, 2):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError as exc:
+                    _anchor_lost(state, f"identity failure: killpg round {round_no} found no group {pgid}: {exc!r}")
+                    break
+                eof = _drain_pipes(proc, state, 5)[2]
+                members = _scan_group(pgid, 2)
+                if members is None and "member scan unavailable" not in state["limitations"]:
+                    state["limitations"].append("member scan unavailable")
+                if eof and not members:
+                    cleared = True
+                    break
+            else:
+                if members:
+                    errors.append(f"cleanup incomplete: live members {members} of group {pgid} after two SIGKILL rounds")
+    except Exception as exc:
+        cleared = False
+        errors.append(f"cleanup step failed for group {pgid}: {exc!r}")
+    finally:
+        if eof is False:
+            errors.append(f"cleanup incomplete: drain timeout, pipes of group {pgid} not at EOF")
+        state["signaling_disabled"] = True
+        for name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, name)
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError as exc:
+                    errors.append(f"closing {name} of leader {proc.pid} failed: {exc!r}")
+        try:
+            proc.wait(timeout=5)
+            waited = True
+        except Exception as exc:
+            waited = False
+            errors.append(f"cleanup incomplete: leader {proc.pid} not reaped within 5s: {exc!r}")
+    state["done"] = cleared and waited
+    return state
+
+
+def _readline_deadline(proc, state, timeout) -> str:
+    """One stdout line including its newline, or an AssertionError after cleanup."""
+    import select
+
+    deadline = time.monotonic() + timeout
+    fd = proc.stdout.fileno()
+    line = b""
+    reason = None
+    while not line.endswith(b"\n"):
+        if len(line) >= 4096:
+            reason = "line cap of 4096 bytes"
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            reason = "timeout"
+            break
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            continue
+        chunk = os.read(fd, 1)
+        if not chunk:
+            reason = "EOF"
+            break
+        line += chunk
+    state["output"] += line
+    if reason is None:
+        return line.decode("utf-8", "replace")
+    try:
+        _reap(proc, state)
+    except Exception as exc:
+        state["errors"].append(f"cleanup raised: {exc!r}")
+    raise AssertionError(
+        f"readline {reason} after {timeout}s: partial stdout {line!r}; "
+        f"stderr tail {state['stderr'][-2048:]!r}; cleanup errors {state['errors']!r}"
+    )
+
+
+def _observe_leader_exit(proc, state, timeout):
+    """Wait for the leader to exit without reaping it, so its pgid stays reserved."""
+    deadline = time.monotonic() + timeout
+    waitid = getattr(os, "waitid", None)
+    if waitid is None and not os.path.isdir("/proc/self"):
+        raise AssertionError(f"cannot observe leader {proc.pid} exit: neither os.waitid nor /proc is available")
+    while True:
+        if waitid is not None:
+            try:
+                info = waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError as exc:
+                _anchor_lost(state, f"identity failure: waitid lost leader {proc.pid}: {exc!r}")
+                raise AssertionError(f"leader {proc.pid} anchor lost: {state['errors']!r}") from exc
+            if info is not None and info.si_pid == proc.pid:
+                return
+        else:
+            try:
+                if _proc_stat_fields(proc.pid)[0] == b"Z":
+                    return
+            except (FileNotFoundError, ProcessLookupError) as exc:
+                _anchor_lost(state, f"identity failure: /proc entry of leader {proc.pid} gone before reap: {exc!r}")
+                raise AssertionError(f"leader {proc.pid} anchor lost: {state['errors']!r}") from exc
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"leader {proc.pid} did not exit within {timeout}s; stdout {state['output']!r}; "
+                f"stderr tail {state['stderr'][-2048:]!r}"
+            )
+        time.sleep(0.01)
+
+
+def _finish_child(proc, state, failure):
+    """Reap in a finally block: cleanup errors fail the test, keeping any original failure."""
+    _reap(proc, state)
+    if state["errors"]:
+        if failure is None:
+            raise AssertionError(f"child cleanup failed: {state['errors']!r}")
+        raise AssertionError(f"{failure}\nchild cleanup failed: {state['errors']!r}") from failure
 
 
 class SnapshotStoreTests(unittest.TestCase):
@@ -2553,6 +2758,7 @@ with ExitStack() as stack:
         options = {"pass_fds": (1,)}
         verb = "snapshot-save"
         child = Mock()
+        child.returncode = 0
         with patch.object(engine, "ENGINE_EXE", sys.executable), \
              patch.object(engine.subprocess, "Popen", return_value=child) as start:
             for queries in ([{"id": "q1", "result": "SAVED"}], []):
@@ -2664,23 +2870,316 @@ with ExitStack() as stack:
         lock = self.pending / "different.lock"
         # Keep the documented descriptor open in the shell until stdin closes.
         probe = 'exec 9<"$1" && flock -n 9'
-        with subprocess.Popen(
+        holder = subprocess.Popen(
             ["sh", "-c", probe + ' && { printf "held\n"; read release; }', "drain", str(lock)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as holder:
-            ready = holder.stdout.readline()
-            try:
-                self.assertEqual(ready, "held\n")
-                contender = subprocess.run(
-                    ["sh", "-c", probe, "drain", str(lock)], capture_output=True, timeout=5,
-                )
-                self.assertNotEqual(contender.returncode, 0)
-            finally:
-                holder.communicate("\n", timeout=5)
-        contender = subprocess.run(
-            ["sh", "-c", probe, "drain", str(lock)], capture_output=True, timeout=5,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
-        self.assertEqual(contender.returncode, 0, contender.stderr)
+        state = _spawn_state(holder)
+        failure = None
+        try:
+            self.assertEqual(_readline_deadline(holder, state, 5), "held\n")
+            contender = subprocess.run(
+                ["sh", "-c", probe, "drain", str(lock)], capture_output=True, timeout=5,
+            )
+            self.assertNotEqual(contender.returncode, 0)
+            try:
+                holder.stdin.write(b"\n")
+                holder.stdin.flush()
+                holder.stdin.close()
+            except OSError as exc:
+                raise AssertionError(
+                    f"graceful release of drain holder failed: {exc!r}; stdout {state['output']!r}"
+                ) from exc
+            holder.stdin = None
+            _observe_leader_exit(holder, state, 5)
+            _, _, eof = _drain_pipes(holder, state, 5)
+            self.assertTrue(eof, f"drain holder pipes still open 5s after release: stdout {state['output']!r}, "
+                                 f"stderr {state['stderr']!r}")
+            contender = subprocess.run(
+                ["sh", "-c", probe, "drain", str(lock)], capture_output=True, timeout=5,
+            )
+            self.assertEqual(contender.returncode, 0, contender.stderr)
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            _finish_child(holder, state, failure)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX readiness helper")
+    def test_case_33_posix_readline_deadline_bounds_stall_eof_and_cleanup(self):
+        module = __name__
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        tmp = Path(tmp_dir.name)
+
+        def spawn(script, *args):
+            proc = subprocess.Popen(
+                ["sh", "-c", script, "child", *args],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            )
+            return proc, _spawn_state(proc)
+
+        def assert_clean(proc, state, original):
+            # Record 14 item 4: any cleanup assertion keeps the original readiness diagnostic.
+            try:
+                self.assertIsNotNone(proc.returncode)
+                self.assertTrue(state["done"], state["errors"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertEqual(state["errors"], [])
+                snapshot = copy.deepcopy(state)
+                with patch("os.killpg") as killpg:
+                    _reap(proc, state)
+                killpg.assert_not_called()
+                self.assertEqual(state, snapshot)
+            except AssertionError as exc:
+                raise AssertionError(f"{exc}\noriginal readiness diagnostic: {original}") from exc
+
+        def expect_failure(proc, state, reason):
+            started = time.monotonic()
+            with self.assertRaises(AssertionError) as caught:
+                _readline_deadline(proc, state, 0.5)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertIn(f"readline {reason}", str(caught.exception))
+            return str(caught.exception)
+
+        def gone(pid):
+            # No signaling here; without /proc the fallback branch does not use pid disappearance.
+            if not os.path.isdir("/proc/self"):
+                return False
+            try:
+                return _proc_stat_fields(pid)[0] in (b"Z", b"X")
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+
+        with self.subTest("A stalled child times out"):
+            proc, state = spawn("sleep 120")
+            failure = None
+            try:
+                message = expect_failure(proc, state, "timeout")
+                assert_clean(proc, state, message)
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                _finish_child(proc, state, failure)
+
+        with self.subTest("B EOF child reports stderr tail"):
+            proc, state = spawn('printf "boom\\n" >&2; exit 3')
+            failure = None
+            try:
+                message = expect_failure(proc, state, "EOF")
+                self.assertIn("boom", message)
+                self.assertEqual(proc.returncode, 3)
+                assert_clean(proc, state, message)
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                _finish_child(proc, state, failure)
+
+        with self.subTest("C descendant holding the pipes is killed with the group"):
+            pidfile = tmp / "descendant.pid"
+            proc, state = spawn('sleep 120 & echo $! > "$1"; exit 0', str(pidfile))
+            failure = None
+            try:
+                setup_deadline = time.monotonic() + 5
+                _observe_leader_exit(proc, state, 5)
+                descendant = int(pidfile.read_text(encoding="ascii"))
+                self.assertFalse(gone(descendant))
+                self.assertLess(time.monotonic(), setup_deadline)
+                message = expect_failure(proc, state, "timeout")
+                if "member scan unavailable" in state["limitations"]:
+                    # Record 14 item 3: without /proc the guarantee is EOF on both pipes
+                    # plus a reaped leader, not the disappearance of the descendant pid.
+                    self.assertTrue(state["done"], f"{state['errors']!r}; original readiness diagnostic: {message}")
+                else:
+                    deadline = time.monotonic() + 5
+                    while not gone(descendant) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(gone(descendant), f"descendant {descendant} survived group cleanup; "
+                                                      f"original readiness diagnostic: {message}")
+                assert_clean(proc, state, message)
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                _finish_child(proc, state, failure)
+
+        class FakeLeader:
+            pid = 2 ** 30
+
+            def __init__(self, log, state_box, returncode=None):
+                self.log, self.state_box, self.returncode = log, state_box, returncode
+                self.stdin = self.stdout = self.stderr = None
+
+            def wait(self, timeout=None):
+                self.log.append(("wait", timeout, self.state_box[0]["signaling_disabled"]))
+                self.returncode = -9
+                return self.returncode
+
+        def fake(returncode=None):
+            log, box = [], []
+            proc = FakeLeader(log, box, returncode)
+            state = _spawn_state(proc)
+            box.append(state)
+            return proc, state, log
+
+        def signals(log):
+            return [entry for entry in log if entry[0] == "killpg"]
+
+        def recording_killpg(log, error=None):
+            def killpg(pgid, sig):
+                log.append(("killpg", pgid, sig))
+                if error is not None:
+                    raise error
+            return killpg
+
+        eof = (b"", b"", True)
+        with self.subTest("D1 persistent live member"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=eof), \
+                    patch(module + "._live_group_members", return_value=[4242]):
+                _reap(proc, state)
+                self.assertEqual([entry[0] for entry in log], ["killpg", "killpg", "wait"])
+                self.assertEqual(signals(log), [("killpg", proc.pid, signal.SIGKILL)] * 2)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertTrue(any("live members [4242]" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 2)
+
+        with self.subTest("D2 member scan raises"):
+            proc, state, log = fake()
+            started = time.monotonic()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=eof), \
+                    patch(module + "._live_group_members", side_effect=OSError("scan broke")):
+                _reap(proc, state)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertIn(("wait", 5, True), log)
+                self.assertTrue(any("scan broke" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 1)
+
+        with self.subTest("D3 anchor lost before reap"):
+            proc, state, log = fake(returncode=0)
+            with patch("os.killpg", side_effect=recording_killpg(log)):
+                _reap(proc, state)
+            self.assertEqual(signals(log), [])
+            self.assertTrue(state["signaling_disabled"])
+            self.assertFalse(state["done"])
+            self.assertTrue(any("anchor lost" in error for error in state["errors"]), state["errors"])
+
+        with self.subTest("D3 anchor lost while observing leader exit"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch("os.waitid", side_effect=ChildProcessError("no child"), create=True):
+                with self.assertRaises(AssertionError):
+                    _observe_leader_exit(proc, state, 1)
+                self.assertTrue(state["signaling_disabled"])
+                self.assertTrue(any("waitid lost leader" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+            self.assertEqual(signals(log), [])
+            self.assertFalse(state["done"])
+
+        with self.subTest("D4 round one finds no group"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log, ProcessLookupError(3, "No such process"))), \
+                    patch(module + "._drain_pipes", return_value=eof) as drain, \
+                    patch(module + "._live_group_members", return_value=[]):
+                _reap(proc, state)
+            self.assertEqual(len(signals(log)), 1)
+            drain.assert_not_called()
+            self.assertTrue(state["signaling_disabled"])
+            self.assertFalse(state["done"])
+            self.assertIn(("wait", 5, True), log)
+            self.assertTrue(any("identity failure" in error for error in state["errors"]), state["errors"])
+
+        with self.subTest("D5 drains time out with no live member"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=(b"", b"", False)), \
+                    patch(module + "._live_group_members", return_value=[]):
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 2)
+                self.assertIn(("wait", 5, True), log)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertTrue(any("drain timeout" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 2)
+
+        with self.subTest("D6 drain times out then member scan raises"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=(b"", b"", False)), \
+                    patch(module + "._live_group_members", side_effect=OSError("scan broke")):
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 1)
+                self.assertIn(("wait", 5, True), log)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertEqual(sum("drain timeout" in error for error in state["errors"]), 1, state["errors"])
+                self.assertTrue(any("scan broke" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 1)
+
+        with self.subTest("D7 drain times out then round two finds no group"):
+            proc, state, log = fake()
+            outcomes = [None, ProcessLookupError(3, "No such process")]
+
+            def killpg_then_esrch(pgid, sig):
+                log.append(("killpg", pgid, sig))
+                outcome = outcomes.pop(0)
+                if outcome is not None:
+                    raise outcome
+
+            with patch("os.killpg", side_effect=killpg_then_esrch), \
+                    patch(module + "._drain_pipes", return_value=(b"", b"", False)), \
+                    patch(module + "._live_group_members", return_value=[4242]):
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 2)
+                self.assertIn(("wait", 5, True), log)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertEqual(sum("drain timeout" in error for error in state["errors"]), 1, state["errors"])
+                self.assertTrue(any("identity failure" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 2)
+
+        with self.subTest("D8 real scanner propagates a non-race OSError"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=eof), \
+                    patch("os.path.isdir", side_effect=lambda path: path == "/proc/self"), \
+                    patch("os.listdir", return_value=["4242"]), \
+                    patch(module + "._proc_stat_fields", side_effect=PermissionError(13, "Permission denied")):
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 1)
+                self.assertIn(("wait", 5, True), log)
+                self.assertFalse(state["done"])
+                self.assertTrue(state["signaling_disabled"])
+                self.assertTrue(any("PermissionError" in error for error in state["errors"]), state["errors"])
+                _reap(proc, state)
+                self.assertEqual(len(signals(log)), 1)
+
+        with self.subTest("E no /proc falls back to EOF plus reaped leader"):
+            proc, state, log = fake()
+            with patch("os.killpg", side_effect=recording_killpg(log)), \
+                    patch(module + "._drain_pipes", return_value=eof), \
+                    patch(module + "._live_group_members", return_value=None) as scan:
+                _reap(proc, state)
+            scan.assert_called()
+            self.assertEqual([entry[0] for entry in log], ["killpg", "wait"])
+            self.assertEqual(log[-1], ("wait", 5, True))
+            self.assertTrue(state["done"])
+            self.assertEqual(state["errors"], [])
+            self.assertEqual(state["limitations"], ["member scan unavailable"])
+            # Fallback acceptance: done without any member list, so no pid disappearance is claimed.
+            self.assertFalse(any("cleanup incomplete" in error for error in state["errors"]))
 
     def test_case_34_superseding_save_cannot_stage_after_result_publication(self):
         import errno

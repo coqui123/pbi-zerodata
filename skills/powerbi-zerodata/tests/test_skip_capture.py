@@ -134,6 +134,8 @@ APPROVED_WINDOWS = {
              'POSIX native communicate fault'),
             ('__main__.SnapshotPairPublicationTests.test_case_33_posix_drain_probe_excludes_contender',
              'POSIX shell drain probe'),
+            ('__main__.SnapshotPairPublicationTests.test_case_33_posix_readline_deadline_bounds_stall_eof_and_cleanup',
+             'POSIX readiness helper'),
             ('__main__.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable',
              'needs a non-root POSIX process so journal read permission is enforced'),
         ]
