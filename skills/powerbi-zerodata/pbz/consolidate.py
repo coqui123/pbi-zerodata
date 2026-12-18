@@ -451,7 +451,7 @@ def merge(ws, project, dup: str, into: str, keep_alias: bool | None = None, forc
     for _rname, rdir in _report_dirs(ws, project):
         ddir = os.path.join(rdir, "definition")
         for path in pbir.report_files(rdir):
-            rel = os.path.relpath(path, ws.mirror).replace("\\", "/")
+            rel = os.path.relpath(path, ws.mirror)
             try:
                 text0 = read_text(path)[0]
                 root = pbir.parse_json(text0)
