@@ -7121,6 +7121,59 @@ class CanaryScanTests(unittest.TestCase):
             self.assertTrue(result['ok'], result['failures'])
             self.assertTrue(result['completed'])
             self.assertEqual(result['files'], 1)
+    def test_excluded_root_outward_alias_is_not_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            (fixture / 'sub').mkdir(parents=True)
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'value.txt').write_text('safe metadata')
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(fixture / 'alias'), str(outside))
+                make_junction(self, str(fixture / 'sub' / 'alias'),
+                              str(outside))
+            else:
+                os.symlink(outside, fixture / 'alias')
+                os.symlink(outside, fixture / 'sub' / 'alias')
+            read_paths = []
+            def recording(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            for supplied in (fixture, fixture / 'sub'):
+                result = scan([supplied], excluded=[fixture], read=recording)
+                self.assertTrue(result['ok'], result['failures'])
+                self.assertTrue(result['completed'])
+                self.assertEqual(result['files'], 0)
+            self.assertEqual(read_paths, [])
+
+    def test_real_resolution_failure_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            missing_excluded = scan([root], excluded=[root / 'no-such-dir'])
+            self.assertFalse(missing_excluded['ok'])
+            self.assertFalse(missing_excluded['completed'])
+            self.assertEqual(missing_excluded['files'], 0)
+            self.assertEqual(
+                [f['reason'] for f in missing_excluded['failures']],
+                ['resolution error'])
+            if os.name == 'nt':
+                control = scan([root], excluded=[root / 'clean.txt'])
+                self.assertTrue(control['ok'], control['failures'])
+                self.assertEqual(control['files'], 0)
+            else:
+                os.symlink(root / 'loop-b', root / 'loop-a')
+                os.symlink(root / 'loop-a', root / 'loop-b')
+                loop_excluded = scan([root], excluded=[root / 'loop-a'])
+                self.assertFalse(loop_excluded['ok'])
+                self.assertFalse(loop_excluded['completed'])
+                self.assertEqual(loop_excluded['files'], 0)
+                self.assertEqual(
+                    [f['reason'] for f in loop_excluded['failures']],
+                    ['resolution error'])
+
     def test_hex_canary_matching_is_case_insensitive(self):
         from canary_scan import redact
         # Built from code points: fragment concatenation constant-folds into

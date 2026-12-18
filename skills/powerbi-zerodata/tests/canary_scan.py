@@ -109,7 +109,7 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     excluded_resolved = []
     for entry in excluded:
         try:
-            excluded_resolved.append(Path(entry).resolve())
+            excluded_resolved.append(Path(entry).resolve(strict=True))
         except (OSError, RuntimeError):
             fail(entry, 'resolution error')
             result['ok'] = False
@@ -117,7 +117,7 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
 
     def classify(path):
         try:
-            resolved = Path(path).resolve()
+            resolved = Path(path).resolve(strict=True)
         except (OSError, RuntimeError):
             return None
         return any(resolved == x or x in resolved.parents
@@ -126,12 +126,18 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     walked = set()
     for supplied in dict.fromkeys(Path(r).absolute() for r in roots):
         try:
-            resolved = supplied.resolve()
+            resolved = supplied.resolve(strict=True)
+        except FileNotFoundError:
+            fail(supplied, 'missing root')
+            continue
         except (OSError, RuntimeError):
             fail(supplied, 'resolution error')
             continue
         if not supplied.is_dir():
             fail(supplied, 'missing root')
+            continue
+        if any(resolved == x or x in resolved.parents
+               for x in excluded_resolved):
             continue
         if resolved in walked:
             continue
