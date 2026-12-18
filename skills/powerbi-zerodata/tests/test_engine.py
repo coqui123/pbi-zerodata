@@ -6978,6 +6978,134 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_excluded_and_root_paths_resolve_consistently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'x').mkdir()
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'value.txt').write_text(CAN['canary-strings'][0])
+            (root / 'clean.txt').write_text('safe metadata')
+            alias_root = scan([root / 'x' / '..'], excluded=[fixture])
+            self.assertTrue(alias_root['ok'], alias_root['failures'])
+            self.assertTrue(alias_root['completed'])
+            self.assertEqual(alias_root['files'], 1)
+            equivalent = scan([root, root / 'x' / '..'], excluded=[fixture])
+            self.assertTrue(equivalent['ok'], equivalent['failures'])
+            self.assertEqual(equivalent['files'], 1)
+            alias_excluded = scan([root], excluded=[root / 'x' / '..' / 'fixture'])
+            self.assertTrue(alias_excluded['ok'], alias_excluded['failures'])
+            self.assertTrue(alias_excluded['completed'])
+            self.assertEqual(alias_excluded['files'], 1)
+
+    def test_missing_intermediate_root_never_scans_resolved_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'clean.txt').write_text('safe metadata')
+            invalid = root / 'nope' / '..' / 'fixture'
+            result = scan([invalid], excluded=[])
+            if os.name == 'nt':
+                self.assertTrue(result['ok'], result['failures'])
+                self.assertTrue(result['completed'])
+                self.assertEqual(result['files'], 1)
+            else:
+                self.assertFalse(result['ok'])
+                self.assertFalse(result['completed'])
+                self.assertEqual(result['files'], 0)
+                self.assertEqual(len(result['failures']), 1)
+                self.assertEqual(result['failures'][0]['reason'], 'missing root')
+                self.assertEqual(result['failures'][0]['path'], str(invalid))
+            for roots in ([fixture, invalid], [invalid, fixture]):
+                mixed = scan(roots, excluded=[])
+                if os.name == 'nt':
+                    self.assertTrue(mixed['ok'], mixed['failures'])
+                    self.assertTrue(mixed['completed'])
+                    self.assertEqual(mixed['files'], 1)
+                    self.assertEqual(mixed['failures'], [])
+                else:
+                    self.assertFalse(mixed['ok'])
+                    self.assertFalse(mixed['completed'])
+                    self.assertEqual(mixed['files'], 1)
+                    self.assertEqual(len(mixed['failures']), 1)
+                    self.assertEqual(mixed['failures'][0]['reason'], 'missing root')
+
+    def test_resolution_failures_fail_closed(self):
+        real_resolve = Path.resolve
+        def guarded(self, strict=False):
+            if self.name == 'resolve-marker':
+                raise OSError('injected resolution failure')
+            return real_resolve(self, strict)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            with patch.object(Path, 'resolve', guarded):
+                excluded_result = scan([root], excluded=[root / 'resolve-marker'])
+            self.assertFalse(excluded_result['ok'])
+            self.assertFalse(excluded_result['completed'])
+            self.assertEqual(excluded_result['files'], 0)
+            self.assertEqual([f['reason'] for f in excluded_result['failures']],
+                             ['resolution error'])
+            with patch.object(Path, 'resolve', guarded):
+                root_result = scan([root / 'resolve-marker', root], excluded=[])
+            self.assertFalse(root_result['ok'])
+            self.assertFalse(root_result['completed'])
+            self.assertEqual(root_result['files'], 1)
+            self.assertEqual([f['reason'] for f in root_result['failures']],
+                             ['resolution error'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            (root / 'resolve-marker').write_text('safe metadata')
+            read_paths = []
+            def recording(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            with patch.object(Path, 'resolve', guarded):
+                file_result = scan([root], excluded=[], read=recording)
+            self.assertFalse(file_result['ok'])
+            self.assertFalse(file_result['completed'])
+            self.assertEqual(file_result['files'], 1)
+            self.assertEqual(read_paths, ['clean.txt'])
+            self.assertEqual([f['reason'] for f in file_result['failures']],
+                             ['resolution error'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clean.txt').write_text('safe metadata')
+            marker_dir = root / 'resolve-marker'
+            marker_dir.mkdir()
+            (marker_dir / 'inner.txt').write_text('safe metadata')
+            read_paths = []
+            def recording_dir(path):
+                read_paths.append(path.name)
+                return path.read_bytes()
+            with patch.object(Path, 'resolve', guarded):
+                dir_result = scan([root], excluded=[], read=recording_dir)
+            self.assertFalse(dir_result['ok'])
+            self.assertFalse(dir_result['completed'])
+            self.assertEqual(dir_result['files'], 1)
+            self.assertEqual(read_paths, ['clean.txt'])
+            self.assertEqual([f['reason'] for f in dir_result['failures']],
+                             ['resolution error'])
+
+    def test_alias_into_excluded_content_is_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            (fixture / 'value.txt').write_text(CAN['canary-strings'][0])
+            (root / 'clean.txt').write_text('safe metadata')
+            if os.name == 'nt':
+                from _junction import make_junction
+                make_junction(self, str(root / 'alias'), str(fixture))
+            else:
+                os.symlink(fixture / 'value.txt', root / 'alias.txt')
+            result = scan([root], excluded=[fixture])
+            self.assertTrue(result['ok'], result['failures'])
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['files'], 1)
+
     def test_canary_fails_shard_without_engine_and_aggregate(self):
         import copy
         import ci_equivalence
