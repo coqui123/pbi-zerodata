@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -245,6 +246,15 @@ class PrePushHookTests(unittest.TestCase):
             Path(log_name).unlink(missing_ok=True)
             Path(record_name).unlink(missing_ok=True)
 
+    def _head_tree(self, root: Path) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{tree}"],
+            check=True, capture_output=True, text=True, env=self.env,
+        )
+        tree = proc.stdout.strip()
+        self.assertTrue(tree)
+        return tree
+
     def test_unborn_repo_reports_unknown(self):
         """Unborn HEAD reports unknown tree and unknown dirty status."""
         proc = self._run_hook()
@@ -255,7 +265,7 @@ class PrePushHookTests(unittest.TestCase):
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
     def test_clean_repo_reports_clean_and_head_tree(self):
-        """Clean working tree reports 40-hex HEAD tree and clean working tree."""
+        """Clean working tree reports the exact HEAD tree and clean working tree."""
         f = self.test_root / "README.md"
         f.write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.test_root), "add", "."], check=True, env=self.env)
@@ -264,7 +274,7 @@ class PrePushHookTests(unittest.TestCase):
         proc = self._run_hook()
         self.assertEqual(proc.returncode, 0)
         self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
-        self.assertRegex(proc.stderr, r"HEAD tree: [0-9a-f]{40}")
+        self.assertEqual(re.findall(r"HEAD tree: ([^;\s]+);", proc.stderr), [self._head_tree(self.test_root)])
         self.assertIn("working tree: clean", proc.stderr)
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
@@ -304,7 +314,7 @@ class PrePushHookTests(unittest.TestCase):
         proc = self._run_hook()
         self.assertEqual(proc.returncode, 0)
         self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
-        self.assertRegex(proc.stderr, r"HEAD tree: [0-9a-f]{40}")
+        self.assertEqual(re.findall(r"HEAD tree: ([^;\s]+);", proc.stderr), [self._head_tree(self.test_root)])
         self.assertIn("working tree: dirty", proc.stderr)
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
@@ -379,7 +389,7 @@ class PrePushHookTests(unittest.TestCase):
         proc = self._run_hook(cwd=wt_dir, hook_path=wt_hook, extra_env={"GIT_DIR": str(git_dir)})
         self.assertEqual(proc.returncode, 0)
         self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
-        self.assertRegex(proc.stderr, r"HEAD tree: [0-9a-f]{40}")
+        self.assertEqual(re.findall(r"HEAD tree: ([^;\s]+);", proc.stderr), [self._head_tree(wt_dir)])
         self.assertIn("working tree: clean", proc.stderr)
 
     def test_failing_suite_still_exits_nonzero(self):
