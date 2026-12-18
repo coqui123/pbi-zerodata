@@ -106,10 +106,62 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
             result['completed'] = False
         result['failures'].append({'path': str(path), 'reason': reason})
 
+    def resolved_form(path):
+        absolute = Path(path).absolute()
+        anchor = absolute.parts[0]
+        current = Path(anchor)
+        tail = []
+        for part in absolute.parts[1:]:
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                if tail:
+                    tail.pop()
+                elif current != Path(anchor):
+                    current = current.parent
+                continue
+            if tail:
+                tail.append(part)
+                continue
+            candidate = current / part
+            try:
+                current = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                if candidate.is_symlink() or (
+                        hasattr(os.path, 'isjunction')
+                        and os.path.isjunction(candidate)):
+                    return None
+                tail.append(part)
+            except (OSError, RuntimeError):
+                return None
+        return current.joinpath(*tail) if tail else current
+
+    def resolved_within(path, ancestor):
+        resolved_path = resolved_form(path)
+        resolved_ancestor = resolved_form(ancestor)
+        if resolved_path is None or resolved_ancestor is None:
+            return False
+        if not (resolved_path == resolved_ancestor
+                or resolved_ancestor in resolved_path.parents):
+            return False
+        lexical_path = Path(os.path.normpath(Path(path).absolute()))
+        lexical_ancestor = Path(os.path.normpath(Path(ancestor).absolute()))
+        return (lexical_path == lexical_ancestor
+                or lexical_ancestor in lexical_path.parents)
+
+    supplied_roots = list(dict.fromkeys(Path(r).absolute() for r in roots))
+    excluded = list(excluded)
+    excluded_absolute = [Path(entry).absolute() for entry in excluded]
     excluded_resolved = []
-    for entry in excluded:
+    for entry, absolute in zip(excluded, excluded_absolute):
         try:
             excluded_resolved.append(Path(entry).resolve(strict=True))
+        except FileNotFoundError:
+            if any(resolved_within(s, absolute) for s in supplied_roots):
+                continue
+            fail(entry, 'resolution error')
+            result['ok'] = False
+            return result
         except (OSError, RuntimeError):
             fail(entry, 'resolution error')
             result['ok'] = False
@@ -124,10 +176,12 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
                    for x in excluded_resolved)
 
     walked = set()
-    for supplied in dict.fromkeys(Path(r).absolute() for r in roots):
+    for supplied in supplied_roots:
         try:
             resolved = supplied.resolve(strict=True)
         except FileNotFoundError:
+            if any(resolved_within(supplied, x) for x in excluded_absolute):
+                continue
             fail(supplied, 'missing root')
             continue
         except (OSError, RuntimeError):
