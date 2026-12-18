@@ -1,6 +1,7 @@
 #!/bin/sh
 # PBZ owned offline checks v1
 # Refuse the git command unless the offline suites in .github/workflows/tests.yml pass.
+# The full gate tests the working tree, not the staged snapshot, and warns when the two diverge.
 set -e
 root=$(git rev-parse --show-toplevel) || exit 1
 # Always inspect staged content; a passing working tree is not evidence for the index.
@@ -15,22 +16,48 @@ else
 fi
 rm -f "$checker"
 trap - EXIT HUP INT TERM
+echo "pbz: fast checks passed on the staged snapshot"
 # Retain the full gate until hosted offline is verified required on main.
 if [ "$(git config --local --get pbz.requiredCI || true)" = "main-offline-required" ]; then
   exit 0
 fi
+echo "pbz: full gate: building the engine, then running the offline CI suites on the working tree, not the staged snapshot"
+# Name divergence from the staged snapshot, never block: check before the unset below so a partial
+# commit's temporary index counts, and from $root so the whole repository counts. Staged changes
+# alone are not divergence.
+found= failed= rc=0
+git --no-optional-locks -C "$root" diff --no-ext-diff --quiet || rc=$?
+case $rc in
+  0) ;;
+  1) found="unstaged tracked changes" ;;
+  *) failed=1 ;;
+esac
+if others=$(git -C "$root" ls-files --others --exclude-standard); then
+  [ -z "$others" ] || found="${found:+$found and }untracked files"
+else
+  failed=1
+fi
+warn_divergence() {
+  [ -z "$found" ] || echo "pbz: warning: the working tree diverges from the staged snapshot: $found" >&2
+  [ -z "$failed" ] || echo "pbz: warning: divergence detection failed; the working tree may diverge from the staged snapshot" >&2
+}
+warn_divergence
 # Drop hook git variables so suite fixtures cannot commit into this repository.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
 unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
 cd "$root/skills/powerbi-zerodata" || exit 1
 export PYTHONIOENCODING=utf-8
-echo "pbz: building the engine, then running the offline CI suites"
 dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
+# Run the suites as a child, not exec, so the closing label prints and their exit status is kept.
+status=0
 if command -v python >/dev/null 2>&1; then
-  exec python tests/run_offline.py
+  python tests/run_offline.py || status=$?
+elif command -v py >/dev/null 2>&1; then
+  py -3 tests/run_offline.py || status=$?
+else
+  echo "python is required to run the offline CI suites" >&2
+  exit 1
 fi
-if command -v py >/dev/null 2>&1; then
-  exec py -3 tests/run_offline.py
-fi
-echo "python is required to run the offline CI suites" >&2
-exit 1
+echo "pbz: full gate result (exit status $status) applies to the working tree, not the staged snapshot"
+warn_divergence
+exit "$status"
