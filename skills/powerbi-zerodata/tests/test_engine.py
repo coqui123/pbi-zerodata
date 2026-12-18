@@ -4177,7 +4177,14 @@ def test_diagnostic_truthfulness(tmp: Path) -> None:
     StaleStamp and success do not log. A throwing log delegate is swallowed
     and the (null, reason) result stands. TryLoad keeps its null contract
     for its sole caller: it delegates to TryLoadCore with the connection
-    identity and stamp, logs through EngineLog, and returns only the index.
+    identity and a lazy stamp provider (() => ModelStamp(conn)), logs
+    through EngineLog, and returns only the index. The provider overload
+    TryLoadCore(string, string, int, Func<string>, Action<string>?) invokes
+    the provider only at the stale-stamp check, after every earlier
+    validation has passed: a missing or invalid index never invokes it, and
+    a throwing provider classifies as Unreadable, logs only the closed
+    "unreadable" token (never exception text), and returns a null index.
+    The string-stamp overload above delegates to the provider overload.
     On the base the seam is absent, so the seam checks and source pins fail
     (E08-4 precedent) while the E14 cases below fail on behavior.
 
@@ -4208,6 +4215,9 @@ def test_diagnostic_truthfulness(tmp: Path) -> None:
            {"count": valueindex_cs.count('"version"')})
     expect("E08-6 pin: anomalous index-load reasons log via EngineLog",
            "EngineLog.Write" in valueindex_cs, {})
+    expect("E08-6 pin: TryLoad defers the model stamp behind a lazy provider",
+           "() => ModelStamp(conn)" in valueindex_cs
+           and "Func<string>" in valueindex_cs, {})
     expect("E14-4 pin: EngineException construction guards with Enum.IsDefined",
            "Enum.IsDefined" in errors_cs, {})
     helper = tmp / "diagnostic-truthfulness"
@@ -4285,9 +4295,23 @@ foreach (var member in Enum.GetValues<ErrorClass>())
 var tryLoad = typeof(IndexFile).GetMethods(SF).FirstOrDefault(m => m.Name == "TryLoad");
 T(tryLoad != null && tryLoad.ReturnType == typeof(JsonObject),
     "E08-6 control: IndexFile.TryLoad keeps the JsonObject-or-null contract");
+// Two overloads share the name; select each by its full signature so the
+// harness never depends on reflection enumeration order.
 var core = typeof(IndexFile).GetMethods(SF)
-    .FirstOrDefault(m => m.Name == "TryLoadCore" && !m.IsGenericMethodDefinition);
+    .FirstOrDefault(m => m.Name == "TryLoadCore" && !m.IsGenericMethodDefinition
+        && m.GetParameters().Length == 5
+        && m.GetParameters()[3].ParameterType == typeof(string));
 T(core != null, "E08-6 seam: IndexFile.TryLoadCore present");
+var providerCore = typeof(IndexFile).GetMethods(SF)
+    .FirstOrDefault(m => m.Name == "TryLoadCore" && !m.IsGenericMethodDefinition
+        && m.GetParameters().Length == 5
+        && m.GetParameters()[0].ParameterType == typeof(string)
+        && m.GetParameters()[1].ParameterType == typeof(string)
+        && m.GetParameters()[2].ParameterType == typeof(int)
+        && m.GetParameters()[3].ParameterType == typeof(Func<string>)
+        && m.GetParameters()[4].ParameterType == typeof(Action<string>));
+T(providerCore != null,
+    "E08-6 seam: TryLoadCore(string, string, int, Func<string>, Action<string>) provider overload present");
 var reasonType = typeof(IndexFile).GetNestedType("IndexLoadReason",
                      BindingFlags.Public | BindingFlags.NonPublic)
                  ?? typeof(IndexFile).Assembly.GetType("PbzEngine.IndexLoadReason");
@@ -4503,6 +4527,88 @@ if (core != null && signatureOk)
     // A null log delegate is accepted on an anomalous path.
     Case("null log delegate on hash mismatch", Fixture("null-log", corruptHash: true),
         "HashMismatch", null, nullLog: true);
+
+    // E08-6 lazy stamp provider: invoked only at the stale-stamp check.
+    if (providerCore != null)
+    {
+        (JsonObject? Index, string? Reason, List<string> Logs, string? Threw) LoadProvider(
+            string dir, Func<string> provider)
+        {
+            var logs = new List<string>();
+            try
+            {
+                var result = providerCore!.Invoke(null,
+                    new object?[] { dir, "db-1", 12345, provider, (Action<string>)logs.Add })!;
+                var type = result.GetType();
+                var index = type.GetField("Item1")!.GetValue(result) as JsonObject;
+                var reason = type.GetField("Item2")!.GetValue(result)?.ToString();
+                return (index, reason, logs, null);
+            }
+            catch (TargetInvocationException tie)
+            {
+                return (null, null, logs, tie.InnerException?.GetType().Name ?? "unknown");
+            }
+        }
+
+        int providerCalls = 0;
+        Func<string> countingProvider = () => { providerCalls++; return "stamp-1"; };
+
+        var missingProvider = LoadProvider(Root("provider-missing"), countingProvider);
+        T(missingProvider.Threw == null && missingProvider.Index == null
+            && missingProvider.Reason == "Missing" && providerCalls == 0
+            && missingProvider.Logs.Count == 0,
+            $"E08-6 provider not invoked on missing index "
+            + $"(reason {missingProvider.Reason ?? "null"}, calls {providerCalls})");
+        var invalidProvider = LoadProvider(
+            Fixture("provider-invalid", mutateIndex: o => o["version"] = 1),
+            countingProvider);
+        T(invalidProvider.Threw == null && invalidProvider.Index == null
+            && invalidProvider.Reason == "BadVersion" && providerCalls == 0
+            && invalidProvider.Logs.Count == 1 && invalidProvider.Logs[0] == "bad_version",
+            $"E08-6 provider not invoked on invalid index "
+            + $"(reason {invalidProvider.Reason ?? "null"}, calls {providerCalls})");
+        var identityProvider = LoadProvider(
+            Fixture("provider-identity", mutateIndex: o => o["database_id"] = "db-other"),
+            countingProvider);
+        T(identityProvider.Threw == null && identityProvider.Index == null
+            && identityProvider.Reason == "IdentityMismatch" && providerCalls == 0
+            && identityProvider.Logs.Count == 0,
+            $"E08-6 provider not invoked on identity mismatch "
+            + $"(reason {identityProvider.Reason ?? "null"}, calls {providerCalls})");
+
+        // Controls at the stamp point: matching stamp accepts, other rejects.
+        var acceptedProvider = LoadProvider(Fixture("provider-accepted"), countingProvider);
+        T(acceptedProvider.Threw == null && acceptedProvider.Index != null
+            && acceptedProvider.Reason == null && providerCalls == 1
+            && acceptedProvider.Logs.Count == 0,
+            $"E08-6 provider invoked once at stamp check, matching stamp accepted "
+            + $"(reason {acceptedProvider.Reason ?? "null"}, calls {providerCalls})");
+        providerCalls = 0;
+        var staleProvider = LoadProvider(Fixture("provider-stale"),
+            () => { providerCalls++; return "stamp-other"; });
+        T(staleProvider.Threw == null && staleProvider.Index == null
+            && staleProvider.Reason == "StaleStamp" && providerCalls == 1
+            && staleProvider.Logs.Count == 0,
+            $"E08-6 provider stamp mismatch is StaleStamp without logging "
+            + $"(reason {staleProvider.Reason ?? "null"}, calls {providerCalls})");
+
+        providerCalls = 0;
+        var throwingProvider = LoadProvider(Fixture("provider-throwing"), () =>
+        {
+            providerCalls++;
+            throw new InvalidOperationException("SECRET-MARKER synthetic stamp failure");
+        });
+        T(throwingProvider.Threw == null && throwingProvider.Index == null
+            && throwingProvider.Reason == "Unreadable" && providerCalls == 1,
+            $"E08-6 throwing stamp provider classified Unreadable, null index, no throw "
+            + $"(reason {throwingProvider.Reason ?? "null"}, "
+            + $"threw {throwingProvider.Threw ?? "null"}, calls {providerCalls})");
+        T(throwingProvider.Logs.Count == 1 && throwingProvider.Logs[0] == "unreadable"
+            && throwingProvider.Logs.All(l => !l.Contains("SECRET-MARKER")
+                                              && !l.Contains("synthetic stamp failure")),
+            $"E08-6 throwing stamp provider logs exactly the closed token "
+            + $"(got {string.Join(",", throwingProvider.Logs)})");
+    }
 
     foreach (var root in roots)
         try { Directory.Delete(root, true); } catch { }

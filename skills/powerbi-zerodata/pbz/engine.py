@@ -5,6 +5,7 @@ The response is already a closed vocabulary (see engine/CONTRACT.md); this wrapp
 text of its own. Failures to run the engine collapse to a fixed envelope:
 
   missing exe / unparseable output -> {"ok": False, "verb": verb, "class": "ENGINE_UNAVAILABLE"}
+  nonzero exit status              -> {"ok": False, "verb": verb, "class": "ENGINE_UNAVAILABLE"}
   wall-clock timeout               -> {"ok": False, "verb": verb, "class": "TIMEOUT"}
   request not JSON-serializable    -> {"ok": False, "verb": verb, "class": "BAD_REQUEST"}
 
@@ -625,6 +626,11 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
                 raise OSError(f"NtResumeProcess failed with status {status}")
         phase = "communicate"
         stdout, _ = child.communicate(payload, timeout=timeout)
+        # S01-8: the engine exits 0 whenever it emits (ok true or false), so
+        # a nonzero exit overrides any parsed envelope; payload_state is
+        # preserved for the caller.
+        if isinstance(child.returncode, int) and child.returncode != 0:
+            return None, "ENGINE_UNAVAILABLE", "may_have_been_sent"
         return stdout, None, "may_have_been_sent"
     except BaseException as error:
         confirmed = True
@@ -694,7 +700,11 @@ def call(verb: str, request: dict, timeout: float = 120, *,
             return finish(_fail(verb, failure))
     else:
         try:
-            stdout = subprocess.run(argv, input=payload, timeout=timeout, **options).stdout
+            completed = subprocess.run(argv, input=payload, timeout=timeout, **options)
+            # S01-8: nonzero exit overrides any parsed envelope, ok true or false.
+            if isinstance(completed.returncode, int) and completed.returncode != 0:
+                return _fail(verb, "ENGINE_UNAVAILABLE")
+            stdout = completed.stdout
         except subprocess.TimeoutExpired:
             return _fail(verb, "TIMEOUT")
         except OSError:

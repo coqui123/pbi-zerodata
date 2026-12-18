@@ -28607,6 +28607,9 @@ class R011DiagnosticTruthfulnessTests(unittest.TestCase):
                         [cls._case(test_id), cls._case(test_id)])
                 if kind == 'unexpected':
                     return unittest.TestSuite([cls._case(payload)])
+                if kind == 'plus':
+                    return unittest.TestSuite(
+                        [cls._case(test_id), cls._case(payload)])
                 if kind == 'raise_after_pass':
                     return cls._suite([cls._case(test_id)], payload)
                 if kind == 'raise_no_record':
@@ -28746,6 +28749,91 @@ class R011DiagnosticTruthfulnessTests(unittest.TestCase):
         self.assertEqual(report['recorded'],
                          [{'id': expected[1], 'outcome': 'passed'}])
         self.assertIn('synthetic load explosion', report['runner_error'])
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_loader_construction_raise_preserves_records(self):
+        # R01-1: loader_factory() itself raising is a load_error for that ID,
+        # not an escape that discards records completed for earlier IDs.
+        import canary_scan
+        import run_posix
+        canary = canary_scan.CAN['canary-strings'][0]
+        payload = ('x' * 3000 + ' ' + canary
+                   + ' synthetic loader construction explosion')
+        expected = ['synthetic.Case.test_before_construction_raise',
+                    'synthetic.Case.test_construction_raises',
+                    'synthetic.Case.test_after_construction_raise']
+        # _loader_factory returns the FakeLoader class; the custom factory
+        # counts construction calls and raises only on the second one.
+        base_factory = self._loader_factory({})
+        calls = []
+
+        def factory():
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                raise RuntimeError(payload)
+            return base_factory()
+
+        report = run_posix.execute_declared(
+            list(expected), loader_factory=factory)
+        self.assertEqual(calls, [1, 2, 3])
+        rows = self._rows(report, expected)
+        self.assertEqual(
+            [rows[test_id]['execution_status'] for test_id in expected],
+            ['recorded', 'load_error', 'recorded'])
+        self.assertEqual(rows[expected[1]]['outcome'], 'error')
+        self.assertEqual(
+            report['recorded'],
+            [{'id': expected[0], 'outcome': 'passed'},
+             {'id': expected[2], 'outcome': 'passed'}])
+        self._assert_bounded_redacted(
+            rows[expected[1]]['detail'], canary,
+            'synthetic loader construction explosion')
+        self.assertNotIn(canary, report['runner_error'])
+        self.assertLessEqual(len(report['runner_error']), 2000)
+        self.assertIn('synthetic loader construction explosion',
+                      report['runner_error'])
+        self._assert_bounded_redacted(
+            report['runner_error_detail'], canary,
+            'synthetic loader construction explosion')
+        # Legacy error fields keep the raising-load meaning, _bound-redacted.
+        self.assertNotIn(canary, report['error'])
+        self.assertLessEqual(len(report['error']), 2000)
+        self.assertIn('synthetic loader construction explosion',
+                      report['error'])
+        self._assert_bounded_redacted(
+            report['error_detail'], canary,
+            'synthetic loader construction explosion')
+        self.assertIs(report['passed'], False)
+
+    def test_r01_1_nonraising_load_error_not_hidden_by_completed_record(self):
+        # R01-1: a non-raising loader failure (loader.errors populated) for an
+        # ID whose record was already completed by an earlier ID's suite must
+        # still fail the report and keep its bounded, redacted diagnostic.
+        import canary_scan
+        canary = canary_scan.CAN['canary-strings'][0]
+        payload = ('x' * 3000 + ' ' + canary
+                   + ' synthetic shadowed loader failure')
+        expected = ['synthetic.Case.test_runs_both',
+                    'synthetic.Case.test_load_errors']
+        report = self._execute(expected, {
+            expected[0]: ('plus', expected[1]),
+            expected[1]: ('load_error', payload),
+        })
+        rows = self._rows(report, expected)
+        self.assertEqual(len(report['tests']), 2)
+        self.assertEqual(
+            [(rows[test_id]['outcome'], rows[test_id]['execution_status'])
+             for test_id in expected],
+            [('passed', 'recorded'), ('passed', 'recorded')])
+        self.assertEqual(report['recorded'],
+                         [{'id': test_id, 'outcome': 'passed'}
+                          for test_id in expected])
+        self.assertNotIn(canary, report['runner_error'])
+        self.assertLessEqual(len(report['runner_error']), 2000)
+        self.assertIn('synthetic shadowed loader failure', report['runner_error'])
+        self._assert_bounded_redacted(
+            report['runner_error_detail'], canary,
+            'synthetic shadowed loader failure')
         self.assertIs(report['passed'], False)
 
     def test_r01_1_bound_redaction_on_each_new_detail_field(self):
@@ -28997,10 +29085,8 @@ class DiagnosticReconciliationClassTests(unittest.TestCase):
             and not loader_error_ids
             and not suite_raise_ids)
         self.assertIs(expected_passed, False)
-        expected_runner_error = bool(
-            suite_raise_ids
-            or any(event.get('raised') for event in events
-                   if event.get('event') == 'loader_error'))
+        # Any loader failure, raising or not, is a runner error.
+        expected_runner_error = bool(suite_raise_ids or loader_error_ids)
         self.assertEqual(code, 0 if expected_passed else 1)
         self.assertEqual([row['id'] for row in report['tests']], declared)
         categories = {}

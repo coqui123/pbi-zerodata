@@ -19,6 +19,11 @@ KNOWN = {
     "5ae2b12c872881f0dc7e0eba43efb7f6afffb8ea189d4401faf6f0344baa057a",
     "8e473fe563a3328033763cdf5b5670a557746765aa8a21fae3eea62e1a790523",
     "942acbd400b0fad2be01ee84ee7a4b6c52eb7d2b16cde8703ab68b3ebaafa944",
+    # R08-8/R09-4: base shipped hooks, then the phase-diagnostic hooks.
+    "260c6477be7f69e2ec8ef7ef641ac2166758193569e064fabd44bf5cf4891ae4",
+    "ee4de5dcf8d7fe076883ca2d255c45b5b033a1b4ca06d19b00275446042cf037",
+    "c598635ac66b73a1fd5ecdac3a3d4dc7dcc1eda98323e63f7d643af15f0df795",
+    "d2d2d7c95241d4cbfb46d24bf8cc689667bcb7f5a0677cd69cae8d35380671af",
 }
 
 

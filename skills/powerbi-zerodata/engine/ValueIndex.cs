@@ -389,42 +389,165 @@ public static class IndexFile
         publish();
     }
 
+    /// <summary>Closed index-load failure reasons (E08-6). Routine reasons (Missing,
+    /// IdentityMismatch, StaleStamp) are normal states and never log; anomalous reasons
+    /// log exactly their snake_case token, never a path or exception text.</summary>
+    internal enum IndexLoadReason
+    {
+        Missing, Incomplete, BadGeneration, Link, HashMismatch,
+        IdentityMismatch, StaleStamp, BadVersion, Unreadable,
+    }
+
     public static JsonObject? TryLoad(string privateDir, Conn conn)
     {
+        try
+        {
+            // E08-6: the model stamp is acquired lazily, only at the stale-stamp
+            // check inside TryLoadCore, so a missing or invalid index never pays
+            // for (or fails on) stamp computation, and a stamp failure there is
+            // classified and logged instead of hitting this bare catch.
+            return TryLoadCore(privateDir, conn.Meta.DatabaseId, conn.Port,
+                () => ModelStamp(conn),
+                token => EngineLog.Write(privateDir, token)).Index;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Core of <see cref="TryLoad"/> with the connection identity and model stamp
+    /// supplied by the caller. Reason is null exactly when Index is non-null. The log
+    /// delegate is invoked at most once, only for an anomalous reason, with exactly the
+    /// closed snake_case reason token; a throwing delegate is swallowed.</summary>
+    internal static (JsonObject? Index, IndexLoadReason? Reason) TryLoadCore(
+        string privateDir, string databaseId, int port, string modelStamp,
+        Action<string>? log = null) =>
+        TryLoadCore(privateDir, databaseId, port, () => modelStamp, log);
+
+    /// <summary>Provider form of the core: <paramref name="modelStampProvider"/> is
+    /// invoked only at the stale-stamp check, after every earlier validation has
+    /// passed, so a missing or invalid index never invokes it. A throwing provider
+    /// classifies as Unreadable (logging only the closed token, never exception
+    /// text) and returns a null index.</summary>
+    internal static (JsonObject? Index, IndexLoadReason? Reason) TryLoadCore(
+        string privateDir, string databaseId, int port, Func<string> modelStampProvider,
+        Action<string>? log = null)
+    {
+        (JsonObject? Index, IndexLoadReason? Reason) Fail(IndexLoadReason reason)
+        {
+            string? token = reason switch
+            {
+                IndexLoadReason.Incomplete => "incomplete",
+                IndexLoadReason.BadGeneration => "bad_generation",
+                IndexLoadReason.Link => "link",
+                IndexLoadReason.HashMismatch => "hash_mismatch",
+                IndexLoadReason.BadVersion => "bad_version",
+                IndexLoadReason.Unreadable => "unreadable",
+                _ => null,
+            };
+            if (token != null)
+            {
+                try { log?.Invoke(token); }
+                catch { /* logging failure must not replace the null result */ }
+            }
+            return (null, reason);
+        }
+
         try
         {
             // Only the Python publisher can mark a hardened generation complete. Legacy and
             // staging files are never consulted. Read the manifest once to pin this generation.
             string current = Path.Combine(privateDir, "index-current.json");
-            LinkGuard.Refuse(current);
-            var manifest = JsonNode.Parse(File.ReadAllText(current)) as JsonObject;
-            if (manifest?["complete"]?.GetValue<bool>() != true) return null;
-            string? generation = J.Str(manifest, "generation");
-            if (generation == null || !Regex.IsMatch(generation, @"^index-[0-9a-f]{32}$")) return null;
+            if (RefusedAsLink(current)) return Fail(IndexLoadReason.Link);
+            string manifestText;
+            try
+            {
+                manifestText = File.ReadAllText(current);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return Fail(IndexLoadReason.Missing);
+            }
+            if (JsonNode.Parse(manifestText) is not JsonObject manifest)
+                return Fail(IndexLoadReason.Unreadable);
+            if (manifest["complete"] is not JsonValue complete)
+                return Fail(IndexLoadReason.Incomplete);
+            if (!complete.TryGetValue<bool>(out bool done) || !done)
+                return Fail(IndexLoadReason.Incomplete);
+            string? generation;
+            try { generation = J.Str(manifest, "generation"); }
+            catch (BadRequestException) { return Fail(IndexLoadReason.BadGeneration); }
+            if (generation == null || !Regex.IsMatch(generation, @"\Aindex-[0-9a-f]{32}\z"))
+                return Fail(IndexLoadReason.BadGeneration);
             string directory = Path.Combine(privateDir, generation);
-            LinkGuard.Refuse(directory);
-            if (manifest["sha256"] is not JsonObject hashes) return null;
+            if (RefusedAsLink(directory)) return Fail(IndexLoadReason.Link);
+            if (manifest["sha256"] is not JsonObject hashes)
+                return Fail(IndexLoadReason.Unreadable);
             var blobs = new Dictionary<string, byte[]>();
             foreach (string name in new[] { "index.json", "categories.bin", "index-summary.json" })
             {
                 string path = Path.Combine(directory, name);
-                LinkGuard.Refuse(path);
+                if (RefusedAsLink(path)) return Fail(IndexLoadReason.Link);
                 byte[] raw = File.ReadAllBytes(path);
                 string hash = Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
-                if (hash != J.Str(hashes, name)) return null;
+                string? want;
+                try { want = J.Str(hashes, name); }
+                catch (BadRequestException) { return Fail(IndexLoadReason.HashMismatch); }
+                if (hash != want) return Fail(IndexLoadReason.HashMismatch);
                 blobs[name] = raw;
             }
-            var index = JsonNode.Parse(Encoding.UTF8.GetString(blobs["index.json"])) as JsonObject;
+            if (JsonNode.Parse(Encoding.UTF8.GetString(blobs["index.json"])) is not JsonObject index)
+                return Fail(IndexLoadReason.Unreadable);
+            // Version gates interpretation of every other field: anything but the
+            // version this engine writes (including a missing or mistyped version)
+            // rejects; older indexes are regenerable.
+            int? version;
+            try { version = J.Int(index, "version"); }
+            catch (BadRequestException) { return Fail(IndexLoadReason.BadVersion); }
+            if (version != 2) return Fail(IndexLoadReason.BadVersion);
             // Bind to the actual connection identity, live structure and refresh time.
-            if (index == null || J.Str(index, "database_id") != conn.Meta.DatabaseId
-                || J.Int(index, "port") != conn.Port) return null;
-            if (J.Str(index, "model_stamp") != ModelStamp(conn)) return null;
+            string? indexDatabaseId;
+            int? indexPort;
+            try
+            {
+                indexDatabaseId = J.Str(index, "database_id");
+                indexPort = J.Int(index, "port");
+            }
+            catch (BadRequestException) { return Fail(IndexLoadReason.IdentityMismatch); }
+            if (indexDatabaseId != databaseId || indexPort != port)
+                return Fail(IndexLoadReason.IdentityMismatch);
+            string? indexStamp;
+            try { indexStamp = J.Str(index, "model_stamp"); }
+            catch (BadRequestException) { return Fail(IndexLoadReason.StaleStamp); }
+            if (indexStamp == null) return Fail(IndexLoadReason.StaleStamp);
+            // The stamp is acquired only here, at its validation point: every
+            // missing/invalid-index rejection above returns without invoking the
+            // provider, and a provider failure classifies as Unreadable with
+            // only the closed token logged.
+            string modelStamp;
+            try { modelStamp = modelStampProvider(); }
+            catch { return Fail(IndexLoadReason.Unreadable); }
+            if (indexStamp != modelStamp) return Fail(IndexLoadReason.StaleStamp);
             index["categories"] = JsonNode.Parse(Encoding.UTF8.GetString(Dpapi.Unprotect(blobs["categories.bin"])));
-            return index;
+            return (index, null);
         }
         catch
         {
-            return null;
+            return Fail(IndexLoadReason.Unreadable);
+        }
+    }
+
+    static bool RefusedAsLink(string path)
+    {
+        try
+        {
+            LinkGuard.Refuse(path);
+            return false;
+        }
+        catch (EngineException)
+        {
+            return true;
         }
     }
 }

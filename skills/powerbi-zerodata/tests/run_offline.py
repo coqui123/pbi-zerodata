@@ -51,6 +51,7 @@ def _detail(exc):
 def execute(entries, *, shard='serial', output=None, roots=None, run=None, scanner=scan, expected_failures=None):
     output = Path(output or SKILL / 'ci-results')
     report = {'schema': 1, 'shard': str(shard), 'executed': [],
+              'launched_ids': [], 'not_launched': [entry['id'] for entry in entries],
               'cold_cache': os.environ.get('PBZ_CI_COLD_CACHE') == 'true', 'started': time.time()}
     if os.environ.get('GITHUB_RUN_ID'):
         report['run'] = {key: os.environ[env] for key, env in
@@ -127,6 +128,18 @@ def execute(entries, *, shard='serial', output=None, roots=None, run=None, scann
                 if 'error' not in report:
                     report['error'] = type(exc).__name__
                     report['error_detail'] = _detail(exc)
+            # Additive partition of the declared IDs, in declared order:
+            # launched_ids actually started; not_launched never did (launch
+            # raised, or an outer failure stopped the loop first). Legacy
+            # executed rows, the pass decision, and exit codes are unchanged.
+            report['launched_ids'] = [
+                entry['id'] for index, entry in enumerate(entries)
+                if index < len(report['executed'])
+                and report['executed'][index]['launched']]
+            report['not_launched'] = [
+                entry['id'] for index, entry in enumerate(entries)
+                if not (index < len(report['executed'])
+                        and report['executed'][index]['launched'])]
             report['finished'] = time.time()
             report['ok'] = (len(report['executed']) == len(entries) and
                             not report.get('error') and

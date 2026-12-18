@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.AnalysisServices.AdomdClient;
 using Microsoft.AnalysisServices.Tabular.Tmdl;
 
@@ -27,15 +28,26 @@ public sealed class BadRequestException : Exception
     public BadRequestException(string message) : base(message) { }
 }
 
-/// <summary>An engine-side failure whose class is already known.</summary>
+/// <summary>An engine-side failure whose class is already known. An undefined
+/// <see cref="ErrorClass"/> value normalizes to OTHER so the closed vocabulary
+/// holds at construction (E14-4).</summary>
 public sealed class EngineException : Exception
 {
     public ErrorClass Class { get; }
-    public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner) { Class = cls; }
+    public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner)
+    {
+        Class = Enum.IsDefined(cls) ? cls : ErrorClass.OTHER;
+    }
 }
 
 public static class Errors
 {
+    // E14-2: transport/socket match as whole words with inflections only, so
+    // "transport-level" and "sockets" classify ENGINE_UNAVAILABLE while
+    // "transportation" does not.
+    static readonly Regex TransportSocket = new(
+        @"\b(?:transports?|transported|transporting|sockets?)\b", RegexOptions.Compiled);
+
     /// <summary>Exception type first, then English message patterns.</summary>
     public static ErrorClass Classify(Exception ex) => Classify(ex, null);
 
@@ -85,18 +97,20 @@ public static class Errors
         if (Has("timed out", "timeout", "time-out")) return ErrorClass.TIMEOUT;
         if (Has("actively refused", "no connection could be made", "unable to connect", "connection was closed",
                 "connection was forcibly closed", "cannot connect", "could not connect", "connection is broken",
-                "connection cannot be made", "transport", "socket"))
+                "connection cannot be made") || TransportSocket.IsMatch(m))
             return ErrorClass.ENGINE_UNAVAILABLE;
         if (Has("circular dependency", "circular reference")) return ErrorClass.CIRCULAR;
         if (Has("duplicate value", "contains a duplicate", "duplicate key", "duplicate values")) return ErrorClass.DUPLICATE_KEY;
         if (Has("syntax", "unexpected token", "unexpected end", "parsing error", "invalid indentation")) return ErrorClass.SYNTAX;
+        // E14-2: UNKNOWN_OBJECT precedes TYPE_MISMATCH/CONVERSION, so "Object of
+        // type Measure cannot be found" is an unknown object, not a type mismatch.
+        if (Has("cannot be found", "can't be found", "could not be found", "doesn't exist", "does not exist", "not found",
+                "failed to resolve", "cannot find", "can't find", "could not find", "unknown column", "unknown table"))
+            return ErrorClass.UNKNOWN_OBJECT;
         if (Has("cannot convert", "can't convert", "couldn't convert", "could not convert", "failed to convert", "conversion"))
             return ErrorClass.CONVERSION;
         if (Has("type mismatch", "of type", "do not support comparing", "does not support comparing", "data type"))
             return ErrorClass.TYPE_MISMATCH;
-        if (Has("cannot be found", "can't be found", "could not be found", "doesn't exist", "does not exist", "not found",
-                "failed to resolve", "cannot find", "can't find", "could not find", "unknown column", "unknown table"))
-            return ErrorClass.UNKNOWN_OBJECT;
         return ErrorClass.OTHER;
     }
 }
