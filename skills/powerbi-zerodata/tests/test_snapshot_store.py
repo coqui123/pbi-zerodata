@@ -437,12 +437,56 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(lock_acquired, [self.ws.private])
 
     def test_migration_refuses_unsafe_link_paths_before_makedirs(self):
-        # A reparse point on snapshots/results or snapshots/specs fails closed with UNSAFE_PATH
-        with patch("pbz.checks._reparse_link", side_effect=lambda p: "results" in str(p)):
-            (self.flat_snaps / "results").mkdir(parents=True, exist_ok=True)
-            with self.assertRaises(PbzError) as ctx:
-                checks.migrate_snapshot_layout(self.ws)
-            self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+        # A reparse point on snapshots/results or snapshots/specs fails closed with
+        # UNSAFE_PATH before any makedirs or tree change, for empty and seeded plans alike.
+        cases = (
+            ("empty-plan unsafe results", False, "results"),
+            ("seeded unsafe results", True, "results"),
+            ("seeded unsafe specs", True, "specs"),
+        )
+        for label, seeded, dest in cases:
+            with self.subTest(case=label):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                ws = make_workspace(tmp.name)
+                flat_snaps = Path(ws.private) / "snapshots"
+                flat_snaps.mkdir(parents=True)
+                if seeded:
+                    (flat_snaps / "legacy.json").write_text(json.dumps(LEGACY_RESULT), encoding="utf-8")
+                    (flat_snaps / "legacy.spec.json").write_text(VALID_SPEC, encoding="utf-8")
+                dest_dir = flat_snaps / dest
+                dest_dir.mkdir()
+                other_dir = flat_snaps / ("specs" if dest == "results" else "results")
+                before = _tree(flat_snaps)
+                norm = lambda p: os.path.normcase(os.path.abspath(str(p)))
+                real_reparse = checks._reparse_link
+                hits = []
+
+                def fake_reparse(p):
+                    if norm(p) == norm(dest_dir):
+                        hits.append(str(p))
+                        return True
+                    return real_reparse(p)
+
+                real_makedirs = os.makedirs
+                makedirs_calls = []
+
+                def recording_makedirs(path, *args, **kwargs):
+                    makedirs_calls.append(str(path))
+                    return real_makedirs(path, *args, **kwargs)
+
+                with patch("pbz.checks._reparse_link", side_effect=fake_reparse), \
+                     patch("os.makedirs", side_effect=recording_makedirs):
+                    with self.assertRaises(PbzError) as ctx:
+                        checks.migrate_snapshot_layout(ws)
+                self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+                self.assertTrue(hits, "exact-match _reparse_link mock never matched destination")
+                self.assertEqual(_tree(flat_snaps), before)
+                for call in makedirs_calls:
+                    self.assertFalse(norm(call) == norm(flat_snaps) or
+                                     norm(call).startswith(norm(flat_snaps) + os.sep),
+                                     f"unexpected makedirs call: {call}")
+                self.assertFalse(other_dir.exists())
 
     def test_snapshot_validates_arguments_before_migration(self):
         # Invalid action or invalid name fails before migration runs
