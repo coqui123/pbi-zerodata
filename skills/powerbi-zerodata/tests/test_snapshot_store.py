@@ -703,6 +703,7 @@ class SnapshotStoreTests(unittest.TestCase):
         legacy_bytes = (self.flat_snaps / "different.json").read_bytes()
         notes_bytes = (self.flat_snaps / "notes.txt").read_bytes()
         constant = copy.deepcopy(namespaced)
+        expected_doc = constant
         # Narrow claim: this proves adapter-boundary selection only. The stand-in
         # resolves the baseline from the payload it was handed; real-engine
         # baseline selection needs Desktop/live and is Not run here.
@@ -721,6 +722,7 @@ class SnapshotStoreTests(unittest.TestCase):
                         / "results" / (payload["name"] + ".json"))
             doc = json.loads(baseline.read_bytes())
             self.assertEqual(doc["project_id"], payload["project_id"])
+            self.assertEqual(doc, expected_doc)
             verdict = "SAME" if doc == constant else "DIFF"
             return self._echo(payload, {"ok": True, "queries": [{"id": "q1", "result": verdict}]})
 
@@ -741,6 +743,7 @@ class SnapshotStoreTests(unittest.TestCase):
             rewritten["queries"]["q1"]["rows"] = ["bb"]
             (self.snaps / "results" / "different.json").write_text(json.dumps(rewritten), encoding="utf-8")
             rewritten_bytes = (self.snaps / "results" / "different.json").read_bytes()
+            expected_doc = rewritten
             res = checks.snapshot(self.ws, None, "compare", "different", {"queries": [{"id": "q1", "dax": "EVALUATE {1}"}]})
             self.assertTrue(res.get("ok"))
             self.assertEqual(res["verb"], "snapshot-compare")
