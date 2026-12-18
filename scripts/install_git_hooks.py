@@ -71,11 +71,23 @@ def _preflight(snapshot) -> None:
 
 
 def install(root: str, source: str, chain: bool = False) -> list[str]:
-    shared = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root,
-                            capture_output=True, text=True)
-    if shared.returncode == 0 and not chain:
-        raise ValueError("core.hooksPath requires explicit --chain, even for an empty directory")
-    git_path = subprocess.check_output(["git", "rev-parse", "--git-path", "hooks"], cwd=root, text=True).strip()
+    try:
+        shared = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root,
+                                capture_output=True, text=True)
+    except OSError as error:
+        raise ValueError(f"core.hooksPath lookup could not run: {error}") from None
+    # git config --get exits 1 when the key is unset; any other nonzero exit is a failed lookup.
+    if shared.returncode not in (0, 1):
+        detail = shared.stderr.strip()
+        raise ValueError(f"core.hooksPath lookup failed with exit code {shared.returncode}"
+                         + (f": {detail}" if detail else ""))
+    if shared.returncode == 0:
+        raise ValueError("core.hooksPath is set; PBZ hooks are not installed into a configured hooks directory "
+                         "because they would run in every repository sharing it; unset core.hooksPath to install")
+    try:
+        git_path = subprocess.check_output(["git", "rev-parse", "--git-path", "hooks"], cwd=root, text=True).strip()
+    except (subprocess.CalledProcessError, OSError) as error:
+        raise ValueError(f"could not resolve the git hooks directory: {error}") from None
     hooks = Path(git_path if os.path.isabs(git_path) else os.path.join(root, git_path))
     sources = {name: (Path(source) / name).read_bytes() for name in NAMES}
     known = KNOWN | {hashlib.sha256(body).hexdigest() for body in sources.values()}
@@ -191,17 +203,29 @@ def _install_locked(hooks, sources, known, chain) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chain", action="store_true", help="opt in to shared directories and preserve host hooks")
+    parser.add_argument("--chain", action="store_true",
+                        help="preserve and chain foreign hooks in the repository hooks directory")
     parser.add_argument("--required-ci-verified", action="store_true",
                         help="attest that hosted offline is required on main; enable the fast staged pre-commit gate")
     args = parser.parse_args()
     try:
         for path in install(ROOT, SOURCE, args.chain):
             print(f"installed {path}")
-        if args.required_ci_verified:
-            subprocess.run(["git", "config", "pbz.requiredCI", "main-offline-required"], cwd=ROOT, check=True)
     except ValueError as error:
         parser.exit(1, str(error) + "\n")
+    if args.required_ci_verified:
+        # Reported separately: a failed attestation leaves the installed hooks in place.
+        try:
+            result = subprocess.run(["git", "config", "--local", "pbz.requiredCI", "main-offline-required"],
+                                    cwd=ROOT, capture_output=True, text=True)
+            recorded, detail = result.returncode == 0, result.stderr.strip()
+        except OSError as error:
+            recorded, detail = False, str(error)
+        if not recorded:
+            print("hooks installed, but recording the required-CI attestation failed"
+                  + (f": {detail}" if detail else ""), file=sys.stderr)
+            return 1
+        print("recorded required-CI attestation pbz.requiredCI=main-offline-required (local)")
     return 0
 
 

@@ -1339,16 +1339,31 @@ class GitHookTests(unittest.TestCase):
         self.install(chain=True)
 
     def test_shared_hooks_path_requires_opt_in(self):
+        # Any core.hooksPath is refused, with or without --chain, before a
+        # hook directory or file is created or changed.
         self.hooks = self.root / "shared-hooks"
         subprocess.run(["git", "-C", str(self.root), "config", "core.hooksPath", str(self.hooks)], check=True)
-        with self.assertRaises(ValueError):
-            self.install()
-        self.assertFalse(self.hooks.exists())
-        self.install(chain=True)
-        before = self.snapshot()
-        with self.assertRaises(ValueError):
-            self.install()
-        self.assertEqual(before, self.snapshot())
+        for chain in (False, True):
+            with self.assertRaises(ValueError, msg=f"chain={chain}") as caught:
+                self.install(chain=chain)
+            self.assertIn("core.hooksPath", str(caught.exception))
+            self.assertFalse(self.hooks.exists())
+        # A populated shared directory keeps exactly its two foreign hooks,
+        # byte- and mode-identical: no .pbz or .pbz-host sidecar, no lock.
+        self.hooks.mkdir()
+        for name in self.inst.NAMES:
+            (self.hooks / name).write_bytes(f"#!/bin/sh\n# foreign shared {name}\n".encode())
+            (self.hooks / name).chmod(0o755)
+
+        def state():
+            return {p.name: (p.read_bytes(), p.stat().st_mode & 0o777) for p in self.hooks.iterdir()}
+
+        before = state()
+        for chain in (False, True):
+            with self.assertRaises(ValueError, msg=f"chain={chain}") as caught:
+                self.install(chain=chain)
+            self.assertIn("core.hooksPath", str(caught.exception))
+            self.assertEqual(state(), before)
 
 
 def load_catalog():

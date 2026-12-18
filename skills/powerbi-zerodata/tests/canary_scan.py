@@ -80,7 +80,7 @@ def scan_patterns(for_files: bool) -> list[re.Pattern]:
     pats: list[re.Pattern] = []
     for s in CAN["canary-strings"] + CAN["canary-blob-strings"] + CAN["canary-request-strings"] + CAN["canary-stems"]:
         pats.append(re.compile(re.escape(s), re.I))
-    pats.append(re.compile(r"(?<![0-9a-fA-F])(?:7f3a[1-49]|5b9d[12])(?![0-9a-fA-F])"))
+    pats.append(re.compile(r"(?<![0-9a-fA-F])(?:7f3a[1-49]|5b9d[12])(?![0-9a-fA-F])", re.I))
     for n in CAN["canary-numbers"]:
         core = n.lstrip("-")
         if for_files and re.fullmatch(r"\d+", core) and int(core) == INT_CANARIES[2]:
@@ -102,7 +102,7 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     result = {'completed': True, 'files': 0, 'failures': []}
 
     def fail(path, reason):
-        if reason in ('missing root', 'enumeration error', 'resolution error'):
+        if reason in ('missing root', 'enumeration error', 'read error', 'resolution error'):
             result['completed'] = False
         result['failures'].append({'path': str(path), 'reason': reason})
 

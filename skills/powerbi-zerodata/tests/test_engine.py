@@ -6937,6 +6937,7 @@ class CanaryScanTests(unittest.TestCase):
             result = scan([tmp], excluded=[])
             self.assertTrue(result['ok'])
             self.assertEqual(result['files'], 1)
+            self.assertTrue(result['completed'])
 
     def test_fixture_prefix_sibling_is_scanned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -6959,8 +6960,23 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('injected')
             result = scan([tmp], read=denied)
             self.assertFalse(result['ok'])
-            self.assertTrue(result['completed'])
+            self.assertFalse(result['completed'])
             self.assertEqual(result['files'], 0)
+            self.assertEqual(result['failures'][0]['reason'], 'read error')
+
+    def test_read_error_marks_scan_incomplete_with_partial_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'clean.txt').write_text('safe metadata')
+            Path(tmp, 'blocked.txt').touch()
+            def selective(path):
+                if path.name == 'blocked.txt':
+                    raise OSError('injected')
+                return path.read_bytes()
+            result = scan([tmp], excluded=[], read=selective)
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['completed'])
+            self.assertEqual(result['files'], 1)
+            self.assertEqual(len(result['failures']), 1)
             self.assertEqual(result['failures'][0]['reason'], 'read error')
 
     def test_missing_root_and_enumeration_error(self):
@@ -7105,6 +7121,34 @@ class CanaryScanTests(unittest.TestCase):
             self.assertTrue(result['ok'], result['failures'])
             self.assertTrue(result['completed'])
             self.assertEqual(result['files'], 1)
+    def test_hex_canary_matching_is_case_insensitive(self):
+        from canary_scan import redact
+        # Built from code points: fragment concatenation constant-folds into
+        # the compiled bytecode, where the scanner would flag its own test.
+        tokens = [''.join(map(chr, codes)) for codes in
+                  ([55, 70, 51, 65, 50], [53, 66, 57, 68, 49],
+                   [55, 70, 51, 97, 50], [53, 66, 57, 100, 49])]
+        for token in tokens:
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertFalse(result['ok'])
+                    self.assertTrue(result['completed'])
+                    self.assertEqual(result['failures'][0]['reason'], 'canary')
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix <<REDACTED>> suffix')
+        embedded = 'a' + tokens[0] + 'b'
+        out_of_class = ''.join(map(chr, [55, 70, 51, 65, 53]))
+        for token in (embedded, out_of_class):
+            with self.subTest(token=token):
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'value.txt').write_text('prefix ' + token + ' suffix')
+                    result = scan([tmp], excluded=[])
+                    self.assertTrue(result['ok'])
+                    self.assertTrue(result['completed'])
+                self.assertEqual(redact('prefix ' + token + ' suffix'),
+                                 'prefix ' + token + ' suffix')
 
     def test_canary_fails_shard_without_engine_and_aggregate(self):
         import copy
