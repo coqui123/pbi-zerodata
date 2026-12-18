@@ -81,8 +81,9 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
         detail = shared.stderr.strip()
         raise ValueError(f"core.hooksPath lookup failed with exit code {shared.returncode}"
                          + (f": {detail}" if detail else ""))
-    if shared.returncode == 0 and not chain:
-        raise ValueError("core.hooksPath requires explicit --chain, even for an empty directory")
+    if shared.returncode == 0:
+        raise ValueError("core.hooksPath is set; PBZ hooks are not installed into a configured hooks directory "
+                         "because they would run in every repository sharing it; unset core.hooksPath to install")
     try:
         git_path = subprocess.check_output(["git", "rev-parse", "--git-path", "hooks"], cwd=root, text=True).strip()
     except (subprocess.CalledProcessError, OSError) as error:
@@ -202,7 +203,8 @@ def _install_locked(hooks, sources, known, chain) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chain", action="store_true", help="opt in to shared directories and preserve host hooks")
+    parser.add_argument("--chain", action="store_true",
+                        help="preserve and chain foreign hooks in the repository hooks directory")
     parser.add_argument("--required-ci-verified", action="store_true",
                         help="attest that hosted offline is required on main; enable the fast staged pre-commit gate")
     args = parser.parse_args()
