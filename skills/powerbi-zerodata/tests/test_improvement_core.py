@@ -595,6 +595,134 @@ class InstallerRollbackTests(unittest.TestCase):
         self.assertNotIn('partially applied', stderr.getvalue())
 
 
+class InstallerConfigLookupTests(unittest.TestCase):
+    """R08-6: config lookup failure vs absence; installation vs attestation."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.hooks = self.root / 'hooks'
+        self.hooks.mkdir()
+        self.source = self.root / 'git-hooks'
+        self.source.mkdir()
+        (self.source / 'pre-commit').write_bytes(b'#!/bin/sh\n# pbz pre-commit\n')
+        (self.source / 'pre-push').write_bytes(b'#!/bin/sh\n# pbz pre-push\n')
+        import importlib.util
+        repo_root = SKILL.parents[1]
+        spec = importlib.util.spec_from_file_location(
+            'install_git_hooks', repo_root / 'scripts' / 'install_git_hooks.py')
+        self.installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.installer)
+        self.config_get_rc = 1
+        self.config_get_stderr = ''
+        self.config_get_oserror = False
+        self.rev_parse_fails = False
+        self.attestation_fails = False
+        self.attestation_argv = []
+        self.attestation_kwargs = {}
+
+        def run(cmd, **kwargs):
+            if list(cmd[:4]) == ['git', 'config', '--get', 'core.hooksPath']:
+                if self.config_get_oserror:
+                    raise OSError('synthetic launch failure')
+                return SimpleNamespace(returncode=self.config_get_rc, stdout='', stderr=self.config_get_stderr)
+            if 'pbz.requiredCI' in cmd:
+                self.attestation_argv = list(cmd)
+                self.attestation_kwargs = dict(kwargs)
+                if not self.attestation_fails:
+                    return SimpleNamespace(returncode=0, stdout='', stderr='')
+                if kwargs.get('check'):
+                    raise subprocess.CalledProcessError(1, cmd, stderr='synthetic attestation failure')
+                return SimpleNamespace(returncode=1, stdout='', stderr='synthetic attestation failure')
+            return subprocess.run(cmd, **kwargs)
+
+        def check_output(cmd, **kwargs):
+            if list(cmd[:3]) == ['git', 'rev-parse', '--git-path']:
+                if self.rev_parse_fails:
+                    raise subprocess.CalledProcessError(128, cmd, stderr='synthetic rev-parse failure')
+                return str(self.hooks) + '\n'
+            return subprocess.check_output(cmd, **kwargs)
+
+        real_subprocess = self.installer.subprocess
+        self.installer.subprocess = SimpleNamespace(
+            run=run, check_output=check_output, CalledProcessError=subprocess.CalledProcessError,
+            PIPE=subprocess.PIPE)
+        self.addCleanup(setattr, self.installer, 'subprocess', real_subprocess)
+
+    def _run_main(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.installer, 'ROOT', str(self.root)))
+            stack.enter_context(patch.object(self.installer, 'SOURCE', str(self.source)))
+            stack.enter_context(patch.object(sys, 'argv', ['install_git_hooks.py', '--required-ci-verified']))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            code = self.installer.main()
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_attestation_captured(self):
+        kwargs = self.attestation_kwargs
+        piped = kwargs.get('stdout') == subprocess.PIPE and kwargs.get('stderr') == subprocess.PIPE
+        self.assertTrue(kwargs.get('capture_output') is True or piped,
+                        f'attestation output is not captured: {kwargs!r}')
+
+    def test_lookup_failure_is_not_absence(self):
+        self.config_get_rc = 128
+        self.config_get_stderr = 'fatal: bad config'
+        with self.assertRaises(ValueError) as caught:
+            self.installer.install(str(self.root), str(self.source), False)
+        self.assertIn('core.hooksPath', str(caught.exception))
+        self.assertEqual(os.listdir(self.hooks), [])
+
+    def test_lookup_launch_failure_is_concise(self):
+        self.config_get_oserror = True
+        with self.assertRaises(ValueError):
+            self.installer.install(str(self.root), str(self.source), False)
+
+    def test_unset_hooks_path_installs(self):
+        self.config_get_rc = 1
+        self.installer.install(str(self.root), str(self.source), False)
+        self.assertTrue((self.hooks / 'pre-commit').is_file())
+        self.assertTrue((self.hooks / 'pre-push').is_file())
+
+    def test_set_hooks_path_without_chain_refused(self):
+        self.config_get_rc = 0
+        with self.assertRaises(ValueError) as caught:
+            self.installer.install(str(self.root), str(self.source), chain=False)
+        self.assertIn('core.hooksPath', str(caught.exception))
+
+    def test_rev_parse_failure_is_concise(self):
+        self.rev_parse_fails = True
+        with self.assertRaises(ValueError):
+            self.installer.install(str(self.root), str(self.source), False)
+
+    def test_attestation_failure_reported_separately(self):
+        self.attestation_fails = True
+        code, stdout, stderr = self._run_main()
+        self.assertEqual(code, 1)
+        self.assertIn('installed', stdout)
+        self.assertIn('attestation', stderr.lower())
+        self.assertIn('installed', stderr.lower())
+        self.assertNotIn('Traceback', stderr)
+        self.assertEqual((self.hooks / 'pre-commit').read_bytes(), b'#!/bin/sh\n# pbz pre-commit\n')
+        self.assertEqual((self.hooks / 'pre-push').read_bytes(), b'#!/bin/sh\n# pbz pre-push\n')
+        self._assert_attestation_captured()
+
+    def test_attestation_success_is_its_own_outcome(self):
+        code, stdout, _stderr = self._run_main()
+        self.assertEqual(code, 0)
+        self.assertIn('installed', stdout)
+        self.assertIn('attestation', stdout.lower())
+        lines = stdout.splitlines()
+        self.assertTrue(any('installed' in line for line in lines))
+        self.assertTrue(any('attestation' in line.lower() and 'installed' not in line for line in lines))
+        self.assertIn('--local', self.attestation_argv)
+        self.assertIn('pbz.requiredCI', self.attestation_argv)
+        self.assertIn('main-offline-required', self.attestation_argv)
+        self._assert_attestation_captured()
+
+
 # PKG-T1-11: assembly note: the committed file also adds `import shutil` and
 # `import xml.etree.ElementTree as ET` to the header imports.
 PROGRAM_CS = r'''using PbzEngine;
