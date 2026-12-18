@@ -1264,5 +1264,12 @@ class N08Tests(unittest.TestCase):
         check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_images(self):
+        self.fail("scratch injected failure test_images")
+
+
 if __name__ == "__main__":
     unittest.main()

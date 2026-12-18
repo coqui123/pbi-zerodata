@@ -517,5 +517,12 @@ class AuditTests(test_parity.CheckCase):
         self.check(g["gate"] == "PASS", f"no high findings without memory evidence: {g.get('gate_findings')}")
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_audit(self):
+        self.fail("scratch injected failure test_audit")
+
+
 if __name__ == "__main__":
     unittest.main()

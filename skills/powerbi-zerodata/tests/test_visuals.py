@@ -781,5 +781,12 @@ class VisualTests(unittest.TestCase):
         self.assertTrue(privacy_problems([json.dumps(self.outputs, ensure_ascii=False)]))
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_visuals(self):
+        self.fail("scratch injected failure test_visuals")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -765,5 +765,12 @@ class PublicTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(ws), before)
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_dax_binding_alignment(self):
+        self.fail("scratch injected failure test_dax_binding_alignment")
+
+
 if __name__ == "__main__":
     unittest.main()

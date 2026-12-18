@@ -199,5 +199,12 @@ class RuntimeTests(unittest.TestCase):
 
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_selfcontained(self):
+        self.fail("scratch injected failure test_selfcontained")
+
+
 if __name__ == "__main__":
     unittest.main()

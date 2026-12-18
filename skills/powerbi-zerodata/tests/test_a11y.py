@@ -413,5 +413,12 @@ class ParityAccessibilityTests(unittest.TestCase):
         self.assertTrue(os.path.exists(real), "mobile.json not pushed to the real report")
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_a11y(self):
+        self.fail("scratch injected failure test_a11y")
+
+
 if __name__ == "__main__":
     unittest.main()

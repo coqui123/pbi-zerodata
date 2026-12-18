@@ -170,5 +170,12 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "UNSUPPORTED")
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_refactor(self):
+        self.fail("scratch injected failure test_refactor")
+
+
 if __name__ == "__main__":
     unittest.main()

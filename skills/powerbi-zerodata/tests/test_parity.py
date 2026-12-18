@@ -783,5 +783,12 @@ class LifecycleTests(CheckCase):
         check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
 
 
+
+
+class ScratchScriptWitnessTests(unittest.TestCase):
+    def test_scratch_injected_failure_test_parity(self):
+        self.fail("scratch injected failure test_parity")
+
+
 if __name__ == "__main__":
     unittest.main()
