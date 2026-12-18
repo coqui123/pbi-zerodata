@@ -1065,12 +1065,15 @@ class GitHookTests(unittest.TestCase):
         python.chmod(0o755)
         # A git that exits 128 only for the subcommand named by PBZ_FAIL_GIT_SUBCMD (found past
         # leading options and -C/-c values; unset or empty fails nothing) and passes every other call
-        # to the real git. Its own directory keeps it off PATH except for the detection-error runs.
+        # to the real git, so it is safe on PATH for every case. On the hosted Windows runner the hook
+        # never ran this shim from its own prepended PATH directory, yet it does run the dotnet and
+        # python shims here, so the git shim lives here too, in three forms. sh finds the extensionless
+        # script, written with LF endings since Windows text mode would add CRs. Windows lookups that
+        # need an extension find git.cmd or git.bat, identical batch files with the CRLF endings cmd
+        # labels need; cmd's %* keeps every original argument after shift.
         real_git = shutil.which('git')
         self.assertIsNotNone(real_git)
-        git_shim_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(git_shim_dir.cleanup)
-        git_shim = Path(git_shim_dir.name) / 'git'
+        git_shim = tools / 'git'
         git_shim.write_text(
             '#!/bin/sh\n'
             'skip= sub=\n'
@@ -1081,14 +1084,45 @@ class GitHookTests(unittest.TestCase):
             'if [ -n "$PBZ_FAIL_GIT_SUBCMD" ] && [ "$sub" = "$PBZ_FAIL_GIT_SUBCMD" ]; then\n'
             '  echo "fatal: injected test failure" >&2; exit 128\n'
             'fi\n'
-            'exec ' + shlex.quote(real_git.replace(chr(92), '/')) + ' "$@"\n', encoding='utf-8')
+            'exec ' + shlex.quote(real_git.replace(chr(92), '/')) + ' "$@"\n', encoding='utf-8', newline='')
         git_shim.chmod(0o755)
+        git_batch = (
+            '@echo off\r\n'
+            'setlocal\r\n'
+            ':scan\r\n'
+            'if "%~1"=="" goto delegate\r\n'
+            'if "%~1"=="-C" goto value\r\n'
+            'if "%~1"=="-c" goto value\r\n'
+            'set "arg=%~1"\r\n'
+            'if "%arg:~0,1%"=="-" goto next\r\n'
+            'if defined PBZ_FAIL_GIT_SUBCMD if "%~1"=="%PBZ_FAIL_GIT_SUBCMD%" goto fail\r\n'
+            'goto delegate\r\n'
+            ':value\r\n'
+            'shift\r\n'
+            ':next\r\n'
+            'shift\r\n'
+            'goto scan\r\n'
+            ':fail\r\n'
+            '>&2 echo fatal: injected test failure\r\n'
+            'exit /b 128\r\n'
+            ':delegate\r\n'
+            '"' + real_git + '" %*\r\n'
+            'exit /b %ERRORLEVEL%\r\n')
+        for name in ('git.cmd', 'git.bat'):
+            (tools / name).write_text(git_batch, encoding='utf-8', newline='')
         env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
         hook = repo / 'scripts/git-hooks/pre-commit'
+        # The Git for Windows bin/sh.exe launcher prepends its own bin directories to PATH, putting
+        # the real git ahead of the shims above; usr/bin/sh.exe preserves the given PATH order.
+        shell = shutil.which('sh') or 'sh'
+        if os.name == 'nt':
+            candidate = Path(shell).parent.parent / 'usr' / 'bin' / 'sh.exe'
+            if candidate.exists():
+                shell = str(candidate)
 
         def run_hook(**extra):
             # One pipe for both streams keeps hook messages and the runner marker in emission order.
-            out = subprocess.run(['sh', str(hook)], cwd=self.root, env={**env, **extra},
+            out = subprocess.run([shell, str(hook)], cwd=self.root, env={**env, **extra},
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return out.returncode, out.stdout.decode('utf-8', 'replace').lower()
 
@@ -1146,15 +1180,13 @@ class GitHookTests(unittest.TestCase):
         with self.subTest(case='tracked detection error'):
             # Clean tree, but the tracked check cannot run: the gate must still run the suites, keep
             # their status, and report the failed detection without claiming unstaged changes.
-            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='diff',
-                                    PATH=git_shim_dir.name + os.pathsep + env['PATH'])
+            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='diff')
             self.assertEqual(code, 17, output)
             assert_full_gate(output, 'diverg', 'detection')
             self.assertNotIn('unstaged', output)
         with self.subTest(case='untracked detection error'):
             # Clean tree, but the untracked check cannot run: same, without claiming untracked files.
-            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='ls-files',
-                                    PATH=git_shim_dir.name + os.pathsep + env['PATH'])
+            code, output = run_hook(PBZ_RUNNER_STATUS='17', PBZ_FAIL_GIT_SUBCMD='ls-files')
             self.assertEqual(code, 17, output)
             assert_full_gate(output, 'diverg', 'detection')
             self.assertNotIn('untracked', output)
