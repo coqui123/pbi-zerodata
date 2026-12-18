@@ -67,7 +67,9 @@ def capture(ws, project, max_age_hours=24, now=None):
         raise PbzError("BAD_REQUEST", "max age must be 1..8760 hours")
     result = engine_call("provenance", {"private_dir": ws.private, "port": desktop.require_port(project),
                                       "max_age_hours": max_age_hours})
-    if not result.get("ok"):
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise PbzError("PROTOCOL_ERROR", "engine provenance response has an invalid envelope")
+    if not result["ok"]:
         klass = result.get("class")
         if not isinstance(klass, str) or klass not in _ENGINE_CLASS:
             raise PbzError("PROTOCOL_ERROR", "engine provenance failure class is not in the closed vocabulary")

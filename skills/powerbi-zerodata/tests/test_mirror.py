@@ -294,7 +294,7 @@ def main() -> int:
     grow_to_fit_scenarios(check)
     scoped_edit_guard_scenarios(check)
     scan_disclosure(check)
-    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests):
+    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
         res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         for test_case, tb in res.failures + res.errors:
@@ -4293,6 +4293,150 @@ class UnsafeDiffRenderTests(_UnsafeMirrorTestBase):
                         with open(fpath, encoding="utf-8", errors="replace") as handle:
                             content = handle.read()
                         self.assertNotIn(secret, content, f"canary {secret!r} leaked into {fpath}")
+
+
+
+class PersistedLoaderShapeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = common.Workspace(os.path.join(tmp.name, "ws"))
+        self.ws.private = os.path.join(tmp.name, "private")
+        self.project = common.Project(self.ws, "Mini")
+        os.makedirs(self.ws.mirror)
+        self.manifest = mirror.manifest_path(self.ws, self.project)
+
+    def test_load_manifest_refuses_malformed_content(self):
+        for case, text in (
+            ("invalid-json", "{not json"),
+            ("array-root", "[1, 2]"),
+            ("string-root", '"x"'),
+            ("files-list", '{"files": []}'),
+            ("entry-non-dict", '{"files": {"sample.tmdl": 42}}'),
+            ("empty-entry", '{"files": {"sample.tmdl": {}}}'),
+            ("mirror-missing", json.dumps({"files": {"sample.tmdl": {"real": common.sha(b"sample")}}})),
+            ("real-wrong-type", '{"files": {"sample.tmdl": {"real": 42, "mirror": null}}}'),
+        ):
+            with self.subTest(case=case):
+                write(self.manifest, text)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror.load_manifest(self.ws, self.project)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+
+    def test_load_manifest_preserves_empty_and_missing(self):
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+        write(self.manifest, "{}")
+        self.assertEqual(mirror.load_manifest(self.ws, self.project), {})
+
+    def test_load_manifest_accepts_mirror_only_entries(self):
+        digest = common.sha(b"table Sample\n")
+        for case, entry in (("real-absent", {"mirror": digest}),
+                            ("real-null", {"real": None, "mirror": digest})):
+            with self.subTest(case=case):
+                manifest = {"files": {"sample.tmdl": entry}}
+                write(self.manifest, json.dumps(manifest))
+                self.assertEqual(mirror.load_manifest(self.ws, self.project), manifest)
+
+    def test_load_manifest_refuses_excessive_json_nesting(self):
+        depth = max(10_000, sys.getrecursionlimit() + 1)
+        raw = '{"files": {}, "nested": ' + "[" * depth + "0" + "]" * depth + "}"
+        with self.assertRaises(RecursionError):
+            json.loads(raw)
+        write(self.manifest, raw)
+        path = Path(self.manifest)
+        before = path.read_bytes()
+        with self.assertRaises(common.PbzError) as caught:
+            mirror.load_manifest(self.ws, self.project)
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         ("REFUSED", "manifest is malformed"))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_mirror_changes_observed_validates_manifest_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        write(path, "table Sample\n")
+        before = path.read_bytes()
+        for case, entry in (
+            ("empty-entry", {}),
+            ("mirror-missing", {"real": common.sha(before)}),
+            ("real-wrong-type", {"real": 42, "mirror": common.sha(before)}),
+            ("lossy-wrong-type", {"mirror": common.sha(before), "lossy": "shape-probe"}),
+        ):
+            with self.subTest(case=case):
+                manifest = {"files": {rel: entry}}
+                original = json.dumps(manifest, sort_keys=True)
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(json.dumps(manifest, sort_keys=True), original)
+                self.assertEqual(path.read_bytes(), before)
+        for manifest in ({"unexpected": True}, {"version": 1}):
+            with self.subTest(manifest=manifest):
+                with self.assertRaises(common.PbzError) as caught:
+                    mirror._mirror_changes_observed(self.ws, self.project, manifest)
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("REFUSED", "manifest is malformed"))
+                self.assertEqual(path.read_bytes(), before)
+        manifest = {}
+        changes, _observed = mirror._mirror_changes_observed(self.ws, self.project, manifest)
+        self.assertEqual(changes, {"changed": [], "added": [rel], "deleted": []})
+        self.assertEqual(manifest, {})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_push_preview_accepts_changed_and_deleted_mirror_only_entries(self):
+        rel = "Mini.SemanticModel/definition/tables/Sample.tmdl"
+        path = Path(self.ws.mirror) / rel
+        original = "table Sample\n"
+        manifest = {"files": {rel: {"mirror": common.sha(original.encode("utf-8"))}}}
+        write(self.manifest, json.dumps(manifest))
+        for change in ("changed", "deleted"):
+            with self.subTest(change=change):
+                write(path, original)
+                if change == "changed":
+                    write(path, original + "\n\tmeasure Amount = 1\n")
+                else:
+                    path.unlink()
+                for verb, result, preview in (
+                    ("preflight", "PREFLIGHT_OK", preflight_visual),
+                    ("push", "DRY_RUN_OK", lambda ws, project: push_visual(ws, project, dry_run=True)),
+                ):
+                    with self.subTest(verb=verb):
+                        out = preview(self.ws, self.project)
+                        self.assertEqual((out["verb"], out["project"], out["result"]),
+                                         (verb, self.project.name, result))
+                        self.assertIsInstance(out["objects"], list)
+                        self.assertEqual(out["findings"], [])
+                        if verb == "preflight":
+                            self.assertEqual(out["scope"], "saved files plus selected mirror changes")
+
+    def test_persisted_loaders_refuse_array_roots_and_nested_strings(self):
+        from pbz import requirements, synthtest, unused
+
+        ws, project = self.ws, self.project
+        loaders = (
+            ("mirror", self.manifest, "files", lambda: mirror.load_manifest(ws, project),
+             ("REFUSED", "manifest is malformed")),
+            ("unused", os.path.join(ws.mirror, unused.TRASH, "shape-probe", "manifest.json"),
+             "files", lambda: unused.restore(ws, project, "shape-probe"),
+             ("INVALID", "restore point is unreadable")),
+            ("synth-test", synthtest._path(ws, "shape-probe"), "synth", lambda: synthtest.list_(ws), None),
+            ("requirements", requirements._path(ws, project), "tasks", lambda: requirements.status(ws, project),
+             ("REFUSED", "requirement ledger is malformed")),
+        )
+        for name, path, member, load, refusal in loaders:
+            for case, doc in (("array-root", [{"shape": "probe"}]),
+                              ("nested-string", {member: "shape-probe"})):
+                with self.subTest(loader=name, case=case):
+                    write(path, json.dumps(doc))
+                    if refusal is None:
+                        self.assertEqual(load(), {"verb": "synth-test", "action": "list",
+                                                  "tests": [{"name": "shape-probe", "error": "unreadable"}]})
+                    else:
+                        with self.assertRaises(common.PbzError) as caught:
+                            load()
+                        self.assertEqual((caught.exception.code, caught.exception.detail), refusal)
 
 
 if __name__ == "__main__":

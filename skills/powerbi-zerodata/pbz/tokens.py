@@ -178,7 +178,14 @@ class TokenMap:
     def __init__(self, private_dir: str):
         self.path = os.path.join(private_dir, "tokens.bin")
         raw = dpapi.read_protected(self.path)
-        self.data = json.loads(raw.decode("utf-8")) if raw else {"version": 1, "next": {}, "tokens": {}, "keys": {}}
+        if raw is None:
+            self.data = {"version": 1, "next": {}, "tokens": {}, "keys": {}}
+        else:
+            try:
+                self.data = json.loads(raw.decode("utf-8"))
+                self._validate()
+            except (ValueError, RecursionError):
+                raise PbzError("REFUSED", "token map could not be read") from None
         self.dirty = False
         self.marker_path = os.path.join(private_dir, "tokens.durable")
         self._unconfirmed = False
@@ -186,6 +193,27 @@ class TokenMap:
             digest = sha(read_checked(self.path, root=private_dir)).encode("ascii")
             self._unconfirmed = (not os.path.exists(self.marker_path) or
                                  read_checked(self.marker_path, root=private_dir) != digest)
+
+    def _validate(self) -> None:
+        data = self.data
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+                or not all(isinstance(data.get(field), dict) for field in ("next", "tokens", "keys"))):
+            raise ValueError()
+        counters = data["next"]
+        if (any(type(value) is not int or value < 0 for value in counters.values())
+                or any(not isinstance(value, str) for value in data["keys"].values())):
+            raise ValueError()
+        for token, record in data["tokens"].items():
+            if (not isinstance(record, dict)
+                    or not all(isinstance(record.get(field), str) for field in ("label", "kind"))):
+                raise ValueError()
+            raws = record.get("raws", {})
+            if not isinstance(raws, dict) or not all(isinstance(value, str) for value in raws.values()):
+                raise ValueError()
+            # Use the label in the token key, since that is what _new can overwrite.
+            match = re.fullmatch(r"«(.*)#([1-9][0-9]*)»", token, re.DOTALL)
+            if match and counters.get(match[1], 0) < int(match[2]):
+                raise ValueError()
 
     def save(self) -> None:
         if not (self.dirty or self._unconfirmed):
@@ -1079,10 +1107,11 @@ def _decode_map(raw_inner: str) -> tuple[str, list[int]]:
             if e == "u" and i + 5 < n:
                 cp = int(raw_inner[i + 2:i + 6], 16)
                 step = 6
-                if 0xD800 <= cp < 0xDC00 and raw_inner[i + 6:i + 8] == "\\u":
+                if 0xD800 <= cp < 0xDC00 and i + 12 <= n and raw_inner[i + 6:i + 8] == "\\u":
                     lo = int(raw_inner[i + 8:i + 12], 16)
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                    step = 12
+                    if 0xDC00 <= lo <= 0xDFFF:
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                        step = 12
                 out.append(chr(cp))
                 pos.append(i)
                 i += step
