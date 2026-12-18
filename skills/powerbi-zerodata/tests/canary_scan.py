@@ -106,10 +106,24 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
             result['completed'] = False
         result['failures'].append({'path': str(path), 'reason': reason})
 
+    def lexically_within(path, ancestor):
+        path = Path(os.path.normpath(path))
+        ancestor = Path(os.path.normpath(ancestor))
+        return path == ancestor or ancestor in path.parents
+
+    supplied_roots = list(dict.fromkeys(Path(r).absolute() for r in roots))
+    excluded = list(excluded)
+    excluded_absolute = [Path(entry).absolute() for entry in excluded]
     excluded_resolved = []
-    for entry in excluded:
+    for entry, absolute in zip(excluded, excluded_absolute):
         try:
             excluded_resolved.append(Path(entry).resolve(strict=True))
+        except FileNotFoundError:
+            if any(lexically_within(s, absolute) for s in supplied_roots):
+                continue
+            fail(entry, 'resolution error')
+            result['ok'] = False
+            return result
         except (OSError, RuntimeError):
             fail(entry, 'resolution error')
             result['ok'] = False
@@ -124,10 +138,12 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
                    for x in excluded_resolved)
 
     walked = set()
-    for supplied in dict.fromkeys(Path(r).absolute() for r in roots):
+    for supplied in supplied_roots:
         try:
             resolved = supplied.resolve(strict=True)
         except FileNotFoundError:
+            if any(lexically_within(supplied, x) for x in excluded_absolute):
+                continue
             fail(supplied, 'missing root')
             continue
         except (OSError, RuntimeError):
