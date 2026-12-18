@@ -29,6 +29,22 @@ def _load(ws, path):
     return data, text, bom
 
 
+def _obj(value, rel):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise PbzError("REFUSED", rel)
+    return value
+
+
+def _arr(value, rel):
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise PbzError("REFUSED", rel)
+    return value
+
+
 def _dump(data, old_text: str) -> str:
     out = json.dumps(data, indent=2, ensure_ascii=False)
     return out + ("\n" if old_text.endswith("\n") else "")
@@ -136,20 +152,31 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
                 if "visualGroup" in v:
                     groups.add(vid)
         for vid, (v, vtext, vbom) in loaded.items():
+            vp = os.path.join(vdir, vid, "visual.json")
+            rel = _rel(ws, vp)
             vchanged = False
             if v.get("name") != vid:
                 v["name"] = vid
                 vchanged = True
                 fix("VISUAL_NAME_MISMATCH", f"pages/{pid}/visuals/{vid}", "name set to the folder name")
-            if v.get("parentGroupName") and v["parentGroupName"] not in groups:
+            parent = v.get("parentGroupName")
+            if parent is not None and not isinstance(parent, str):
+                raise PbzError("REFUSED", rel)
+            if parent and parent not in groups:
                 del v["parentGroupName"]
                 vchanged = True
                 fix("GROUP_MISSING", f"pages/{pid}/visuals/{vid}", "removed parentGroupName of a missing group")
-            if fields and isinstance(v.get("visual"), dict):
-                qs = ((v["visual"].get("query") or {}).get("queryState") or {})
-                for role, bucket in qs.items():
+            if fields:
+                visual = _obj(v.get("visual"), rel)
+                query = _obj(visual.get("query"), rel)
+                qs = _obj(query.get("queryState"), rel)
+                for role, value in qs.items():
+                    bucket = _obj(value, rel)
+                    projections = _arr(bucket.get("projections"), rel)
                     keep = []
-                    for proj in (bucket or {}).get("projections") or []:
+                    for proj in projections:
+                        if not isinstance(proj, dict):
+                            raise PbzError("REFUSED", rel)
                         refs = pbir.walk_fields(pbir.parse_json(json.dumps(proj.get("field", {}))), model)
                         ok = all(model.measure(r.name) if r.kind == "measure" else
                                  (model.table(r.table) is not None and (r.kind == "hierarchy" or model.column(r.table, r.name)))
@@ -158,24 +185,33 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
                             keep.append(proj)
                         else:
                             fix("UNKNOWN_FIELD", f"pages/{pid}/visuals/{vid}", f"dropped a {role} projection on a missing field")
-                    if len(keep) != len((bucket or {}).get("projections") or []):
+                    if len(keep) != len(projections):
                         bucket["projections"] = keep
                         vchanged = True
             if vchanged:
-                stage(os.path.join(vdir, vid, "visual.json"), v, vtext, vbom)
-        inter = page.get("visualInteractions")
-        if isinstance(inter, list):
-            keep = [i for i in inter if not isinstance(i, dict) or (i.get("source") in visuals[pid] and i.get("target") in visuals[pid])]
-            if len(keep) != len(inter):
-                page["visualInteractions"] = keep
-                changed = True
-                fix("INTERACTION_MISSING_VISUAL", f"pages/{pid}/page.json", f"dropped {len(inter) - len(keep)} stale interaction(s)")
+                stage(vp, v, vtext, vbom)
+        rel = _rel(ws, pp)
+        inter = _arr(page.get("visualInteractions"), rel)
+        keep = []
+        for i in inter:
+            interaction = _obj(i, rel)
+            source, target = interaction.get("source"), interaction.get("target")
+            if not isinstance(source, str) or not isinstance(target, str):
+                raise PbzError("REFUSED", rel)
+            if source in visuals[pid] and target in visuals[pid]:
+                keep.append(i)
+        if len(keep) != len(inter):
+            page["visualInteractions"] = keep
+            changed = True
+            fix("INTERACTION_MISSING_VISUAL", f"pages/{pid}/page.json", f"dropped {len(inter) - len(keep)} stale interaction(s)")
         if changed:
             stage(pp, page, ptext, pbom)
     mp = os.path.join(pdir, "pages.json")
     meta, mtext, mbom = _load(ws, mp)
     if isinstance(meta, dict):
-        order = meta.get("pageOrder") or []
+        order = _arr(meta.get("pageOrder"), _rel(ws, mp))
+        if any(not isinstance(pid, str) for pid in order):
+            raise PbzError("REFUSED", _rel(ws, mp))
         new = []
         for pid in order:
             if pid in page_ids and pid not in new:
@@ -198,12 +234,16 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
         bm, btext, bbom = _load(ws, bp)
         if isinstance(bm, dict):
             items, listed, changed = [], set(), False
-            for it in bm.get("items") or []:
+            rel = _rel(ws, bp)
+            for it in _arr(bm.get("items"), rel):
                 if not isinstance(it, dict):
-                    continue
+                    raise PbzError("REFUSED", "bookmarks/bookmarks.json")
                 if it.get("children") is not None:
-                    kids = [c for c in it["children"] if c in files]
-                    if len(kids) != len(it["children"]):
+                    children = _arr(it["children"], rel)
+                    if any(not isinstance(c, str) for c in children):
+                        raise PbzError("REFUSED", rel)
+                    kids = [c for c in children if c in files]
+                    if len(kids) != len(children):
                         it["children"] = kids
                         changed = True
                     listed |= set(kids)
@@ -226,25 +266,30 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
             b, text, bom = _load(ws, path)
             if not isinstance(b, dict):
                 continue
-            es = b.get("explorationState") or {}
+            rel = _rel(ws, path)
+            es = _obj(b.get("explorationState"), rel)
             changed = False
-            secs = es.get("sections") or {}
+            secs = _obj(es.get("sections"), rel)
             for pid in list(secs):
+                section = _obj(secs[pid], rel)
+                vc = _obj(section.get("visualContainers"), rel)
                 if pid not in page_ids:
                     del secs[pid]
                     changed = True
                     continue
-                vc = (secs[pid] or {}).get("visualContainers")
-                if isinstance(vc, dict):
-                    for vid in [k for k in vc if k not in visuals.get(pid, set())]:
-                        del vc[vid]
-                        changed = True
+                for vid in [k for k in vc if k not in visuals.get(pid, set())]:
+                    del vc[vid]
+                    changed = True
+            if es.get("activeSection") is not None and not isinstance(es["activeSection"], str):
+                raise PbzError("REFUSED", rel)
             if es.get("activeSection") and es["activeSection"] not in page_ids and page_ids:
                 es["activeSection"] = next(iter(secs), page_ids[0])
                 changed = True
-            opts = b.get("options") or {}
-            tv = opts.get("targetVisualNames")
-            if isinstance(tv, list):
+            opts = _obj(b.get("options"), rel)
+            tv = _arr(opts.get("targetVisualNames"), rel)
+            if any(not isinstance(target, str) for target in tv):
+                raise PbzError("REFUSED", rel)
+            if tv:
                 allv = set().union(*visuals.values()) if visuals else set()
                 keep = [x for x in tv if x in allv]
                 if len(keep) != len(tv):

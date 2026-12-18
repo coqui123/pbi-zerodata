@@ -35,6 +35,40 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         return caught.exception
 
+    def test_invalid_measure_and_column_destination_names(self):
+        for kind, old in (("measure", "Keep"), ("column", "Amount")):
+            for new in ("", "  ", " X", "X ", "X\nY", "X\tY"):
+                with self.subTest(kind=kind, new=new):
+                    ws, project, _ = self._column_project()
+                    before = _bytes(ws.mirror)
+                    try:
+                        with self.assertRaises(PbzError) as caught:
+                            rename.rename(ws, project, kind, old, new, table="Sales")
+                        self.assertEqual(
+                            (caught.exception.code, caught.exception.detail),
+                            ("BAD_REQUEST", f"{kind} names cannot be blank, padded or contain control characters"),
+                        )
+                    finally:
+                        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_valid_measure_and_column_destination_names(self):
+        for kind, old in (("measure", "Keep"), ("column", "Amount")):
+            with self.subTest(kind=kind):
+                ws, project, mdef = self._column_project()
+                path = Path(mdef, "tables", "Sales.tmdl")
+                result = rename.rename(ws, project, kind, old, "New Name", table="Sales")
+                result["files"] = sorted(result["files"])
+                self.assertEqual(result, {
+                    "verb": "rename", "kind": kind, "table": "Sales", "from": old, "to": "New Name",
+                    "files": (["Mini.SemanticModel/definition/tables/Sales.tmdl"] if kind == "measure" else [
+                        "Mini.SemanticModel/definition/roles/Reader.tmdl",
+                        "Mini.SemanticModel/definition/tables/Other.tmdl",
+                        "Mini.SemanticModel/definition/tables/Sales.tmdl",
+                    ]),
+                    "next": "pbz diff, then pbz push",
+                })
+                self.assertIn(f"{kind} 'New Name'", path.read_text(encoding="utf-8"))
+
     def test_column_rename_to_other_tables_column_name_succeeds(self):
         obj = {"projections": [
             {"Column": {"Expression": {"SourceRef": {"Entity": table}}, "Property": name},

@@ -338,12 +338,44 @@ def _restoration_control() -> bool:
     return validate.report_author is orig
 
 
+
+def _scaffold_token_name_cases():
+    fails = []
+    for kind, name in (("date_table", "Scaffold «lit#1»"), ("calc_group", "Scaffold «lit#1»"),
+                       ("date_table", "Synthetic Scaffold"), ("calc_group", "Synthetic Scaffold")):
+        with tempfile.TemporaryDirectory(prefix="pbzauthor-token-") as root:
+            test_parity.build(root)
+            ws = common.Workspace(root)
+            project = ws.project()
+            shutil.copytree(project.model_dir, project.mirror_model)
+            date = os.path.join(project.mirror_model, "definition", "tables", "Date.tmdl")
+            with open(date, encoding="utf-8") as handle:
+                text = handle.read()
+            with open(date, "w", encoding="utf-8") as handle:
+                handle.write(text.replace("\tdataCategory: Time\n", ""))
+            args = (2024, 2026) if kind == "date_table" else ("'Date'[Date]", ["Current"])
+            create = getattr(scaffold, kind)
+            label = f"A-scaffold-3/{kind}"
+            if name == "Synthetic Scaffold":
+                if create(ws, project, name, *args)["table"] != name:
+                    fails.append(f"{label}/valid-name: expected the named table")
+                continue
+            try:
+                create(ws, project, name, *args)
+            except PbzError as exc:
+                if (exc.code, exc.detail) != ("BAD_REQUEST", "mirror tokens cannot be used as names or labels"):
+                    fails.append(f"{label}: unexpected refusal: {exc}")
+            else:
+                fails.append(f"{label}: created a table with a mirror token in its name")
+    return fails
+
+
 def main() -> int:
     if not _restoration_control():
         print("FAIL restoration control: report_author not restored after an exception")
         return 1
     orig = validate.report_author
-    fails = _run_body(_main_body)
+    fails = _scaffold_token_name_cases() + _run_body(_main_body)
     if validate.report_author is not orig:
         fails.append("restoration witness: validate.report_author was not restored")
     for f in fails:

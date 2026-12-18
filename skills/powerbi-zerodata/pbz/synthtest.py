@@ -323,10 +323,29 @@ def _saved_shape(doc) -> str:
     for q in queries:
         if not isinstance(q, dict) or not isinstance(q.get("id"), str) or not isinstance(q.get("dax"), str):
             return "malformed"
-        if "columns" in q and not isinstance(q.get("columns"), list):
+        error = q.get("error")
+        if error is not None:
+            if not isinstance(error, str) or not error or any(key in q and not isinstance(q[key], list)
+                                                 for key in ("columns", "rows")):
+                return "malformed"
+            continue
+        columns, rows = q.get("columns"), q.get("rows")
+        if not isinstance(columns, list) or any(not isinstance(column, str) for column in columns):
             return "malformed"
-        if "rows" in q and not isinstance(q.get("rows"), list):
+        if not isinstance(rows, list):
             return "malformed"
+        for row in rows:
+            if not isinstance(row, list) or len(row) != len(columns):
+                return "malformed"
+            if any(cell is not None and not isinstance(cell, (str, int, float, bool)) for cell in row):
+                return "malformed"
+        if "keys" in q:
+            keys = q["keys"]
+            if isinstance(keys, list):
+                if any(not isinstance(key, str) or key not in columns for key in keys):
+                    return "malformed"
+            elif not isinstance(keys, int) or isinstance(keys, bool) or keys < 0:
+                return "malformed"
     return "empty" if not queries else "ok"
 
 
@@ -401,7 +420,9 @@ def _spec_checks(spec, root=None) -> list[dict]:
     checks = data.get("checks") if isinstance(data, dict) else None
     if not isinstance(checks, list) or not checks:
         raise PbzError("BAD_REQUEST", 'the spec needs {"checks": [{"id", "kind", ...}]} (the pbz check format)')
-    return [c for c in checks if isinstance(c, dict)]
+    if any(not isinstance(c, dict) for c in checks):
+        raise PbzError("BAD_REQUEST", "every check must be an object")
+    return checks
 
 
 def _calc(expr: str, where: list) -> str:
@@ -492,8 +513,16 @@ def _offenders(ws, project, count_dax: str, examples_dax: str) -> dict:
 
 def _check_one(ws, project, model, c: dict) -> dict:
     kind = c.get("kind")
+    tol = c.get("tol", 1e-9)
+    if not _number(tol) or tol < 0:
+        raise PbzError("BAD_REQUEST", "tol must be a finite non-negative number")
+    try:
+        tol = float(tol)
+    except OverflowError:
+        raise PbzError("BAD_REQUEST", "tol must be a finite non-negative number") from None
+    if not math.isfinite(tol):
+        raise PbzError("BAD_REQUEST", "tol must be a finite non-negative number")
     where = [synth.fake_dax_tokens(model, w) for w in c.get("where") or [] if isinstance(w, str)]
-    tol = float(c.get("tol", 1e-9))
     f = {k: synth.fake_dax_tokens(model, c[k]) for k in ("expr", "left", "right") if isinstance(c.get(k), str)}
     by = [b for b in c.get("by") or [] if isinstance(b, str)]
 
@@ -690,8 +719,14 @@ def list_(ws) -> dict:
         except (OSError, UnicodeError, ValueError, PbzError):
             tests.append({"name": f[:-5], "error": "unreadable"})
             continue
-        s = doc.get("synth") or {}
-        tests.append({"name": doc.get("name", f[:-5]), "saved": doc.get("saved"), "queries": len(doc.get("queries", [])),
+        if not isinstance(doc, dict):
+            tests.append({"name": f[:-5], "error": "unreadable"})
+            continue
+        s, queries = doc.get("synth", {}), doc.get("queries", [])
+        if not isinstance(s, dict) or not isinstance(queries, list):
+            tests.append({"name": f[:-5], "error": "unreadable"})
+            continue
+        tests.append({"name": doc.get("name", f[:-5]), "saved": doc.get("saved"), "queries": len(queries),
                       "seed": s.get("seed"), "rows": s.get("rows")})
     return {"verb": "synth-test", "action": "list", "tests": tests}
 
