@@ -1258,6 +1258,10 @@ def _load_token_map(ws):
     error = None
     try:
         tm = TokenMap(ws.private)
+    except PbzError as exc:
+        if exc.code == "REFUSED":
+            raise
+        error = _role_member_error("FAILED", "token map could not be loaded")
     except Exception:
         error = _role_member_error("FAILED", "token map could not be loaded")
     if error is not None:

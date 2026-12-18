@@ -40,6 +40,15 @@ def _load(ws, project):
         raise PbzError("REFUSED", "requirement ledger is unreadable") from None
     if not isinstance(ledger, dict) or not isinstance(ledger.get("tasks"), dict):
         raise PbzError("REFUSED", "requirement ledger is malformed")
+    for task in ledger["tasks"].values():
+        if (not isinstance(task, dict)
+                or not isinstance(task.get("verification"), (dict, type(None)))
+                or not isinstance(task.get("accepted_revision"), (dict, str, type(None)))):
+            raise PbzError("REFUSED", "requirement ledger is malformed")
+        for field in ("cells", "required_checks", "depends_on", "targets"):
+            values = task.get(field)
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                raise PbzError("REFUSED", "requirement ledger is malformed")
     return ledger
 
 
@@ -96,6 +105,25 @@ def _bound(stored, live) -> bool:
             and stored["mirror"] == live["mirror"] and stored["real"] == live["real"])
 
 
+def _excel_locator(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    endpoint = r"([A-Z]{1,3})([1-9][0-9]{0,6})"
+    match = re.fullmatch(rf"{endpoint}(?::{endpoint})?", value)
+    if match is None:
+        return False
+
+    def coordinates(letters, digits):
+        column = 0
+        for letter in letters:
+            column = column * 26 + ord(letter) - ord("A") + 1
+        return column, int(digits)
+
+    start_column, start_row = coordinates(match[1], match[2])
+    end_column, end_row = coordinates(match[3], match[4]) if match[3] else (start_column, start_row)
+    return start_column <= end_column <= 16384 and start_row <= end_row <= 1048576
+
+
 def import_spec(ws, project, spec):
     data = control.load(spec, root=ws.root)
     control.keys(data, {"version", "tasks"}, {"tasks"})
@@ -115,7 +143,7 @@ def import_spec(ws, project, spec):
         if not isinstance(source["sheet"], str) or not 1 <= len(source["sheet"]) <= 100:
             raise PbzError("BAD_REQUEST", "invalid source sheet locator")
         cells = source["cells"]
-        if not isinstance(cells, list) or not cells or not all(isinstance(c, str) and re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?", c) for c in cells):
+        if not isinstance(cells, list) or not cells or not all(_excel_locator(cell) for cell in cells):
             raise PbzError("BAD_REQUEST", "source cells must be Excel locators")
         targets = task.get("targets", [])
         deps = task.get("depends_on", [])

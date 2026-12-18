@@ -351,6 +351,57 @@ class UnusedAtomicTests(unittest.TestCase):
                     if not k.replace("\\", "/").startswith(".pbz-trash/")}
         self.assertEqual(payload, expected)
 
+    def test_malformed_restore_manifest_is_invalid_and_preserves_bytes(self):
+        ws, project = self._project()
+        stamp = "synthetic"
+        trash = Path(ws.mirror, unused.TRASH, stamp)
+        manifest = trash / "manifest.json"
+        sale = Path(self._sales(ws, project))
+        orphan = sale.with_name("Orphan.tmdl")
+        sale_rel = sale.relative_to(ws.mirror).as_posix()
+        orphan_rel = orphan.relative_to(ws.mirror).as_posix()
+        backup = b"table Sales\n"
+        _write(str(trash / "files" / sale_rel), backup)
+        valid = {"existed": True, "before": common.sha(backup), "after": common.sha(sale.read_bytes())}
+        conflict = {"existed": True, "before": common.sha(orphan.read_bytes()), "after": None}
+        missing_existed = {key: valid[key] for key in ("before", "after")}
+        cases = (
+            ("array-root", []),
+            ("string-existed", {"files": {sale_rel: dict(valid, existed="false")}}),
+            ("missing-existed", {"files": {sale_rel: missing_existed}}),
+            ("null-before", {"files": {sale_rel: dict(valid, before=None)}}),
+            ("unexpected-before", {"files": {sale_rel: dict(valid, existed=False)}}),
+            ("non-list-removed", {"files": {sale_rel: valid}, "removed": "measure"}),
+            ("conflicting-first", {"files": {orphan_rel: conflict, sale_rel: missing_existed}}),
+            ("malformed-first", {"files": {sale_rel: missing_existed, orphan_rel: conflict}}),
+        )
+        original = sale.read_bytes()
+        for case, body in cases:
+            _write(str(sale), original)
+            _write(str(manifest), json.dumps(body))
+            before = _bytes(ws.mirror)
+            with self.subTest(case=case, check="refusal"):
+                with self.assertRaises(PbzError) as caught:
+                    unused.restore(ws, project, stamp)
+                self.assertEqual(caught.exception.code, "INVALID")
+                self.assertEqual(caught.exception.detail, "restore point is unreadable")
+            with self.subTest(case=case, check="mirror bytes"):
+                self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_valid_restore_conflict_preserves_bytes_and_result_shape(self):
+        ws, project = self._project()
+        out = unused.remove(ws, project, only=["measure"])
+        path = Path(self._sales(ws, project))
+        path.write_bytes(path.read_bytes() + b"\n")
+        before = _bytes(ws.mirror)
+        self.assertEqual(unused.restore(ws, project, out["restore_point"]), {
+            "verb": "unused-restore",
+            "result": "CONFLICT",
+            "files": [path.relative_to(ws.mirror).as_posix()],
+            "hint": "these mirror files changed after the removal (pull or push since?)",
+        })
+        self.assertEqual(_bytes(ws.mirror), before)
+
     def test_conflict_refuses_before_write(self):
         ws, project = self._project()
         out = unused.remove(ws, project, only=["measure"])
