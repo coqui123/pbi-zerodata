@@ -47,6 +47,7 @@ def _model(project):
 def _check_new_table(model, name: str) -> None:
     if not name.strip() or name != name.strip() or re.search(r"[\r\n\t]", name):
         raise PbzError("BAD_REQUEST", "table names cannot be blank, padded or contain control characters")
+    _literal_guard(name)
     if model.table(name) or any(e.lower() == name.lower() for e in model.expressions):
         raise PbzError("NAME_TAKEN", name)
 
@@ -115,7 +116,6 @@ def _column(name: str, dtype: str, source: str, *, hidden=False, fmt="", sort_by
 def measure_table(ws, project, name: str) -> dict:
     mdef, model = _model(project)
     _check_new_table(model, name)
-    _literal_guard(name)
     text = (f"table {_q(name)}\n\tlineageTag: {_tag()}\n\n"
             + _column("Value", "int64", "[Value]", hidden=True, fmt="0")
             + f"\tpartition {_q(name)} = calculated\n\t\tmode: import\n\t\tsource = ROW(\"Value\", 0)\n")
@@ -238,7 +238,7 @@ def field_parameter(ws, project, name: str, fields: list[str], labels: list[str]
     labels = labels or []
     if labels and len(labels) != len(fields):
         raise PbzError("BAD_REQUEST", "--labels must match --fields one to one")
-    _literal_guard(name, *labels)
+    _literal_guard(*labels)
     rows = []
     for i, f in enumerate(fields):
         m = re.match(r"^\s*'((?:[^']|'')+)'\s*\[(.+)\]\s*$", f) or re.match(r"^\s*([^\[\]']+?)\s*\[(.+)\]\s*$", f)

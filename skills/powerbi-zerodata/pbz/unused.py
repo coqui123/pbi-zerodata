@@ -439,15 +439,23 @@ def restore(ws, project, stamp: str) -> dict:
         raise
     except (OSError, ValueError, UnicodeError):
         raise PbzError("NOT_FOUND", f"restore point {stamp}") from None
-    files = man.get("files")
-    if not isinstance(files, dict):
+    if (not isinstance(man, dict) or not isinstance(man.get("files"), dict)
+            or not isinstance(man.get("removed", []), list)):
         raise PbzError("INVALID", "restore point is unreadable")
+    files = man["files"]
+    for rel, info in files.items():
+        if not isinstance(rel, str) or not isinstance(info, dict) or type(info.get("existed")) is not bool:
+            raise PbzError("INVALID", "restore point is unreadable")
+        for field in ("before", "after"):
+            digest = info.get(field)
+            if field not in info or (digest is not None
+                                     and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest))):
+                raise PbzError("INVALID", "restore point is unreadable")
+        if info["existed"] != (info["before"] is not None):
+            raise PbzError("INVALID", "restore point is unreadable")
     planned = []
     seen = {}
-    conflicts = []
     for rel, info in files.items():
-        if not isinstance(rel, str) or not isinstance(info, dict):
-            raise PbzError("INVALID", "restore point is unreadable")
         parts = _parts(rel)
         path = os.path.join(ws.mirror, *parts)
         if not _under(ws.mirror, path):
@@ -456,15 +464,14 @@ def restore(ws, project, stamp: str) -> dict:
         if norm in seen:
             raise PbzError("BAD_REQUEST", "restore paths collide")
         seen[norm] = rel
-        if file_sha(path) != info.get("after"):
-            conflicts.append(rel)
         planned.append((rel, parts, path, info))
+    conflicts = [rel for rel, _, path, info in planned if file_sha(path) != info["after"]]
     if conflicts:
         return {"verb": "unused-restore", "result": "CONFLICT", "files": conflicts,
                 "hint": "these mirror files changed after the removal (pull or push since?)"}
     ops = []
-    for rel, parts, path, info in planned:
-        if info.get("existed"):
+    for _, parts, path, info in planned:
+        if info["existed"]:
             bpath = os.path.join(tdir, "files", *parts)
             if not _under(os.path.join(tdir, "files"), bpath):
                 raise PbzError("BAD_REQUEST", "restore path escapes the mirror")
@@ -474,8 +481,7 @@ def restore(ws, project, stamp: str) -> dict:
                 raise PbzError("NOT_FOUND", "restore backup is missing")
             except (OSError, UnicodeError):
                 raise PbzError("INVALID", "restore backup is unreadable")
-            expect = info.get("before")
-            if expect is not None and sha(bom + text.encode("utf-8")) != expect:
+            if sha(bom + text.encode("utf-8")) != info["before"]:
                 raise PbzError("INVALID", "restore backup does not match the restore point")
             ops.append(("write", path, text, bom))
         else:

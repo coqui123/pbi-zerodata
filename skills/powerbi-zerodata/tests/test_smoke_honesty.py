@@ -532,11 +532,14 @@ class SmokeOutcomeDiagnosticsTests(unittest.TestCase):
             self.assertNotIn("_pid", row)
 
     def test_opaque_visuals_report_reason(self):
-        ws, project = self._workspace({"p1": ("Synthetic", {"v1": {}, "v2": "[]"})})
+        visuals = {"v1": {}, "v2": "[]", "v3": "42", "v4": '"x"', "v5": "null",
+                   "v6": {"visual": []}}
+        ws, project = self._workspace({"p1": ("Synthetic", visuals)})
         out, spend_mock, _b, port_mock, engine_mock = self._run(ws, project)
-        self.assertEqual([r["status"] for r in out["visuals"]], ["UNSUPPORTED", "UNSUPPORTED"])
-        self.assertEqual([r["reason"] for r in out["visuals"]], ["opaque_visual", "opaque_visual"])
-        self.assertEqual([r["coverage"] for r in out["visuals"]], ["NONE", "NONE"])
+        self.assertEqual([r["visual"] for r in out["visuals"]], list(visuals))
+        self.assertEqual([(r["status"], r["reason"], r["coverage"]) for r in out["visuals"]],
+                         [("UNSUPPORTED", "opaque_visual", "NONE")] * len(visuals))
+        self.assertEqual(out["summary"], {"executed": {}, "not_executed": {"UNSUPPORTED": len(visuals)}})
         self.assertEqual(out["outcome"], {"version": 1, "status": "BLOCKED",
                                           "code": "INCONCLUSIVE_EVIDENCE", "exit_code": 3})
         spend_mock.assert_not_called()

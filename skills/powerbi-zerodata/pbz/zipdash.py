@@ -171,13 +171,12 @@ def _member(ws, full: str) -> str:
 
 
 def _load_manifest(ws, project) -> None:
-    failed = PbzError("FAILED", "zip failed for target mirror")
     try:
         man = mirror.load_manifest(ws, project)
-    except ValueError:
-        raise failed from None
-    if not isinstance(man, dict):
-        raise failed
+    except PbzError as exc:
+        if exc.code == "REFUSED":
+            raise PbzError("FAILED", "zip failed for target mirror") from None
+        raise
     if not man:
         raise PbzError("NO_MIRROR", f"no mirror for project {project.name}; run pbz pull first")
 
