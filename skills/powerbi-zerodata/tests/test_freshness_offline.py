@@ -76,6 +76,18 @@ class FreshnessOfflineTests(unittest.TestCase):
         self.assertEqual(wrapped["outcome"]["code"], "ENGINE_UNAVAILABLE")
         self.assertEqual(rc, 4)
 
+    def test_malformed_capture_envelope_is_protocol_error(self):
+        for case, payload in (
+            ("list", []),
+            ("string-ok", {"ok": "false"}),
+            ("integer-ok", {"ok": 1}),
+            ("missing-ok", {"class": "ENGINE_UNAVAILABLE"}),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(PbzError) as caught:
+                    self.capture(payload)
+                self.assertEqual(caught.exception.code, "PROTOCOL_ERROR")
+
     def test_publication_stays_unknown(self):
         secret = "1999-01-01T00:00:00Z"
         out = self.capture({"ok": True, "refresh": "FRESH", "coverage": "COMPLETE",

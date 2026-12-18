@@ -85,6 +85,51 @@ class RequirementsHonestyTests(unittest.TestCase):
             return {"results": [{"id": ident, "status": "PASS", "note": "CANARY-CHECK-NOTE"}]}
         return run
 
+    def test_malformed_ledger_task_is_refused(self):
+        self._import([self._task()])
+        path = Path(requirements._path(self.ws, self.project))
+        valid = self._ledger_text()
+        for case, field, value in (
+            ("non-dict-task", None, "R1"),
+            ("string-depends-on", "depends_on", "R2"),
+            ("missing-depends-on", "depends_on", None),
+            ("string-cells", "cells", "A1"),
+            ("non-dict-verification", "verification", True),
+        ):
+            with self.subTest(case=case):
+                ledger = json.loads(valid)
+                if field is None:
+                    ledger["tasks"]["R1"] = value
+                elif case == "missing-depends-on":
+                    del ledger["tasks"]["R1"][field]
+                else:
+                    ledger["tasks"]["R1"][field] = value
+                path.write_text(json.dumps(ledger), encoding="utf-8")
+                with self.assertRaises(PbzError) as caught:
+                    requirements.status(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "requirement ledger is malformed")
+
+    def test_invalid_excel_cell_ranges_are_bad_request(self):
+        for cell in ("B2:A1", "B1:A2", "XFE1", "A1048577", "ZZZ1"):
+            with self.subTest(cell=cell):
+                task = self._task()
+                task["source"]["cells"] = [cell]
+                with self.assertRaises(PbzError) as caught:
+                    self._import([task])
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertEqual(caught.exception.detail, "source cells must be Excel locators")
+
+    def test_valid_excel_cell_ranges_import(self):
+        cells = ["A1", "B2:B2", "A1:XFD1048576"]
+        task = self._task()
+        task["source"]["cells"] = cells
+        self.assertEqual(self._import([task]), {
+            "verb": "requirements import", "result": "IMPORTED", "tasks": ["R1"],
+            "note": "Descriptions and source captions remain private. Source workbook cells were not read.",
+        })
+        self.assertEqual(requirements.status(self.ws, self.project)["tasks"][0]["cells"], cells)
+
     def test_non_list_checks_container_is_bad_request(self):
         import io
         from contextlib import redirect_stdout

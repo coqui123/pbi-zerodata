@@ -4,6 +4,8 @@ Run: python tests/test_recipe_paths.py
 """
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import sys
@@ -16,7 +18,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from _junction import make_junction  # noqa: E402
-from pbz import common, recipes  # noqa: E402
+from pbz import cli, common, recipes  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 CANARY = b"CANARY-LITERAL-99"
@@ -171,6 +173,82 @@ class RecipePathTests(unittest.TestCase):
     def test_missing_parameter_refused_before_snapshot(self):
         valid = {"verb": "validate", "args": []}
         self._preflight_refused([valid, {"verb": "get", "args": ["{missing}"]}], "step 2")
+
+
+    def _check_recipe(self, spec):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(["--workspace", self.ws.root, "recipe", "check", spec])
+        return rc, json.loads(out.getvalue())
+
+    def test_malformed_recipe_fields_refused_before_snapshot_or_steps(self):
+        details = {
+            "params": "recipe params must be an object with scalar values",
+            "limits": "recipe limits must be an object",
+            "max_files": "recipe limits.max_files must be a non-negative integer",
+            "verb": f"step 1: verb must be one of the mirror-editing verbs ({', '.join(sorted(recipes.ALLOWED))})",
+            "expect": "step 1: expect must be an object",
+            "on_error": "step 1: on_error must be an object with skip or fail values",
+        }
+        for case, field, value in (
+            ("params-not-mapping", "params", "CANARY_RECIPE_VALUE"),
+            ("params-nonscalar", "params", {"x": ["CANARY_RECIPE_VALUE"]}),
+            ("params-bool", "params", {"x": True}),
+            ("limits-not-mapping", "limits", "CANARY_RECIPE_VALUE"),
+            ("max-files-nonnumeric", "max_files", "abc"),
+            ("max-files-numeric-string", "max_files", "1"),
+            ("max-files-float", "max_files", 1.5),
+            ("max-files-bool", "max_files", True),
+            ("max-files-negative", "max_files", -1),
+            ("verb-list", "verb", ["validate"]),
+            ("verb-dict", "verb", {"x": "CANARY_RECIPE_VALUE"}),
+            ("expect-not-mapping", "expect", "CANARY_RECIPE_VALUE"),
+            ("on-error-not-mapping", "on_error", "CANARY_RECIPE_VALUE"),
+            ("on-error-unknown-policy", "on_error", {"BAD_REQUEST": "CANARY_RECIPE_VALUE"}),
+        ):
+            recipe = json.loads(_spec())
+            if field in ("verb", "expect", "on_error"):
+                recipe["steps"][0][field] = value
+            elif field == "max_files":
+                recipe["limits"] = {field: value}
+            else:
+                recipe[field] = value
+            spec = json.dumps(recipe)
+            for entry in ("load", "check", "run"):
+                with self.subTest(case=case, entry=entry), \
+                        patch.object(recipes, "_snapshot", return_value={}) as snap, \
+                        patch.object(recipes, "_call", return_value=(0, {"result": "OK"})) as call, \
+                        patch("pbz.validate.run_mirror", return_value=[]):
+                    try:
+                        if entry == "check":
+                            rc, out = self._check_recipe(spec)
+                            self.assertEqual((rc, out.get("error")), (2, "BAD_REQUEST"))
+                            self.assertEqual(out, {
+                                "ok": False, "error": "BAD_REQUEST", "detail": details[field],
+                                "outcome": {"version": 1, "status": "INVALID",
+                                            "code": "BAD_REQUEST", "exit_code": 2},
+                            })
+                        else:
+                            with self.assertRaises(PbzError) as caught:
+                                if entry == "load":
+                                    recipes.load(spec, root=self.ws.root)
+                                else:
+                                    recipes.run(self.ws, self.project, spec)
+                            self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                            self.assertEqual(caught.exception.detail, details[field])
+                    finally:
+                        self.assertEqual((snap.call_count, call.call_count), (0, 0))
+
+    def test_valid_recipe_fields_pass_load_and_check(self):
+        recipe = json.loads(_spec())
+        recipe.update(params={"label": "Synthetic", "count": 1, "ratio": 1.5}, limits={"max_files": 0})
+        recipe["steps"][0].update(expect={"result": {"nested": [True]}}, on_error={"BAD_REQUEST": "skip"})
+        spec = json.dumps(recipe)
+        self.assertEqual(recipes.load(spec, root=self.ws.root), recipe)
+        self.assertEqual(self._check_recipe(spec), (0, {
+            "verb": "recipe", "action": "check", "recipe": "t", "steps": ["validate"], "result": "VALID",
+            "outcome": {"version": 1, "status": "SUCCEEDED", "code": "VALID", "exit_code": 0},
+        }))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -246,6 +247,49 @@ def offline(fails: list) -> None:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_spec_shapes(fails: list) -> None:
+    with tempfile.TemporaryDirectory(prefix="pbzsynthedge-shapes-") as root:
+        ws = common.Workspace(root)
+        project = common.Project(ws, "Shapes")
+        os.makedirs(os.path.join(project.mirror_model, "definition"))
+        info = {"profile": "edge", "built": dt.datetime.now().isoformat()}
+        control = {"id": "valid-tol", "kind": "executes", "expr": "1", "tol": 0.1}
+        control_result = {"id": "valid-tol", "kind": "executes", "status": "PASS", "value": 1}
+        stub = Stub([('ROW("v", 1)', [[1]]), ('ROW("v", 2)', [[2]])])
+        with patch.object(synthtest, "QUERY", stub), patch.object(synth, "build_info", return_value=info):
+            try:
+                result = synthtest.check(ws, project, {"checks": ["x"]})
+            except PbzError as err:
+                if err.code != "BAD_REQUEST":
+                    fails.append(f"dropped-check: expected BAD_REQUEST, got {err.code}")
+            else:
+                fails.append(f"dropped-check: expected BAD_REQUEST, got {result}")
+            if stub.calls:
+                fails.append(f"dropped-check: unexpected queries {stub.calls}")
+
+            out = synthtest.check(ws, project, {"checks": [control]})
+            if (out["results"] != [control_result] or out["summary"] != {"PASS": 1}
+                    or stub.calls != ['EVALUATE ROW("v", 1)']):
+                fails.append(f"valid-tol: expected one passing check and query, got {out}, queries {stub.calls}")
+
+            for cid, tol in (("string-tol", "0.1"), ("bool-tol", True), ("negative-tol", -1),
+                             ("nan-tol", float("nan")), ("text-tol", "abc")):
+                stub.calls.clear()
+                invalid = {"id": cid, "kind": "executes", "expr": "2", "tol": tol}
+                try:
+                    out = synthtest.check(ws, project, {"checks": [invalid, control]})
+                except ValueError as err:
+                    fails.append(f"{cid}: expected a BAD_REQUEST result, got {err!r}")
+                    continue
+                results = [{k: v for k, v in r.items() if k != "note"} for r in out["results"]]
+                expected = [{"id": cid, "kind": "executes", "status": "ERROR", "class": "BAD_REQUEST"},
+                            control_result]
+                if (results != expected or out["summary"] != {"ERROR": 1, "PASS": 1}
+                        or stub.calls != ['EVALUATE ROW("v", 1)']):
+                    fails.append(f"{cid}: expected BAD_REQUEST and one passing control, "
+                                 f"got {out['results']}, {out['summary']}, queries {stub.calls}")
+
+
 def _desktop_running() -> bool:
     try:
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq PBIDesktop.exe", "/NH"], capture_output=True, text=True,
@@ -310,6 +354,7 @@ def main() -> int:
         from test_synth import require_live
         require_live()
     fails: list[str] = []
+    check_spec_shapes(fails)
     offline(fails)
     if "--live" in sys.argv:
         live(fails)

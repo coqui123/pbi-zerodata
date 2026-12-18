@@ -120,6 +120,16 @@ def _workspace_option(arg) -> bool:
     return False
 
 
+def _validate_params(params) -> None:
+    if params is None:
+        return
+    if not isinstance(params, dict) or any(
+        isinstance(value, bool) or not isinstance(value, (str, int, float))
+        for value in params.values()
+    ):
+        raise PbzError("BAD_REQUEST", "recipe params must be an object with scalar values")
+
+
 def load(spec: str, *, root: str | None = None) -> dict:
     if not isinstance(spec, str):
         raise PbzError("BAD_REQUEST", "a recipe is JSON")
@@ -130,13 +140,30 @@ def load(spec: str, *, root: str | None = None) -> dict:
         raise PbzError("NOT_FOUND", "recipe file")
     if not isinstance(r, dict) or not isinstance(r.get("steps"), list) or not r["steps"]:
         raise PbzError("BAD_REQUEST", "a recipe needs a non-empty steps list")
+    _validate_params(r.get("params"))
+    limits = r.get("limits")
+    if limits is not None:
+        if not isinstance(limits, dict):
+            raise PbzError("BAD_REQUEST", "recipe limits must be an object")
+        if "max_files" in limits:
+            max_files = limits["max_files"]
+            if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
+                raise PbzError("BAD_REQUEST", "recipe limits.max_files must be a non-negative integer")
     for i, s in enumerate(r["steps"], 1):
-        if not isinstance(s, dict) or s.get("verb") not in ALLOWED:
+        if not isinstance(s, dict) or not isinstance(s.get("verb"), str) or s["verb"] not in ALLOWED:
             raise PbzError("BAD_REQUEST", f"step {i}: verb must be one of the mirror-editing verbs ({', '.join(sorted(ALLOWED))})")
         if not isinstance(s.get("args", []), list) or not all(isinstance(a, (str, int, float)) for a in s.get("args", [])):
             raise PbzError("BAD_REQUEST", f"step {i}: args is a list of strings")
         if any(_workspace_option(a) for a in s.get("args", [])):
             raise PbzError("BAD_REQUEST", f"step {i}: a recipe works on the current workspace and project only")
+        expect = s.get("expect")
+        if expect is not None and not isinstance(expect, dict):
+            raise PbzError("BAD_REQUEST", f"step {i}: expect must be an object")
+        on_error = s.get("on_error")
+        if on_error is not None and (
+            not isinstance(on_error, dict) or any(value not in ("skip", "fail") for value in on_error.values())
+        ):
+            raise PbzError("BAD_REQUEST", f"step {i}: on_error must be an object with skip or fail values")
     return r
 
 
@@ -211,6 +238,7 @@ def run(ws, project, spec: str, params: dict | None = None, dry_run: bool = Fals
     if unsafe_cap is not None and not cli._valid_unsafe_cap(unsafe_cap):
         raise PbzError("BAD_REQUEST", "invalid unsafe capability")
     r = load(spec, root=ws.root)
+    _validate_params(params)
     params = {**(r.get("params") or {}), **(params or {})}
     limits = r.get("limits") or {}
     resolved = _prepare(ws, project, r["steps"], params)
@@ -269,7 +297,7 @@ def run(ws, project, spec: str, params: dict | None = None, dry_run: bool = Fals
                 raise PbzError("RECOVERY_REQUIRED", "the recipe could not be restored") from None
             changed = sorted(rel.replace("\\", "/") for rel, data in now.items() if snap.get(rel) != data)
             removed = sorted(rel.replace("\\", "/") for rel in set(snap) - set(now))
-            if limits.get("max_files") is not None and len(changed) + len(removed) > int(limits["max_files"]):
+            if "max_files" in limits and len(changed) + len(removed) > limits["max_files"]:
                 failed = f"the recipe touched {len(changed) + len(removed)} files, more than its limit of {limits['max_files']}"
             else:
                 findings = [f for f in validate.run_mirror(ws, project) if f.get("severity") == "error"

@@ -35,12 +35,18 @@ def _decl_edit(text: str, node, kind: str, new: str):
     return (off + m.start(2), off + m.end(2), lexers.tmdl_name(new))
 
 
+def _validate_new_name(new: str, kind: str) -> None:
+    if not new.strip() or new != new.strip() or any(c in new for c in "\r\n\t"):
+        raise PbzError("BAD_REQUEST", f"{kind} names cannot be blank, padded or contain control characters")
+
+
 def rename(ws, project, kind: str, old: str, new: str, table: str | None = None) -> dict:
     mdef = os.path.join(project.mirror_model, "definition")
     if not os.path.isdir(mdef):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
     if kind == "measure":
+        _validate_new_name(new, kind)
         m = next((mm for mm in model.all_measures() if _fold(mm.name) == _fold(old)), None)
         if not m:
             raise PbzError("NOT_FOUND", f"measure {old}")
@@ -58,6 +64,7 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
         if _fold(new) != _fold(old) and _fold(new) in ext_names:
             raise PbzError("NAME_TAKEN", new)
     elif kind == "column":
+        _validate_new_name(new, kind)
         hits = [c for c in model.all_columns() if _fold(c.name) == _fold(old) and (not table or _fold(c.table) == _fold(table))]
         if len(hits) != 1:
             raise PbzError("AMBIGUOUS" if hits else "NOT_FOUND", f"column {old}; pass --table")
@@ -1958,8 +1965,7 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
                                      or any(_fold(nm) == _fold(new)
                                             for nm in _extension_tables(project.mirror_report))):
         raise PbzError("NAME_TAKEN", new)
-    if not new.strip() or new != new.strip() or any(c in new for c in "\r\n\t"):
-        raise PbzError("BAD_REQUEST", "table names cannot be blank, padded or contain control characters")
+    _validate_new_name(new, "table")
     if any(_fold(n) == _fold(old) for n in translated_names(project)):
         raise PbzError("UNSUPPORTED", "cultures not in this mirror: run pbz pull")
     if any(_fold(e) == _fold(old) for e in model.expressions):
