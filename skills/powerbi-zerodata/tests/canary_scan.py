@@ -80,7 +80,7 @@ def scan_patterns(for_files: bool) -> list[re.Pattern]:
     pats: list[re.Pattern] = []
     for s in CAN["canary-strings"] + CAN["canary-blob-strings"] + CAN["canary-request-strings"] + CAN["canary-stems"]:
         pats.append(re.compile(re.escape(s), re.I))
-    pats.append(re.compile(r"(?<![0-9a-fA-F])(?:7f3a[1-49]|5b9d[12])(?![0-9a-fA-F])"))
+    pats.append(re.compile(r"(?<![0-9a-fA-F])(?:7f3a[1-49]|5b9d[12])(?![0-9a-fA-F])", re.I))
     for n in CAN["canary-numbers"]:
         core = n.lstrip("-")
         if for_files and re.fullmatch(r"\d+", core) and int(core) == INT_CANARIES[2]:
@@ -99,39 +99,135 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
     patterns = scan_patterns(True) if patterns is None else patterns
     read = (lambda p: p.read_bytes()) if read is None else read
     walk = os.walk if walk is None else walk
-    excluded = [Path(p).absolute() for p in excluded]
     result = {'completed': True, 'files': 0, 'failures': []}
 
     def fail(path, reason):
-        if reason in ('missing root', 'enumeration error'):
+        if reason in ('missing root', 'enumeration error', 'read error', 'resolution error'):
             result['completed'] = False
         result['failures'].append({'path': str(path), 'reason': reason})
 
-    def ignored(path):
-        return any(path == x or x in path.parents for x in excluded)
+    def resolved_form(path):
+        absolute = Path(path).absolute()
+        anchor = absolute.parts[0]
+        current = Path(anchor)
+        tail = []
+        for part in absolute.parts[1:]:
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                if tail:
+                    tail.pop()
+                elif current != Path(anchor):
+                    current = current.parent
+                continue
+            if tail:
+                tail.append(part)
+                continue
+            candidate = current / part
+            try:
+                current = candidate.resolve(strict=True)
+            except FileNotFoundError:
+                if candidate.is_symlink() or (
+                        hasattr(os.path, 'isjunction')
+                        and os.path.isjunction(candidate)):
+                    return None
+                tail.append(part)
+            except (OSError, RuntimeError):
+                return None
+        return current.joinpath(*tail) if tail else current
 
-    for root in dict.fromkeys(Path(r).absolute() for r in roots):
-        if not root.is_dir():
-            fail(root, 'missing root')
-            continue
+    def resolved_within(path, ancestor):
+        resolved_path = resolved_form(path)
+        resolved_ancestor = resolved_form(ancestor)
+        if resolved_path is None or resolved_ancestor is None:
+            return False
+        if not (resolved_path == resolved_ancestor
+                or resolved_ancestor in resolved_path.parents):
+            return False
+        lexical_path = Path(os.path.normpath(Path(path).absolute()))
+        lexical_ancestor = Path(os.path.normpath(Path(ancestor).absolute()))
+        return (lexical_path == lexical_ancestor
+                or lexical_ancestor in lexical_path.parents)
+
+    supplied_roots = list(dict.fromkeys(Path(r).absolute() for r in roots))
+    excluded = list(excluded)
+    excluded_absolute = [Path(entry).absolute() for entry in excluded]
+    excluded_resolved = []
+    for entry, absolute in zip(excluded, excluded_absolute):
         try:
-            for directory, dirs, files in walk(root, onerror=lambda e: fail(e.filename, 'enumeration error')):
+            excluded_resolved.append(Path(entry).resolve(strict=True))
+        except FileNotFoundError:
+            if any(resolved_within(s, absolute) for s in supplied_roots):
+                continue
+            fail(entry, 'resolution error')
+            result['ok'] = False
+            return result
+        except (OSError, RuntimeError):
+            fail(entry, 'resolution error')
+            result['ok'] = False
+            return result
+
+    def classify(path):
+        try:
+            resolved = Path(path).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        return any(resolved == x or x in resolved.parents
+                   for x in excluded_resolved)
+
+    walked = set()
+    for supplied in supplied_roots:
+        try:
+            resolved = supplied.resolve(strict=True)
+        except FileNotFoundError:
+            if any(resolved_within(supplied, x) for x in excluded_absolute):
+                continue
+            fail(supplied, 'missing root')
+            continue
+        except (OSError, RuntimeError):
+            fail(supplied, 'resolution error')
+            continue
+        if not supplied.is_dir():
+            fail(supplied, 'missing root')
+            continue
+        if any(resolved == x or x in resolved.parents
+               for x in excluded_resolved):
+            continue
+        if resolved in walked:
+            continue
+        walked.add(resolved)
+        try:
+            for directory, dirs, files in walk(
+                    supplied,
+                    onerror=lambda e: fail(e.filename, 'enumeration error')):
                 base = Path(directory)
-                dirs[:] = [d for d in dirs if not ignored(base / d)]
+                kept = []
+                for name in dirs:
+                    verdict = classify(base / name)
+                    if verdict is None:
+                        fail(base / name, 'resolution error')
+                    elif not verdict:
+                        kept.append(name)
+                dirs[:] = kept
                 for name in files:
                     path = base / name
-                    if ignored(path):
+                    verdict = classify(path)
+                    if verdict is None:
+                        fail(path, 'resolution error')
+                        continue
+                    if verdict:
                         continue
                     try:
                         data = read(path)
                         result['files'] += 1
                         if any(p.search(t) for p in patterns for t in
-                               (data.decode('latin-1'), data.decode('utf-16-le', 'ignore'))):
+                               (data.decode('latin-1'),
+                                data.decode('utf-16-le', 'ignore'))):
                             fail(path, 'canary')
                     except OSError:
                         fail(path, 'read error')
         except OSError as error:
-            fail(error.filename or root, 'enumeration error')
+            fail(error.filename or supplied, 'enumeration error')
     result['ok'] = not result['failures']
     return result
 
