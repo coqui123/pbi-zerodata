@@ -226,5 +226,22 @@ class MirrorWriterTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(real, "pbz-workspace", "requirements", "ledger.json")))
 
 
+class MirrorHelpersImportTests(unittest.TestCase):
+    def test_mirror_helpers_does_not_import_test_module(self):
+        import subprocess
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        code = (
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "sys.path.insert(0, %r)\n"
+            "import mirror_helpers\n"
+            "assert 'test_mirror_writers_root' not in sys.modules\n"
+            "assert mirror_helpers._tiny.__module__ == 'mirror_helpers'\n"
+        ) % (SKILL, tests_dir)
+        result = subprocess.run([sys.executable, "-c", code],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
