@@ -6980,8 +6980,11 @@ class CanaryScanTests(unittest.TestCase):
 
     def test_hex_canary_matching_is_case_insensitive(self):
         from canary_scan import redact
-        tokens = [('7f' + '3a' + '2').upper(), ('5b' + '9d' + '1').upper(),
-                  '7F' + '3a' + '2', '5B' + '9d' + '1']
+        # Built from code points: fragment concatenation constant-folds into
+        # the compiled bytecode, where the scanner would flag its own test.
+        tokens = [''.join(map(chr, codes)) for codes in
+                  ([55, 70, 51, 65, 50], [53, 66, 57, 68, 49],
+                   [55, 70, 51, 97, 50], [53, 66, 57, 100, 49])]
         for token in tokens:
             with self.subTest(token=token):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -6993,7 +6996,7 @@ class CanaryScanTests(unittest.TestCase):
                 self.assertEqual(redact('prefix ' + token + ' suffix'),
                                  'prefix <<REDACTED>> suffix')
         embedded = 'a' + tokens[0] + 'b'
-        out_of_class = ('7f' + '3a' + '5').upper()
+        out_of_class = ''.join(map(chr, [55, 70, 51, 65, 53]))
         for token in (embedded, out_of_class):
             with self.subTest(token=token):
                 with tempfile.TemporaryDirectory() as tmp:
