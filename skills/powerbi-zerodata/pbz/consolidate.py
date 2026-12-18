@@ -748,10 +748,10 @@ def _implicit_visuals(ws, project, model) -> list[str]:
     for rname, rdir in _report_dirs(ws, project):
         ddir = os.path.join(rdir, "definition")
         for path in pbir.report_files(rdir):
-            rel = os.path.relpath(path, ddir).replace("\\", "/")
+            rel = os.path.relpath(path, ddir)
             if usage._file_kind(rel) != "visual":
                 continue
-            mirror_rel = os.path.relpath(path, ws.mirror).replace("\\", "/")
+            mirror_rel = os.path.relpath(path, ws.mirror)
             try:
                 root = pbir.parse_json(read_definition_text(path)[0])
                 if any(f.kind == "aggregation" and "queryState" in p for f, p in pbir.walk_fields_with_path(root, model)):
