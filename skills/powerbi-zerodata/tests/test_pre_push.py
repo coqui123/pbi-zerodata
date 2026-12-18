@@ -11,6 +11,18 @@ import unittest
 from pathlib import Path
 
 
+_MOCK_RUNNER = (
+    "import json, os\n"
+    "from pathlib import Path\n"
+    "print('MOCK_OFFLINE_RAN')\n"
+    "path = os.environ.get('PBZ_TEST_HOOK_RECORD')\n"
+    "if path:\n"
+    "    with open(path, 'a', encoding='utf-8') as log:\n"
+    "        print(json.dumps({'event': 'runner',\n"
+    "                          'marker': Path('engine/bin/.pbz-test-build-marker').exists()}), file=log)\n"
+)
+
+
 def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Scrub ambient GIT_* variables and global git config so tests are strictly isolated."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -29,6 +41,17 @@ _LAUNCHER_RECORDER = (
     'if path:\n'
     '    with open(path, "a", encoding="utf-8") as log:\n'
     '        print(json.dumps({"event": "launcher", "argv": sys.argv[1:]}), file=log)\n'
+)
+
+# Run by the sh dotnet stub before it acts, preserving the original argument boundaries.
+_DOTNET_RECORDER = (
+    'import json, os, sys\n'
+    'path = os.environ.get("PBZ_TEST_HOOK_RECORD")\n'
+    'if path:\n'
+    '    with open(path, "a", encoding="utf-8") as log:\n'
+    '        print(json.dumps({"event": "dotnet", "argv": sys.argv[1:],\n'
+    '                          "cwd": os.path.realpath(os.getcwd()),\n'
+    '                          "PYTHONIOENCODING": os.environ.get("PYTHONIOENCODING")}), file=log)\n'
 )
 
 
@@ -52,6 +75,27 @@ def _write_git_stubs(stub_dir: Path, git_exe: str) -> None:
     """Forward the hook's git calls to the git the test process resolved."""
     _write_sh_stub(stub_dir / "git", f'exec {_sh_quote(Path(git_exe).as_posix())} "$@"\n')
     _write_cmd_stub(stub_dir / "git.cmd", f'@"{git_exe}" %*\n')
+
+
+def _write_dotnet_stubs(stub_dir: Path, exit_code: int) -> None:
+    """Record the sh invocation and create a build marker only on success."""
+    python_sh = _sh_quote(Path(sys.executable).as_posix())
+    sh_run = f'{python_sh} -c {_sh_quote(_DOTNET_RECORDER)} "$@"\n'
+    cmd_run = "@echo off\n"
+    if exit_code == 0:
+        # Use Python for directory creation because the controlled PATH has no mkdir.
+        marker_code = (
+            'from pathlib import Path; '
+            'marker = Path("engine/bin/.pbz-test-build-marker"); '
+            'marker.parent.mkdir(parents=True, exist_ok=True); marker.touch()'
+        )
+        sh_run += f'{python_sh} -c {_sh_quote(marker_code)}\n'
+        cmd_run += (
+            'if not exist "engine\\bin" mkdir "engine\\bin"\n'
+            'type nul > "engine\\bin\\.pbz-test-build-marker"\n'
+        )
+    _write_sh_stub(stub_dir / "dotnet", sh_run + f"exit {exit_code}\n")
+    _write_cmd_stub(stub_dir / "dotnet.cmd", cmd_run + f"exit /b {exit_code}\n")
 
 
 def _write_launcher_stubs(stub_dir: Path, name: str, exit_code: int | None) -> None:
@@ -119,7 +163,7 @@ class PrePushHookTests(unittest.TestCase):
         (mock_pbi / "engine" / "bin").mkdir(parents=True, exist_ok=True)
 
         # Mock dotnet and python run_offline so the hook runs fast without building
-        (mock_pbi / "tests" / "run_offline.py").write_text("print('MOCK_OFFLINE_RAN')\n", encoding="utf-8")
+        (mock_pbi / "tests" / "run_offline.py").write_text(_MOCK_RUNNER, encoding="utf-8")
 
         # Copy pre-push hook to test repo
         self.test_hook = self.test_root / "scripts" / "git-hooks" / "pre-push"
@@ -135,20 +179,12 @@ class PrePushHookTests(unittest.TestCase):
         launchers: tuple[str, ...] = ("python",),
         python_exit: int | None = None,
         py_exit: int | None = None,
+        dotnet_exit_code: int | None = None,
     ) -> subprocess.CompletedProcess:
         self.last_launcher_log = []
+        self.last_hook_record = []
         stub_dir = Path(tempfile.mkdtemp(prefix="pbz-stub-bin-"))
-        exit_code = 0 if mock_dotnet_success else 1
-        # Create sh script stub for POSIX/Git bash
-        stub_sh = stub_dir / "dotnet"
-        stub_sh.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="utf-8")
-        try:
-            os.chmod(stub_sh, 0o755)
-        except OSError:
-            pass
-        # Also create cmd stub for Windows
-        stub_cmd = stub_dir / "dotnet.cmd"
-        stub_cmd.write_text(f"@exit /b {exit_code}\n", encoding="utf-8")
+        exit_code = dotnet_exit_code if dotnet_exit_code is not None else (0 if mock_dotnet_success else 1)
 
         # Controlled PATH: the stubs, plus System32 on Windows; no inherited PATH entries.
         path_entries = [str(stub_dir)]
@@ -162,13 +198,24 @@ class PrePushHookTests(unittest.TestCase):
             prefix="pbz-launcher-log-", suffix=".jsonl", dir=str(self.test_root / ".git")
         )
         os.close(log_fd)
+        record_fd, record_name = tempfile.mkstemp(
+            prefix="pbz-hook-record-", suffix=".jsonl", dir=str(self.test_root / ".git")
+        )
+        os.close(record_fd)
 
         env = _clean_git_env(extra_env)
         env["PATH"] = controlled_path
         env["PBZ_TEST_LAUNCHER_LOG"] = log_name
+        env["PBZ_TEST_HOOK_RECORD"] = record_name
+        env["PYTHONIOENCODING"] = "ascii"
         target_cwd = str(cwd or self.test_root)
         target_hook = str(hook_path or self.test_hook)
         try:
+            for root in {self.test_root, Path(target_cwd)}:
+                (root / "skills" / "powerbi-zerodata" / "engine" / "bin" / ".pbz-test-build-marker").unlink(
+                    missing_ok=True
+                )
+            _write_dotnet_stubs(stub_dir, exit_code)
             git_exe = shutil.which("git")
             self.assertIsNotNone(git_exe, "git must be on PATH so the git stub can forward to it")
             _write_git_stubs(stub_dir, os.path.abspath(git_exe))
@@ -190,10 +237,13 @@ class PrePushHookTests(unittest.TestCase):
             )
             log_lines = Path(log_name).read_text(encoding="utf-8").splitlines()
             self.last_launcher_log = [json.loads(line)["argv"] for line in log_lines]
+            record_lines = Path(record_name).read_text(encoding="utf-8").splitlines()
+            self.last_hook_record = [json.loads(line) for line in record_lines]
             return proc
         finally:
             shutil.rmtree(stub_dir, ignore_errors=True)
             Path(log_name).unlink(missing_ok=True)
+            Path(record_name).unlink(missing_ok=True)
 
     def test_unborn_repo_reports_unknown(self):
         """Unborn HEAD reports unknown tree and unknown dirty status."""
@@ -317,7 +367,7 @@ class PrePushHookTests(unittest.TestCase):
         wt_mock_pbi = wt_dir / "skills" / "powerbi-zerodata"
         (wt_mock_pbi / "tests").mkdir(parents=True, exist_ok=True)
         (wt_mock_pbi / "engine" / "bin").mkdir(parents=True, exist_ok=True)
-        (wt_mock_pbi / "tests" / "run_offline.py").write_text("print('MOCK_OFFLINE_RAN')\n", encoding="utf-8")
+        (wt_mock_pbi / "tests" / "run_offline.py").write_text(_MOCK_RUNNER, encoding="utf-8")
 
         # Copy hook to worktree
         wt_hook = wt_dir / "scripts" / "git-hooks" / "pre-push"
@@ -341,11 +391,37 @@ class PrePushHookTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 42)
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
+    def test_build_invocation_and_order_pinned(self):
+        """The hook publishes the engine with the expected arguments before running the suite."""
+        proc = self._run_hook()
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
+        self.assertEqual(len(self.last_hook_record), 2)
+        build, runner = self.last_hook_record
+        self.assertEqual(set(build), {"event", "argv", "cwd", "PYTHONIOENCODING"})
+        self.assertEqual(build["event"], "dotnet")
+        self.assertEqual(
+            build["argv"],
+            ["publish", "engine/PbzEngine.csproj", "-c", "Release", "-r", "win-x64",
+             "--self-contained", "false", "-o", "engine/bin"],
+        )
+        self.assertEqual(build["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(
+            os.path.normcase(build["cwd"]),
+            os.path.normcase(os.path.realpath(self.test_root / "skills" / "powerbi-zerodata")),
+        )
+        self.assertEqual(runner, {"event": "runner", "marker": True})
+
     def test_build_failure_stops_before_runner(self):
         """If engine build fails, hook aborts before runner executes."""
-        proc = self._run_hook(mock_dotnet_success=False)
-        self.assertNotEqual(proc.returncode, 0)
+        proc = self._run_hook(dotnet_exit_code=23)
+        self.assertEqual(proc.returncode, 23)
         self.assertNotIn("MOCK_OFFLINE_RAN", proc.stdout)
+        self.assertEqual(len(self.last_hook_record), 1)
+        self.assertEqual(self.last_hook_record[0]["event"], "dotnet")
+        self.assertEqual(self.last_launcher_log, [])
+        marker = self.test_root / "skills" / "powerbi-zerodata" / "engine" / "bin" / ".pbz-test-build-marker"
+        self.assertFalse(marker.exists())
 
     def test_python_launcher_primary(self):
         """The hook runs the offline suite with python when available."""
