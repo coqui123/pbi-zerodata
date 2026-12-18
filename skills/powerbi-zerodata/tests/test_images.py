@@ -23,6 +23,8 @@ import struct
 import sys
 import tempfile
 import zlib
+import unittest
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -130,660 +132,1120 @@ def plant(root: str) -> None:
         f.write(t)
 
 
-def main() -> int:
-    fails: list[str] = []
+class ImageTests(unittest.TestCase):
+    """Each section uses a fresh fixture and stages the preceding lifecycle sections."""
+    def check(self, cond, msg):
+        self.assertTrue(cond, msg)
 
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
-
-    def refused(fn, *args, code, **kw):
-        try:
+    def refused(self, fn, *args, code, **kw):
+        with self.assertRaises(PbzError) as caught:
             fn(*args, **kw)
-            check(False, f"{fn.__name__} {args[2:]} {kw} should fail with {code}")
-        except PbzError as e:
-            check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+        self.check(caught.exception.code == code, f"{fn.__name__}: wrong refusal code")
 
-    tmp = tempfile.mkdtemp(prefix="pbzimages-")
-    root = os.path.join(tmp, "ws")
-    shutil.copytree(os.path.join(SKILL, "tests", "fixture"), root)
-    plant(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
+    def parse_json(self, text):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            self.fail("expected valid JSON")
 
-    # ---------------------------------------------------------------- embedded images are hidden
-    def scan_marks(outputs):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbzimages-"))
+        root = os.path.join(tmp, "ws")
+        shutil.copytree(os.path.join(SKILL, "tests", "fixture"), root)
+        plant(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+
+        self.tmp, self.ws, self.project = tmp, ws, project
+        self.root = root
+        self.outputs = []
+
+    def collect(self, result):
+        self.outputs.append(result)
         blob = ""
-        for cur, _dirs, files in os.walk(ws.mirror):
+        for cur, _dirs, files in os.walk(self.ws.mirror):
             for f in files:
                 blob += text_of(os.path.join(cur, f))
-        return marks_problems(blob, outputs)
+        return marks_problems(blob, self.outputs)
 
-    outputs = []
+    def _scan_live_pull(self):
+        result = mirror.pull(self.ws, self.project)
+        return result, self.collect(result)
 
-    def collect(result):
-        outputs.append(result)
-        return scan_marks(outputs)
+    def _embedded_pull(self):
+        check = self.check
+        root, project = self.root, self.project
+        pull, pull_problems = self._scan_live_pull()
+        check(os.path.isdir(project.mirror_report), "pull did not create the report mirror")
+        check(not pull.get("lossy_files"), f"lossy files after pull: {pull.get('lossy_files')}")
+        rep = os.path.join(root, "Canary.Report")
+        mrep = project.mirror_report
+        for k in pull_problems:
+            check(False, f"embedded image ({k}) visible in the mirror")
+        mtheme = text_of(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"))
+        check(mtheme.count("«payload:image#") == 2, f"theme images not tokenized: {mtheme[:300]}")
+        check('"#1F4E79"' in mtheme and '"scaling": "Fit"' in mtheme, "theme colors / scaling should stay readable")
+        self.parse_json(mtheme)
+        mtb = text_of(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json"))
+        check("Logo «payload:image#" in mtb and "» end" in mtb, "text box: the image should be cut out, the words kept")
+        check('"Data: quarterly view"' in mtb, "plain text starting with 'Data:' must stay readable")
+        mhours = text_of(os.path.join(project.mirror_model, "definition", "tables", "Hours.tmdl"))
+        check("<image href='«payload:image#" in mhours and "data:image/svg+xml;utf8,<svg" in mhours,
+              "DAX SVG measure: the template should stay readable, the logo hidden")
+        return rep, mrep, mtheme, mtb, mhours
 
-    def scan_live_pull():
-        result = mirror.pull(ws, project)
-        return result, collect(result)
+    def test_embedded_hidden_round_trip(self):
+        check, collect = self.check, self.collect
+        root, ws, project = self.root, self.ws, self.project
+        rep, mrep, mtheme, mtb, mhours = self._embedded_pull()
 
-    pull, pull_problems = scan_live_pull()
-    check(not pull.get("lossy_files"), f"lossy files after pull: {pull.get('lossy_files')}")
-    rep = os.path.join(root, "Canary.Report")
-    mrep = project.mirror_report
-    for k in pull_problems:
-        check(False, f"embedded image ({k}) visible in the mirror")
-    mtheme = text_of(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"))
-    check(mtheme.count("«payload:image#") == 2, f"theme images not tokenized: {mtheme[:300]}")
-    check('"#1F4E79"' in mtheme and '"scaling": "Fit"' in mtheme, "theme colors / scaling should stay readable")
-    json.loads(mtheme)
-    mtb = text_of(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json"))
-    check("Logo «payload:image#" in mtb and "» end" in mtb, "text box: the image should be cut out, the words kept")
-    check('"Data: quarterly view"' in mtb, "plain text starting with 'Data:' must stay readable")
-    mhours = text_of(os.path.join(project.mirror_model, "definition", "tables", "Hours.tmdl"))
-    check("<image href='«payload:image#" in mhours and "data:image/svg+xml;utf8,<svg" in mhours,
-          "DAX SVG measure: the template should stay readable, the logo hidden")
+        # round trip: edits next to the tokens restore every byte of the payloads
+        t = self.parse_json(mtheme)
+        t["dataColors"][1] = "#C55A11"
+        save(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"), t)
+        doc = self.parse_json(mtb)
+        doc["position"]["x"] = doc["position"]["x"] + 10
+        save(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json"), doc)
+        with open(os.path.join(project.mirror_model, "definition", "tables", "Hours.tmdl"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(mhours.replace("\t\tlineageTag: 5d1c2a77-0b8e-4c7e-9a3f-2f6f1c0e9b11",
+                                   "\t\tdisplayFolder: Images\n\t\tlineageTag: 5d1c2a77-0b8e-4c7e-9a3f-2f6f1c0e9b11"))
+        r = mirror.push(ws, project)
+        check(r.get("result") == "PUSHED", f"push of edits next to payload tokens: {r.get('result')} {r.get('findings')}")
+        for k in collect(r):
+            check(False, f"embedded image ({k}) visible after push")
+        rt = load(os.path.join(rep, "StaticResources", "RegisteredResources", "Corp.json"))
+        check(rt["visualStyles"]["page"]["*"]["background"][0]["image"]["url"] == f"data:image/png;base64,{MARKS['theme']}{B64}"
+              and MARKS["svg"] in rt["visualStyles"]["actionButton"]["*"]["icon"][0]["image"]["url"]
+              and rt["dataColors"][1] == "#C55A11", "theme payloads not restored exactly")
+        check(f"Logo data:image/png;base64,{MARKS['text']}{B64} end" in text_of(
+            os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json")),
+            "text box payload not restored")
+        real_hours = text_of(os.path.join(root, "Canary.SemanticModel", "definition", "tables", "Hours.tmdl"))
+        check(f"base64,{MARKS['dax']}{B64}'/></svg>\"" in real_hours and "displayFolder: Images" in real_hours,
+              "DAX payload not restored")
 
-    # round trip: edits next to the tokens restore every byte of the payloads
-    t = json.loads(mtheme)
-    t["dataColors"][1] = "#C55A11"
-    save(os.path.join(mrep, "StaticResources", "RegisteredResources", "Corp.json"), t)
-    doc = json.loads(mtb)
-    doc["position"]["x"] = doc["position"]["x"] + 10
-    save(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json"), doc)
-    with open(os.path.join(project.mirror_model, "definition", "tables", "Hours.tmdl"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(mhours.replace("\t\tlineageTag: 5d1c2a77-0b8e-4c7e-9a3f-2f6f1c0e9b11",
-                               "\t\tdisplayFolder: Images\n\t\tlineageTag: 5d1c2a77-0b8e-4c7e-9a3f-2f6f1c0e9b11"))
-    r = mirror.push(ws, project)
-    check(r.get("result") == "PUSHED", f"push of edits next to payload tokens: {r.get('result')} {r.get('findings')}")
-    for k in collect(r):
-        check(False, f"embedded image ({k}) visible after push")
-    real_pull = mirror.pull
-    mirror.pull = lambda ws_, project_: {"value": MARKS["dax"]}
-    try:
-        _, probe = scan_live_pull()
-    finally:
-        mirror.pull = real_pull
+    def test_t51_4_pull_probe(self):
+        check = self.check
+        outputs = self.outputs
+        with patch.object(mirror, "pull", return_value={"value": MARKS["dax"]}):
+            _, probe = self._scan_live_pull()
         outputs.pop()
-    check(probe == ["dax"], "T51-4 witness: MARKS in a command result must be flagged")
-    rt = load(os.path.join(rep, "StaticResources", "RegisteredResources", "Corp.json"))
-    check(rt["visualStyles"]["page"]["*"]["background"][0]["image"]["url"] == f"data:image/png;base64,{MARKS['theme']}{B64}"
-          and MARKS["svg"] in rt["visualStyles"]["actionButton"]["*"]["icon"][0]["image"]["url"]
-          and rt["dataColors"][1] == "#C55A11", "theme payloads not restored exactly")
-    check(f"Logo data:image/png;base64,{MARKS['text']}{B64} end" in text_of(
-        os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json")),
-        "text box payload not restored")
-    real_hours = text_of(os.path.join(root, "Canary.SemanticModel", "definition", "tables", "Hours.tmdl"))
-    check(f"base64,{MARKS['dax']}{B64}'/></svg>\"" in real_hours and "displayFolder: Images" in real_hours,
-          "DAX payload not restored")
+        check(probe == ["dax"], "T51-4 witness: MARKS in a command result must be flagged")
 
-    # ---------------------------------------------------------------- file checks
-    assets = os.path.join(tmp, "assets")
-    os.makedirs(assets)
+    def _assets(self):
+        tmp = self.tmp
+        assets = os.path.join(tmp, "assets")
+        os.makedirs(assets)
 
-    def asset(name, data):
-        p = os.path.join(assets, name)
-        with open(p, "wb") as f:
-            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
-        return p
-
-    logo = asset("Company Logo.png", png(400, 100))
-    bgp = asset("bg.png", png(64, 36, (240, 240, 240)))
-    for name, kind, data, w, h in (("photo.jpg", "jpeg", jpeg(800, 600), 800, 600),
-                                   ("anim.gif", "gif", gif(48, 24), 48, 24),
-                                   ("old.bmp", "bmp", bmp(30, 20), 30, 20),
-                                   ("logo.png", "png", png(400, 100), 400, 100)):
-        k, iw, ih = images.sniff(data)
-        check(k == kind, f"{name}: kind {k} (want {kind})")
-        check((iw, ih) == (w, h), f"{name}: pixels {(iw, ih)} (want {(w, h)})")
-    check(images.sniff(b'<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40"/>'.replace(b"/>", b"></svg>")) == ("svg", 120, 40),
-          "svg width/height")
-    check(images.sniff(b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"></svg>') == ("svg", 300, 150),
-          "svg viewBox")
-    refused(images.add, ws, project, asset("data.png", "Name,Amount\nx,1\n"), code="BAD_IMAGE")
-    refused(images.add, ws, project, asset("wrong.jpg", png(4, 4)), code="BAD_IMAGE")
-    refused(images.add, ws, project, asset("notes.txt", png(4, 4)), code="BAD_IMAGE")
-    refused(images.add, ws, project, asset("evil.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>'),
-            code="BAD_IMAGE")
-    refused(images.add, ws, project, asset("onload.svg", '<svg xmlns="http://www.w3.org/2000/svg" onload="x()"></svg>'),
-            code="BAD_IMAGE")
-    refused(images.add, ws, project, asset("dtd.svg", '<!DOCTYPE svg [<!ENTITY a "b">]><svg xmlns="http://www.w3.org/2000/svg"></svg>'),
-            code="BAD_IMAGE")
-    refused(images.add, ws, project, os.path.join(assets, "missing.png"), code="NOT_FOUND")
-    old_max = images.MAX_BYTES
-    images.MAX_BYTES = 100
-    refused(images.add, ws, project, logo, code="TOO_LARGE")
-    images.MAX_BYTES = old_max
-
-    # ---------------------------------------------------------------- add, list
-    a = images.add(ws, project, logo)
-    b = images.add(ws, project, bgp, name="Canvas Background")
-    again = images.add(ws, project, bgp)
-    for added in (a, b, again):
-        for k in collect(added):
-            check(False, f"embedded image ({k}) visible in an add result")
-    li, bi = a["item"], b["item"]
-    check(a["result"] == "STAGED" and a["pixels"] == [400, 100] and a["kind"] == "png", f"add: {a}")
-    check(li.startswith("Company_Logo") and li.endswith(".png") and images.display_name(li) == "Company_Logo.png", li)
-    check(bi.startswith("Canvas_Background"), bi)
-    check(again["result"] == "PRESENT" and again["item"] == bi, f"same bytes should reuse the item: {again}")
-    reg = images.registered(text_of(os.path.join(mrep, "definition", "report.json")))
-    check(set(reg) == {li, bi} and all(reg[i] == {"name": i, "path": i, "type": "Image"} for i in reg), f"registry: {reg}")
-    check(load(os.path.join(mrep, "definition", "report.json"))["themeCollection"]["customTheme"]["name"] == "Corp.json",
-          "custom theme registration must stay")
-    lst = images.list_(ws, project)
-    check([r["status"] for r in lst["images"]] == ["staged", "staged"], f"list: {lst}")
-    for k in collect(lst):
-        check(False, f"embedded image ({k}) visible in a list result")
-
-    # ---------------------------------------------------------------- canvas
-    pg = "Canary Page"
-    c = style.run_canvas(ws, project, pg, sets=[f"background.image={bi}", "background.scaling=fill",
-                                                "wallpaper.color=#1F2A44", f"wallpaper.image={images.display_name(bi)}"])
-    pj = os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "page.json")
-    objs = load(pj)["objects"]
-    bimg = objs["background"][0]["properties"]["image"]["image"]
-    check(bimg["url"] == images.ref_expr(bi) and bimg["scaling"]["expr"]["Literal"]["Value"] == "'Fill'"
-          and bimg["name"]["expr"]["Literal"]["Value"] == "'Canvas_Background.png'", f"background image: {bimg}")
-    check(objs["background"][0]["properties"]["transparency"]["expr"]["Literal"]["Value"] == "0D", "transparency 0 with an image")
-    check(objs["outspace"][0]["properties"]["color"]["solid"]["color"]["expr"]["Literal"]["Value"] == "'#1F2A44'", "wallpaper color")
-    check(objs["outspace"][0]["properties"]["image"]["image"]["scaling"]["expr"]["Literal"]["Value"] == "'Fit'", "default fit")
-    check(c.get("notes"), "transparency note")
-    for k in collect(c):
-        check(False, f"embedded image ({k}) visible in a canvas result")
-    canvas_shown = style.run_canvas(ws, project, pg, show=True)
-    for k in collect(canvas_shown):
-        check(False, f"embedded image ({k}) visible in a canvas show result")
-    shown = canvas_shown["formatting"][0]["properties"]
-    check(f"background.image = image:{bi} (fill)" in shown and "wallpaper.color = #1F2A44" in shown, f"show: {shown}")
-    canvas_unset = style.run_canvas(ws, project, pg, unsets=["wallpaper.image", "background.scaling"])
-    for k in collect(canvas_unset):
-        check(False, f"embedded image ({k}) visible in a canvas unset result")
-    objs = load(pj)["objects"]
-    check("image" not in objs["outspace"][0]["properties"] and "scaling" not in objs["background"][0]["properties"]["image"]["image"],
-          "unset image / scaling")
-    refused(style.run_canvas, ws, project, pg, sets=["background.color=measure:[Total Hours]"], code="UNSUPPORTED")
-    refused(style.run_canvas, ws, project, pg, sets=["background.transparency=140"], code="BAD_REQUEST")
-    refused(style.run_canvas, ws, project, pg, sets=["wallpaper.scaling=fit"], code="BAD_REQUEST")
-    refused(style.run_canvas, ws, project, pg, sets=["background.scaling=tile"], code="BAD_REQUEST")
-    refused(style.run_canvas, ws, project, pg, sets=["background.show=true"], code="BAD_REQUEST")
-    refused(style.run_canvas, ws, project, pg, sets=["background.image=nope.png"], code="NOT_FOUND")
-    refused(style.run_canvas, ws, project, None, sets=["background.color=#fff"], code="BAD_REQUEST")
-    allp = style.run_canvas(ws, project, None, sets=["background.color=theme:0"], all_=True)
-    check(len(allp["changed"]) >= 1, "canvas --all")
-    for k in collect(allp):
-        check(False, f"embedded image ({k}) visible in a canvas all result")
-
-    # ---------------------------------------------------------------- visuals
-    refused(author.add_visual, ws, project, "image", pg, [], code="BAD_REQUEST")
-    refused(author.add_visual, ws, project, "card", pg, ["[Total Hours]"], image=li, code="BAD_REQUEST")
-    refused(author.add_visual, ws, project, "image", pg, [], image="nope.png", code="NOT_FOUND")
-    refused(author.add_visual, ws, project, "image", pg, [], image=li, fit="tile", code="BAD_REQUEST")
-    v = author.add_visual(ws, project, "image", pg, [], image=li, fit="fill", alt="Company logo")
-    for k in collect(v):
-        check(False, f"embedded image ({k}) visible in an add_visual result")
-    vdoc = load(os.path.join(ws.mirror, v["files"][0]))
-    vo = vdoc["visual"]
-    check(vo["objects"]["general"][0]["properties"]["imageUrl"] == images.ref_expr(li)
-          and vo["objects"]["imageScaling"][0]["properties"]["imageScalingType"]["expr"]["Literal"]["Value"] == "'Fill'",
-          f"image visual objects: {vo.get('objects')}")
-    check(vo["visualContainerObjects"]["general"][0]["properties"]["altText"]["expr"]["Literal"]["Value"] == "'Company logo'",
-          "alt text")
-    check(v["box"][2:] == [320, 80], f"image visual keeps the image's proportions: {v['box']}")
-    bar = "8b3e2c7f1a9d4e6b0c52"
-    refused(style.run, ws, project, pg, bar, sets=[f"plotArea.image={bi}"], code="UNSUPPORTED")  # plotArea.url clashes
-    styled = style.run(ws, project, pg, v["id"], sets=["image.sourceUrl=https://example.com/logo.png"])
-    for k in collect(styled):
-        check(False, f"embedded image ({k}) visible in a style result")
-    vdoc = load(os.path.join(ws.mirror, v["files"][0]))
-    check(vdoc["visual"]["objects"]["image"][0]["properties"]["sourceUrl"]["expr"]["Literal"]["Value"]
-          == "'https://example.com/logo.png'", "web image URL")
-    styled = style.run(ws, project, pg, v["id"], unsets=["image.sourceUrl"])
-    for k in collect(styled):
-        check(False, f"embedded image ({k}) visible in a style unset result")
-    btn = author.add_visual(ws, project, "actionButton", pg, [])
-    for k in collect(btn):
-        check(False, f"embedded image ({k}) visible in an add_visual result")
-    styled = style.run(ws, project, pg, btn["id"], sets=[f"fill.image={li}"], state="default")
-    for k in collect(styled):
-        check(False, f"embedded image ({k}) visible in a style result")
-    button_shown = style.run(ws, project, pg, btn["id"], show=True)
-    for k in collect(button_shown):
-        check(False, f"embedded image ({k}) visible in a style show result")
-    shown = button_shown["formatting"][0]["properties"]
-    check(any(r.startswith("fill.image [id=default] = image:" + li) for r in shown), f"button fill image: {shown}")
-    used = images.uses(mrep)
-    check(len(used.get(li, [])) == 2 and len(used.get(bi, [])) == 1, f"uses: {used}")
-
-    # ---------------------------------------------------------------- integrity checks
-    def errors(**kw):
-        return {f["code"] for f in pbircheck.run(mrep, has_image=lambda n: images.present(ws, project, n), **kw)
-                if f["severity"] == "error"}
-
-    check(not {c for c in errors() if c.startswith("PBIR_IMAGE")}, f"clean mirror: {errors()}")
-    good_pj = text_of(pj)
-    pd = load(pj)
-    pd["objects"]["background"][0]["properties"]["image"] = pd["objects"]["background"][0]["properties"]["image"]["image"]
-    save(pj, pd)
-    check("PBIR_IMAGE_FLAT" in errors(), "flat image property")
-    pd = json.loads(good_pj)
-    pd["objects"]["background"][0]["properties"]["image"]["image"]["url"] = images.ref_expr("ghost123456789.png")
-    pd["objects"]["background"][0]["properties"]["image"]["image"]["url"]["expr"]["ResourcePackageItem"]["PackageType"] = 0
-    save(pj, pd)
-    ec = errors()
-    check({"PBIR_IMAGE_NOT_REGISTERED", "PBIR_IMAGE_PACKAGE_TYPE"} <= ec, f"unregistered / package type: {ec}")
-    with open(pj, "w", encoding="utf-8") as f:
-        f.write(good_pj)
-    rjp = os.path.join(mrep, "definition", "report.json")
-    good_rj = text_of(rjp)
-    rd = json.loads(good_rj)
-    rr = next(p for p in rd["resourcePackages"] if p["name"] == "RegisteredResources")
-    rr["items"] += [{"name": "..\\..\\evil.png", "path": "..\\..\\evil.png", "type": "Image"},
-                    {"name": "lost123456789.png", "path": "lost123456789.png", "type": "Image"}]
-    save(rjp, rd)
-    ec = errors()
-    check({"PBIR_IMAGE_NAME", "PBIR_IMAGE_MISSING"} <= ec, f"bad name / missing file: {ec}")
-    check(set(images.staged(ws, project, text_of(rjp))) == {li, bi}, "staged() must ignore unsafe names")
-    r = mirror.push(ws, project)
-    check(r.get("result") == "INVALID", f"push with a bad image registration: {r.get('result')}")
-    for k in collect(r):
-        check(False, f"embedded image ({k}) visible after bad-registration push")
-    with open(rjp, "w", encoding="utf-8") as f:
-        f.write(good_rj)
-
-    # ---------------------------------------------------------------- push installs
-    r = mirror.push(ws, project)
-    check(r.get("result") == "PUSHED", f"push: {r.get('result')} {[f for f in r.get('findings', []) if f['severity'] == 'error']}")
-    for k in collect(r):
-        check(False, f"embedded image ({k}) visible after install push")
-    check(sorted(r.get("images_installed") or []) == sorted([li, bi]), f"installed: {r.get('images_installed')}")
-    rrd = os.path.join(rep, "StaticResources", "RegisteredResources")
-    check(sha(os.path.join(rrd, li)) == sha(logo) and sha(os.path.join(rrd, bi)) == sha(bgp), "installed bytes differ")
-    check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "pending files should be cleared")
-    listed_after_push = images.list_(ws, project)
-    for k in collect(listed_after_push):
-        check(False, f"embedded image ({k}) visible in a list result")
-    check([x["status"] for x in listed_after_push["images"]] == ["present", "present"], "list after push")
-
-    # ---------------------------------------------------------------- remove
-    refused(images.remove, ws, project, li, code="IN_USE")
-    shutil.rmtree(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", v["id"]))
-    shutil.rmtree(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", btn["id"]))
-    out = images.remove(ws, project, images.display_name(li))
-    check(out["item"] == li and li not in images.registered(text_of(rjp)), f"remove: {out}")
-    for k in collect(out):
-        check(False, f"embedded image ({k}) visible in a remove result")
-    listed = images.list_(ws, project)
-    for k in collect(listed):
-        check(False, f"embedded image ({k}) visible in a list result")
-    check(all(row.get("item") != li for row in listed.get("images", [])), "removed image is not on the mirror list")
-    check("removed_on_push" not in listed and "unregistered_files" not in listed, "list stays on the mirror")
-    r = mirror.push(ws, project)
-    check(r.get("result") == "PUSHED" and r.get("images_removed") == [li], f"push remove: {r.get('result')} {r.get('images_removed')}")
-    for k in collect(r):
-        check(False, f"embedded image ({k}) visible after remove push")
-    check(not os.path.exists(os.path.join(rrd, li)) and os.path.exists(os.path.join(rrd, bi)), "real image files after remove")
-    check(not os.path.exists(os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", v["id"])),
-          "a deleted visual leaves no empty folder")
-    backup = os.path.join(ws.private, "backups", r["backup"], "Canary.Report", "StaticResources", "RegisteredResources", li)
-    check(os.path.isfile(backup) and sha(backup) == sha(logo), "removed image backed up")
-    def scan_live_staged_add(name, data):
-        result = images.add(ws, project, asset(name, data))
-        return result, collect(result)
-
-    staged_only, staged_scan = scan_live_staged_add("temp.gif", gif(10, 10))
-    for k in staged_scan:
-        check(False, f"embedded image ({k}) visible in a staged add result")
-    real_add = images.add
-
-    def add_double(ws_, project_, *args, **kwargs):
-        return {**real_add(ws_, project_, *args, **kwargs), "detail": MARKS["dax"]}
-
-    images.add = add_double
-    try:
-        doubled_add, add_probe = scan_live_staged_add("temp2.gif", gif(12, 12))
-    finally:
-        images.add = real_add
-        outputs.pop()
-    check(add_probe == ["dax"], "T51-4 witness: MARKS in an add result must be flagged")
-    removed = images.remove(ws, project, doubled_add["item"])
-    for k in collect(removed):
-        check(False, f"embedded image ({k}) visible in a remove result")
-    removed = images.remove(ws, project, staged_only["item"])
-    for k in collect(removed):
-        check(False, f"embedded image ({k}) visible in a remove result")
-    check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "removing a staged image drops the file")
-    def scan_live_final_push():
-        result = mirror.push(ws, project)
-        return result, collect(result)
-
-    final, final_scan = scan_live_final_push()
-    for k in final_scan:
-        check(False, f"embedded image ({k}) visible after final push")
-    check(not final_push_problems(final.get("result")), "nothing left to push")
-    real_push = mirror.push
-    mirror.push = lambda ws_, project_: {"result": "NOTHING_TO_PUSH", "detail": MARKS["dax"]}
-    try:
-        _, push_probe = scan_live_final_push()
-    finally:
-        mirror.push = real_push
-        outputs.pop()
-    check(push_probe == ["dax"], "T51-4 witness: MARKS in the final push result must be flagged")
-    validation = validate.run_mirror(ws, project)
-    check(not validate_problems(validation), "validate")
-    for k in collect(validation):
-        check(False, f"embedded image ({k}) visible in the validate result")
-    check(validate_problems([{"severity": "error", "code": "X"}]),
-          "T51-2 witness: validation errors must be flagged")
-    check(final_push_problems("PUSHED"), "T51-2 witness: a final PUSHED result must be flagged")
-
-    # ---------------------------------------------------------------- PKG-N-08 registration classes
-    # Registered / genuine-missing / opaque fixture classes, unreadable
-    # registration structure, and repair span preservation + idempotence.
-    # Synthetic report dirs only; exact finding-code sets per case.
-    import types as _types
-
-    def n08_report(root, report, page_objects=None, rr_files=(), raw_report=None):
-        rep = os.path.join(root, "R.Report")
-        os.makedirs(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1"), exist_ok=True)
-        if raw_report is not None:
-            with open(os.path.join(rep, "definition", "report.json"), "w", encoding="utf-8") as f:
-                f.write(raw_report)
-        elif report is not None:
-            save(os.path.join(rep, "definition", "report.json"), report)
-        save(os.path.join(rep, "definition", "pages", "p1", "page.json"),
-             {"name": "p1", "displayName": "Page 1", "objects": page_objects or {}})
-        save(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
-             {"name": "v1", "visual": {"visualType": "image", "objects": {}}})
-        for name in rr_files:
-            p = os.path.join(rep, "StaticResources", "RegisteredResources", name)
-            os.makedirs(os.path.dirname(p), exist_ok=True)
+        def asset(name, data):
+            p = os.path.join(assets, name)
             with open(p, "wb") as f:
-                f.write(png(2, 2))
-        return rep
+                f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+            return p
 
-    def n08_codes(rep):
-        out = []
-        try:
-            images.check(lambda sev, code, where, msg: out.append((sev, code)), rep,
-                         lambda n: os.path.isfile(os.path.join(rep, "StaticResources", "RegisteredResources", n)))
-        except Exception as e:  # a crash is a named failure, not a suite abort
-            return {f"RAISED:{type(e).__name__}"}
-        return {c for sev, c in out if sev == "error"}
+        logo = asset("Company Logo.png", png(400, 100))
+        bgp = asset("bg.png", png(64, 36, (240, 240, 240)))
+        return assets, asset, logo, bgp
 
-    def n08_bg(rpi, flat=False):
-        url = {"expr": {"ResourcePackageItem": rpi}}
-        inner = {"url": url} if flat else {"image": {"name": {"expr": {"Literal": {"Value": "'x'"}}}, "url": url}}
-        return {"background": [{"properties": {"image": inner}}]}
+    def test_file_checks(self):
+        check, refused = self.check, self.refused
+        ws, project = self.ws, self.project
+        self._embedded_pull()
+        assets, asset, logo, bgp = self._assets()
+        for name, kind, data, w, h in (("photo.jpg", "jpeg", jpeg(800, 600), 800, 600),
+                                       ("anim.gif", "gif", gif(48, 24), 48, 24),
+                                       ("old.bmp", "bmp", bmp(30, 20), 30, 20),
+                                       ("logo.png", "png", png(400, 100), 400, 100)):
+            k, iw, ih = images.sniff(data)
+            check(k == kind, f"{name}: kind {k} (want {kind})")
+            check((iw, ih) == (w, h), f"{name}: pixels {(iw, ih)} (want {(w, h)})")
+        check(images.sniff(b'<svg xmlns="http://www.w3.org/2000/svg" width="120px" height="40"/>'.replace(b"/>", b"></svg>")) == ("svg", 120, 40),
+              "svg width/height")
+        check(images.sniff(b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"></svg>') == ("svg", 300, 150),
+              "svg viewBox")
+        refused(images.add, ws, project, asset("data.png", "Name,Amount\nx,1\n"), code="BAD_IMAGE")
+        refused(images.add, ws, project, asset("wrong.jpg", png(4, 4)), code="BAD_IMAGE")
+        refused(images.add, ws, project, asset("notes.txt", png(4, 4)), code="BAD_IMAGE")
+        refused(images.add, ws, project, asset("evil.svg", '<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>'),
+                code="BAD_IMAGE")
+        refused(images.add, ws, project, asset("onload.svg", '<svg xmlns="http://www.w3.org/2000/svg" onload="x()"></svg>'),
+                code="BAD_IMAGE")
+        refused(images.add, ws, project, asset("dtd.svg", '<!DOCTYPE svg [<!ENTITY a "b">]><svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+                code="BAD_IMAGE")
+        refused(images.add, ws, project, os.path.join(assets, "missing.png"), code="NOT_FOUND")
+        with patch.object(images, "MAX_BYTES", 100):
+            refused(images.add, ws, project, logo, code="TOO_LARGE")
 
-    def n08_rpi(item="logo123456.png", pkg="RegisteredResources", ptype=1):
-        return {"PackageName": pkg, "PackageType": ptype, "ItemName": item}
+    def _add_list(self):
+        check, collect = self.check, self.collect
+        ws, project = self.ws, self.project
+        self._embedded_pull()
+        assets, asset, logo, bgp = self._assets()
+        mrep = project.mirror_report
+        a = images.add(ws, project, logo)
+        b = images.add(ws, project, bgp, name="Canvas Background")
+        again = images.add(ws, project, bgp)
+        for added in (a, b, again):
+            for k in collect(added):
+                check(False, f"embedded image ({k}) visible in an add result")
+        li, bi = a["item"], b["item"]
+        check(a["result"] == "STAGED" and a["pixels"] == [400, 100] and a["kind"] == "png", f"add: {a}")
+        check(li.startswith("Company_Logo") and li.endswith(".png") and images.display_name(li) == "Company_Logo.png", li)
+        check(bi.startswith("Canvas_Background"), bi)
+        check(again["result"] == "PRESENT" and again["item"] == bi, f"same bytes should reuse the item: {again}")
+        reg = images.registered(text_of(os.path.join(mrep, "definition", "report.json")))
+        check(set(reg) == {li, bi} and all(reg[i] == {"name": i, "path": i, "type": "Image"} for i in reg), f"registry: {reg}")
+        check(load(os.path.join(mrep, "definition", "report.json"))["themeCollection"]["customTheme"]["name"] == "Corp.json",
+              "custom theme registration must stay")
+        lst = images.list_(ws, project)
+        check([r["status"] for r in lst["images"]] == ["staged", "staged"], f"list: {lst}")
+        for k in collect(lst):
+            check(False, f"embedded image ({k}) visible in a list result")
+        return li, bi, asset, logo, bgp
 
-    def n08_reg(items, name="RegisteredResources", ptype="RegisteredResources"):
-        return {"resourcePackages": [{"name": name, "type": ptype, "items": items}]}
+    def _canvas(self):
+        check, refused, collect = self.check, self.refused, self.collect
+        ws, project = self.ws, self.project
+        li, bi, asset, logo, bgp = self._add_list()
+        mrep = project.mirror_report
+        pg = "Canary Page"
+        c = style.run_canvas(ws, project, pg, sets=[f"background.image={bi}", "background.scaling=fill",
+                                                    "wallpaper.color=#1F2A44", f"wallpaper.image={images.display_name(bi)}"])
+        pj = os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "page.json")
+        objs = load(pj)["objects"]
+        bimg = objs["background"][0]["properties"]["image"]["image"]
+        check(bimg["url"] == images.ref_expr(bi) and bimg["scaling"]["expr"]["Literal"]["Value"] == "'Fill'"
+              and bimg["name"]["expr"]["Literal"]["Value"] == "'Canvas_Background.png'", f"background image: {bimg}")
+        check(objs["background"][0]["properties"]["transparency"]["expr"]["Literal"]["Value"] == "0D", "transparency 0 with an image")
+        check(objs["outspace"][0]["properties"]["color"]["solid"]["color"]["expr"]["Literal"]["Value"] == "'#1F2A44'", "wallpaper color")
+        check(objs["outspace"][0]["properties"]["image"]["image"]["scaling"]["expr"]["Literal"]["Value"] == "'Fit'", "default fit")
+        check(c.get("notes"), "transparency note")
+        for k in collect(c):
+            check(False, f"embedded image ({k}) visible in a canvas result")
+        canvas_shown = style.run_canvas(ws, project, pg, show=True)
+        for k in collect(canvas_shown):
+            check(False, f"embedded image ({k}) visible in a canvas show result")
+        shown = canvas_shown["formatting"][0]["properties"]
+        check(f"background.image = image:{bi} (fill)" in shown and "wallpaper.color = #1F2A44" in shown, f"show: {shown}")
+        canvas_unset = style.run_canvas(ws, project, pg, unsets=["wallpaper.image", "background.scaling"])
+        for k in collect(canvas_unset):
+            check(False, f"embedded image ({k}) visible in a canvas unset result")
+        objs = load(pj)["objects"]
+        check("image" not in objs["outspace"][0]["properties"] and "scaling" not in objs["background"][0]["properties"]["image"]["image"],
+              "unset image / scaling")
+        refused(style.run_canvas, ws, project, pg, sets=["background.color=measure:[Total Hours]"], code="UNSUPPORTED")
+        refused(style.run_canvas, ws, project, pg, sets=["background.transparency=140"], code="BAD_REQUEST")
+        refused(style.run_canvas, ws, project, pg, sets=["wallpaper.scaling=fit"], code="BAD_REQUEST")
+        refused(style.run_canvas, ws, project, pg, sets=["background.scaling=tile"], code="BAD_REQUEST")
+        refused(style.run_canvas, ws, project, pg, sets=["background.show=true"], code="BAD_REQUEST")
+        refused(style.run_canvas, ws, project, pg, sets=["background.image=nope.png"], code="NOT_FOUND")
+        refused(style.run_canvas, ws, project, None, sets=["background.color=#fff"], code="BAD_REQUEST")
+        allp = style.run_canvas(ws, project, None, sets=["background.color=theme:0"], all_=True)
+        check(len(allp["changed"]) >= 1, "canvas --all")
+        for k in collect(allp):
+            check(False, f"embedded image ({k}) visible in a canvas all result")
+        return li, bi, asset, logo, bgp, pg, pj
 
-    n08_item = {"name": "logo123456.png", "path": "logo123456.png", "type": "Image"}
-    n08_tmp = tempfile.mkdtemp(prefix="pbz-n08-")
-    n08_n = [0]
+    def _visuals(self):
+        check, refused, collect = self.check, self.refused, self.collect
+        ws, project = self.ws, self.project
+        li, bi, asset, logo, bgp, pg, pj = self._canvas()
+        mrep = project.mirror_report
+        refused(author.add_visual, ws, project, "image", pg, [], code="BAD_REQUEST")
+        refused(author.add_visual, ws, project, "card", pg, ["[Total Hours]"], image=li, code="BAD_REQUEST")
+        refused(author.add_visual, ws, project, "image", pg, [], image="nope.png", code="NOT_FOUND")
+        refused(author.add_visual, ws, project, "image", pg, [], image=li, fit="tile", code="BAD_REQUEST")
+        v = author.add_visual(ws, project, "image", pg, [], image=li, fit="fill", alt="Company logo")
+        for k in collect(v):
+            check(False, f"embedded image ({k}) visible in an add_visual result")
+        vdoc = load(os.path.join(ws.mirror, v["files"][0]))
+        vo = vdoc["visual"]
+        check(vo["objects"]["general"][0]["properties"]["imageUrl"] == images.ref_expr(li)
+              and vo["objects"]["imageScaling"][0]["properties"]["imageScalingType"]["expr"]["Literal"]["Value"] == "'Fill'",
+              f"image visual objects: {vo.get('objects')}")
+        check(vo["visualContainerObjects"]["general"][0]["properties"]["altText"]["expr"]["Literal"]["Value"] == "'Company logo'",
+              "alt text")
+        check(v["box"][2:] == [320, 80], f"image visual keeps the image's proportions: {v['box']}")
+        bar = "8b3e2c7f1a9d4e6b0c52"
+        refused(style.run, ws, project, pg, bar, sets=[f"plotArea.image={bi}"], code="UNSUPPORTED")  # plotArea.url clashes
+        styled = style.run(ws, project, pg, v["id"], sets=["image.sourceUrl=https://example.com/logo.png"])
+        for k in collect(styled):
+            check(False, f"embedded image ({k}) visible in a style result")
+        vdoc = load(os.path.join(ws.mirror, v["files"][0]))
+        check(vdoc["visual"]["objects"]["image"][0]["properties"]["sourceUrl"]["expr"]["Literal"]["Value"]
+              == "'https://example.com/logo.png'", "web image URL")
+        styled = style.run(ws, project, pg, v["id"], unsets=["image.sourceUrl"])
+        for k in collect(styled):
+            check(False, f"embedded image ({k}) visible in a style unset result")
+        btn = author.add_visual(ws, project, "actionButton", pg, [])
+        for k in collect(btn):
+            check(False, f"embedded image ({k}) visible in an add_visual result")
+        styled = style.run(ws, project, pg, btn["id"], sets=[f"fill.image={li}"], state="default")
+        for k in collect(styled):
+            check(False, f"embedded image ({k}) visible in a style result")
+        button_shown = style.run(ws, project, pg, btn["id"], show=True)
+        for k in collect(button_shown):
+            check(False, f"embedded image ({k}) visible in a style show result")
+        shown = button_shown["formatting"][0]["properties"]
+        check(any(r.startswith("fill.image [id=default] = image:" + li) for r in shown), f"button fill image: {shown}")
+        used = images.uses(mrep)
+        check(len(used.get(li, [])) == 2 and len(used.get(bi, [])) == 1, f"uses: {used}")
+        return li, bi, asset, logo, bgp, pj, v, btn
 
-    def n08_case(label, report, objs=None, rr=(), raw=None, expect=frozenset()):
-        n08_n[0] += 1
-        rep = n08_report(os.path.join(n08_tmp, f"c{n08_n[0]}"), report, objs, rr, raw_report=raw)
-        got = n08_codes(rep)
-        check(got == set(expect), f"N08 {label}: expected {sorted(expect)}, got {sorted(got)}")
+    def _integrity(self):
+        check, collect = self.check, self.collect
+        ws, project = self.ws, self.project
+        li, bi, asset, logo, bgp, pj, v, btn = self._visuals()
+        mrep = project.mirror_report
+        def errors(**kw):
+            return {f["code"] for f in pbircheck.run(mrep, has_image=lambda n: images.present(ws, project, n), **kw)
+                    if f["severity"] == "error"}
 
-    # control: registered class stays clean
-    n08_case("registered+file+ref", n08_reg([n08_item]), n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("registered unused", n08_reg([n08_item]), None, rr=["logo123456.png"])
-    n08_case("package matched by type", n08_reg([n08_item], name="SomethingElse"),
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("duplicate identical", n08_reg([n08_item, dict(n08_item)]),
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("duplicate conflicting last wins ok",
-             n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}, n08_item]),
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("duplicate conflicting last wins path",
-             n08_reg([n08_item, {"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
-    n08_case("cross-package duplicate last wins ok",
-             {"resourcePackages": [
-                 {"name": "RegisteredResources", "type": "RegisteredResources",
-                  "items": [{"name": "logo123456.png", "path": "other.png", "type": "Image"}]},
-                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("non-object sibling package entry",
-             {"resourcePackages": ["junk", {"name": "RegisteredResources", "type": "RegisteredResources",
-                                            "items": [n08_item]}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    n08_case("other package type not 1 ignored", n08_reg([n08_item]),
-             n08_bg(n08_rpi(pkg="CustomVisualPkg", ptype=0)), rr=["logo123456.png"])
-    n08_case("second package registration", {"resourcePackages": [
-                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": []},
-                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"])
-    # genuine missing: codes unchanged
-    n08_case("registered file missing", n08_reg([n08_item]), n08_bg(n08_rpi()),
-             expect={"PBIR_IMAGE_MISSING"})
-    n08_case("ref unregistered absent packages", {}, n08_bg(n08_rpi()), rr=["logo123456.png"],
-             expect={"PBIR_IMAGE_NOT_REGISTERED"})
-    n08_case("path differs", n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
-    n08_case("bad item name", n08_reg([{"name": "..\\..\\evil.png", "path": "..\\..\\evil.png", "type": "Image"}]),
-             None, expect={"PBIR_IMAGE_NAME"})
-    n08_case("flat property", n08_reg([n08_item]), n08_bg(n08_rpi(), flat=True),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_FLAT"})
-    n08_case("package type 0", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=0)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
-    n08_case("package type missing", n08_reg([n08_item]),
-             n08_bg({"PackageName": "RegisteredResources", "ItemName": "logo123456.png"}),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
-    # opaque references: distinguishable, never a crash
-    n08_case("opaque ItemName missing", n08_reg([n08_item]),
-             n08_bg({"PackageName": "RegisteredResources", "PackageType": 1}),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque ItemName int", n08_reg([n08_item]), n08_bg(n08_rpi(item=42)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque ItemName object", n08_reg([n08_item]), n08_bg(n08_rpi(item={"x": 1})),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque ItemName empty", n08_reg([n08_item]), n08_bg(n08_rpi(item="")),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque ItemName whitespace", n08_reg([n08_item]), n08_bg(n08_rpi(item="   ")),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque PackageName missing type 1", n08_reg([n08_item]),
-             n08_bg({"PackageType": 1, "ItemName": "logo123456.png"}),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque PackageName int type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg=7)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque PackageName other type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg="OtherPkg")),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
-    n08_case("opaque plus bad type", n08_reg([n08_item]), n08_bg(n08_rpi(item=42, ptype=0)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_PACKAGE_TYPE"})
-    n08_case("opaque plus flat", n08_reg([n08_item]), n08_bg(n08_rpi(item=42), flat=True),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
-    # unreadable registration structure: one distinct error, no false absence
-    n08_case("unreadable report missing", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
-             expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable report malformed", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
-             raw="{not json", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable root not object", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
-             raw="[]", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable resourcePackages null", {"resourcePackages": None}, n08_bg(n08_rpi()),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable resourcePackages object", {"resourcePackages": {"name": "RegisteredResources"}},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable items null",
-             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": None}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable items non-iterable",
-             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable items object",
-             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
-                                    "items": {"name": "logo123456.png"}}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable item entry non-object",
-             {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
-                                    "items": ["logo123456.png"]}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable Image entry name missing",
-             n08_reg([{"path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable Image entry name int",
-             n08_reg([{"name": 42, "path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable beside readable package",
-             {"resourcePackages": [
-                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]},
-                 {"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
-             n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
-    n08_case("unreadable plus opaque ref", {"resourcePackages": None}, n08_bg(n08_rpi(item=42)),
-             rr=["logo123456.png"],
-             expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE", "PBIR_IMAGE_OPAQUE"})
+        check(not {c for c in errors() if c.startswith("PBIR_IMAGE")}, f"clean mirror: {errors()}")
+        good_pj = text_of(pj)
+        pd = load(pj)
+        pd["objects"]["background"][0]["properties"]["image"] = pd["objects"]["background"][0]["properties"]["image"]["image"]
+        save(pj, pd)
+        check("PBIR_IMAGE_FLAT" in errors(), "flat image property")
+        pd = self.parse_json(good_pj)
+        pd["objects"]["background"][0]["properties"]["image"]["image"]["url"] = images.ref_expr("ghost123456789.png")
+        pd["objects"]["background"][0]["properties"]["image"]["image"]["url"]["expr"]["ResourcePackageItem"]["PackageType"] = 0
+        save(pj, pd)
+        ec = errors()
+        check({"PBIR_IMAGE_NOT_REGISTERED", "PBIR_IMAGE_PACKAGE_TYPE"} <= ec, f"unregistered / package type: {ec}")
+        with open(pj, "w", encoding="utf-8") as f:
+            f.write(good_pj)
+        rjp = os.path.join(mrep, "definition", "report.json")
+        good_rj = text_of(rjp)
+        rd = self.parse_json(good_rj)
+        rr = next(p for p in rd["resourcePackages"] if p["name"] == "RegisteredResources")
+        rr["items"] += [{"name": "..\\..\\evil.png", "path": "..\\..\\evil.png", "type": "Image"},
+                        {"name": "lost123456789.png", "path": "lost123456789.png", "type": "Image"}]
+        save(rjp, rd)
+        ec = errors()
+        check({"PBIR_IMAGE_NAME", "PBIR_IMAGE_MISSING"} <= ec, f"bad name / missing file: {ec}")
+        check(set(images.staged(ws, project, text_of(rjp))) == {li, bi}, "staged() must ignore unsafe names")
+        r = mirror.push(ws, project)
+        check(r.get("result") == "INVALID", f"push with a bad image registration: {r.get('result')}")
+        for k in collect(r):
+            check(False, f"embedded image ({k}) visible after bad-registration push")
+        with open(rjp, "w", encoding="utf-8") as f:
+            f.write(good_rj)
+        return li, bi, asset, logo, bgp, v, btn, rjp
 
-    # repair: span preservation, idempotence, refusal atomicity
-    def n08_tree(root):
-        out = {}
-        for cur, _dirs, files in os.walk(root):
-            for fn in files:
-                p = os.path.join(cur, fn)
-                out[os.path.relpath(p, root)] = sha(p)
-        return out
+    def _push_install(self):
+        check, collect = self.check, self.collect
+        root, ws, project = self.root, self.ws, self.project
+        li, bi, asset, logo, bgp, v, btn, rjp = self._integrity()
+        rep = os.path.join(root, "Canary.Report")
+        r = mirror.push(ws, project)
+        check(r.get("result") == "PUSHED", f"push: {r.get('result')} {[f for f in r.get('findings', []) if f['severity'] == 'error']}")
+        for k in collect(r):
+            check(False, f"embedded image ({k}) visible after install push")
+        check(sorted(r.get("images_installed") or []) == sorted([li, bi]), f"installed: {r.get('images_installed')}")
+        rrd = os.path.join(rep, "StaticResources", "RegisteredResources")
+        check(sha(os.path.join(rrd, li)) == sha(logo) and sha(os.path.join(rrd, bi)) == sha(bgp), "installed bytes differ")
+        check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "pending files should be cleared")
+        listed_after_push = images.list_(ws, project)
+        for k in collect(listed_after_push):
+            check(False, f"embedded image ({k}) visible in a list result")
+        check([x["status"] for x in listed_after_push["images"]] == ["present", "present"], "list after push")
+        return li, bi, asset, logo, bgp, v, btn, rjp, rrd
 
-    def n08_mirror(label):
-        root = os.path.join(n08_tmp, label)
-        mirror = os.path.join(root, "mirror")
-        rep = os.path.join(mirror, "Canary.Report")
-        model = os.path.join(mirror, "Canary.SemanticModel")
-        os.makedirs(os.path.join(model, "definition", "tables"))
-        with open(os.path.join(model, "definition", "database.tmdl"), "w", encoding="utf-8") as f:
-            f.write("database\n\tcompatibilityLevel: 1600\n")
-        with open(os.path.join(model, "definition", "model.tmdl"), "w", encoding="utf-8") as f:
-            f.write("model Model\n\tculture: en-US\n\nref table T\n")
-        with open(os.path.join(model, "definition", "tables", "T.tmdl"), "w", encoding="utf-8") as f:
-            f.write("table T\n\tmeasure M = 1\n")
-        ws_ = _types.SimpleNamespace(mirror=mirror, private=os.path.join(root, "private"))
-        project_ = _types.SimpleNamespace(name="Canary", mirror_report=rep, mirror_model=model,
-                                          report_dir=os.path.join(root, "real", "Canary.Report"))
-        return root, mirror, rep, ws_, project_
+    def test_remove_chain(self):
+        check, refused, collect = self.check, self.refused, self.collect
+        root, ws, project = self.root, self.ws, self.project
+        li, bi, asset, logo, bgp, v, btn, rjp, rrd = self._push_install()
+        rep = os.path.join(root, "Canary.Report")
+        mrep = project.mirror_report
+        refused(images.remove, ws, project, li, code="IN_USE")
+        shutil.rmtree(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", v["id"]))
+        shutil.rmtree(os.path.join(mrep, "definition", "pages", "530d248092b44ccf9450", "visuals", btn["id"]))
+        out = images.remove(ws, project, images.display_name(li))
+        check(out["item"] == li and li not in images.registered(text_of(rjp)), f"remove: {out}")
+        for k in collect(out):
+            check(False, f"embedded image ({k}) visible in a remove result")
+        listed = images.list_(ws, project)
+        for k in collect(listed):
+            check(False, f"embedded image ({k}) visible in a list result")
+        check(all(row.get("item") != li for row in listed.get("images", [])), "removed image is not on the mirror list")
+        check("removed_on_push" not in listed and "unregistered_files" not in listed, "list stays on the mirror")
+        r = mirror.push(ws, project)
+        check(r.get("result") == "PUSHED" and r.get("images_removed") == [li], f"push remove: {r.get('result')} {r.get('images_removed')}")
+        for k in collect(r):
+            check(False, f"embedded image ({k}) visible after remove push")
+        check(not os.path.exists(os.path.join(rrd, li)) and os.path.exists(os.path.join(rrd, bi)), "real image files after remove")
+        check(not os.path.exists(os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", v["id"])),
+              "a deleted visual leaves no empty folder")
+        backup = os.path.join(ws.private, "backups", r["backup"], "Canary.Report", "StaticResources", "RegisteredResources", li)
+        check(os.path.isfile(backup) and sha(backup) == sha(logo), "removed image backed up")
+        def scan_live_staged_add(name, data):
+            result = images.add(ws, project, asset(name, data))
+            return result, collect(result)
 
-    def n08_write(path, text):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        staged_only, staged_scan = scan_live_staged_add("temp.gif", gif(10, 10))
+        for k in staged_scan:
+            check(False, f"embedded image ({k}) visible in a staged add result")
+        doubled_add = self._t51_4_add_probe(scan_live_staged_add)
+        removed = images.remove(ws, project, doubled_add["item"])
+        for k in collect(removed):
+            check(False, f"embedded image ({k}) visible in a remove result")
+        removed = images.remove(ws, project, staged_only["item"])
+        for k in collect(removed):
+            check(False, f"embedded image ({k}) visible in a remove result")
+        check(not os.listdir(os.path.join(ws.private, images.PENDING, project.name)), "removing a staged image drops the file")
+        def scan_live_final_push():
+            result = mirror.push(ws, project)
+            return result, collect(result)
 
-    # helper-level preservation contract
-    preserve = getattr(images, "preserve_reference_spans", None)
-    check(preserve is not None, "N08 preserve_reference_spans exists")
-    if preserve is not None:
-        old = ('{"a": {"ResourcePackageItem": { "PackageType":1, "ItemName":42 }},'
-               ' "b": {"ResourcePackageItem": {"ItemName": 42,"PackageType": 1}}}')
-        rendered = ('{\n  "b": {\n    "ResourcePackageItem": {\n      "ItemName": 42,\n'
-                    '      "PackageType": 1\n    }\n  },\n  "a": {\n    "ResourcePackageItem": {\n'
-                    '      "ItemName": 42,\n      "PackageType": 1\n    }\n  }\n}')
-        try:
-            spliced = preserve(old, rendered)
-            seg_b = spliced[spliced.index('"b"'):spliced.index('"a"')]
-            seg_a = spliced[spliced.index('"a"'):]
-            check('{"ItemName": 42,"PackageType": 1}' in seg_b
-                  and '{ "PackageType":1, "ItemName":42 }' in seg_a,
-                  f"N08 reordered properties keep own bytes: {spliced}")
-        except Exception as e:
-            check(False, f"N08 reordered properties raised {type(e).__name__}: {e}")
-        for label, o, n in (
-                ("count mismatch", old, '{"a": {"ResourcePackageItem": {"ItemName": 42}}}'),
-                ("semantic mismatch", old, old.replace('"ItemName":42', '"ItemName":43')),
-                ("unscannable original", "{not json", rendered),
-                ("unscannable rendered", old, "{not json"),
-                ("sibling ambiguity",
-                 '{"x": [{"ResourcePackageItem": { "ItemName":42 }}, {"ResourcePackageItem": {"ItemName": 42}}]}',
-                 '{"x": [{"ResourcePackageItem": {"ItemName": 42}}, {"ResourcePackageItem": {"ItemName": 42}}]}')):
+        final, final_scan = scan_live_final_push()
+        for k in final_scan:
+            check(False, f"embedded image ({k}) visible after final push")
+        check(not final_push_problems(final.get("result")), "nothing left to push")
+        self._t51_4_push_probe(scan_live_final_push)
+        validation = validate.run_mirror(ws, project)
+        check(not validate_problems(validation), "validate")
+        for k in collect(validation):
+            check(False, f"embedded image ({k}) visible in the validate result")
+        check(validate_problems([{"severity": "error", "code": "X"}]),
+              "T51-2 witness: validation errors must be flagged")
+        check(final_push_problems("PUSHED"), "T51-2 witness: a final PUSHED result must be flagged")
+
+    def _t51_4_add_probe(self, scan_live_staged_add):
+        check, outputs = self.check, self.outputs
+        real_add = images.add
+
+        def add_double(ws_, project_, *args, **kwargs):
+            return {**real_add(ws_, project_, *args, **kwargs), "detail": MARKS["dax"]}
+
+        with patch.object(images, "add", side_effect=add_double):
+            doubled_add, add_probe = scan_live_staged_add("temp2.gif", gif(12, 12))
+        outputs.pop()
+        check(add_probe == ["dax"], "T51-4 witness: MARKS in an add result must be flagged")
+        return doubled_add
+
+    def _t51_4_push_probe(self, scan_live_final_push):
+        check, outputs = self.check, self.outputs
+        with patch.object(mirror, "push", return_value={"result": "NOTHING_TO_PUSH", "detail": MARKS["dax"]}):
+            _, push_probe = scan_live_final_push()
+        outputs.pop()
+        check(push_probe == ["dax"], "T51-4 witness: MARKS in the final push result must be flagged")
+
+    def test_t51_4_add_result_probe(self):
+        self._embedded_pull()
+        _, asset, _, _ = self._assets()
+
+        def scan_live_staged_add(name, data):
+            result = images.add(self.ws, self.project, asset(name, data))
+            return result, self.collect(result)
+
+        self._t51_4_add_probe(scan_live_staged_add)
+
+    def test_t51_4_final_push_probe(self):
+        def scan_live_final_push():
+            result = mirror.push(self.ws, self.project)
+            return result, self.collect(result)
+
+        self._t51_4_push_probe(scan_live_final_push)
+
+    def test_add_list(self):
+        self._add_list()
+
+    def test_canvas(self):
+        self._canvas()
+
+    def test_visuals(self):
+        self._visuals()
+
+    def test_integrity(self):
+        self._integrity()
+
+    def test_push_install(self):
+        self._push_install()
+
+class N08Tests(unittest.TestCase):
+    check = ImageTests.check
+    refused = ImageTests.refused
+    parse_json = ImageTests.parse_json
+
+    def setUp(self):
+        check = self.check
+        import types as _types
+
+        def n08_report(root, report, page_objects=None, rr_files=(), raw_report=None):
+            rep = os.path.join(root, "R.Report")
+            os.makedirs(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1"), exist_ok=True)
+            if raw_report is not None:
+                with open(os.path.join(rep, "definition", "report.json"), "w", encoding="utf-8") as f:
+                    f.write(raw_report)
+            elif report is not None:
+                save(os.path.join(rep, "definition", "report.json"), report)
+            save(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+                 {"name": "p1", "displayName": "Page 1", "objects": page_objects or {}})
+            save(os.path.join(rep, "definition", "pages", "p1", "visuals", "v1", "visual.json"),
+                 {"name": "v1", "visual": {"visualType": "image", "objects": {}}})
+            for name in rr_files:
+                p = os.path.join(rep, "StaticResources", "RegisteredResources", name)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(png(2, 2))
+            return rep
+
+        def n08_codes(rep):
+            out = []
             try:
-                preserve(o, n)
-                check(False, f"N08 helper {label} must refuse")
-            except PbzError as e:
-                check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
+                images.check(lambda sev, code, where, msg: out.append((sev, code)), rep,
+                             lambda n: os.path.isfile(os.path.join(rep, "StaticResources", "RegisteredResources", n)))
+            except Exception as e:  # a crash is a named failure, not a suite abort
+                return {f"RAISED:{type(e).__name__}"}
+            return {c for sev, c in out if sev == "error"}
+
+        def n08_bg(rpi, flat=False):
+            url = {"expr": {"ResourcePackageItem": rpi}}
+            inner = {"url": url} if flat else {"image": {"name": {"expr": {"Literal": {"Value": "'x'"}}}, "url": url}}
+            return {"background": [{"properties": {"image": inner}}]}
+
+        def n08_rpi(item="logo123456.png", pkg="RegisteredResources", ptype=1):
+            return {"PackageName": pkg, "PackageType": ptype, "ItemName": item}
+
+        def n08_reg(items, name="RegisteredResources", ptype="RegisteredResources"):
+            return {"resourcePackages": [{"name": name, "type": ptype, "items": items}]}
+
+        n08_item = {"name": "logo123456.png", "path": "logo123456.png", "type": "Image"}
+        n08_tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbz-n08-"))
+        n08_n = [0]
+
+        def n08_case(label, report, objs=None, rr=(), raw=None, expect=frozenset()):
+            n08_n[0] += 1
+            rep = n08_report(os.path.join(n08_tmp, f"c{n08_n[0]}"), report, objs, rr, raw_report=raw)
+            got = n08_codes(rep)
+            check(got == set(expect), f"N08 {label}: expected {sorted(expect)}, got {sorted(got)}")
+
+        # repair: span preservation, idempotence, refusal atomicity
+        def n08_tree(root):
+            out = {}
+            for cur, _dirs, files in os.walk(root):
+                for fn in files:
+                    p = os.path.join(cur, fn)
+                    out[os.path.relpath(p, root)] = sha(p)
+            return out
+
+        def n08_mirror(label):
+            root = os.path.join(n08_tmp, label)
+            mirror = os.path.join(root, "mirror")
+            rep = os.path.join(mirror, "Canary.Report")
+            model = os.path.join(mirror, "Canary.SemanticModel")
+            os.makedirs(os.path.join(model, "definition", "tables"))
+            with open(os.path.join(model, "definition", "database.tmdl"), "w", encoding="utf-8") as f:
+                f.write("database\n\tcompatibilityLevel: 1600\n")
+            with open(os.path.join(model, "definition", "model.tmdl"), "w", encoding="utf-8") as f:
+                f.write("model Model\n\tculture: en-US\n\nref table T\n")
+            with open(os.path.join(model, "definition", "tables", "T.tmdl"), "w", encoding="utf-8") as f:
+                f.write("table T\n\tmeasure M = 1\n")
+            ws_ = _types.SimpleNamespace(mirror=mirror, private=os.path.join(root, "private"))
+            project_ = _types.SimpleNamespace(name="Canary", mirror_report=rep, mirror_model=model,
+                                              report_dir=os.path.join(root, "real", "Canary.Report"))
+            return root, mirror, rep, ws_, project_
+
+        def n08_write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+
+        def n08_splice(doc, spans):
+            text = json.dumps(doc, indent=4)
+            for token, span in spans:
+                text = text.replace(json.dumps(token), span)
+            self.parse_json(text)  # fixture must be valid JSON
+            return text + "\n"
+
+        self.n08_case = n08_case
+        self.n08_reg = n08_reg
+        self.n08_item = n08_item
+        self.n08_bg = n08_bg
+        self.n08_rpi = n08_rpi
+        self.n08_mirror = n08_mirror
+        self.n08_write = n08_write
+        self.n08_tree = n08_tree
+        self.n08_splice = n08_splice
+
+    def test_n08_registered_file_ref(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("registered+file+ref", n08_reg([n08_item]), n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_registered_unused(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_case("registered unused", n08_reg([n08_item]), None, rr=["logo123456.png"])
+
+    def test_n08_package_matched_by_type(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("package matched by type", n08_reg([n08_item], name="SomethingElse"),
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_duplicate_identical(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("duplicate identical", n08_reg([n08_item, dict(n08_item)]),
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_duplicate_conflicting_last_wins_ok(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("duplicate conflicting last wins ok",
+                 n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}, n08_item]),
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_duplicate_conflicting_last_wins_path(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("duplicate conflicting last wins path",
+                 n08_reg([n08_item, {"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
+
+    def test_n08_cross_package_duplicate_last_wins_ok(self):
+        n08_case = self.n08_case
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("cross-package duplicate last wins ok",
+                 {"resourcePackages": [
+                     {"name": "RegisteredResources", "type": "RegisteredResources",
+                      "items": [{"name": "logo123456.png", "path": "other.png", "type": "Image"}]},
+                     {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_non_object_sibling_package_entry(self):
+        n08_case = self.n08_case
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("non-object sibling package entry",
+                 {"resourcePackages": ["junk", {"name": "RegisteredResources", "type": "RegisteredResources",
+                                                "items": [n08_item]}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_other_package_type_not_1_ignored(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("other package type not 1 ignored", n08_reg([n08_item]),
+                 n08_bg(n08_rpi(pkg="CustomVisualPkg", ptype=0)), rr=["logo123456.png"])
+
+    def test_n08_second_package_registration(self):
+        n08_case = self.n08_case
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("second package registration", {"resourcePackages": [
+                     {"name": "RegisteredResources", "type": "RegisteredResources", "items": []},
+                     {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"])
+
+    def test_n08_registered_file_missing(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("registered file missing", n08_reg([n08_item]), n08_bg(n08_rpi()),
+                 expect={"PBIR_IMAGE_MISSING"})
+
+    def test_n08_ref_unregistered_absent_packages(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("ref unregistered absent packages", {}, n08_bg(n08_rpi()), rr=["logo123456.png"],
+                 expect={"PBIR_IMAGE_NOT_REGISTERED"})
+
+    def test_n08_path_differs(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("path differs", n08_reg([{"name": "logo123456.png", "path": "other.png", "type": "Image"}]),
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_PATH"})
+
+    def test_n08_bad_item_name(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_case("bad item name", n08_reg([{"name": "..\\..\\evil.png", "path": "..\\..\\evil.png", "type": "Image"}]),
+                 None, expect={"PBIR_IMAGE_NAME"})
+
+    def test_n08_flat_property(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("flat property", n08_reg([n08_item]), n08_bg(n08_rpi(), flat=True),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_FLAT"})
+
+    def test_n08_package_type_0(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("package type 0", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=0)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+
+    def test_n08_package_type_missing(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_case("package type missing", n08_reg([n08_item]),
+                 n08_bg({"PackageName": "RegisteredResources", "ItemName": "logo123456.png"}),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+
+    def test_n08_opaque_itemname_missing(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_case("opaque ItemName missing", n08_reg([n08_item]),
+                 n08_bg({"PackageName": "RegisteredResources", "PackageType": 1}),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_itemname_int(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque ItemName int", n08_reg([n08_item]), n08_bg(n08_rpi(item=42)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_itemname_object(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque ItemName object", n08_reg([n08_item]), n08_bg(n08_rpi(item={"x": 1})),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_itemname_empty(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque ItemName empty", n08_reg([n08_item]), n08_bg(n08_rpi(item="")),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_itemname_whitespace(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque ItemName whitespace", n08_reg([n08_item]), n08_bg(n08_rpi(item="   ")),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_packagename_missing_type_1(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_case("opaque PackageName missing type 1", n08_reg([n08_item]),
+                 n08_bg({"PackageType": 1, "ItemName": "logo123456.png"}),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_packagename_int_type_1(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque PackageName int type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg=7)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_packagename_other_type_1(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque PackageName other type 1", n08_reg([n08_item]), n08_bg(n08_rpi(pkg="OtherPkg")),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_plus_bad_type(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque plus bad type", n08_reg([n08_item]), n08_bg(n08_rpi(item=42, ptype=0)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_PACKAGE_TYPE"})
+
+    def test_n08_opaque_plus_flat(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque plus flat", n08_reg([n08_item]), n08_bg(n08_rpi(item=42), flat=True),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
+
+    def test_n08_unreadable_report_missing(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable report missing", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+                 expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_report_malformed(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable report malformed", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+                 raw="{not json", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_root_not_object(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable root not object", None, n08_bg(n08_rpi()), rr=["logo123456.png"],
+                 raw="[]", expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_resourcepackages_null(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable resourcePackages null", {"resourcePackages": None}, n08_bg(n08_rpi()),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_resourcepackages_object(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable resourcePackages object", {"resourcePackages": {"name": "RegisteredResources"}},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_items_null(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable items null",
+                 {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": None}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_items_non_iterable(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable items non-iterable",
+                 {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_items_object(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable items object",
+                 {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                        "items": {"name": "logo123456.png"}}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_item_entry_non_object(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable item entry non-object",
+                 {"resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                        "items": ["logo123456.png"]}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_image_entry_name_missing(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable Image entry name missing",
+                 n08_reg([{"path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_image_entry_name_int(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable Image entry name int",
+                 n08_reg([{"name": 42, "path": "logo123456.png", "type": "Image"}]), n08_bg(n08_rpi()),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_beside_readable_package(self):
+        n08_case = self.n08_case
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable beside readable package",
+                 {"resourcePackages": [
+                     {"name": "RegisteredResources", "type": "RegisteredResources", "items": [n08_item]},
+                     {"name": "RegisteredResources", "type": "RegisteredResources", "items": 42}]},
+                 n08_bg(n08_rpi()), rr=["logo123456.png"], expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE"})
+
+    def test_n08_unreadable_plus_opaque_ref(self):
+        n08_case = self.n08_case
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("unreadable plus opaque ref", {"resourcePackages": None}, n08_bg(n08_rpi(item=42)),
+                 rr=["logo123456.png"],
+                 expect={"PBIR_IMAGE_REGISTRATION_UNREADABLE", "PBIR_IMAGE_OPAQUE"})
+
+    def test_n08_opaque_plus_flat_other_package(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("opaque plus flat other package", n08_reg([n08_item]),
+                 n08_bg(n08_rpi(pkg="OtherPkg"), flat=True), rr=["logo123456.png"],
+                 expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
+
+    def test_n08_package_type_true_is_not_1(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("package type true is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=True)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+
+    def test_n08_package_type_1_0_is_not_1(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("package type 1.0 is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=1.0)),
+                 rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
+
+    def test_n08_package_type_true_other_package_ignored(self):
+        n08_case = self.n08_case
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_bg = self.n08_bg
+        n08_rpi = self.n08_rpi
+        n08_case("package type true other package ignored", n08_reg([n08_item]),
+                 n08_bg(n08_rpi(pkg="OtherPkg", ptype=True)), rr=["logo123456.png"])
+
+    def test_n08_preserve_reference_spans(self):
+        check = self.check
+        # helper-level preservation contract
+        preserve = getattr(images, "preserve_reference_spans", None)
+        check(preserve is not None, "N08 preserve_reference_spans exists")
+        if preserve is not None:
+            old = ('{"a": {"ResourcePackageItem": { "PackageType":1, "ItemName":42 }},'
+                   ' "b": {"ResourcePackageItem": {"ItemName": 42,"PackageType": 1}}}')
+            rendered = ('{\n  "b": {\n    "ResourcePackageItem": {\n      "ItemName": 42,\n'
+                        '      "PackageType": 1\n    }\n  },\n  "a": {\n    "ResourcePackageItem": {\n'
+                        '      "ItemName": 42,\n      "PackageType": 1\n    }\n  }\n}')
+            try:
+                spliced = preserve(old, rendered)
+                seg_b = spliced[spliced.index('"b"'):spliced.index('"a"')]
+                seg_a = spliced[spliced.index('"a"'):]
+                check('{"ItemName": 42,"PackageType": 1}' in seg_b
+                      and '{ "PackageType":1, "ItemName":42 }' in seg_a,
+                      f"N08 reordered properties keep own bytes: {spliced}")
             except Exception as e:
-                check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
+                check(False, f"N08 reordered properties raised {type(e).__name__}: {e}")
+            for label, o, n in (
+                    ("count mismatch", old, '{"a": {"ResourcePackageItem": {"ItemName": 42}}}'),
+                    ("semantic mismatch", old, old.replace('"ItemName":42', '"ItemName":43')),
+                    ("unscannable original", "{not json", rendered),
+                    ("unscannable rendered", old, "{not json"),
+                    ("sibling ambiguity",
+                     '{"x": [{"ResourcePackageItem": { "ItemName":42 }}, {"ResourcePackageItem": {"ItemName": 42}}]}',
+                     '{"x": [{"ResourcePackageItem": {"ItemName": 42}}, {"ResourcePackageItem": {"ItemName": 42}}]}')):
+                try:
+                    preserve(o, n)
+                    check(False, f"N08 helper {label} must refuse")
+                except PbzError as e:
+                    check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
+                except Exception as e:
+                    check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
 
-    # repair sequence: dry run on fresh broken mirror, real repair, second run
-    _root, n08_mirror_dir, n08_rep, n08_ws, n08_project = n08_mirror("repair-seq")
-    n08_write(os.path.join(n08_rep, "definition", "report.json"),
-              json.dumps(n08_reg([n08_item]), indent=2) + "\n")
-    n08_write(os.path.join(n08_rep, "definition", "pages", "pages.json"),
-              json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
-    span_opaque = '{ "PackageType":1,   "ItemName":42,"PackageName":"RegisteredResources" }'
-    span_nested = ('{"PackageName":"RegisteredResources","PackageType":1,"ItemName":'
-                   '{"ResourcePackageItem":  { "ItemName" : "inner999.png" }}}')
-    span_reg = '{"ItemName":"logo123456.png", "PackageType" : 1,"PackageName" :"RegisteredResources"}'
-    span_missing = '{ "ItemName" :"ghost123456.png","PackageName":"RegisteredResources","PackageType":1 }'
-    rr_path = os.path.join(n08_rep, "StaticResources", "RegisteredResources", "logo123456.png")
-    os.makedirs(os.path.dirname(rr_path), exist_ok=True)
-    with open(rr_path, "wb") as f:
-        f.write(png(2, 2))
+    def test_n08_repair_chain(self):
+        check = self.check
+        n08_reg = self.n08_reg
+        n08_item = self.n08_item
+        n08_mirror = self.n08_mirror
+        n08_write = self.n08_write
+        n08_tree = self.n08_tree
+        n08_splice = self.n08_splice
+        # repair sequence: dry run on fresh broken mirror, real repair, second run
+        _root, n08_mirror_dir, n08_rep, n08_ws, n08_project = n08_mirror("repair-seq")
+        n08_write(os.path.join(n08_rep, "definition", "report.json"),
+                  json.dumps(n08_reg([n08_item]), indent=2) + "\n")
+        n08_write(os.path.join(n08_rep, "definition", "pages", "pages.json"),
+                  json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
+        span_opaque = '{ "PackageType":1,   "ItemName":42,"PackageName":"RegisteredResources" }'
+        span_nested = ('{"PackageName":"RegisteredResources","PackageType":1,"ItemName":'
+                       '{"ResourcePackageItem":  { "ItemName" : "inner999.png" }}}')
+        span_reg = '{"ItemName":"logo123456.png", "PackageType" : 1,"PackageName" :"RegisteredResources"}'
+        span_missing = '{ "ItemName" :"ghost123456.png","PackageName":"RegisteredResources","PackageType":1 }'
+        rr_path = os.path.join(n08_rep, "StaticResources", "RegisteredResources", "logo123456.png")
+        os.makedirs(os.path.dirname(rr_path), exist_ok=True)
+        with open(rr_path, "wb") as f:
+            f.write(png(2, 2))
 
-    def n08_splice(doc, spans):
-        text = json.dumps(doc, indent=4)
-        for token, span in spans:
-            text = text.replace(json.dumps(token), span)
-        json.loads(text)  # fixture must be valid JSON
-        return text + "\n"
+        def n08_img_obj(token):
+            return [{"properties": {"image": {"image": {"url": {"expr": {"ResourcePackageItem": token}}}}}}]
 
-    def n08_img_obj(token):
-        return [{"properties": {"image": {"image": {"url": {"expr": {"ResourcePackageItem": token}}}}}}]
+        p1_text = n08_splice({"name": "WRONGNAME", "displayName": "Page 1",
+                              "objects": {"background": n08_img_obj("@@OPAQUE@@"),
+                                          "outspace": n08_img_obj("@@REG@@"),
+                                          "general": [{"properties": {"imageUrl": {"expr": {
+                                              "ResourcePackageItem": "@@NESTED@@"}}}}],
+                                          "header": n08_img_obj("@@MISSING@@")}},
+                             [("@@OPAQUE@@", span_opaque), ("@@REG@@", span_reg),
+                              ("@@NESTED@@", span_nested), ("@@MISSING@@", span_missing)])
+        p1_path = os.path.join(n08_rep, "definition", "pages", "p1", "page.json")
+        n08_write(p1_path, p1_text)
+        v1_text = n08_splice({"name": "v1", "visual": {"visualType": "image", "objects": {"general": [
+            {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@NESTED@@"}}}}]}}},
+            [("@@NESTED@@", span_nested)])
+        v1_path = os.path.join(n08_rep, "definition", "pages", "p1", "visuals", "v1", "visual.json")
+        n08_write(v1_path, v1_text)
+        p2_text = n08_splice({"name": "p2", "displayName": "Page 2",
+                              "objects": {"background": n08_img_obj("@@OPAQUE@@")}},
+                             [("@@OPAQUE@@", span_opaque)])
+        p2_path = os.path.join(n08_rep, "definition", "pages", "p2", "page.json")
+        n08_write(p2_path, p2_text)
+        h0 = n08_tree(n08_mirror_dir)
+        dry = repair.run(n08_ws, n08_project, dry_run=True)
+        check(dry["result"] == "DRY_RUN" and "PAGE_NAME_MISMATCH" in {f["code"] for f in dry["fixes"]},
+              f"N08 dry run reports pending fix: {dry}")
+        check(n08_tree(n08_mirror_dir) == h0, "N08 dry run changed bytes")
+        r1 = repair.run(n08_ws, n08_project)
+        check(r1["result"] == "REPAIRED" and load(p1_path)["name"] == "p1", f"N08 repair1: {r1}")
+        p1_after = text_of(p1_path)
+        seg = {}
+        keys = ['"background"', '"outspace"', '"general"', '"header"']
+        for i, k in enumerate(keys):
+            seg[k] = p1_after[p1_after.index(k):p1_after.index(keys[i + 1]) if i + 1 < len(keys) else len(p1_after)]
+        check(span_opaque in seg['"background"'] and span_reg in seg['"outspace"']
+              and span_nested in seg['"general"'] and span_missing in seg['"header"'],
+              "N08 staged page reference spans byte-identical at original properties")
+        check(load(p1_path)["objects"] == self.parse_json(p1_text)["objects"],
+              "N08 staged page references semantically unchanged, none added or dropped")
+        check(text_of(os.path.join(n08_rep, "definition", "report.json"))
+              == json.dumps(n08_reg([n08_item]), indent=2) + "\n",
+              "N08 registration byte-identical after repair")
+        check(span_nested in text_of(v1_path), "N08 nested reference span byte-identical")
+        check(text_of(p2_path) == p2_text, "N08 unstaged page wholly byte-identical")
+        h1 = n08_tree(n08_mirror_dir)
+        r2 = repair.run(n08_ws, n08_project)
+        check(r2["result"] == "NOTHING_TO_REPAIR" and n08_tree(n08_mirror_dir) == h1,
+              f"N08 repair2 idempotent: {r2}")
 
-    p1_text = n08_splice({"name": "WRONGNAME", "displayName": "Page 1",
-                          "objects": {"background": n08_img_obj("@@OPAQUE@@"),
-                                      "outspace": n08_img_obj("@@REG@@"),
-                                      "general": [{"properties": {"imageUrl": {"expr": {
-                                          "ResourcePackageItem": "@@NESTED@@"}}}}],
-                                      "header": n08_img_obj("@@MISSING@@")}},
-                         [("@@OPAQUE@@", span_opaque), ("@@REG@@", span_reg),
-                          ("@@NESTED@@", span_nested), ("@@MISSING@@", span_missing)])
-    p1_path = os.path.join(n08_rep, "definition", "pages", "p1", "page.json")
-    n08_write(p1_path, p1_text)
-    v1_text = n08_splice({"name": "v1", "visual": {"visualType": "image", "objects": {"general": [
-        {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@NESTED@@"}}}}]}}},
-        [("@@NESTED@@", span_nested)])
-    v1_path = os.path.join(n08_rep, "definition", "pages", "p1", "visuals", "v1", "visual.json")
-    n08_write(v1_path, v1_text)
-    p2_text = n08_splice({"name": "p2", "displayName": "Page 2",
-                          "objects": {"background": n08_img_obj("@@OPAQUE@@")}},
-                         [("@@OPAQUE@@", span_opaque)])
-    p2_path = os.path.join(n08_rep, "definition", "pages", "p2", "page.json")
-    n08_write(p2_path, p2_text)
-    h0 = n08_tree(n08_mirror_dir)
-    dry = repair.run(n08_ws, n08_project, dry_run=True)
-    check(dry["result"] == "DRY_RUN" and "PAGE_NAME_MISMATCH" in {f["code"] for f in dry["fixes"]},
-          f"N08 dry run reports pending fix: {dry}")
-    check(n08_tree(n08_mirror_dir) == h0, "N08 dry run changed bytes")
-    r1 = repair.run(n08_ws, n08_project)
-    check(r1["result"] == "REPAIRED" and load(p1_path)["name"] == "p1", f"N08 repair1: {r1}")
-    p1_after = text_of(p1_path)
-    seg = {}
-    keys = ['"background"', '"outspace"', '"general"', '"header"']
-    for i, k in enumerate(keys):
-        seg[k] = p1_after[p1_after.index(k):p1_after.index(keys[i + 1]) if i + 1 < len(keys) else len(p1_after)]
-    check(span_opaque in seg['"background"'] and span_reg in seg['"outspace"']
-          and span_nested in seg['"general"'] and span_missing in seg['"header"'],
-          "N08 staged page reference spans byte-identical at original properties")
-    check(load(p1_path)["objects"] == json.loads(p1_text)["objects"],
-          "N08 staged page references semantically unchanged, none added or dropped")
-    check(text_of(os.path.join(n08_rep, "definition", "report.json"))
-          == json.dumps(n08_reg([n08_item]), indent=2) + "\n",
-          "N08 registration byte-identical after repair")
-    check(span_nested in text_of(v1_path), "N08 nested reference span byte-identical")
-    check(text_of(p2_path) == p2_text, "N08 unstaged page wholly byte-identical")
-    h1 = n08_tree(n08_mirror_dir)
-    r2 = repair.run(n08_ws, n08_project)
-    check(r2["result"] == "NOTHING_TO_REPAIR" and n08_tree(n08_mirror_dir) == h1,
-          f"N08 repair2 idempotent: {r2}")
+    def test_n08_repair_refusal_atomicity(self):
+        check, refused = self.check, self.refused
+        n08_mirror = self.n08_mirror
+        n08_write = self.n08_write
+        n08_tree = self.n08_tree
+        n08_splice = self.n08_splice
+        # repair refusal atomicity: earlier file stages, later file refuses
+        for label, fields in (("count mismatch", True), ("sibling ambiguity", False)):
+            _root, mdir, rep, ws_, project_ = n08_mirror("refuse-" + label.replace(" ", "-"))
+            n08_write(os.path.join(rep, "definition", "report.json"), "{}\n")
+            n08_write(os.path.join(rep, "definition", "pages", "pages.json"),
+                      json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
+            n08_write(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+                      json.dumps({"name": "WRONGNAME", "displayName": "Page 1", "objects": {}}, indent=2) + "\n")
+            n08_write(os.path.join(rep, "definition", "pages", "p2", "page.json"),
+                      json.dumps({"name": "p2", "displayName": "Page 2", "objects": {}}, indent=2) + "\n")
+            if fields:
+                proj = {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}},
+                                              "Property": "Missing"}},
+                        "queryRef": "T.Missing",
+                        "ResourcePackageItem": {"PackageName": "RegisteredResources",
+                                                "PackageType": 1, "ItemName": 42}}
+                visual = {"name": "v1", "visual": {"visualType": "card",
+                          "query": {"queryState": {"Values": {"projections": [proj]}}}, "objects": {}}}
+                n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
+                          json.dumps(visual, indent=2) + "\n")
+            else:
+                v_text = n08_splice({"name": "WRONGNAME", "visual": {"visualType": "image", "objects": {"general": [
+                    {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@A@@"}}}},
+                    {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@B@@"}}}}]}}},
+                    [("@@A@@", '{ "ItemName":42 }'), ("@@B@@", '{"ItemName": 42}')])
+                n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"), v_text)
+            before = n08_tree(mdir)
+            refused(repair.run, ws_, project_, code="REFUSED", fields=fields)
+            check(n08_tree(mdir) == before, f"N08 repair refusal atomicity ({label})")
 
-    # repair refusal atomicity: earlier file stages, later file refuses
-    for label, fields in (("count mismatch", True), ("sibling ambiguity", False)):
-        _root, mdir, rep, ws_, project_ = n08_mirror("refuse-" + label.replace(" ", "-"))
+    def test_n08_preserve_regressions(self):
+        check = self.check
+        preserve = getattr(images, "preserve_reference_spans", None)
+        check(preserve is not None, "N08 preserve helper prerequisite")
+        if preserve is not None:
+            for label, o, n in (
+                    ("bool number mismatch", '{"a": {"ResourcePackageItem": {"ItemName": true}}}',
+                     '{"a": {"ResourcePackageItem": {"ItemName": 1}}}'),
+                    ("double reorder ambiguity",
+                     '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}}]},'
+                     ' {"M": [{"ResourcePackageItem": {"ItemName": "x"}},'
+                     ' {"ResourcePackageItem": { "ItemName": "s" }}]}]}',
+                     '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                     ' {"ResourcePackageItem": {"ItemName": "x"}}]},'
+                     ' {"M": [{"ResourcePackageItem": {"ItemName": "s"}}]}]}'),
+                    ("deep nesting",
+                     '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}",
+                     '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}")):
+                try:
+                    preserve(o, n)
+                    check(False, f"N08 helper {label} must refuse")
+                except PbzError as e:
+                    check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
+                except Exception as e:
+                    check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
+            try:
+                kept = preserve(
+                    '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                    ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                    ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
+                    '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                    ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                    ' "other": {"ResourcePackageItem": {"ItemName": "s"}}}')
+                check(kept == '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
+                              ' {"ResourcePackageItem": {"ItemName": "s"}}],'
+                              ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
+                      f"N08 identical siblings plus distinct elsewhere preserve exactly: {kept}")
+            except Exception as e:
+                check(False, f"N08 identical siblings raised {type(e).__name__}: {e}")
+
+    def test_n08_escaped_key_refusal(self):
+        check, refused = self.check, self.refused
+        n08_mirror = self.n08_mirror
+        n08_write = self.n08_write
+        n08_tree = self.n08_tree
+        # escaped ResourcePackageItem key dropped by --fields: refuse, write nothing
+        _root, mdir, rep, ws_, project_ = n08_mirror("refuse-escaped-key")
         n08_write(os.path.join(rep, "definition", "report.json"), "{}\n")
         n08_write(os.path.join(rep, "definition", "pages", "pages.json"),
                   json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
@@ -791,96 +1253,16 @@ def main() -> int:
                   json.dumps({"name": "WRONGNAME", "displayName": "Page 1", "objects": {}}, indent=2) + "\n")
         n08_write(os.path.join(rep, "definition", "pages", "p2", "page.json"),
                   json.dumps({"name": "p2", "displayName": "Page 2", "objects": {}}, indent=2) + "\n")
-        if fields:
-            proj = {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}},
-                                          "Property": "Missing"}},
-                    "queryRef": "T.Missing",
-                    "ResourcePackageItem": {"PackageName": "RegisteredResources",
-                                            "PackageType": 1, "ItemName": 42}}
-            visual = {"name": "v1", "visual": {"visualType": "card",
-                      "query": {"queryState": {"Values": {"projections": [proj]}}}, "objects": {}}}
-            n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
-                      json.dumps(visual, indent=2) + "\n")
-        else:
-            v_text = n08_splice({"name": "WRONGNAME", "visual": {"visualType": "image", "objects": {"general": [
-                {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@A@@"}}}},
-                {"properties": {"imageUrl": {"expr": {"ResourcePackageItem": "@@B@@"}}}}]}}},
-                [("@@A@@", '{ "ItemName":42 }'), ("@@B@@", '{"ItemName": 42}')])
-            n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"), v_text)
+        n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
+                  '{"name": "v1", "visual": {"visualType": "card", "query": {"queryState": {"Values": '
+                  '{"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}}, '
+                  '"Property": "Missing"}}, "queryRef": "T.Missing", '
+                  '"Resource\\u0050ackageItem": {"PackageName": "RegisteredResources", '
+                  '"PackageType": 1, "ItemName": 42}}]}}}, "objects": {}}}\n')
         before = n08_tree(mdir)
-        refused(repair.run, ws_, project_, code="REFUSED", fields=fields)
-        check(n08_tree(mdir) == before, f"N08 repair refusal atomicity ({label})")
-    # council-requested regressions (green gate rounds 1-2)
-    n08_case("opaque plus flat other package", n08_reg([n08_item]),
-             n08_bg(n08_rpi(pkg="OtherPkg"), flat=True), rr=["logo123456.png"],
-             expect={"PBIR_IMAGE_OPAQUE", "PBIR_IMAGE_FLAT"})
-    n08_case("package type true is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=True)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
-    n08_case("package type 1.0 is not 1", n08_reg([n08_item]), n08_bg(n08_rpi(ptype=1.0)),
-             rr=["logo123456.png"], expect={"PBIR_IMAGE_PACKAGE_TYPE"})
-    n08_case("package type true other package ignored", n08_reg([n08_item]),
-             n08_bg(n08_rpi(pkg="OtherPkg", ptype=True)), rr=["logo123456.png"])
-    if preserve is not None:
-        for label, o, n in (
-                ("bool number mismatch", '{"a": {"ResourcePackageItem": {"ItemName": true}}}',
-                 '{"a": {"ResourcePackageItem": {"ItemName": 1}}}'),
-                ("double reorder ambiguity",
-                 '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}}]},'
-                 ' {"M": [{"ResourcePackageItem": {"ItemName": "x"}},'
-                 ' {"ResourcePackageItem": { "ItemName": "s" }}]}]}',
-                 '{"L": [{"M": [{"ResourcePackageItem": {"ItemName": "s"}},'
-                 ' {"ResourcePackageItem": {"ItemName": "x"}}]},'
-                 ' {"M": [{"ResourcePackageItem": {"ItemName": "s"}}]}]}'),
-                ("deep nesting",
-                 '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}",
-                 '{"a": {"ResourcePackageItem": ' + '{"x": ' * 2000 + "1" + "}" * 2000 + "}}")):
-            try:
-                preserve(o, n)
-                check(False, f"N08 helper {label} must refuse")
-            except PbzError as e:
-                check(e.code == "REFUSED", f"N08 helper {label} refusal code: {e.code}")
-            except Exception as e:
-                check(False, f"N08 helper {label} raised {type(e).__name__}: {e}")
-        try:
-            kept = preserve(
-                '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
-                ' {"ResourcePackageItem": {"ItemName": "s"}}],'
-                ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
-                '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
-                ' {"ResourcePackageItem": {"ItemName": "s"}}],'
-                ' "other": {"ResourcePackageItem": {"ItemName": "s"}}}')
-            check(kept == '{"rows": [{"ResourcePackageItem": {"ItemName": "s"}},'
-                          ' {"ResourcePackageItem": {"ItemName": "s"}}],'
-                          ' "other": {"ResourcePackageItem": { "ItemName": "s" }}}',
-                  f"N08 identical siblings plus distinct elsewhere preserve exactly: {kept}")
-        except Exception as e:
-            check(False, f"N08 identical siblings raised {type(e).__name__}: {e}")
-    # escaped ResourcePackageItem key dropped by --fields: refuse, write nothing
-    _root, mdir, rep, ws_, project_ = n08_mirror("refuse-escaped-key")
-    n08_write(os.path.join(rep, "definition", "report.json"), "{}\n")
-    n08_write(os.path.join(rep, "definition", "pages", "pages.json"),
-              json.dumps({"pageOrder": ["p1", "p2"], "activePageName": "p1"}, indent=2) + "\n")
-    n08_write(os.path.join(rep, "definition", "pages", "p1", "page.json"),
-              json.dumps({"name": "WRONGNAME", "displayName": "Page 1", "objects": {}}, indent=2) + "\n")
-    n08_write(os.path.join(rep, "definition", "pages", "p2", "page.json"),
-              json.dumps({"name": "p2", "displayName": "Page 2", "objects": {}}, indent=2) + "\n")
-    n08_write(os.path.join(rep, "definition", "pages", "p2", "visuals", "v1", "visual.json"),
-              '{"name": "v1", "visual": {"visualType": "card", "query": {"queryState": {"Values": '
-              '{"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "T"}}, '
-              '"Property": "Missing"}}, "queryRef": "T.Missing", '
-              '"Resource\\u0050ackageItem": {"PackageName": "RegisteredResources", '
-              '"PackageType": 1, "ItemName": 42}}]}}}, "objects": {}}}\n')
-    before = n08_tree(mdir)
-    refused(repair.run, ws_, project_, code="REFUSED", fields=True)
-    check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
-    shutil.rmtree(n08_tmp, ignore_errors=True)
-
-    if fails:
-        print("\n".join("FAIL " + f for f in fails))
-        return 1
-    print("ok")
-    return 0
+        refused(repair.run, ws_, project_, code="REFUSED", fields=True)
+        check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main()

@@ -1,5 +1,7 @@
 """Probe mirror allowlist regressions: python tests/test_checks.py."""
+import ast
 import datetime as dt
+import importlib
 import json
 import os
 import sys
@@ -617,6 +619,223 @@ class AuthoredRetentionTests(unittest.TestCase):
         self.assertEqual(len(stored), 5000)
         self.assertNotIn("f" * 16, stored)
         self.assertEqual(stored[-1], checks._h("fresh"))
+
+
+class MonolithSplitStructuralWitnessTests(unittest.TestCase):
+    """PKG-T2-04 (c): converted suites expose independently named cases.
+
+    Each spec is (minimum discovered cases, minimum distinct TestCase
+    classes, required name-token groups). A group is satisfied by a
+    distinct discovered method whose name contains any listed token, so
+    one compound method cannot satisfy several groups. Green lanes may
+    choose exact names provided they carry these tokens (for example
+    test_crossjoin_ambiguous_projected_columns_refuse_rename,
+    test_merge3_conflict, test_resolver_*, test_rename_then_move_*,
+    test_audit_index_bucket_*, test_a11y_tab_order_*,
+    test_images_n08_*, test_visuals_post_pull_package_code_detected).
+    """
+
+    CONVERTED = (
+        "test_dax_binding_alignment",
+        "test_selfcontained",
+        "test_parity",
+        "test_refactor",
+        "test_audit",
+        "test_a11y",
+        "test_images",
+        "test_visuals",
+    )
+
+    def _discovered(self, module_name):
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        module = importlib.import_module(module_name)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        cases = []
+
+        def walk(node):
+            for child in node:
+                if isinstance(child, unittest.TestSuite):
+                    walk(child)
+                else:
+                    cases.append(child)
+
+        walk(suite)
+        methods = [case._testMethodName for case in cases]
+        classes = {type(case).__name__ for case in cases}
+        return module, methods, classes
+
+    def _assert_split(self, module_name, minimum, minimum_classes, groups):
+        _module, methods, classes = self._discovered(module_name)
+        self.assertGreaterEqual(
+            len(methods), minimum,
+            f"{module_name}: expected at least {minimum} independently "
+            f"discoverable cases, found {len(methods)}: {sorted(methods)}")
+        self.assertGreaterEqual(
+            len(classes), minimum_classes,
+            f"{module_name}: expected at least {minimum_classes} distinct "
+            f"TestCase classes, found {sorted(classes)}")
+
+        # Assign a distinct method to every required token group.
+        def assign(group_index, used):
+            if group_index == len(groups):
+                return True
+            for method in methods:
+                if method in used:
+                    continue
+                if any(token in method for token in groups[group_index]):
+                    if assign(group_index + 1, used | {method}):
+                        return True
+            return False
+
+        self.assertTrue(
+            assign(0, set()),
+            f"{module_name}: no distinct discovered methods cover the "
+            f"required name-token groups {groups}; found {sorted(methods)}")
+        return methods
+
+    def test_t13_2_dax_binding_monolith_is_split(self):
+        methods = self._assert_split(
+            "test_dax_binding_alignment", 30, 2,
+            (("crossjoin_ambiguous", "ambiguous_projected", "ambiguous_crossjoin"),
+             ("shadowing", "nested_iterator"),
+             ("opaque", "wrapper"),
+             ("var_", "_var", "variable"),
+             ("extension",),
+             ("predicate",),
+             ("whole_table", "all_operand", "values_operand"),
+             ("collision", "competing")))
+        self.assertNotIn(
+            "test_crossjoin_ambiguous_and_nested_shadowing_controls", methods,
+            "T13-2 monolithic method must be replaced by named split methods")
+        split = [m for m in methods if "crossjoin" in m
+                 and "proven_ownership" not in m]
+        self.assertGreaterEqual(
+            len(split), 8,
+            f"T13-2: expected at least 8 split crossjoin cases, found {split}")
+
+    def test_t30_7_selfcontained_is_split(self):
+        self._assert_split(
+            "test_selfcontained", 10, 1,
+            (("merge3", "merge_"),
+             ("clean_report", "clean_pbir", "pbir_clean"),
+             ("combined", "multiple_defect", "all_defect"),
+             ("page_order", "visual_name", "visual_position", "group_missing",
+              "interaction", "bookmark", "duplicate_report", "page_json"),
+             ("traversal", "outside_report", "has_package"),
+             ("executable", "third_party", "binary", "binaries")))
+
+    def test_t42_6_parity_is_split(self):
+        self._assert_split(
+            "test_parity", 10, 4,
+            (("canary",),
+             ("resolver", "refs_"),
+             ("mlineage", "m_lineage"),
+             ("usage", "unused", "lineage", "suggest"),
+             ("lifecycle", "remove_push", "restore")))
+
+    def test_t47_4_refactor_is_split(self):
+        self._assert_split(
+            "test_refactor", 6, 1,
+            (("rename_table", "rename_"),
+             ("rename_then_move", "move_measure", "move_chain"),
+             ("invalid_move",),
+             ("collision",),
+             ("layout",),
+             ("bpa_fix", "fix_")))
+
+    def test_t50_5_audit_is_split(self):
+        self._assert_split(
+            "test_audit", 8, 1,
+            (("iterator",),
+             ("index_bucket", "index_"),
+             ("memory",),
+             ("baseline",),
+             ("waiver", "gate"),
+             ("static", "rule")))
+
+    def test_t50_5_a11y_is_split(self):
+        self._assert_split(
+            "test_a11y", 8, 1,
+            (("malformed", "synth"),
+             ("alt_text",),
+             ("font", "contrast"),
+             ("tab_order",),
+             ("phone", "mobile"),
+             ("reading_order",),
+             ("place_push", "end_to_end", "push_mobile", "push_")))
+
+    def test_t51_6_images_is_split(self):
+        self._assert_split(
+            "test_images", 10, 1,
+            (("embedded", "hidden"),
+             ("file_check", "format", "payload"),
+             ("add_list", "add_and_list", "registration"),
+             ("canvas",),
+             ("visual",),
+             ("integrity",),
+             ("push_install", "install"),
+             ("remove",),
+             ("n08",),
+             ("witness", "probe", "t51_4")))
+
+    def test_t51_6_visuals_is_split(self):
+        self._assert_split(
+            "test_visuals", 10, 1,
+            (("registration_conflict", "conflict"),
+             ("pbircheck", "roots"),
+             ("catalog",),
+             ("pbiviz", "import"),
+             ("role", "orgstore", "unregistered"),
+             ("commit", "protocol"),
+             ("privacy", "package_code"),
+             ("post_pull",),
+             ("refusal_detail", "refusal")))
+
+    def test_converted_suites_keep_unittest_script_entry(self):
+        """Permanent entry-point assertion for all eight converted files."""
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        for module_name in self.CONVERTED:
+            with self.subTest(module=module_name):
+                path = os.path.join(tests_dir, module_name + ".py")
+                with open(path, encoding="utf-8") as handle:
+                    tree = ast.parse(handle.read(), filename=path)
+                guards = []
+                for node in tree.body:
+                    if not isinstance(node, ast.If):
+                        continue
+                    test = node.test
+                    if not (isinstance(test, ast.Compare)
+                            and len(test.ops) == 1
+                            and isinstance(test.ops[0], ast.Eq)
+                            and len(test.comparators) == 1):
+                        continue
+                    sides = (test.left, test.comparators[0])
+                    is_main_guard = (
+                        any(isinstance(s, ast.Name) and s.id == "__name__"
+                            for s in sides)
+                        and any(isinstance(s, ast.Constant)
+                                and s.value == "__main__" for s in sides))
+                    if is_main_guard:
+                        guards.append(node)
+                self.assertTrue(
+                    guards,
+                    f"{module_name}.py: missing if __name__ == '__main__' guard")
+                invokes_main = any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "main"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "unittest"
+                    for guard in guards for node in ast.walk(guard))
+                self.assertTrue(
+                    invokes_main,
+                    f"{module_name}.py: __main__ guard must invoke unittest.main()")
+                _module, methods, _classes = self._discovered(module_name)
+                self.assertGreater(
+                    len(methods), 0,
+                    f"{module_name}: loader must discover at least one case")
 
 
 if __name__ == "__main__":

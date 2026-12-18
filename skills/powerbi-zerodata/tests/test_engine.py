@@ -4441,6 +4441,517 @@ return 0;
         expect(f"fail-closed seams check: {lab}", False)
 
 
+def test_diagnostic_truthfulness(tmp: Path) -> None:
+    """Offline .NET acceptance: E08-6, E14-2, E14-4 (PKG-T2-04).
+
+    E08-6: index-load failures are diagnosable and the index version is
+    checked. The seam contract this harness pins (green implements it in
+    engine/ValueIndex.cs): a closed internal enum IndexLoadReason nested in
+    IndexFile with exactly the members Missing, Incomplete, BadGeneration,
+    Link, HashMismatch, IdentityMismatch, StaleStamp, BadVersion, Unreadable,
+    and a core method
+
+        internal static (JsonObject? Index, IndexLoadReason? Reason)
+            TryLoadCore(string privateDir, string databaseId, int port,
+                        string modelStamp, Action<string>? log = null)
+
+    Reason is null exactly when Index is non-null. Mapping: Missing = no
+    index-current.json manifest; Incomplete = manifest complete is not true;
+    BadGeneration = generation missing or not matching the anchored
+    \\Aindex-[0-9a-f]{32}\\z (a trailing newline rejects); Link = a LinkGuard
+    refusal on the manifest, generation directory, or an artifact;
+    HashMismatch = an artifact hash differs from the manifest;
+    IdentityMismatch = database_id or port differs; StaleStamp = model_stamp
+    differs; BadVersion = index version is not 2 (1, 3, and missing all
+    reject; 2 accepts); Unreadable = anything else (malformed JSON, missing
+    artifact, DPAPI or IO failure). The log delegate is invoked at most
+    once, only for the anomalous reasons Incomplete, BadGeneration, Link,
+    HashMismatch, BadVersion, Unreadable, with exactly the closed
+    snake_case reason token (incomplete, bad_generation, link,
+    hash_mismatch, bad_version, unreadable) and nothing else: never a path,
+    never exception text. Routine reasons Missing, IdentityMismatch,
+    StaleStamp and success do not log. A throwing log delegate is swallowed
+    and the (null, reason) result stands. TryLoad keeps its null contract
+    for its sole caller: it delegates to TryLoadCore with the connection
+    identity and a lazy stamp provider (() => ModelStamp(conn)), logs
+    through EngineLog, and returns only the index. The provider overload
+    TryLoadCore(string, string, int, Func<string>, Action<string>?) invokes
+    the provider only at the stale-stamp check, after every earlier
+    validation has passed: a missing or invalid index never invokes it, and
+    a throwing provider classifies as Unreadable, logs only the closed
+    "unreadable" token (never exception text), and returns a null index.
+    The string-stamp overload above delegates to the provider overload.
+    On the base the seam is absent, so the seam checks and source pins fail
+    (E08-4 precedent) while the E14 cases below fail on behavior.
+
+    E14-2: Errors.ClassifyMessage narrows the broad transport/socket
+    triggers to word-boundary matching with inflection coverage
+    (transportation does not classify ENGINE_UNAVAILABLE; transport-level
+    and sockets still do) and UNKNOWN_OBJECT takes precedence over
+    TYPE_MISMATCH, while ENGINE_UNAVAILABLE still precedes UNKNOWN_OBJECT.
+    Genuine type-mismatch, socket/connection, conversion, quoted-name, and
+    timeout controls are unmoved.
+
+    E14-4: EngineException normalizes an undefined ErrorClass to OTHER at
+    construction, Errors.Classify of it returns OTHER (a defined member),
+    and every named member round-trips through construction and Classify.
+
+    Requires the Windows .NET SDK; no Desktop connection. Every row is
+    collected so one hosted run reports all failing labels.
+    """
+    import xml.etree.ElementTree as ET
+    valueindex_cs = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
+    errors_cs = (S / "engine" / "Errors.cs").read_text(encoding="utf-8")
+    expect("E08-6 pin: generation regex is anchored \\A...\\z",
+           re.search(r"\\Aindex-\[0-9a-f\]\{32\}\\z", valueindex_cs) is not None, {})
+    expect("E08-6 pin: TryLoadCore seam exists in ValueIndex.cs",
+           "TryLoadCore" in valueindex_cs, {})
+    expect("E08-6 pin: index version is read on load, not only written",
+           valueindex_cs.count('"version"') >= 2,
+           {"count": valueindex_cs.count('"version"')})
+    expect("E08-6 pin: anomalous index-load reasons log via EngineLog",
+           "EngineLog.Write" in valueindex_cs, {})
+    expect("E08-6 pin: TryLoad defers the model stamp behind a lazy provider",
+           "() => ModelStamp(conn)" in valueindex_cs
+           and "Func<string>" in valueindex_cs, {})
+    expect("E14-4 pin: EngineException construction guards with Enum.IsDefined",
+           "Enum.IsDefined" in errors_cs, {})
+    helper = tmp / "diagnostic-truthfulness"
+    helper.mkdir()
+    artifacts = tmp / "diagnostic-truthfulness-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "DiagnosticTruthfulness.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using System.Diagnostics;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+var failures = new List<string>();
+void T(bool ok, string label) { if (!ok) failures.Add(label); }
+const BindingFlags SF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+// ---- E14-2: ClassifyMessage fixture table.
+foreach (var (message, want) in new (string, ErrorClass)[]
+{
+    // Finding example: UNKNOWN_OBJECT precedence over TYPE_MISMATCH.
+    ("Object of type Measure cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    ("The column of data type Text cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    // ENGINE_UNAVAILABLE still precedes UNKNOWN_OBJECT.
+    ("A transport-level error occurred: the object cannot be found", ErrorClass.ENGINE_UNAVAILABLE),
+    // Narrowed triggers: transportation is not transport.
+    ("Transportation of the result set failed", ErrorClass.OTHER),
+    ("The transportation object cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    // Inflection coverage the narrowing must keep.
+    ("A transport-level error occurred when receiving results", ErrorClass.ENGINE_UNAVAILABLE),
+    ("The sockets were closed by the remote host", ErrorClass.ENGINE_UNAVAILABLE),
+    // Controls that must not move.
+    ("A socket error occurred", ErrorClass.ENGINE_UNAVAILABLE),
+    ("Unable to connect to the server", ErrorClass.ENGINE_UNAVAILABLE),
+    ("Operand of data type Text is invalid for this operator", ErrorClass.TYPE_MISMATCH),
+    ("The value is of type Text and cannot be used here", ErrorClass.TYPE_MISMATCH),
+    ("Cannot convert the value to a number", ErrorClass.CONVERSION),
+    ("Conversion failed for the supplied value", ErrorClass.CONVERSION),
+    ("Measure 'Transportation' cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    ("Measure 'socket' cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    ("Column cannot be found", ErrorClass.UNKNOWN_OBJECT),
+    ("The operation timed out", ErrorClass.TIMEOUT),
+    ("Something unexpected happened", ErrorClass.OTHER),
+})
+    T(Errors.ClassifyMessage(message) == want,
+        $"E14-2 ClassifyMessage \"{message}\" -> {want} (got {Errors.ClassifyMessage(message)})");
+
+// ---- E14-4: closed vocabulary at construction.
+foreach (var value in new[] { 99, -1, 10 })
+{
+    var ex = new EngineException((ErrorClass)value, "synthetic undefined class");
+    T(ex.Class == ErrorClass.OTHER,
+        $"E14-4 (ErrorClass){value} normalizes to OTHER (got {ex.Class})");
+    T(Errors.Classify(ex) == ErrorClass.OTHER && Enum.IsDefined(Errors.Classify(ex)),
+        $"E14-4 Classify of (ErrorClass){value} returns defined OTHER (got {Errors.Classify(ex)})");
+    T(ex.Message == "synthetic undefined class",
+        $"E14-4 (ErrorClass){value} normalization preserves the message");
+}
+foreach (var member in Enum.GetValues<ErrorClass>())
+{
+    var ex = new EngineException(member, "synthetic named class");
+    T(ex.Class == member && Errors.Classify(ex) == member && ex.Class.ToString() == member.ToString(),
+        $"E14-4 named member {member} round-trips");
+}
+
+// ---- E08-6: index-load seam.
+var tryLoad = typeof(IndexFile).GetMethods(SF).FirstOrDefault(m => m.Name == "TryLoad");
+T(tryLoad != null && tryLoad.ReturnType == typeof(JsonObject),
+    "E08-6 control: IndexFile.TryLoad keeps the JsonObject-or-null contract");
+// Two overloads share the name; select each by its full signature so the
+// harness never depends on reflection enumeration order.
+var core = typeof(IndexFile).GetMethods(SF)
+    .FirstOrDefault(m => m.Name == "TryLoadCore" && !m.IsGenericMethodDefinition
+        && m.GetParameters().Length == 5
+        && m.GetParameters()[3].ParameterType == typeof(string));
+T(core != null, "E08-6 seam: IndexFile.TryLoadCore present");
+var providerCore = typeof(IndexFile).GetMethods(SF)
+    .FirstOrDefault(m => m.Name == "TryLoadCore" && !m.IsGenericMethodDefinition
+        && m.GetParameters().Length == 5
+        && m.GetParameters()[0].ParameterType == typeof(string)
+        && m.GetParameters()[1].ParameterType == typeof(string)
+        && m.GetParameters()[2].ParameterType == typeof(int)
+        && m.GetParameters()[3].ParameterType == typeof(Func<string>)
+        && m.GetParameters()[4].ParameterType == typeof(Action<string>));
+T(providerCore != null,
+    "E08-6 seam: TryLoadCore(string, string, int, Func<string>, Action<string>) provider overload present");
+var reasonType = typeof(IndexFile).GetNestedType("IndexLoadReason",
+                     BindingFlags.Public | BindingFlags.NonPublic)
+                 ?? typeof(IndexFile).Assembly.GetType("PbzEngine.IndexLoadReason");
+T(reasonType is { IsEnum: true }, "E08-6 seam: closed IndexLoadReason enum present");
+if (reasonType is { IsEnum: true })
+{
+    var names = Enum.GetNames(reasonType);
+    var wantNames = new[]
+    {
+        "Missing", "Incomplete", "BadGeneration", "Link", "HashMismatch",
+        "IdentityMismatch", "StaleStamp", "BadVersion", "Unreadable",
+    };
+    T(names.Length == wantNames.Length && wantNames.All(n => names.Contains(n)),
+        $"E08-6 seam: IndexLoadReason members are exactly the closed set (got {string.Join(",", names)})");
+}
+bool signatureOk = false;
+if (core != null)
+{
+    var ps = core.GetParameters();
+    signatureOk = ps.Length == 5
+        && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(string)
+        && ps[2].ParameterType == typeof(int) && ps[3].ParameterType == typeof(string)
+        && ps[4].ParameterType == typeof(Action<string>);
+    T(signatureOk,
+        "E08-6 seam: TryLoadCore(string, string, int, string, Action<string>) signature");
+}
+
+if (core != null && signatureOk)
+{
+    const string Gen = "index-0123456789abcdef0123456789abcdef";
+    var roots = new List<string>();
+    string Root(string name)
+    {
+        string dir = Path.Combine(Path.GetTempPath(),
+            "pbz-t204-" + Guid.NewGuid().ToString("N") + "-" + name);
+        Directory.CreateDirectory(dir);
+        roots.Add(dir);
+        return dir;
+    }
+    static string Sha(byte[] raw) =>
+        Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
+
+    // Writes the three generation artifacts into genDir and returns their hashes.
+    Dictionary<string, string> WriteArtifacts(string genDir,
+        Action<JsonObject>? mutateIndex = null, string? indexText = null)
+    {
+        Directory.CreateDirectory(genDir);
+        var index = new JsonObject
+        {
+            ["version"] = 2, ["database_id"] = "db-1", ["port"] = 12345,
+            ["model_stamp"] = "stamp-1", ["columns"] = new JsonArray(),
+        };
+        mutateIndex?.Invoke(index);
+        var files = new Dictionary<string, byte[]>
+        {
+            ["index.json"] = Encoding.UTF8.GetBytes(indexText ?? index.ToJsonString()),
+            ["categories.bin"] = Dpapi.Protect(Encoding.UTF8.GetBytes("{\"synthetic\":true}")),
+            ["index-summary.json"] = Encoding.UTF8.GetBytes("{}"),
+        };
+        var hashes = new Dictionary<string, string>();
+        foreach (var (name, raw) in files)
+        {
+            File.WriteAllBytes(Path.Combine(genDir, name), raw);
+            hashes[name] = Sha(raw);
+        }
+        return hashes;
+    }
+
+    void WriteManifest(string dir, Dictionary<string, string> hashes,
+        Action<JsonObject>? mutateManifest = null, string? generation = null,
+        string? manifestText = null)
+    {
+        var hashObj = new JsonObject();
+        foreach (var (name, hash) in hashes) hashObj[name] = hash;
+        var manifest = new JsonObject
+        {
+            ["complete"] = true, ["generation"] = generation ?? Gen, ["sha256"] = hashObj,
+        };
+        mutateManifest?.Invoke(manifest);
+        File.WriteAllText(Path.Combine(dir, "index-current.json"),
+            manifestText ?? manifest.ToJsonString());
+    }
+
+    string Fixture(string name, Action<JsonObject>? mutateIndex = null,
+        Action<JsonObject>? mutateManifest = null, string? generation = null,
+        string? manifestText = null, string? indexText = null, bool corruptHash = false)
+    {
+        string dir = Root(name);
+        var hashes = WriteArtifacts(Path.Combine(dir, Gen), mutateIndex, indexText);
+        if (corruptHash) hashes["index.json"] = new string('0', 64);
+        WriteManifest(dir, hashes, mutateManifest, generation, manifestText);
+        return dir;
+    }
+
+    (JsonObject? Index, string? Reason, List<string> Logs, string? Threw) Load(
+        string dir, bool throwLog = false, bool nullLog = false)
+    {
+        var logs = new List<string>();
+        Action<string>? log = nullLog ? null
+            : throwLog ? _ => throw new InvalidOperationException("synthetic log failure")
+            : logs.Add;
+        try
+        {
+            var result = core.Invoke(null,
+                new object?[] { dir, "db-1", 12345, "stamp-1", log })!;
+            var type = result.GetType();
+            var index = type.GetField("Item1")!.GetValue(result) as JsonObject;
+            var reason = type.GetField("Item2")!.GetValue(result)?.ToString();
+            return (index, reason, logs, null);
+        }
+        catch (TargetInvocationException tie)
+        {
+            return (null, null, logs, tie.InnerException?.GetType().Name ?? "unknown");
+        }
+    }
+
+    var classReasons = new List<string?>();
+    void Case(string label, string dir, string? wantReason, string? wantLog,
+        bool throwLog = false, bool nullLog = false)
+    {
+        var r = Load(dir, throwLog, nullLog);
+        classReasons.Add(r.Reason);
+        T(r.Threw == null, $"E08-6 {label}: TryLoadCore does not throw (threw {r.Threw})");
+        if (wantReason == null)
+            T(r.Index != null && r.Reason == null,
+                $"E08-6 {label}: accepted with no reason (reason {r.Reason ?? "null"})");
+        else
+            T(r.Index == null && r.Reason == wantReason,
+                $"E08-6 {label}: rejected as {wantReason} (got {r.Reason ?? "null"})");
+        if (wantLog == null)
+            T(r.Logs.Count == 0,
+                $"E08-6 {label}: no log line (got {string.Join(",", r.Logs)})");
+        else
+            T(r.Logs.Count == 1 && r.Logs[0] == wantLog,
+                $"E08-6 {label}: logs exactly the closed reason \"{wantLog}\" "
+                + $"(got {string.Join(",", r.Logs)})");
+        T(r.Logs.All(l => !l.Contains(dir) && !l.Contains("SECRET-MARKER")
+                          && !l.Contains("synthetic log failure")),
+            $"E08-6 {label}: log carries no path and no exception text");
+    }
+
+    // Routine reasons and success do not log.
+    Case("missing manifest", Root("missing"), "Missing", null);
+    Case("identity mismatch database", Fixture("identity-db",
+        mutateIndex: o => o["database_id"] = "db-other"), "IdentityMismatch", null);
+    Case("identity mismatch port", Fixture("identity-port",
+        mutateIndex: o => o["port"] = 9999), "IdentityMismatch", null);
+    Case("stale stamp", Fixture("stale",
+        mutateIndex: o => o["model_stamp"] = "stamp-other"), "StaleStamp", null);
+    var acceptedDir = Fixture("accepted");
+    Case("version 2 accepted", acceptedDir, null, null);
+    var accepted = Load(acceptedDir);
+    T(accepted.Index != null && accepted.Index["version"]!.GetValue<int>() == 2
+        && accepted.Index["database_id"]!.GetValue<string>() == "db-1"
+        && accepted.Index["categories"] != null,
+        "E08-6 version 2 accepted: index returned with categories attached");
+
+    // Anomalous reasons log the closed reason only.
+    Case("incomplete manifest", Fixture("incomplete",
+        mutateManifest: o => o["complete"] = false), "Incomplete", "incomplete");
+    Case("trailing-newline generation", Fixture("badgen-newline",
+        generation: Gen + "\n"), "BadGeneration", "bad_generation");
+    Case("malformed generation", Fixture("badgen-plain",
+        generation: "index-xyz"), "BadGeneration", "bad_generation");
+    Case("hash mismatch", Fixture("hash", corruptHash: true),
+        "HashMismatch", "hash_mismatch");
+    Case("version 1", Fixture("version1", mutateIndex: o => o["version"] = 1),
+        "BadVersion", "bad_version");
+    Case("version 3", Fixture("version3", mutateIndex: o => o["version"] = 3),
+        "BadVersion", "bad_version");
+    Case("version missing", Fixture("version-missing",
+        mutateIndex: o => o.Remove("version")), "BadVersion", "bad_version");
+    Case("malformed manifest", Fixture("unreadable-manifest",
+        manifestText: "{not json SECRET-MARKER"), "Unreadable", "unreadable");
+    Case("malformed index", Fixture("unreadable-index",
+        indexText: "{not json SECRET-MARKER"), "Unreadable", "unreadable");
+
+    // Link refusal: the generation directory is a junction to a valid tree.
+    string linkDir = Root("link");
+    string linkTarget = Root("link-target");
+    var linkHashes = WriteArtifacts(linkTarget);
+    WriteManifest(linkDir, linkHashes);
+    string junction = Path.Combine(linkDir, Gen);
+    bool junctionOk;
+    try
+    {
+        var start = new ProcessStartInfo("cmd.exe",
+            $"/d /c mklink /J \"{junction}\" \"{linkTarget}\"")
+        { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        using var proc = Process.Start(start)!;
+        proc.StandardOutput.ReadToEnd();
+        proc.StandardError.ReadToEnd();
+        junctionOk = proc.WaitForExit(60000) && proc.ExitCode == 0;
+    }
+    catch { junctionOk = false; }
+    T(junctionOk, "E08-6 link setup: junction creation succeeds on hosted Windows");
+    if (junctionOk)
+    {
+        Case("generation directory is a link", linkDir, "Link", "link");
+        try { Directory.Delete(junction, false); } catch { }
+    }
+
+    // Distinct reasons per failure class (the nine closed members, each
+    // observed at least once across the cases above, success excluded).
+    var observed = classReasons.Where(r => r != null).Distinct().ToList();
+    T(observed.Count == 9,
+        $"E08-6 distinct reasons per failure class: 9 observed (got {observed.Count}: "
+        + string.Join(",", observed) + ")");
+
+    // Logging failure still returns null (with the reason), never throws.
+    Case("logging failure on bad version", Fixture("log-failure",
+        mutateIndex: o => o["version"] = 1), "BadVersion", null, throwLog: true);
+    // A null log delegate is accepted on an anomalous path.
+    Case("null log delegate on hash mismatch", Fixture("null-log", corruptHash: true),
+        "HashMismatch", null, nullLog: true);
+
+    // E08-6 lazy stamp provider: invoked only at the stale-stamp check.
+    if (providerCore != null)
+    {
+        (JsonObject? Index, string? Reason, List<string> Logs, string? Threw) LoadProvider(
+            string dir, Func<string> provider)
+        {
+            var logs = new List<string>();
+            try
+            {
+                var result = providerCore!.Invoke(null,
+                    new object?[] { dir, "db-1", 12345, provider, (Action<string>)logs.Add })!;
+                var type = result.GetType();
+                var index = type.GetField("Item1")!.GetValue(result) as JsonObject;
+                var reason = type.GetField("Item2")!.GetValue(result)?.ToString();
+                return (index, reason, logs, null);
+            }
+            catch (TargetInvocationException tie)
+            {
+                return (null, null, logs, tie.InnerException?.GetType().Name ?? "unknown");
+            }
+        }
+
+        int providerCalls = 0;
+        Func<string> countingProvider = () => { providerCalls++; return "stamp-1"; };
+
+        var missingProvider = LoadProvider(Root("provider-missing"), countingProvider);
+        T(missingProvider.Threw == null && missingProvider.Index == null
+            && missingProvider.Reason == "Missing" && providerCalls == 0
+            && missingProvider.Logs.Count == 0,
+            $"E08-6 provider not invoked on missing index "
+            + $"(reason {missingProvider.Reason ?? "null"}, calls {providerCalls})");
+        var invalidProvider = LoadProvider(
+            Fixture("provider-invalid", mutateIndex: o => o["version"] = 1),
+            countingProvider);
+        T(invalidProvider.Threw == null && invalidProvider.Index == null
+            && invalidProvider.Reason == "BadVersion" && providerCalls == 0
+            && invalidProvider.Logs.Count == 1 && invalidProvider.Logs[0] == "bad_version",
+            $"E08-6 provider not invoked on invalid index "
+            + $"(reason {invalidProvider.Reason ?? "null"}, calls {providerCalls})");
+        var identityProvider = LoadProvider(
+            Fixture("provider-identity", mutateIndex: o => o["database_id"] = "db-other"),
+            countingProvider);
+        T(identityProvider.Threw == null && identityProvider.Index == null
+            && identityProvider.Reason == "IdentityMismatch" && providerCalls == 0
+            && identityProvider.Logs.Count == 0,
+            $"E08-6 provider not invoked on identity mismatch "
+            + $"(reason {identityProvider.Reason ?? "null"}, calls {providerCalls})");
+
+        // Controls at the stamp point: matching stamp accepts, other rejects.
+        var acceptedProvider = LoadProvider(Fixture("provider-accepted"), countingProvider);
+        T(acceptedProvider.Threw == null && acceptedProvider.Index != null
+            && acceptedProvider.Reason == null && providerCalls == 1
+            && acceptedProvider.Logs.Count == 0,
+            $"E08-6 provider invoked once at stamp check, matching stamp accepted "
+            + $"(reason {acceptedProvider.Reason ?? "null"}, calls {providerCalls})");
+        providerCalls = 0;
+        var staleProvider = LoadProvider(Fixture("provider-stale"),
+            () => { providerCalls++; return "stamp-other"; });
+        T(staleProvider.Threw == null && staleProvider.Index == null
+            && staleProvider.Reason == "StaleStamp" && providerCalls == 1
+            && staleProvider.Logs.Count == 0,
+            $"E08-6 provider stamp mismatch is StaleStamp without logging "
+            + $"(reason {staleProvider.Reason ?? "null"}, calls {providerCalls})");
+
+        providerCalls = 0;
+        var throwingProvider = LoadProvider(Fixture("provider-throwing"), () =>
+        {
+            providerCalls++;
+            throw new InvalidOperationException("SECRET-MARKER synthetic stamp failure");
+        });
+        T(throwingProvider.Threw == null && throwingProvider.Index == null
+            && throwingProvider.Reason == "Unreadable" && providerCalls == 1,
+            $"E08-6 throwing stamp provider classified Unreadable, null index, no throw "
+            + $"(reason {throwingProvider.Reason ?? "null"}, "
+            + $"threw {throwingProvider.Threw ?? "null"}, calls {providerCalls})");
+        T(throwingProvider.Logs.Count == 1 && throwingProvider.Logs[0] == "unreadable"
+            && throwingProvider.Logs.All(l => !l.Contains("SECRET-MARKER")
+                                              && !l.Contains("synthetic stamp failure")),
+            $"E08-6 throwing stamp provider logs exactly the closed token "
+            + $"(got {string.Join(",", throwingProvider.Logs)})");
+    }
+
+    foreach (var root in roots)
+        try { Directory.Delete(root, true); } catch { }
+}
+
+if (failures.Count > 0)
+{
+    foreach (var f in failures) Console.WriteLine("diagnostic truthfulness failure: " + f);
+    Console.WriteLine("diagnostic truthfulness failures: " + failures.Count);
+    return 1;
+}
+Console.WriteLine("diagnostic truthfulness acceptance passed");
+return 0;
+''', "utf-8")
+    label = ("offline diagnostic truthfulness: index-load reasons, classification "
+             "triggers, closed error vocabulary (E08-6, E14-2, E14-4)")
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    last_labels: list[str] = []
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project",
+                                   str(helper / "DiagnosticTruthfulness.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(
+                f"diagnostic truthfulness build {attempt + 1}: source trees unchanged",
+                source_manifests, after_failure=True)
+            break
+        out_lines = proc.stdout.decode("utf-8", "replace").splitlines()
+        last_labels = [line[len("diagnostic truthfulness failure: "):] for line in out_lines
+                       if line.startswith("diagnostic truthfulness failure: ")]
+        failure_count = next((int(line.rsplit(" ", 1)[1]) for line in out_lines
+                              if line.startswith("diagnostic truthfulness failures: ")), None)
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"diagnostic truthfulness acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "failures": failure_count,
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(
+            f"diagnostic truthfulness build {attempt + 1}: source trees unchanged",
+            source_manifests)
+    for lab in last_labels:
+        expect(f"diagnostic truthfulness check: {lab}", False)
+
+
 def test_ci_controls() -> None:
     # T115-R03: controls() validates every record before it runs any git command or creates any
     # temporary directory, and names the offending record in a ValueError.
@@ -4561,6 +5072,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_numeric_boundaries(tmp)
     test_trace_bands_refresh_names(tmp)
     test_fail_closed_engine_seams(tmp)
+    test_diagnostic_truthfulness(tmp)
     test_ci_controls()
     r = engine("ping", None, "ping-empty", raw=b"")
     expect("ping without private_dir", r and r.get("ok") is True and r.get("version") == "1", r)
@@ -5909,6 +6421,7 @@ class GroupedStreamingLauncherTests(unittest.TestCase):
             (test_truncation_seams, "truncation seams"),
             (test_numeric_boundaries, "numeric boundaries"),
             (test_trace_bands_refresh_names, "trace bands refresh names"),
+            (test_diagnostic_truthfulness, "diagnostic truthfulness"),
         ]
         for func, label in sites:
             with self.subTest(site=label), tempfile.TemporaryDirectory() as directory:
@@ -7447,6 +7960,83 @@ class EngineTransportTests(unittest.TestCase):
         self.assertEqual(published, [])
 
 
+class EngineExitStatusTests(unittest.TestCase):
+    """S01-8: a nonzero engine exit status overrides any parsed envelope.
+
+    The engine exits 0 whenever it emits (ok true or false) and 1 only when
+    emission failed, so a schema-valid envelope beside a nonzero exit cannot
+    come from a healthy engine. Both the plain subprocess.run path and the
+    inheriting Popen path must collapse ok:true and ok:false envelopes at
+    exit 3 to ENGINE_UNAVAILABLE, preserving payload_state on the inheriting
+    path; exit 0 controls pass both envelope kinds through unchanged, and
+    timeout / launch-failure classification is unchanged. Pure fakes: no
+    engine binary, no Desktop.
+    """
+
+    OK = {"ok": True, "verb": "ping", "version": "1"}
+    FAIL = {"ok": False, "verb": "ping", "class": "TIMEOUT"}
+    UNAVAILABLE = {"ok": False, "verb": "ping", "class": "ENGINE_UNAVAILABLE"}
+
+    def setUp(self):
+        sys.path.insert(0, str(S))
+        from pbz import engine as pbz_engine
+        self.mod = pbz_engine
+
+    def _plain(self, envelope, returncode):
+        completed = subprocess.CompletedProcess(
+            ["pbz-engine", "ping"], returncode,
+            stdout=json.dumps(envelope).encode("utf-8"), stderr=b"")
+        with patch.object(self.mod, "ENGINE_EXE", Path(__file__)), \
+                patch.object(subprocess, "run", return_value=completed):
+            return self.mod.call("ping", {})
+
+    def _inheriting(self, envelope, returncode):
+        from unittest import mock
+        child = mock.Mock()
+        child.returncode = returncode
+        child.communicate.return_value = (
+            json.dumps(envelope).encode("utf-8"), None)
+        with patch.object(self.mod, "ENGINE_EXE", Path(__file__)), \
+                patch.object(subprocess, "Popen", return_value=child):
+            return self.mod.call("ping", {}, pass_fds=(1,))
+
+    def test_plain_nonzero_exit_overrides_ok_true_envelope(self):
+        self.assertEqual(self._plain(self.OK, 3), self.UNAVAILABLE)
+
+    def test_plain_nonzero_exit_overrides_ok_false_envelope(self):
+        # The engine's own class (TIMEOUT) is not trusted from a process
+        # that then exited nonzero.
+        self.assertEqual(self._plain(self.FAIL, 3), self.UNAVAILABLE)
+
+    def test_inheriting_nonzero_exit_overrides_ok_true_and_keeps_payload_state(self):
+        self.assertEqual(self._inheriting(self.OK, 3),
+                         dict(self.UNAVAILABLE, payload_state="may_have_been_sent"))
+
+    def test_inheriting_nonzero_exit_overrides_ok_false_and_keeps_payload_state(self):
+        self.assertEqual(self._inheriting(self.FAIL, 3),
+                         dict(self.UNAVAILABLE, payload_state="may_have_been_sent"))
+
+    def test_plain_zero_exit_controls_pass_through(self):
+        self.assertEqual(self._plain(self.OK, 0), self.OK)
+        self.assertEqual(self._plain(self.FAIL, 0), self.FAIL)
+
+    def test_inheriting_zero_exit_controls_pass_through(self):
+        self.assertEqual(self._inheriting(self.OK, 0),
+                         dict(self.OK, payload_state="may_have_been_sent"))
+        self.assertEqual(self._inheriting(self.FAIL, 0),
+                         dict(self.FAIL, payload_state="may_have_been_sent"))
+
+    def test_plain_timeout_and_launch_failure_controls_unchanged(self):
+        with patch.object(self.mod, "ENGINE_EXE", Path(__file__)), \
+                patch.object(subprocess, "run",
+                             side_effect=subprocess.TimeoutExpired(["pbz-engine"], 1)):
+            self.assertEqual(self.mod.call("ping", {}),
+                             {"ok": False, "verb": "ping", "class": "TIMEOUT"})
+        with patch.object(self.mod, "ENGINE_EXE", Path(__file__)), \
+                patch.object(subprocess, "run", side_effect=OSError("spawn failure")):
+            self.assertEqual(self.mod.call("ping", {}), self.UNAVAILABLE)
+
+
 class JobContainmentTests(unittest.TestCase):
     """S01-3: a job-bound engine child is created suspended, assigned to the
     job, and only then resumed, so no engine code runs before containment.
@@ -7474,6 +8064,7 @@ class JobContainmentTests(unittest.TestCase):
         from unittest import mock
         events = []
         child = mock.Mock()
+        child.returncode = 0
         child._handle = self.HANDLE
         child.stdin = mock.Mock()
         child.stdin.close.side_effect = lambda: events.append("stdin_close")
@@ -7649,12 +8240,13 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep the temporary private_dir")
     args = ap.parse_args()
 
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "JobContainmentTests", "FinalizationTests"], module=sys.modules[__name__]))
-    if not scanner_tests.wasSuccessful():
-        return 1
+    # A scanner-suite failure must not hide the engine phases below: run
+    # them regardless (when the engine exists) and fold the scanner result
+    # into the final exit status.
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests"], module=sys.modules[__name__]))
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")
-        return 2
+        return 1 if not scanner_tests.wasSuccessful() else 2
     base = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "pbz"
     base.mkdir(parents=True, exist_ok=True)
     env = Env()
@@ -7664,7 +8256,7 @@ def main() -> int:
     _run_engine_phases(env, tmp, args, key_holder)
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
-    return 1 if failed else 0
+    return 1 if failed or not scanner_tests.wasSuccessful() else 0
 
 
 if __name__ == "__main__":

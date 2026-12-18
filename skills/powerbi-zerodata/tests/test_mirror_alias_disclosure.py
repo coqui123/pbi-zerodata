@@ -272,12 +272,26 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         _reset()
         return guard.check_shell(cmd, cwd)
 
-    def test_status_does_not_use_checked_hash(self):
+    def test_status_does_not_use_file_sha(self):
+        # Proven boundary: the status path (mirror_changes with the default
+        # checked=False) never calls the unchecked file_sha helper; it hashes
+        # through the alias-safe checked read. (The checked parameter itself
+        # is vestigial in production, so file_sha non-use is what is pinned.)
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
             handle.write("table T\n")
-        self._manifest(hashlib.sha256(open(self.mirror_file, "rb").read()).hexdigest())
-        changes = mirror.mirror_changes(self.ws, self.project, mirror.load_manifest(self.ws, self.project))
-        self.assertEqual(changes["changed"], [])
+        with open(self.mirror_file, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+        self._manifest(digest)
+        manifest = mirror.load_manifest(self.ws, self.project)
+        with patch("pbz.mirror.file_sha", side_effect=AssertionError("file_sha must not run")):
+            changes = mirror.mirror_changes(self.ws, self.project, manifest)
+            self.assertEqual(changes["changed"], [])
+            # Changed-file classification still works under the same ban.
+            with open(self.mirror_file, "w", encoding="utf-8") as handle:
+                handle.write("table U\n")
+            changes = mirror.mirror_changes(self.ws, self.project, manifest)
+        self.assertEqual(changes["changed"], [self.rel])
+        self.assertEqual(changes["deleted"], [])
 
     def test_checked_missing_never_calls_file_sha(self):
         self._manifest("0" * 64)

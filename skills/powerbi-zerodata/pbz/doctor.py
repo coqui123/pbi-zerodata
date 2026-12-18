@@ -410,6 +410,13 @@ _DIRECT_HOOK_HASHES = {
     "ee4de5dcf8d7fe076883ca2d255c45b5b033a1b4ca06d19b00275446042cf037",
     "a427efa6804910f486e6446dbc4b74752529acb63bd2a1abc9f0b9e84e9381e2", "af7031fcfdb49ac6b76276abfbbbc2c38567bcee84cb96de4416f9f147e6e176",
     "f31b8114f3a1e1c3964fc06e5c4b0917828dc2ed732d6dcbb51ffc33491443b3", "fa59be176f7bfacd06f7565e2e6762913c4b68d0ec580748308418c55a8e96ce",
+    # PKG-T2-04 shipped hooks, LF and CRLF (hosted Windows checkout) forms.
+    "526a1caba9a383ecda33ac147be527359c41b141f07574cb2ccb43c06bdb0906",  # base pre-commit LF
+    "4d2042b3fc75a705e121a135876751e7cdec00540dda54a78c6c75274407af94",  # base pre-commit CRLF
+    "ba9bfb9d68725cd4eb262b2ca602b0626ab4d495c914eb0e8b8d40e3dfdefde1",  # current pre-commit LF
+    "01c3264afcc9baa5772ac26af556cc436588a963719580e09ad0d137dfd6e61b",  # current pre-commit CRLF
+    "d2d2d7c95241d4cbfb46d24bf8cc689667bcb7f5a0677cd69cae8d35380671af",  # current pre-push LF
+    "bc17b3c8c70228940ecfbc23dd5a5a3498b412b8dd135ec71ec9dd1ee0c0e2cd",  # current pre-push CRLF
 }
 _DELEGATING_HOOK_HASHES = {
     "312d56134a146e8dc46c411e9dd66ca240aa853672e578b566783880ab980c16", "43d0e2266a64f8339fafc441a38a1b4789d66144857a29aecdd9466ba7a300ea",

@@ -2758,6 +2758,7 @@ with ExitStack() as stack:
         options = {"pass_fds": (1,)}
         verb = "snapshot-save"
         child = Mock()
+        child.returncode = 0
         with patch.object(engine, "ENGINE_EXE", sys.executable), \
              patch.object(engine.subprocess, "Popen", return_value=child) as start:
             for queries in ([{"id": "q1", "result": "SAVED"}], []):
