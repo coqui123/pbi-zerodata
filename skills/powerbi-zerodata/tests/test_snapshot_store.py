@@ -1,6 +1,7 @@
 """Snapshot store namespace layout, migration, idempotency, shape verification, and fallback tests."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -701,25 +702,56 @@ class SnapshotStoreTests(unittest.TestCase):
         (self.flat_snaps / "notes.txt").write_text("keep\n", encoding="utf-8")
         legacy_bytes = (self.flat_snaps / "different.json").read_bytes()
         notes_bytes = (self.flat_snaps / "notes.txt").read_bytes()
+        constant = copy.deepcopy(namespaced)
+        expected_doc = constant
+        # Narrow claim: this proves adapter-boundary selection only. The stand-in
+        # resolves the baseline from the payload it was handed; real-engine
+        # baseline selection needs Desktop/live and is Not run here.
         def fake_engine(verb, payload, **kwargs):
             if verb == "ping":
                 return self._ping()
             self.assertEqual(verb, "snapshot-compare")
+            self.assertEqual(set(payload), {"private_dir", "port", "name", "queries", "project_id"})
+            self.assertEqual(payload["name"], "different")
+            self.assertIsInstance(payload["private_dir"], str)
+            self.assertEqual(payload["private_dir"], self.ws.private)
+            self.assertEqual(payload["port"], 1)
             self.assertEqual(payload["project_id"], self.project_id)
-            baseline = self.snaps / "results" / (payload["name"] + ".json")
-            self.assertEqual(json.loads(baseline.read_bytes()), namespaced)
-            return self._echo(payload, {"ok": True, "queries": [{"id": "q1", "result": "SAME"}]})
+            self.assertEqual(payload["queries"], [{"id": "q1", "dax": "EVALUATE {1}", "keys": []}])
+            baseline = (Path(payload["private_dir"]) / "snapshots" / "projects" / payload["project_id"]
+                        / "results" / (payload["name"] + ".json"))
+            doc = json.loads(baseline.read_bytes())
+            self.assertEqual(doc["project_id"], payload["project_id"])
+            self.assertEqual(doc, expected_doc)
+            verdict = "SAME" if doc == constant else "DIFF"
+            return self._echo(payload, {"ok": True, "queries": [{"id": "q1", "result": verdict}]})
 
         with patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.checks.engine_call", side_effect=fake_engine) as engine, \
              patch("pbz.checks.spend", return_value=True):
             res = checks.snapshot(self.ws, None, "compare", "different", {"queries": [{"id": "q1", "dax": "EVALUATE {1}"}]})
-        self.assertTrue(res.get("ok"))
-        self.assertEqual(engine.call_count, 2)
-        self.assertEqual(engine.call_args_list[0].args, ("ping", {}))
-        self.assertEqual((self.flat_snaps / "different.json").read_bytes(), legacy_bytes)
-        self.assertEqual((self.flat_snaps / "notes.txt").read_bytes(), notes_bytes)
-        self.assertEqual(json.loads((self.snaps / "results" / "different.json").read_text("utf-8")), namespaced)
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res["verb"], "snapshot-compare")
+            self.assertEqual(res["queries"], [{"id": "q1", "result": "SAME"}])
+            self.assertEqual(engine.call_count, 2)
+            self.assertEqual(engine.call_args_list[0].args, ("ping", {}))
+            self.assertEqual((self.flat_snaps / "different.json").read_bytes(), legacy_bytes)
+            self.assertEqual((self.flat_snaps / "notes.txt").read_bytes(), notes_bytes)
+            self.assertEqual(json.loads((self.snaps / "results" / "different.json").read_text("utf-8")), constant)
+
+            rewritten = copy.deepcopy(constant)
+            rewritten["queries"]["q1"]["rows"] = ["bb"]
+            (self.snaps / "results" / "different.json").write_text(json.dumps(rewritten), encoding="utf-8")
+            rewritten_bytes = (self.snaps / "results" / "different.json").read_bytes()
+            expected_doc = rewritten
+            res = checks.snapshot(self.ws, None, "compare", "different", {"queries": [{"id": "q1", "dax": "EVALUATE {1}"}]})
+            self.assertTrue(res.get("ok"))
+            self.assertEqual(res["verb"], "snapshot-compare")
+            self.assertEqual(res["queries"], [{"id": "q1", "result": "DIFF"}])
+            self.assertEqual(engine.call_count, 4)
+            self.assertEqual((self.flat_snaps / "different.json").read_bytes(), legacy_bytes)
+            self.assertEqual((self.flat_snaps / "notes.txt").read_bytes(), notes_bytes)
+            self.assertEqual((self.snaps / "results" / "different.json").read_bytes(), rewritten_bytes)
 
     def test_adapter_save_writes_only_the_named_snapshot(self):
         # Adapter, not a live engine run. The stand-in writes only the namespaced result.
