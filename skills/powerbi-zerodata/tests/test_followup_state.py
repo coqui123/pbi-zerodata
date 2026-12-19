@@ -130,6 +130,25 @@ class FollowupStateTests(unittest.TestCase):
         self.assertEqual(kept["ledger"]["authored"], ["ab"])
         self.assertEqual(kept["ledger"]["constants"]["target"][0], {"h": "h1", "day": today})
 
+    def test_malformed_state_fields_refuse_before_migration(self):
+        today = dt.date.today().isoformat()
+        cases = [{"ledger": []}, {"ledger": None}, {"day": 1}, {"constants": []},
+                 {"constants": {"t": "hash"}}, {"constants": {"t": [1]}}, {"per_target": []}]
+        cases.extend({"per_target": {"t": value}} for value in (True, -1, 1.5, "1"))
+        cases.extend({"ledger": {"constants": {}, "authored": value}} for value in ({}, [1]))
+        cases.extend({"ledger": {"constants": value, "authored": []}} for value in (
+            [], {"t": {}}, {"t": [1]}, {"t": [{}]}, {"t": [{"h": 1}]}, {"t": [{"h": "a", "day": 1}]},
+        ))
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self._write_state(json.dumps({"day": today, **fields}))
+                before = _bytes(self.state)
+                with self.assertRaises(PbzError) as caught:
+                    checks._load_state(self.ws)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, checks._STATE_MALFORMED)
+                self.assertEqual(_bytes(self.state), before)
+
     def test_corrupt_state_is_refused_and_not_reset(self):
         bodies = [
             "{" + json.dumps({"note": SECRET}),

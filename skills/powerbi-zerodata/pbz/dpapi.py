@@ -130,7 +130,10 @@ def _refuse_link(path: str) -> None:
 def _read_key_file(path: str) -> bytes:
     _refuse_link(path)
     with open(path, "rb") as handle:
-        return unprotect(handle.read())
+        key = unprotect(handle.read())
+    if len(key) != 32:
+        raise OSError("workspace key is invalid")
+    return key
 
 
 def load_key(private_dir: str, create: bool = True) -> bytes:

@@ -9,6 +9,7 @@ import json
 import multiprocessing
 import time
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -102,6 +103,78 @@ class StateAtomicTests(unittest.TestCase):
         self.ws = Workspace(self.tmp.name)
         open(os.path.join(self.tmp.name, "Canary.pbip"), "w", encoding="utf-8").close()
         self.project = self.ws.project()
+
+    def test_save_state_refuses_swapped_private_directory(self):
+        private = Path(self.tmp.name, "private")
+        self.ws.private = str(private)
+        private.mkdir()
+        state = checks._load_state(self.ws)
+        target = private.with_name("other")
+        private.rename(target)
+        try:
+            private.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlink is unavailable")
+        with self.assertRaises(PbzError) as caught:
+            checks._save_state(self.ws, state)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(list(target.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "rename directory containing an open file")
+    def test_save_state_rechecks_private_after_sync(self):
+        private = Path(self.tmp.name, "private")
+        self.ws.private = str(private)
+        moved = private.with_name("moved")
+        sync = os.fsync
+
+        def swap(fd):
+            sync(fd)
+            private.rename(moved)
+            private.symlink_to(moved, target_is_directory=True)
+
+        with patch.object(os, "fsync", side_effect=swap), self.assertRaises(PbzError) as caught:
+            checks._save_state(self.ws, {"probes": 1})
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertFalse((moved / "state.json").exists())
+
+    def test_save_state_refuses_leaf_swapped_after_sync(self):
+        self.ws.private = os.path.join(self.tmp.name, "private")
+        path = Path(checks._state_path(self.ws))
+        target = Path(self.tmp.name, "other")
+        target.write_bytes(b"original")
+        sync = os.fsync
+
+        def swap(fd):
+            sync(fd)
+            try:
+                path.symlink_to(target)
+            except OSError:
+                self.skipTest("file symlink is unavailable")
+
+        with patch.object(os, "fsync", side_effect=swap), self.assertRaises(PbzError) as caught:
+            checks._save_state(self.ws, {"probes": 1})
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_bytes(), b"original")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory sync")
+    def test_spend_survives_post_replace_directory_sync_failure(self):
+        self.ws.private = os.path.join(self.tmp.name, "private")
+        path = Path(checks._state_path(self.ws))
+        sync = os.fsync
+        attempts = []
+
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and path.exists():
+                self.assertTrue(os.path.samestat(os.fstat(fd), path.parent.stat()))
+                attempts.append(json.loads(path.read_bytes())["probes"])
+                raise OSError(errno.EIO, "directory sync failed")
+            return sync(fd)
+
+        with patch.object(os, "fsync", side_effect=fail_directory_sync):
+            self.assertTrue(checks.spend(self.ws, "probes"))
+        self.assertEqual(checks._load_state(self.ws)["probes"], 1)
+        self.assertEqual(attempts, [1])
 
     def _allocation_projects(self):
         private = os.path.join(self.tmp.name, "private")

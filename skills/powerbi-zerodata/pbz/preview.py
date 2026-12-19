@@ -121,9 +121,29 @@ def _contract(spec, mirror: Path) -> dict:
     return out
 
 
+def _obj(parent, key):
+    if not isinstance(parent, dict):
+        raise PbzError("BAD_JSON", "preview requires JSON objects")
+    value = parent.get(key, {})
+    if not isinstance(value, dict):
+        raise PbzError("BAD_JSON", "preview requires JSON objects")
+    return value
+
+
+def _list(parent, key):
+    if not isinstance(parent, dict):
+        raise PbzError("BAD_JSON", "preview requires JSON objects")
+    value = parent.get(key, [])
+    if not isinstance(value, list):
+        raise PbzError("BAD_JSON", "preview requires JSON arrays")
+    return value
+
+
 def _literal(obj):
     if isinstance(obj, dict):
-        raw = obj.get("expr", {}).get("Literal", {}).get("Value")
+        expr = _obj(obj, "expr")
+        literal = _obj(expr, "Literal")
+        raw = literal.get("Value")
         if isinstance(raw, str):
             if raw.startswith("'") and raw.endswith("'"):
                 return raw[1:-1].replace("''", "'")
@@ -141,12 +161,18 @@ def _font(value, default=9.0):
 
 
 def _formatting(obj, name):
-    visual = obj.get("visual", {})
+    visual = _obj(obj, "visual")
     result = {}
     for section in ("objects", "visualContainerObjects"):
-        for item in visual.get(section, {}).get(name, []):
-            if not item.get("selector") or item.get("selector", {}).get("id") == "default":
-                result.update(item.get("properties", {}))
+        entries = _obj(visual, section)
+        for item in _list(entries, name):
+            if not isinstance(item, dict):
+                raise PbzError("BAD_JSON", "preview requires JSON objects")
+            selector = item.get("selector")
+            if selector is not None and not isinstance(selector, dict):
+                raise PbzError("BAD_JSON", "preview requires JSON objects")
+            if not selector or selector.get("id") == "default":
+                result.update(_obj(item, "properties"))
     return result
 
 
@@ -161,12 +187,19 @@ def _font_and_length(obj, kind):
             lengths.append(len(raw))
             font = _font(title.get("fontSize"), font)
     if kind == "textbox":
-        for item in obj.get("visual", {}).get("objects", {}).get("general", []):
-            for paragraph in item.get("properties", {}).get("paragraphs", []):
-                runs = paragraph.get("textRuns", [])
-                lengths.append(sum(len(str(run.get("value", ""))) for run in runs))
+        visual = _obj(obj, "visual")
+        objects = _obj(visual, "objects")
+        for item in _list(objects, "general"):
+            props = _obj(item, "properties")
+            for paragraph in _list(props, "paragraphs"):
+                runs = _list(paragraph, "textRuns")
+                lengths.append(0)
                 for run in runs:
-                    font = max(1.0, _font(run.get("textStyle", {}).get("fontSize"), font))
+                    if not isinstance(run, dict):
+                        raise PbzError("BAD_JSON", "preview requires JSON objects")
+                    lengths[-1] += len(str(run.get("value", "")))
+                    style = _obj(run, "textStyle")
+                    font = max(1.0, _font(style.get("fontSize"), font))
     elif kind in CONTROL_TYPES:
         text = _formatting(obj, "text")
         font = _font(text.get("fontSize"), font)
@@ -178,7 +211,7 @@ def _font_and_length(obj, kind):
 
 def _hex_color(value, default):
     if isinstance(value, dict):
-        value = value.get('solid', {}).get('color')
+        value = _obj(value, 'solid').get('color')
     value = _literal(value)
     return value if isinstance(value, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', value) else default
 
@@ -335,8 +368,11 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
                     files.append(file)
         for file in sorted(files):
             visual = _read(file, mirror)
-            pos = visual.get('position', {})
-            kind = visual.get('visual', {}).get('visualType', 'group' if 'visualGroup' in visual else 'unknown')
+            pos = _obj(visual, 'position')
+            visual_obj = _obj(visual, 'visual')
+            kind = visual_obj.get('visualType', 'group' if 'visualGroup' in visual else 'unknown')
+            if 'visualType' in visual_obj and not isinstance(kind, str):
+                raise PbzError("BAD_JSON", "preview requires visualType to be a string")
             font, length = _font_and_length(visual, kind)
             visuals.append({'id': file.parent.name, 'kind': kind, 'box': tuple(_number(pos.get(k)) for k in ('x','y','width','height')),
                             'z': _number(pos.get('z')), 'font': font, 'length': length, 'hidden': visual.get('isHidden') is True,
@@ -345,8 +381,8 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
         current = []
         def finding(code, severity='warning', **extra):
             current.append({'code': code, 'severity': severity, 'page': pid, **extra})
-        if background is None and any(_literal(x.get('properties', {}).get('image')) is not None or 'image' in x.get('properties', {})
-               for key in ('background','outspace') for x in obj.get('objects', {}).get(key, [])):
+        if background is None and any(_literal(_obj(x, 'properties').get('image')) is not None or 'image' in _obj(x, 'properties')
+               for key in ('background','outspace') for x in _list(_obj(obj, 'objects'), key)):
             finding('BACKGROUND_ASSET_WITHHELD')
         allowed = {frozenset(pair) for pair in contract.get('allow_overlaps', [])}
         live = [v for v in visuals if not v['hidden'] and v['kind'] != 'group']

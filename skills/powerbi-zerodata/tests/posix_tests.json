@@ -15,6 +15,8 @@
     "test_pbz_state_atomic.StateAtomicTests.test_allocator_path_swapped_during_acquisition_refused",
     "test_pbz_state_atomic.StateAtomicTests.test_allocator_posix_deadline",
     "test_pbz_state_atomic.StateAtomicTests.test_allocator_replaced_path_refused",
+    "test_pbz_state_atomic.StateAtomicTests.test_save_state_rechecks_private_after_sync",
+    "test_pbz_state_atomic.StateAtomicTests.test_spend_survives_post_replace_directory_sync_failure",
     "test_snapshot_store.SnapshotPairPublicationTests.test_case_10_denied_lock_open_refuses_reader",
     "test_snapshot_store.SnapshotPairPublicationTests.test_case_10_denied_reader_refuses_while_live_writer_holds_name",
     "test_snapshot_store.SnapshotPairPublicationTests.test_case_10_flock_enolck_falls_through_both_open_modes",

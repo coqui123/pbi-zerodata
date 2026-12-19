@@ -2899,11 +2899,57 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertTrue(dirty)
         self.assertEqual(reason, "DIRTY_WORKSPACE")
 
+    def test_late_workspace_changes_downgrade_ci(self):
+        sha = "a" * 40
+        for final_sha, final_dirty, expected in (
+            ("b" * 40, (False, None), (None, "DIFF_INDEX_FAILED")),
+            (sha, (True, "DIRTY_WORKSPACE"), (True, "DIRTY_WORKSPACE")),
+            (sha, (None, "DIFF_INDEX_FAILED"), (None, "DIFF_INDEX_FAILED")),
+        ):
+            with self.subTest(head=final_sha, dirty=final_dirty), \
+                    patch.object(doctor, "_find_repo_root", return_value=self.test_root), \
+                    patch.object(doctor, "_run_git", return_value=(1, "")), \
+                    patch.object(doctor, "get_desktop_evidence", return_value=(True, None)) as evidence, \
+                    patch.object(doctor, "get_head_sha", side_effect=lambda root: (final_sha if evidence.called else sha, None)), \
+                    patch.object(doctor, "get_dirty_status", side_effect=lambda root: final_dirty if evidence.called else (False, None)):
+                out = doctor.cmd_doctor_ci(ws_path=self.test_root, offline=True)
+                ci = out["ci"]
+                self.assertEqual(ci["sha"], sha)
+                self.assertEqual((ci["dirty"], ci["dirty_reason"]), expected)
+                self.assertEqual(out["status"], "INCOMPLETE")
+
+    def test_report_schema_requires_integer_one(self):
+        sha = "a" * 40
+        serial = self._windows_serial_body(sha, {})
+        posix = self._posix_report_doc()
+        ids = [row["id"] for row in posix["tests"]]
+        for schema in (True, 1.0):
+            with self.subTest(schema=schema, lane="serial"):
+                got = doctor._serial_skip_status(dict(serial, schema=schema), self.test_root,
+                                                 {}, 0, sha, "windows", None)
+                self.assertEqual((got["status"], got["reason"]), ("mismatch", "PARSE_ERROR"))
+            with self.subTest(schema=schema, lane="posix"):
+                got = doctor.posix_exemption_status(dict(posix, schema=schema), ids)
+                self.assertEqual(got, {"status": "unknown", "reason": "PARSE_ERROR", "lane": None})
+
+    def test_hook_resolve_failure_is_unknown(self):
+        hook = self.test_root / "pre-push"
+        hook.write_bytes(b"synthetic")
+        hook.chmod(0o755)
+        for error in (OSError, RuntimeError):
+            for delegated in (False, True):
+                resolutions = [hook, error()] if delegated else [error()]
+                with self.subTest(error=error, delegated=delegated), \
+                        patch.object(doctor, "_run_git", return_value=(0, hook.name)), \
+                        patch.object(doctor, "_check_hook_content", return_value="delegating"), \
+                        patch.object(Path, "resolve", side_effect=resolutions):
+                    self.assertEqual(doctor.get_hook_mode(self.test_root), "unknown")
+
     def test_head_move_during_dirty_check_is_not_clean(self):
         """A clean tree at a later HEAD does not clear the captured commit."""
         first = "a" * 40
         second = "b" * 40
-        with patch.object(doctor, "get_head_sha", side_effect=[(first, None), (second, None)]), \
+        with patch.object(doctor, "get_head_sha", side_effect=[(first, None), (second, None), (second, None)]), \
              patch.object(doctor, "get_dirty_status", return_value=(False, None)), \
              patch.object(doctor, "_find_repo_root", return_value=self.test_root):
             out = doctor.cmd_doctor_ci(ws_path=self.test_root, offline=True)
@@ -4159,7 +4205,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         sk = result["ci"]["skips"]
         self.assertEqual(sk["status"], "match")
         self.assertIsNone(sk["reason"])
-        self.assertEqual(sk["approved_count"], 48)
+        self.assertEqual(sk["approved_count"], 50)
 
     def test_windows_serial_report_posix_only_match_is_content_mismatch(self):
         """Public CLI: a Windows serial report matching only the empty POSIX baseline mismatches on Windows content."""

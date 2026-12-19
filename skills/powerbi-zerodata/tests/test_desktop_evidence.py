@@ -388,6 +388,30 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(records,[5,3,3])
         self.assertEqual(clock.sleeps,[])
 
+    def test_malformed_port_file_falls_back_to_tcp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            process = json.dumps([{'ProcessId': 456, 'ParentProcessId': 123,
+                                   'CommandLine': f'msmdsrv.exe -s "{folder}"'}])
+            for raw in (b'12x34', b'0', b'65536', b'000099'):
+                with self.subTest(raw=raw), patch.object(desktop, '_ps', side_effect=[process, '77']) as ps:
+                    Path(folder, 'msmdsrv.port.txt').write_bytes(raw)
+                    self.assertEqual(desktop.engine_port(123), 77)
+                    self.assertIn('Get-NetTCPConnection', ps.call_args.args[0])
+
+    def test_tcp_requires_one_distinct_valid_port(self):
+        process = json.dumps([{'ProcessId': 456, 'ParentProcessId': 123}])
+        for ports, expected in (('99\n100', None), ('99\n99', 99), ('0\n99\n65536', 99)):
+            with self.subTest(ports=ports), patch.object(desktop, '_ps', side_effect=[process, ports]):
+                self.assertEqual(desktop.engine_port(123), expected)
+
+    def test_require_port_non_string_class_is_closed(self):
+        with patch.object(desktop, 'find_instance', return_value=self.inst), \
+                patch.object(desktop, 'engine_port', return_value=99), \
+                patch.object(desktop, 'engine_call', return_value={'ok': False, 'class': []}), \
+                self.assertRaises(PbzError) as caught:
+            desktop.require_port(self.project)
+        self.assertEqual(caught.exception.code, 'ENGINE_UNAVAILABLE')
+
     def test_engine_port_fallback_query_is_deadline_capped(self):
         records=[]
         engine_timeouts=[]
@@ -733,12 +757,29 @@ class EvidenceTests(unittest.TestCase):
             "results": [{"id": "a", "status": "MATCH"}, {"id": "b", "status": "EXPLODED"}],
         })
         self.assertIsNotNone(got)
-        self.assertEqual(got[1]["counts"].get("OTHER"), 1)
+        self.assertEqual(got[1]["counts"].get("UNKNOWN"), 1)
         rev = "m" + "cd" * 6
         self.assertFalse(evidence.static_proof_ok(
             [{"stage": "STATIC_CONTRACT", "scope": "interactions", "mirror_rev": rev,
               "summary": got[1]}],
             mirror_rev=rev, spec_digest=digest))
+
+    def test_unknown_interaction_status_round_trip(self):
+        with tempfile.TemporaryDirectory() as root:
+            ws = SimpleNamespace(root=root, pbz_dir=os.path.join(root, '.pbz'),
+                                 private=os.path.join(root, 'private'))
+            project = SimpleNamespace(name='Synthetic')
+            with patch.object(evidence, 'mirror_rev', return_value='m' + 'ab' * 6), \
+                    patch.object(evidence, 'real_rev', return_value='r' + 'cd' * 6), \
+                    patch.object(evidence.dpapi, 'load_key', return_value=b'x' * 32):
+                evidence.record(ws, project, 'interactions', None, {
+                    'stage': 'STATIC_CONTRACT', 'spec_digest': 's' + 'ab' * 6,
+                    'results': [{'id': 'a', 'status': 'EXPLODED'}],
+                })
+                entries, skipped = evidence._load_entries(ws, project)
+            self.assertEqual(skipped, 0)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]['summary']['counts'], {'UNKNOWN': 1})
 
     def test_unknown_edits_are_not_current(self):
         row = {"mirror_rev": "m", "real_rev": "r"}

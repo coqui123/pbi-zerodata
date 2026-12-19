@@ -306,9 +306,10 @@ def evaluate(ws, project, entry: dict, force: bool = False, names: set[str] | No
         try:
             with open(cpath, encoding="utf-8") as f:
                 cached = json.load(f)
-            if cached.get("sig") == f"{sig}|{nh}":
+            if (isinstance(cached, dict) and cached.get("sig") == f"{sig}|{nh}"
+                    and _valid_cached_result(cached.get("result"))):
                 return cached["result"]
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     if sig == "missing":
         return {"status": "missing", "coverage": "none", "refs": [], "gaps": {}, "binding": {}}
@@ -335,6 +336,27 @@ def evaluate(ws, project, entry: dict, force: bool = False, names: set[str] | No
             except OSError:
                 pass
     return res
+
+
+def _valid_cached_result(value) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if "refs" not in value:
+        return False
+    refs = value["refs"]
+    if not isinstance(refs, list) or any(not isinstance(row, dict) or any(
+            key in row and not isinstance(row[key], str) for key in ("k", "t", "n", "l", "v")) for row in refs):
+        return False
+    if any(key in value and not isinstance(value[key], dict) for key in ("gaps", "binding")):
+        return False
+    if any(key in value and not isinstance(value[key], str) for key in ("status", "coverage")):
+        return False
+    if "known" in value and (not isinstance(value["known"], list) or
+                             any(not isinstance(row, dict) for row in value["known"])):
+        return False
+    if "report_names" in value and not isinstance(value["report_names"], list):
+        return False
+    return True
 
 
 def _dedupe(refs: list[dict]) -> list[dict]:

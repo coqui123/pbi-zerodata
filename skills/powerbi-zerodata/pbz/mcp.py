@@ -823,6 +823,16 @@ def call_tool(name: str, args: dict, workspace: str | None, project: str | None,
     if not text:  # stderr can echo inputs: never forward it
         err = "BAD_ARGUMENTS" if code == 2 else "INTERNAL_ERROR"
         return _operation_error(tool, err, detail=f"see the {name} tool's input schema")
+
+    def reject_constant(_value):
+        raise ValueError
+
+    try:
+        payload = json.loads(text, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        return _operation_error(tool, "INTERNAL_ERROR")
+    if not isinstance(payload, dict):
+        return _operation_error(tool, "INTERNAL_ERROR")
     result = {"content": [{"type": "text", "text": text}], "isError": code != 0}
     return _wire_response({"jsonrpc": "2.0", "id": 0, "result": result}, tool)["result"]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -288,6 +289,17 @@ def _bounded_int(val: str, min_val: int = 1, max_val: int = 3600) -> int:
         raise argparse.ArgumentTypeError("expected an integer") from None
     if n < min_val or n > max_val:
         raise argparse.ArgumentTypeError(f"value must be between {min_val} and {max_val}") from None
+    return n
+
+
+def _bounded_float(val: str, min_val: float = 0.0, max_val: float | None = None) -> float:
+    try:
+        n = float(val)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number") from None
+    if not math.isfinite(n) or n < min_val or (max_val is not None and n > max_val):
+        limit = f" and at most {max_val}" if max_val is not None else ""
+        raise argparse.ArgumentTypeError(f"value must be at least {min_val}{limit}") from None
     return n
 
 
@@ -580,7 +592,7 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     p.add_argument("--import-rules", help="custom rules file; separate from the --rules overlay")
     _ci_arguments(p)
     p = sub.add_parser("similar", help="duplicate and near-duplicate measures, or structural overlap of projects")
-    p.add_argument("--threshold", type=float, default=0.80)
+    p.add_argument("--threshold", type=lambda v: _bounded_float(v, 0.0, 1.0), default=0.80)
     p.add_argument("--max", type=int, default=100)
     p.add_argument("--models", action="append", default=[], metavar="PROJECT",
                    help="compare these projects in the workspace (repeatable)")
@@ -858,7 +870,7 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     p.add_argument("--measure", action="append", default=[], help="[Measure] (repeatable)")
     p.add_argument("--by", action="append", default=[], help="'Table'[Column] grouping (repeatable)")
     p.add_argument("--replace", action="store_true")
-    p.add_argument("--tol", type=float, default=1e-9, help="relative float tolerance")
+    p.add_argument("--tol", type=lambda v: _bounded_float(v), default=1e-9, help="relative float tolerance")
     p = sub.add_parser("format", help="format DAX (measures, calculated columns, calculation items), token-safe")
     p.add_argument("target", nargs="?", help="one measure or column name (default: all)")
     p.add_argument("--apply", action="store_true", help="write the formatting (default: check only)")
@@ -910,7 +922,7 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     p.add_argument("--seconds", type=lambda v: _bounded_int(v, 1, 3600), default=5, help="polling interval in seconds (1 to 3600, default: 5)")
     p = sub.add_parser("perf", help="performance bands for a DAX query (no durations)")
     p.add_argument("--dax", required=True, help="DAX query")
-    p.add_argument("--runs", type=int, default=1, help="1 to 20")
+    p.add_argument("--runs", type=lambda v: _bounded_int(v, 1, 20), default=1, help="1 to 20")
     p.add_argument("--baseline")
     p.add_argument("--action", choices=["save", "compare"])
     p = sub.add_parser("perf-import", help="Performance Analyzer file as duration bands")

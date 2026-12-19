@@ -11,7 +11,7 @@ STATUSES = ("supported", "static_only", "approximate", "unavailable", "unknown",
 
 def matrix() -> dict:
     """Feature statuses only. `interaction` (a metadata edit) is not `interactions` (a contract check)."""
-    validator = "available" if os.path.exists(REPORT_AUTHOR) else "unavailable"
+    validator = "available" if os.path.isfile(REPORT_AUTHOR) else "unavailable"
     features = {
         "native_interactions": {"status": "unavailable", "source": "interactiontest"},
         "interactions": {"status": "static_only", "source": "interactiontest"},

@@ -70,6 +70,18 @@ class _EnumerationWatch:
         yield from self._walk(top, *args, **kwargs)
 
 
+class _FakeClassifier:
+    """An indexed classifier stand-in: `key` is set and free_text returns
+    the given spans verbatim and in the given order, whatever the text."""
+    key = b"synthetic-key"
+
+    def __init__(self, spans):
+        self.spans = spans
+
+    def free_text(self, text, numbers=False):
+        return list(self.spans)
+
+
 class MemscrubAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -85,6 +97,36 @@ class MemscrubAtomicTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("spent 1000 hours\n")
         policy.save(self.ws, {**policy.DEFAULT, "memory_dirs": [self.notes]})
+
+    def test_invalid_utf8_is_opaque_and_writes_nothing(self):
+        with open(self.b, "wb") as f:
+            f.write(b"private-note\xff")
+        with self.assertRaises(PbzError) as caught:
+            memscrub.run(self.ws, None, self.notes, apply=True, human=True)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(caught.exception.detail, "memory file is outside approved roots")
+        self.assertTrue(caught.exception.__suppress_context__)
+        for path, expected in ((self.a, b"spent 1000 hours\n"), (self.b, b"private-note\xff")):
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), expected)
+
+    def test_descending_overlapping_spans_hide_full_union(self):
+        clf = _FakeClassifier([(14, 16, "de"), (6, 12, "efghij"), (2, 8, "abcdef")])
+        self.assertEqual(memscrub.scrub_text(">>abcdefghij--de!", clf),
+                         (">>[name]--[name]!", 2))
+
+    def test_clamped_adjacent_spans_stay_separate(self):
+        clf = _FakeClassifier([(-3, 2, "ab"), (2, 9, "cd"), (10, 12, "ef")])
+        self.assertEqual(memscrub.scrub_text("abcd", clf), ("[name][name]", 2))
+
+    def test_malformed_classifier_spans_refused(self):
+        for span in ((True, 3, "bc"), (0, False, "a"), ("0", 2, "ab"),
+                     (0, 2.5, "ab"), (0, 2), (0, 2, None)):
+            with self.subTest(span=span):
+                with self.assertRaises(PbzError) as caught:
+                    memscrub.scrub_text("abcd", _FakeClassifier([span]))
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "classifier spans are malformed")
 
     def test_nonhuman_apply_writes_nothing(self):
         before = {p: open(p, "rb").read() for p in (self.a, self.b)}

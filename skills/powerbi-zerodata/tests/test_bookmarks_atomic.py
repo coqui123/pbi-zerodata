@@ -182,6 +182,44 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertIn(shown["name"] + ".bookmark.json", {Path(path).name for path in after})
         self.assertIn(sibling["name"] + ".bookmark.json", {Path(path).name for path in after})
 
+    def test_invalid_items_refused_before_writing(self):
+        for items in ({}, "bad", [{"name": "group"}, 1]):
+            with self.subTest(items=items):
+                ws, project = self._project(meta=json.dumps({"items": items}))
+                before = _bytes(ws.mirror)
+                with self.assertRaises(PbzError) as caught:
+                    bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_null_items_accepts_new_bookmark(self):
+        ws, project = self._project(meta='{"items": null, "extra": 1}')
+        added = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        self.assertEqual(bookmarks._meta(project)[1], {"items": [{"name": added["name"]}], "extra": 1})
+
+    def test_listing_skips_non_object_bookmarks(self):
+        ws, project = self._project()
+        for name, value in (("bad", []), ("good", {"displayName": "Shown"})):
+            _write(os.path.join(bookmarks._bdir(project), name + ".bookmark.json"), json.dumps(value))
+        self.assertEqual([b["name"] for b in bookmarks.list_(ws, project)["bookmarks"]], ["good"])
+        self.assertEqual(bookmarks.find(project, "Shown"), "good")
+
+    def test_listing_ignores_malformed_nested_nodes(self):
+        ws, project = self._project()
+        hidden = {"singleVisual": {"display": {"mode": "hidden"}}}
+        for extra in ({"options": 1}, {"explorationState": 1}, {"explorationState": {"sections": 1}},
+                      {"section": 1}, {"section": {"visualContainers": 1}}, {"container": 1},
+                      {"container": {"singleVisual": 1}}, {"container": {"singleVisual": {"display": 1}}}):
+            with self.subTest(extra=extra):
+                visuals = {"v1": hidden, "bad": extra.get("container", {})}
+                sections = {"p1": {"visualContainers": visuals}, "bad": extra.get("section", {})}
+                data = {"explorationState": extra.get("explorationState", {"sections": sections}),
+                        "options": extra.get("options", {})}
+                _write(os.path.join(bookmarks._bdir(project), "one.bookmark.json"), json.dumps(data))
+                row, = bookmarks.list_(ws, project)["bookmarks"]
+                self.assertEqual(row["hidden_visuals"], 0 if "explorationState" in extra else 1)
+                self.assertTrue(row["captures_data"])
+
     def test_malformed_meta_refuses(self):
         ws, project = self._project(meta="{")
         before = _bytes(ws.mirror)
