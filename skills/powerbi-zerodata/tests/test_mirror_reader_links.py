@@ -3,10 +3,15 @@ Run: python tests/test_mirror_reader_links.py
 """
 from __future__ import annotations
 
+import ast
+import collections
 import errno
+import io
 import os
 import sys
 import tempfile
+import textwrap
+import tokenize
 import unittest
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -87,21 +92,966 @@ GATED = {
 }
 
 
+_FLAGGED_NAMES = frozenset({"open", "fdopen", "read_text", "read_bytes"})
+_FLAGGED_ATTRS = frozenset({"open", "fdopen", "read_text", "read_bytes"})
+_CHECKED = frozenset({"read_text_checked", "read_definition_text", "read_checked", "open_mirror_file_readonly"})
+_WRITE_MODES = frozenset({"w", "wb", "a", "ab", "x", "xb"})
+_MODE_CHARS = frozenset("rwxab+t")
+_MODULE_RECEIVERS = frozenset({"builtins", "codecs", "io", "os"})
+_PATH_CTORS = frozenset({"Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"})
+
+
+def _new_scope(kind, chain=()):
+    return {"kind": kind, "imports": {}, "bound": set(), "modules": set(), "paths": set(), "pathmods": set(), "invalidated": set(),
+            "globals": set(), "nonlocals": set(), "chain": tuple(chain)}
+
+
+def _apply_imports(scope, node):
+    """Record import bindings; a flagged mapping is never downgraded to clean."""
+    if isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            if alias.name == "*":
+                for flagged in _FLAGGED_NAMES:
+                    scope["imports"][flagged] = flagged
+                for local, original in list(scope["imports"].items()):
+                    if original is None:
+                        scope["imports"][local] = local
+                scope["paths"].clear()
+                scope["pathmods"].clear()
+                continue
+            local = alias.asname or alias.name
+            scope["paths"].discard(local)
+            scope["pathmods"].discard(local)
+            if node.module == "pathlib" and node.level == 0 and alias.name in _PATH_CTORS:
+                scope["paths"].add(local)
+                scope["bound"].add(local)
+            elif alias.name in _FLAGGED_NAMES:
+                scope["imports"][local] = alias.name
+            elif alias.name in _CHECKED:
+                if scope["imports"].get(local) == "<deleted-seed>":
+                    scope["imports"][local] = None
+                else:
+                    scope["imports"].setdefault(local, None)
+            else:
+                scope["bound"].add(local)
+                if scope["imports"].get(local, "<absent>") is None:
+                    scope["imports"][local] = local
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".")[0]
+            scope["paths"].discard(local)
+            scope["pathmods"].discard(local)
+            scope["modules"].add(local)
+            scope["bound"].add(local)
+            if scope["imports"].get(local, "<absent>") is None:
+                scope["imports"][local] = local
+            if alias.name == "pathlib":
+                scope["pathmods"].add(local)
+
+
+
+def _pattern_names(node):
+    names = []
+    for n in ast.walk(node):
+        if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            names.append(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.append(n.rest)
+    return names
+
+def _collect_function_scope(node):
+    """Static bindings of a function scope (Python locals are scope-wide)."""
+    scope = _new_scope("function")
+    args = node.args
+    for arg in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]:
+        if arg is not None:
+            scope["bound"].add(arg.arg); scope.setdefault("shadowed", set()).add(arg.arg)
+    stack = list(node.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope["bound"].add(n.name)
+            scope.setdefault("shadowed", set()).add(n.name)
+            continue
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            _apply_imports(scope, n)
+            for alias in n.names:
+                local = alias.asname or alias.name.split(".")[0]
+                trusted = (isinstance(n, ast.ImportFrom) and n.module == "pathlib" and n.level == 0
+                           and alias.name in _PATH_CTORS) or (isinstance(n, ast.Import) and alias.name == "pathlib")
+                if not trusted and alias.name not in _CHECKED:
+                    scope.setdefault("shadowed", set()).add(local)
+        elif isinstance(n, ast.Global):
+            scope["globals"].update(n.names)
+        elif isinstance(n, ast.Nonlocal):
+            scope["nonlocals"].update(n.names)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            scope["bound"].add(n.id)
+            scope.setdefault("shadowed", set()).add(n.id)
+            if isinstance(n.ctx, ast.Store):
+                scope.setdefault("stored", set()).add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            scope["bound"].add(n.name)
+            scope.setdefault("shadowed", set()).add(n.name)
+        for pname in _pattern_names(n) if isinstance(n, ast.Match) else ():
+            scope["bound"].add(pname)
+            scope.setdefault("shadowed", set()).add(pname)
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(n))
+    for name in scope.get("shadowed", ()):
+        if scope["imports"].get(name, "<absent>") is None:
+            scope["imports"][name] = name
+    scope["paths"] -= scope.get("shadowed", set())
+    scope["pathmods"] -= scope.get("shadowed", set())
+    for name in scope["globals"] | scope["nonlocals"]:
+        if scope["imports"].get(name, "<absent>") is None:
+            del scope["imports"][name]
+    return scope
+
+
+def _resolve(name, scopes):
+    """Flagged original a name refers to at this point, or None."""
+    if any(name in sc.get("invalidated", ()) for sc in scopes):
+        return name
+    skip_to_module = False
+    skip_local = False
+    for depth, scope in enumerate(reversed(scopes)):
+        if scope["kind"] == "class" and depth:
+            continue
+        if skip_to_module and scope["kind"] != "module":
+            continue
+        if skip_local and scope["kind"] == "function" and depth == 0:
+            continue
+        if name in scope["globals"] or name in scope["nonlocals"]:
+            if scope["imports"].get(name) is not None:
+                return scope["imports"][name]
+            if name in scope["globals"]:
+                skip_to_module = True
+            else:
+                skip_local = True
+            continue
+        if name in scope["imports"]:
+            value = scope["imports"][name]
+            if value in ("<deleted>", "<deleted-seed>"):
+                if scope["kind"] == "module":
+                    return name if name in _FLAGGED_NAMES else None
+                continue
+            return value
+        if name in scope["bound"]:
+            if name in _FLAGGED_NAMES or (name in _CHECKED and scope["kind"] == "function") or any(
+                    sc["imports"].get(name, "<absent>") is None for sc in scopes):
+                return name
+            return None
+    return name if name in _FLAGGED_NAMES else None
+
+
+def _receiver_root(node):
+    """Root Name id of an Attribute chain, or None if it bottoms out elsewhere."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _is_module_receiver(name, scopes):
+    return name in _MODULE_RECEIVERS or any(name in s["modules"] for s in scopes)
+
+
+def _mode_flagged(call, index):
+    if any(isinstance(a, ast.Starred) for a in call.args[:index + 1]):
+        return True
+    mode = next((k.value for k in call.keywords if k.arg == "mode"), None)
+    if mode is None and len(call.args) > index:
+        mode = call.args[index]
+    if mode is None:
+        return True
+    return not (isinstance(mode, ast.Constant) and mode.value in _WRITE_MODES)
+
+
+def _looks_like_mode(node):
+    return (isinstance(node, ast.Constant) and isinstance(node.value, str) and bool(node.value)
+            and set(node.value) <= _MODE_CHARS)
+
+
+def _provenance(name, scopes, key):
+    if any(name in scope.get("invalidated", ()) for scope in scopes):
+        return False
+    for depth, scope in enumerate(reversed(scopes)):
+        if scope["kind"] == "class" and depth:
+            continue
+        if name in scope.get("invalidated", ()):
+            return False
+        if name in scope[key]:
+            return True
+        if name in scope["bound"] or name in scope["imports"]:
+            return False
+    return False
+
+
+def _call_callee(call, scopes):
+    """Callee label if this call is a flaggable read, else None."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        original = _resolve(func.id, scopes)
+        if original is None:
+            return None
+        if original in ("open", "fdopen") and not _mode_flagged(call, 1):
+            return None
+        return func.id
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr in _CHECKED:
+        root = _receiver_root(func.value)
+        if root is None or any(func.attr in sc.get("invalidated", ()) or root in sc.get("stored", ())
+                               or root in sc.get("invalidated", ()) for sc in scopes):
+            return f"{root or ''}.{func.attr}"
+        return None
+    if func.attr not in _FLAGGED_ATTRS:
+        if any(func.attr in sc.get("invalidated", ()) for sc in scopes):
+            receiver = func.value.id if isinstance(func.value, ast.Name) else ""
+            return f"{receiver}.{func.attr}"
+        return None
+    receiver = func.value.id if isinstance(func.value, ast.Name) else ""
+    callee = f"{receiver}.{func.attr}"
+    if func.attr in ("read_text", "read_bytes") or (func.attr == "open" and receiver == "os"):
+        return callee
+    if func.attr == "fdopen" or _is_module_receiver(receiver, scopes):
+        index = 1
+    elif isinstance(func.value, ast.Call) and (
+            (isinstance(func.value.func, ast.Name)
+             and _provenance(func.value.func.id, scopes, "paths"))
+            or (isinstance(func.value.func, ast.Attribute)
+                and func.value.func.attr in _PATH_CTORS
+                and isinstance(func.value.func.value, ast.Name)
+                and _provenance(func.value.func.value.id, scopes, "pathmods"))):
+        index = 0 if call.args and _looks_like_mode(call.args[0]) else 1
+    else:
+        index = 1
+    return callee if _mode_flagged(call, index) else None
+
+
+def _reader_hits(text: str) -> list[tuple]:
+    """(qualified_function, callee, discriminator, lineno, marker_exempted) per unchecked read.
+
+    Trust contract: a checked attribute is trusted only on an untainted Name
+    or a dotted chain rooted at an untainted Name; a bare checked name is
+    trusted when imported as a checked helper and not shadowed, and an
+    unresolved bare checked spelling is also accepted by the scanner
+    (helper presence in gated modules is asserted separately by
+    _calls_helper). Reflection, dynamic access (getattr, globals mutation),
+    and reader primitives outside the flagged name set are out of scope for
+    this scanner.
+    """
+    text = textwrap.dedent(text)
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [("<module>", "<syntax-error>", "<no-args>", 0, False)]
+    markers = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT and "pbz-allow-open" in tok.string:
+                markers.add(tok.start[0])
+    except (tokenize.TokenError, SyntaxError):
+        markers = set()
+    skip = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            skip.add(id(n.func))
+        if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                and (n.attr in _FLAGGED_ATTRS or n.attr in _CHECKED)):
+            skip.add(id(n.value))
+    raw = []
+
+    def snapshot(scopes):
+        return [{**s, "imports": dict(s["imports"]), "bound": set(s["bound"]),
+                 "modules": set(s["modules"]), "paths": set(s["paths"]), "pathmods": set(s["pathmods"])} for s in scopes]
+
+    def apply_bindings(scope, stmt):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope["bound"].add(stmt.name)
+            scope["paths"].discard(stmt.name)
+            scope["pathmods"].discard(stmt.name)
+            if scope["imports"].get(stmt.name, "<absent>") is None:
+                scope["imports"][stmt.name] = stmt.name
+            return
+        if isinstance(stmt, (ast.If, ast.Try, ast.TryStar, ast.Match, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+            return  # branch bindings already merged conservatively in visit
+        stack = [stmt]
+        while stack:
+            n = stack.pop()
+            if n is not stmt and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                ast.ClassDef, ast.Lambda, ast.ListComp,
+                                                ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    scope["bound"].add(n.name)
+                continue
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                _apply_imports(scope, n)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+                if scope["imports"].get(n.id, "<absent>") is None:
+                    scope["imports"][n.id] = "<deleted>"
+                scope["bound"].discard(n.id)
+                scope["paths"].discard(n.id)
+                scope["pathmods"].discard(n.id)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                scope["bound"].add(n.id)
+                scope["paths"].discard(n.id)
+                scope["pathmods"].discard(n.id)
+                if scope["imports"].get(n.id, "<absent>") is None:
+                    scope["imports"][n.id] = n.id
+            stack.extend(ast.iter_child_nodes(n))
+
+    def merge_routed(scopes):
+        for scope in scopes:
+            if scope["kind"] == "module":
+                for local, original in module_final.items():
+                    if original is not None:
+                        scope["imports"][local] = original
+                    elif scope["imports"].get(local, "<absent>") is None and local in _FLAGGED_NAMES:
+                        pass
+            if scope["kind"] == "function":
+                for local, original in nonlocal_routed.get(scope["chain"], {}).items():
+                    scope["imports"][local] = original
+
+    def visit_body(stmts, scopes, chain):
+        """Module/class bodies execute in order: bindings apply after their statement."""
+        for stmt in stmts:
+            visit(stmt, scopes, chain)
+            apply_bindings(scopes[-1], stmt)
+
+    def visit(node, scopes, chain):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            header = (node.decorator_list + args.defaults + [d for d in args.kw_defaults if d]
+                      + [a.annotation for a in args.posonlyargs + args.args + args.kwonlyargs
+                         + [args.vararg, args.kwarg] if a is not None and a.annotation]
+                      + ([node.returns] if node.returns else []))
+            for expr in header:
+                visit(expr, scopes, chain)
+            for param in getattr(node, "type_params", []):
+                for expr in (getattr(param, "bound", None), getattr(param, "default_value", None)):
+                    if expr:
+                        visit(expr, scopes, chain)
+            inner = snapshot(scopes)
+            merge_routed(inner)
+            own = _collect_function_scope(node)
+            own["chain"] = (scopes[-1]["chain"] if scopes else ()) + ((node.name, id(node)),)
+            own["imports"].update(nonlocal_routed.get(own["chain"], {}))
+            own["invalidated"].update(nonlocal_invalidated.get(own["chain"], ()))
+            inner.append(own)
+            for stmt in node.body:
+                visit(stmt, inner, chain + [node.name])
+            return
+        if isinstance(node, ast.ClassDef):
+            for expr in node.decorator_list + node.bases + [k.value for k in node.keywords]:
+                visit(expr, scopes, chain)
+            for param in getattr(node, "type_params", []):
+                for expr in (getattr(param, "bound", None), getattr(param, "default_value", None)):
+                    if expr:
+                        visit(expr, scopes, chain)
+            class_scope = _new_scope("class", (scopes[-1]["chain"] if scopes else ()) + ((node.name, id(node)),))
+            stack = list(node.body)
+            while stack:
+                n = stack.pop()
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(n, ast.Global):
+                    class_scope["globals"].update(n.names)
+                elif isinstance(n, ast.Nonlocal):
+                    class_scope["nonlocals"].update(n.names)
+                stack.extend(ast.iter_child_nodes(n))
+            visit_body(node.body, snapshot(scopes) + [class_scope], chain + [node.name])
+            return
+        if isinstance(node, ast.Lambda):
+            for expr in node.args.defaults + [d for d in node.args.kw_defaults if d]:
+                visit(expr, scopes, chain)
+            args = node.args
+            bound = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs
+                     + [args.vararg, args.kwarg] if a is not None}
+            scope = _new_scope("function")
+            scope["bound"] = bound
+            inner = snapshot(scopes)
+            merge_routed(inner)
+            visit(node.body, inner + [scope], chain)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            scope = _new_scope("function")
+            inner = snapshot(scopes) + [scope]
+            for index, gen in enumerate(node.generators):
+                visit(gen.iter, scopes if index == 0 else inner, chain)
+                visit(gen.target, inner, chain)
+                scope["bound"] |= {t.id for t in ast.walk(gen.target)
+                                    if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+                for cond in gen.ifs:
+                    visit(cond, inner, chain)
+            if isinstance(node, ast.DictComp):
+                visit(node.key, inner, chain)
+                visit(node.value, inner, chain)
+            else:
+                visit(node.elt, inner, chain)
+            return
+        if scopes[-1]["kind"] in ("module", "class") and isinstance(
+                node, (ast.If, ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor,
+                       ast.While, ast.Match)):
+            if isinstance(node, (ast.If, ast.Try, ast.TryStar, ast.Match, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                if isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        visit(item.context_expr, scopes, chain)
+                        if item.optional_vars:
+                            visit(item.optional_vars, scopes, chain)
+                            apply_bindings(scopes[-1], item.optional_vars)
+                    parts = [node.body, []]
+                elif isinstance(node, ast.If):
+                    visit(node.test, scopes, chain)
+                    parts = [node.body, node.orelse]
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    visit(node.iter, scopes, chain)
+                    visit(node.target, scopes, chain)
+                    parts = [node.body, node.orelse, []]
+                elif isinstance(node, ast.While):
+                    visit(node.test, scopes, chain)
+                    seeded = snapshot(scopes)
+                    seed = _new_scope("module")
+                    stack = list(node.body)
+                    while stack:
+                        n = stack.pop()
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                          ast.ClassDef, ast.Lambda)):
+                            continue
+                        if isinstance(n, (ast.Import, ast.ImportFrom)):
+                            _apply_imports(seed, n)
+                        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+                            seed.setdefault("deleted", set()).add(n.id)
+                        stack.extend(ast.iter_child_nodes(n))
+                    for local, original in seed["imports"].items():
+                        if original is not None:
+                            seeded[-1]["imports"][local] = original
+                    for local in seed.get("deleted", ()):
+                        if seeded[-1]["imports"].get(local, "<absent>") is None:
+                            seeded[-1]["imports"][local] = "<deleted>"
+                    visit(node.test, seeded, chain)
+                    parts = [node.body, node.orelse, []]
+                elif isinstance(node, (ast.Try, ast.TryStar)):
+                    seeded = snapshot(scopes)
+                    seed = _new_scope("module")
+                    stack = list(node.body)
+                    while stack:
+                        n = stack.pop()
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                          ast.ClassDef, ast.Lambda)):
+                            continue
+                        if isinstance(n, (ast.Import, ast.ImportFrom)):
+                            _apply_imports(seed, n)
+                        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+                            seed.setdefault("deleted", set()).add(n.id)
+                        stack.extend(ast.iter_child_nodes(n))
+                    for local, original in seed["imports"].items():
+                        if original is not None:
+                            seeded[-1]["imports"][local] = original
+                    for local in seed.get("deleted", ()):
+                        if seeded[-1]["imports"].get(local, "<absent>") is None:
+                            seeded[-1]["imports"][local] = "<deleted>"
+                    for handler in node.handlers:
+                        if handler.type:
+                            visit(handler.type, scopes, chain)
+                            visit(handler.type, seeded, chain)
+                    parts = [node.body] + [h.body for h in node.handlers] + [node.orelse]
+                    handler_names = {id(h.body): h.name for h in node.handlers if h.name}
+                else:
+                    visit(node.subject, scopes, chain)
+                    for case in node.cases:
+                        visit(case.pattern, scopes, chain)
+                        if case.guard:
+                            visit(case.guard, scopes, chain)
+                    parts = [case.body for case in node.cases] + [[]]
+                branches = []
+                handler_names = locals().get("handler_names", {}) if isinstance(node, (ast.Try, ast.TryStar)) else {}
+                for part in parts:
+                    branch_scopes = snapshot(scopes)
+                    if (isinstance(node, (ast.For, ast.AsyncFor, ast.While)) and part in (node.body, node.orelse)) or (isinstance(node, (ast.Try, ast.TryStar)) and part is not node.body):
+                        seed = _new_scope("module")
+                        stack = list(node.body)
+                        while stack:
+                            n = stack.pop()
+                            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                              ast.ClassDef, ast.Lambda)):
+                                continue
+                            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                                _apply_imports(seed, n)
+                            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+                                seed.setdefault("deleted", set()).add(n.id)
+                            stack.extend(ast.iter_child_nodes(n))
+                        for local, original in seed["imports"].items():
+                            if original is not None:
+                                branch_scopes[-1]["imports"][local] = original
+                        for local in seed.get("deleted", ()):
+                            if branch_scopes[-1]["imports"].get(local, "<absent>") is None:
+                                branch_scopes[-1]["imports"][local] = "<deleted>"
+                    if isinstance(node, (ast.For, ast.AsyncFor)) and part is node.body:
+                        apply_bindings(branch_scopes[-1], node.target)
+                    visit_body(part, branch_scopes, chain)
+                    if isinstance(node, (ast.Try, ast.TryStar)) and id(part) in handler_names:
+                        name = handler_names[id(part)]
+                        if branch_scopes[-1]["imports"].get(name, "<absent>") is None:
+                            branch_scopes[-1]["imports"][name] = "<deleted>"
+                    branches.append(branch_scopes[-1])
+                incoming = scopes[-1]["imports"]
+                names = set(incoming)
+                for branch in branches:
+                    names |= set(branch["imports"])
+                for local in names:
+                    values = [branch["imports"].get(local, incoming.get(local, "<absent>"))
+                              for branch in branches]
+                    flagged = [v for v in values if v not in (None, "<absent>", "<deleted>")]
+                    if "<deleted>" in values and not flagged:
+                        scopes[-1]["imports"][local] = "<deleted>"
+                    elif flagged:
+                        scopes[-1]["imports"][local] = flagged[0]
+                    elif all(v is None for v in values):
+                        scopes[-1]["imports"][local] = None
+                    elif local in incoming:
+                        scopes[-1]["imports"][local] = incoming[local]
+                    else:
+                        scopes[-1]["imports"].pop(local, None)
+                for key in ("paths", "pathmods"):
+                    scopes[-1][key] = set.intersection(*(branch[key] for branch in branches)) if branches else scopes[-1][key]
+                if branches:
+                    common = set.intersection(*(branch["bound"] for branch in branches))
+                    scopes[-1]["bound"] |= common
+                for branch in branches:
+                    scopes[-1]["modules"] |= branch["modules"]
+                if isinstance(node, (ast.Try, ast.TryStar)) and node.finalbody:
+                    visit_body(node.finalbody, scopes, chain)
+                return
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    visit(child, scopes, chain)
+                elif isinstance(child, ast.withitem):
+                    visit(child.context_expr, scopes, chain)
+                    if child.optional_vars:
+                        visit(child.optional_vars, scopes, chain)
+                        apply_bindings(scopes[-1], child.optional_vars)
+                elif isinstance(child, ast.ExceptHandler):
+                    if child.type:
+                        visit(child.type, scopes, chain)
+                    visit_body(child.body, scopes, chain)
+                elif isinstance(child, ast.match_case):
+                    visit(child.pattern, scopes, chain)
+                    if child.guard:
+                        visit(child.guard, scopes, chain)
+                    visit_body(child.body, scopes, chain)
+                elif isinstance(child, ast.stmt):
+                    visit_body([child], scopes, chain)
+            return
+        qualified = ".".join(chain) or "<module>"
+        if isinstance(node, ast.Call):
+            callee = _call_callee(node, scopes)
+            if callee is not None:
+                segment = ast.get_source_segment(text, node.args[0]) if node.args else None
+                discriminator = " ".join(segment.split()) if segment else "<no-args>"
+                raw.append((qualified, callee, discriminator, node.lineno, id(node)))
+        elif (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in skip
+              and _resolve(node.id, scopes)):
+            raw.append((qualified, node.id, "<bare-reference>", node.lineno, id(node)))
+        elif (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and id(node) not in skip
+              and (node.attr in _FLAGGED_ATTRS
+                   or any(node.attr in sc.get("invalidated", ()) for sc in scopes)
+                   or (node.attr in _CHECKED and (_receiver_root(node.value) is None or any(
+                       _receiver_root(node.value) in sc.get("invalidated", ()) for sc in scopes))))):
+            receiver = node.value.id if isinstance(node.value, ast.Name) else ""
+            raw.append((qualified, f"{receiver}.{node.attr}", "<bare-reference>", node.lineno, id(node)))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scopes, chain)
+
+    module_scope = _new_scope("module")
+    stack = list(tree.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            _apply_imports(module_scope, n)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del):
+            module_scope.setdefault("deleted", set()).add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            module_scope.setdefault("deleted", set()).add(n.name)
+        stack.extend(ast.iter_child_nodes(n))
+    for local in module_scope.get("deleted", ()):
+        if module_scope["imports"].get(local, "<absent>") is None:
+            module_scope["imports"][local] = "<deleted-seed>"
+    module_final = dict(module_scope["imports"])
+    nonlocal_routed = {}
+    fn_chains = {}
+    def _chains(node, chain):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                fn_chains[id(child)] = chain + ((child.name, id(child)),)
+                _chains(child, chain + ((child.name, id(child)),))
+            else:
+                _chains(child, chain)
+    _chains(tree, ())
+    fn_bound = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = _collect_function_scope(fn)
+            fn_bound[fn_chains.get(id(fn), ())] = (scope["bound"] | set(scope["imports"])) - scope["globals"] - scope["nonlocals"]
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        declared_global, declared_nonlocal, fn_scope = set(), set(), _new_scope("function")
+        stack = list(fn.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(n, ast.Global):
+                declared_global.update(n.names)
+            elif isinstance(n, ast.Nonlocal):
+                declared_nonlocal.update(n.names)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                _apply_imports(fn_scope, n)
+            stack.extend(ast.iter_child_nodes(n))
+        for local in declared_global:
+            stack = list(fn.body)
+            while stack:
+                n = stack.pop()
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del) and n.id == local:
+                    if module_final.get(local, "<absent>") in (None, "<deleted-seed>"):
+                        module_final[local] = "<deleted>"
+                if isinstance(n, ast.ExceptHandler) and n.name == local:
+                    if module_final.get(local, "<absent>") in (None, "<deleted-seed>"):
+                        module_final[local] = "<deleted>"
+                stack.extend(ast.iter_child_nodes(n))
+        for local, original in fn_scope["imports"].items():
+            if original is None:
+                continue
+            if local in declared_global:
+                module_final[local] = original
+            if local in declared_nonlocal:
+                chain = fn_chains.get(id(fn), ())
+                owner = chain[:-1]
+                for depth in range(len(chain) - 1, 0, -1):
+                    candidate = chain[:depth]
+                    if local in fn_bound.get(candidate, set()):
+                        owner = candidate
+                        break
+                nonlocal_routed.setdefault(owner, {})[local] = original
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        declared, declared_nonlocal, cls_scope = set(), set(), _new_scope("class")
+        stack = list(cls.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(n, ast.Global):
+                declared.update(n.names)
+            elif isinstance(n, ast.Nonlocal):
+                declared_nonlocal.update(n.names)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                _apply_imports(cls_scope, n)
+            stack.extend(ast.iter_child_nodes(n))
+        for local, original in cls_scope["imports"].items():
+            if original is not None and local in declared:
+                module_final[local] = original
+            if original is not None and local in declared_nonlocal:
+                chain = fn_chains.get(id(cls), ())
+                owner = chain[:-1]
+                for depth in range(len(chain) - 1, 0, -1):
+                    candidate = chain[:depth]
+                    if local in fn_bound.get(candidate, set()):
+                        owner = candidate
+                        break
+                nonlocal_routed.setdefault(owner, {})[local] = original
+        for local in declared:
+            stack = list(cls.body)
+            while stack:
+                n = stack.pop()
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del) and n.id == local:
+                    if module_final.get(local, "<absent>") in (None, "<deleted-seed>"):
+                        module_final[local] = "<deleted>"
+                if isinstance(n, ast.ExceptHandler) and n.name == local:
+                    if module_final.get(local, "<absent>") in (None, "<deleted-seed>"):
+                        module_final[local] = "<deleted>"
+                stack.extend(ast.iter_child_nodes(n))
+    invalidated = set()
+    nonlocal_invalidated = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        declared, declared_nonlocal = set(), set()
+        before_invalidated = set(invalidated)
+        stack = list(fn.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(n, ast.Global):
+                declared.update(n.names)
+            elif isinstance(n, ast.Nonlocal):
+                declared_nonlocal.update(n.names)
+            stack.extend(ast.iter_child_nodes(n))
+        declared |= declared_nonlocal
+        if not declared:
+            continue
+        stack = list(fn.body)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if n.name in declared:
+                    invalidated.add(n.name)
+                continue
+            if isinstance(n, ast.Lambda):
+                continue
+            if isinstance(n, ast.ExceptHandler) and n.name in declared:
+                invalidated.add(n.name)
+            if isinstance(n, ast.Match):
+                invalidated.update(p for p in _pattern_names(n) if p in declared)
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for alias in n.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    trusted = (isinstance(n, ast.ImportFrom) and n.module == "pathlib" and n.level == 0
+                               and alias.name in _PATH_CTORS) or (isinstance(n, ast.Import) and alias.name == "pathlib")
+                    if local in declared and not trusted:
+                        invalidated.add(local)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in declared:
+                invalidated.add(n.id)
+            stack.extend(ast.iter_child_nodes(n))
+        for local in declared_nonlocal & (invalidated - before_invalidated):
+            chain = fn_chains.get(id(fn), ())
+            owner = chain[:-1]
+            for depth in range(len(chain) - 1, 0, -1):
+                candidate = chain[:depth]
+                if local in fn_bound.get(candidate, set()):
+                    owner = candidate
+                    break
+            nonlocal_invalidated.setdefault(owner, set()).add(local)
+            invalidated.discard(local)
+    trusted_names, untrusted_names = set(), set()
+    stack = list(tree.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                untrusted_names.add(n.name)
+            continue
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                local = alias.asname or alias.name.split(".")[0]
+                trusted = (isinstance(n, ast.ImportFrom) and n.module == "pathlib" and n.level == 0
+                           and alias.name in _PATH_CTORS) or (isinstance(n, ast.Import) and alias.name == "pathlib")
+                if trusted:
+                    trusted_names.add(local)
+                elif alias.name not in _CHECKED:
+                    untrusted_names.add(local)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            untrusted_names.add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            untrusted_names.add(n.name)
+        if isinstance(n, ast.Match):
+            untrusted_names.update(_pattern_names(n))
+        stack.extend(ast.iter_child_nodes(n))
+    invalidated |= trusted_names & untrusted_names
+    checked_names = {local for local, original in module_scope["imports"].items() if original is None}
+    invalidated |= checked_names & untrusted_names
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Match):
+            invalidated.update(_pattern_names(n))
+        elif isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+            invalidated.add(n.target.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            invalidated.add(n.name)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in _FLAGGED_NAMES:
+            invalidated.add(n.id)
+        elif isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and isinstance(n.value, ast.Name):
+            invalidated.add(n.value.id)
+    all_checked = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            for alias in n.names:
+                if alias.name in _CHECKED:
+                    all_checked.add(alias.asname or alias.name)
+    sensitive = all_checked | set(_CHECKED) | set(_PATH_CTORS) | {"pathlib"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module == "pathlib" and n.level == 0:
+            for alias in n.names:
+                if alias.name in _PATH_CTORS:
+                    sensitive.add(alias.asname or alias.name)
+        elif isinstance(n, ast.Import):
+            for alias in n.names:
+                if alias.name == "pathlib":
+                    sensitive.add(alias.asname or alias.name)
+    stack = list(tree.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if n.name in sensitive:
+                invalidated.add(n.name)
+            continue
+        if isinstance(n, ast.ClassDef) and n.name in sensitive:
+            invalidated.add(n.name)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in sensitive:
+            invalidated.add(n.id)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                if alias.name == "*":
+                    invalidated.update(sensitive)
+                    continue
+                local = alias.asname or alias.name.split(".")[0]
+                trusted = (isinstance(n, ast.ImportFrom) and n.module == "pathlib" and n.level == 0
+                           and alias.name in _PATH_CTORS) or (isinstance(n, ast.Import) and alias.name == "pathlib")
+                if local in sensitive and not trusted and alias.name not in _CHECKED:
+                    invalidated.add(local)
+        stack.extend(ast.iter_child_nodes(n))
+    for cls in ast.walk(tree):
+        if isinstance(cls, ast.ClassDef):
+            for n in ast.walk(cls):
+                if isinstance(n, ast.ImportFrom):
+                    for alias in n.names:
+                        if alias.name in _FLAGGED_NAMES:
+                            invalidated.add(alias.asname or alias.name)
+                            sensitive.add(alias.asname or alias.name)
+    checked_receivers = {_receiver_root(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                         and n.attr in _CHECKED} - {None}
+    # Simple aliases (other = pkg / other = pkg.helpers / third = other) map to the checked roots they reach.
+    alias_binds = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            target, value = n.targets[0].id, n.value
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            target, value = n.target.id, n.value
+        elif isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name):
+            target, value = n.target.id, n.value
+        else:
+            continue
+        if isinstance(value, (ast.Name, ast.Attribute)) and _receiver_root(value) is not None:
+            alias_binds.append((target, _receiver_root(value)))
+    receiver_aliases = {r: {r} for r in checked_receivers}
+    # Intermediate attribute names on each checked call chain (pkg.helpers.backend.read_checked -> {helpers, backend});
+    # a store/delete of any of them through any receiver may swap the chain, so it taints that root.
+    chain_attrs = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and n.attr in _CHECKED and _receiver_root(n.value) is not None:
+            attrs = chain_attrs.setdefault(_receiver_root(n.value), set())
+            link = n.value
+            while isinstance(link, ast.Attribute):
+                attrs.add(link.attr)
+                link = link.value
+    changed = True
+    while changed:
+        changed = False
+        for target, source in alias_binds:
+            roots = receiver_aliases.get(source, set()) - receiver_aliases.get(target, set())
+            if roots:
+                receiver_aliases.setdefault(target, set()).update(roots)
+                changed = True
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in checked_receivers:
+            invalidated.add(n.id)
+            sensitive.add(n.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in checked_receivers:
+            invalidated.add(n.name)
+            sensitive.add(n.name)
+        elif isinstance(n, ast.ExceptHandler) and n.name in checked_receivers:
+            invalidated.add(n.name)
+            sensitive.add(n.name)
+        elif isinstance(n, ast.Match):
+            for pname in _pattern_names(n):
+                if pname in checked_receivers:
+                    invalidated.add(pname)
+                    sensitive.add(pname)
+        elif isinstance(n, ast.arg) and n.arg in checked_receivers:
+            invalidated.add(n.arg)
+            sensitive.add(n.arg)
+        elif (isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del))
+              and _receiver_root(n) in receiver_aliases):
+            invalidated.update(receiver_aliases[_receiver_root(n)])
+            sensitive.update(receiver_aliases[_receiver_root(n)])
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            for root, attrs in chain_attrs.items():
+                if n.attr in attrs:
+                    invalidated.add(root)
+                    sensitive.add(root)
+    receiver_imports = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if local in checked_receivers:
+                    receiver_imports[local] = receiver_imports.get(local, 0) + 1
+    for local, count in receiver_imports.items():
+        if count > 1:
+            invalidated.add(local)
+            sensitive.add(local)
+    if any(isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.attr in _PATH_CTORS | _FLAGGED_ATTRS | _CHECKED for n in ast.walk(tree)):
+        invalidated.update(sensitive)
+    initial = _new_scope("module")
+    initial["invalidated"] = invalidated & (sensitive | trusted_names | set(_FLAGGED_NAMES))
+    initial["imports"] = {k: v for k, v in module_final.items() if v is not None}
+    visit_body(tree.body, [initial], [])
+    seen, unique = set(), []
+    for hit in raw:
+        if hit[4] not in seen:
+            seen.add(hit[4])
+            unique.append(hit[:4])
+    per_line = collections.Counter(hit[3] for hit in unique)
+    return [hit + (hit[3] in markers and per_line[hit[3]] == 1,) for hit in unique]
+
+
 def _reader_bypasses(text: str) -> list[str]:
-    """Unchecked definition reads. Binary opens and marked package files are allowed."""
-    bare = text.replace("read_text_checked(", "").replace("read_definition_text(", "")
-    hits = []
-    if "read_text(" in bare or ".read_text(" in bare or ".read_bytes(" in bare:
-        hits.append("read_text")
-    if "Path.read_text" in bare or "Path.read_bytes" in bare:
-        hits.append("Path.read")
-    for line in bare.splitlines():
-        if "open(" not in line or "pbz-allow-open" in line:
-            continue
-        if "'rb'" in line or '"rb"' in line or "'wb'" in line or '"wb"' in line:
-            continue
-        hits.append(line.strip())
-    return hits
+    """Unchecked reads not exempted by a sole-hit pbz-allow-open marker."""
+    return [f"{callee}@{lineno}" for _, callee, _, lineno, exempted in _reader_hits(text) if not exempted]
+
+
+def _calls_helper(text: str, needle: str) -> bool:
+    for n in ast.walk(ast.parse(text)):
+        if isinstance(n, ast.Call):
+            func = n.func
+            if (isinstance(func, ast.Name) and func.id == needle) or (
+                    isinstance(func, ast.Attribute) and func.attr == needle):
+                return True
+    return False
+
+
+# Every scanner hit in a GATED module (marker-exempted ones too) must be listed here.
+# (filename, qualified_function, callee, discriminator) -> (expected_count, reason)
+READER_EXEMPTIONS = {
+    ("validate.py", "_declared_unpublished_report_schema", "open", 'os.path.join(rdir, "definition", "report.json")'):
+        (1, "mirror definition/report.json read; checked-helper fix lands in T26-4 under design amendment, "
+            "entry removed there"),
+    ("style.py", "catalog", "open", "path"): (1, "packaged rules file, not mirror content"),
+    ("images.py", "_sha", "open", "path"): (1, "image binary resource hash/sniff, not definition JSON"),
+    ("images.py", "_facts", "open", "path"): (1, "image binary resource hash/sniff, not definition JSON"),
+    ("images.py", "add", "open", "src"): (1, "user-supplied external image file"),
+    ("images.py", "install", "open", "dst"):
+        (1, "real-report image resources after _preflight link checks, not definition JSON"),
+    ("images.py", "install", "open", "src"):
+        (1, "real-report image resources after _preflight link checks, not definition JSON"),
+    ("images.py", "delete", "open", "p"):
+        (1, "real-report image resource backup read after _preflight, not definition JSON"),
+    ("visuals.py", "core", "open", "path"):
+        (1, "packaged rules file / custom-visual contract store, not mirror content"),
+    ("visuals.py", "contracts", "open", "os.path.join(d, f)"):
+        (1, "packaged rules file / custom-visual contract store, not mirror content"),
+    ("visuals.py", "_read_file", "open", "path"):
+        (1, "custom-visual package file after containment check, not mirror definition"),
+    ("visuals.py", "read_pbiviz", "open", "path"): (1, "user-supplied custom-visual package file"),
+    ("usage.py", "bound_reports", "read_text", 'os.path.join(rdir, "definition.pbir")'):
+        (1, "mirror definition.pbir read; checked-helper fix lands in T26-4 under design amendment, "
+            "entry removed there"),
+    ("consolidate.py", "_write_ops", "read_text", "path"):
+        (1, "mirror file BOM read; checked-helper fix lands in T26-4 under design amendment, "
+            "entry removed there"),
+    ("consolidate.py", "merge", "read_text", "path"):
+        (1, "mirror report file read; checked-helper fix lands in T26-4 under design amendment, "
+            "entry removed there"),
+}
 
 
 class MirrorReaderLinks(unittest.TestCase):
@@ -184,16 +1134,25 @@ class MirrorReaderLinks(unittest.TestCase):
 
     def test_gated_sources_do_not_raw_open_mirror_json(self):
         root = os.path.join(SKILL, "pbz")
+        problems = []
         for name, needle in GATED.items():
             with open(os.path.join(root, name), encoding="utf-8") as handle:
                 text = handle.read()
-            self.assertIn(needle, text, name)
-            self.assertNotIn("Path.read_text", text, name)
-            self.assertNotIn("Path.read_bytes", text, name)
-            if name in ("usage.py", "consolidate.py"):
-                self.assertIn("read_definition_text(", text, name)
-            else:
-                self.assertFalse(_reader_bypasses(text), name)
+            self.assertTrue(_calls_helper(text, needle), (name, needle))
+            found = collections.Counter((name,) + hit[:3] for hit in _reader_hits(text))
+            expected = {key: count for key, (count, _) in READER_EXEMPTIONS.items() if key[0] == name}
+            for key, count in found.items():
+                if key not in expected:
+                    problems.append(f"{name}: unlisted reader hit {key} x{count}")
+                elif count != expected[key]:
+                    problems.append(f"{name}: {key} found {count}, expected {expected[key]}")
+            for key in expected:
+                if key not in found:
+                    problems.append(f"{name}: stale READER_EXEMPTIONS entry {key}")
+        for key in READER_EXEMPTIONS:
+            if key[0] not in GATED:
+                problems.append(f"READER_EXEMPTIONS entry for unscanned file {key}")
+        self.assertEqual(problems, [], "\n".join(problems))
         import inspect
         from pbz import consolidate, evidence, handoff, mirror, recipes, synth, usage
         scanned = [
@@ -223,8 +1182,230 @@ class MirrorReaderLinks(unittest.TestCase):
         self.assertTrue(_reader_bypasses("open(path, encoding='utf-8')"))
         self.assertFalse(_reader_bypasses("read_definition_text(path)"))
         self.assertFalse(_reader_bypasses("read_text_checked(path, root=root)"))
-        self.assertFalse(_reader_bypasses("open(path, 'rb')"))
+        self.assertTrue(_reader_bypasses("open(path, 'rb')"))
         self.assertFalse(_reader_bypasses("open(path, encoding='utf-8')  # pbz-allow-open: packaged rules file"))
+
+    def test_scan_is_structural(self):
+        # T26-2: These fixtures assert the AST scanner flags each listed form,
+        # including forms the substring scanner already flagged and forms that evaded it or were misjudged by it.
+        flagged = [
+            "open(path, 'rb')",
+            "open(path,\n     encoding='utf-8')",
+            "s = 'pbz-allow-open: x'; open(path, encoding='utf-8')",
+            "a = open(p1, encoding='utf-8'); b = open(p2, encoding='utf-8')  # pbz-allow-open: packaged rules file",
+            "from .common import read_text as rt\nrt(path)",
+            "f = open",
+            "f = os.open",
+            "from os import fdopen as reader\nreader(fd)",
+            "from os import fdopen\ng = fdopen",
+            "open.__call__(path)",
+            "from .common import read_text as read_checked\nread_checked(path)",
+            "from builtins import open as reader\ndef load(reader=reader(path)):\n    pass",
+            "from builtins import open as reader\nitems = [reader for reader in reader(path)]",
+            "from builtins import open as reader\nclass C(reader(path)):\n    reader = None",
+            "def load(value: open(path)):\n    pass",
+            "def load() -> open(path):\n    pass",
+            "from builtins import open as reader\nload = lambda x=reader(path): x",
+            "import builtins\nbuiltins.open('w', 'r')",
+            "from common import read_definition_text as reader\nfrom builtins import open as reader\nreader(path)",
+            "from builtins import open as reader\nclass C:\n    data = reader(path)\n    reader = None",
+            "from builtins import open as reader\ndef load():\n    global reader\n    reader(path)",
+            "open(path)\nfrom safe_helpers import read_definition_text as open",
+            "try:\n    from .common import read_checked as rd\nexcept ImportError:\n    from builtins import open as rd\nrd(path)",
+            "if True:\n    from builtins import open as reader\n    reader(path)",
+            "if True:\n    def helper():\n        from safe_helpers import read_definition_text as open\nopen(path)",
+            "def load():\n    reader(path)\nfrom builtins import open as reader\nload()",
+            "from safe_helpers import read_definition_text as reader\ndef load():\n    global reader\n    from builtins import open as reader\n    return reader(path)",
+            "def load():\n    return open(path)\nload()\nfrom safe_helpers import read_definition_text as open",
+            "load = lambda: reader(path)\nfrom builtins import open as reader\nload()",
+            "from safe_helpers import read_checked as reader\ndef install():\n    global reader\n    from builtins import open as reader\ninstall()\nreader(path)",
+            "if condition:\n    from safe_helpers import read_checked as open\nelse:\n    open(path)",
+            "from builtins import open as reader\ndef load():\n    global reader\n    reader(path)\n    from safe_helpers import read_definition_text as reader",
+            "try:\n    from safe_helpers import read_checked as open\nexcept ImportError:\n    open(path)",
+            "match value:\n    case 1:\n        from safe_helpers import read_checked as open\n    case _:\n        open(path)",
+            "if condition:\n    from safe_helpers import read_checked as open\nopen(path)",
+            "def outer():\n    from safe_helpers import read_checked as reader\n    def install():\n        nonlocal reader\n        from builtins import open as reader\n    install()\n    reader(path)",
+            "match value:\n    case 1:\n        from safe_helpers import read_checked as open\nopen(path)",
+            "try:\n    pass\nexcept factory(open(path)):\n    pass",
+            "match value:\n    case x if open(path):\n        pass",
+            "def outer():\n    from safe_helpers import read_checked as reader\n    def middle():\n        def install():\n            nonlocal reader\n            from builtins import open as reader\n        install()\n    middle()\n    reader(path)",
+            "for _ in []:\n    from safe_helpers import read_checked as open\nopen(path)",
+            "while False:\n    from safe_helpers import read_checked as open\nopen(path)",
+            "for _ in []:\n    from safe_helpers import read_checked as open\nelse:\n    open(path)",
+            "class C:\n    from safe_helpers import read_checked as reader\n    for _ in range(2):\n        reader(path)\n        from builtins import open as reader",
+            "class C:\n    from safe_helpers import read_checked as reader\n    for _ in range(1):\n        from builtins import open as reader\n    else:\n        reader(path)",
+            "class C:\n    from safe_helpers import read_checked as reader\n    while reader(path):\n        from builtins import open as reader",
+            "open(p); open(p)  # pbz-allow-open: packaged rules file",
+            "class C:\n    from safe_helpers import read_checked as reader\n    try:\n        from builtins import open as reader\n    except ImportError:\n        pass\n    else:\n        reader(path)",
+            "class C:\n    from safe_helpers import read_checked as reader\n    try:\n        from builtins import open as reader\n        raise ValueError\n    except ValueError:\n        reader(path)",
+            "class C:\n    from safe_helpers import read_checked as reader\n    try:\n        from builtins import open as reader\n        raise ValueError\n    except factory(reader(path)):\n        pass",
+            "class C:\n    from safe_helpers import read_checked as reader\n    try:\n        from builtins import open as reader\n        raise ExceptionGroup('e', [ValueError()])\n    except* ValueError:\n        reader(path)",
+            "from safe_helpers import read_checked as open\ndel open\nopen(path)",
+            "with ctx:\n    if cond:\n        from safe_helpers import read_checked as open\nopen(path)",
+            "for open(path).name in ['x']:\n    pass",
+            "with manager() as open(path).name:\n    pass",
+            "from safe_helpers import read_checked as reader\nclass C:\n    global reader\n    from builtins import open as reader\nreader(path)",
+            "items = [None for open(path).name in ['x']]",
+            "from safe_helpers import read_checked as open\nif condition:\n    del open\nopen(path)",
+            "from safe_helpers import read_checked as open\nif outer:\n    if inner:\n        del open\nopen(path)",
+            "from safe_helpers import read_checked as open\ntry:\n    del open\nexcept Exception:\n    pass\nelse:\n    open(path)",
+            "from safe_helpers import read_checked as open\ndef load(path):\n    global open\n    del open\n    return open(path)\nload(path)",
+            "from safe_helpers import read_checked as open\nwhile open(path):\n    del open",
+            "from safe_helpers import read_checked as open\ndef load(path):\n    return open(path)\ndel open\nload(path)",
+            "from safe_helpers import read_checked as open\ntry:\n    raise ValueError()\nexcept ValueError as open:\n    pass\nopen(path)",
+            "from safe_helpers import read_checked as open\nfrom builtins import *\nopen(path)",
+            "with suppress(ImportError):\n    from safe_helpers import read_checked as open\nopen(path)",
+            "from builtins import open as reader\nclass C:\n    if cond:\n        reader = safe\n    data = reader(path)",
+            "open(*(path, 'r', -1, 'utf-8'), 'w')",
+            "__import__('builtins').open('w', 'r')",
+            "import builtins\nb = builtins\nb.open('w', 'r')",
+            "import importlib\nimportlib.import_module('io').open('w', 'r')",
+            "def get_module():\n    return builtins\nget_module().open('w', 'r')",
+            "def getPath():\n    return builtins\ngetPath().open('w', 'r')",
+            "def Path():\n    return builtins\nPath().open('w', 'r')",
+            "factory.Path().open('w', 'r')",
+            "from pathlib import Path\ndef load():\n    def Path(_):\n        return builtins\n    return Path('x').open('w', 'r')",
+            "pathlib = Fake()\npathlib.Path().open('w', 'r')",
+            "def load():\n    from pathlib import Path\n    def Path():\n        return builtins\n    return Path().open('w', 'r')",
+            "Path = factory\nif condition:\n    from pathlib import Path\nelse:\n    Path().open('w', 'r')",
+            "from pathlib import Path\nif condition:\n    Path = factory\nPath().open('w', 'r')",
+            "import pathlib\nif condition:\n    pathlib = factory\npathlib.Path().open('w', 'r')",
+            "from pathlib import Path\ndef Path():\n    return builtins\nPath().open('w', 'r')",
+            "from pathlib import Path\nfrom custom import factory as Path\nPath().open('w', 'r')",
+            "def Path():\n    return builtins\nclass C:\n    from pathlib import Path\n    def load(self):\n        return Path().open('w', 'r')",
+            "def load():\n    from pathlib import Path\n    from custom import factory as Path\n    return Path().open('w', 'r')",
+            "from pathlib import Path\ndef install():\n    global Path\n    from custom import factory as Path\ndef load():\n    return Path().open('w', 'r')",
+            "def outer():\n    from pathlib import Path\n    def install():\n        nonlocal Path\n        from custom import factory as Path\n    install()\n    return Path().open('w', 'r')",
+            "from pathlib import Path\ndef load():\n    return Path().open('w', 'r')\nfrom custom import factory as Path\nload()",
+            "from .pathlib import Path\nPath().open('w', 'r')",
+            "from pathlib import Path\ndef install():\n    global Path\n    def Path():\n        return builtins\nPath().open('w', 'r')",
+            "from pathlib import Path\ntry:\n    raise ValueError()\nexcept ValueError as Path:\n    Path().open('w', 'r')",
+            "from pathlib import Path\nmatch factory:\n    case Path:\n        Path().open('w', 'r')",
+            "class C:\n    from pathlib import Path\n    match factory:\n        case Path:\n            Path().open('w', 'r')",
+            "from safe_helpers import read_checked as open\nopen = factory()\nopen(path)",
+            "import pathlib\npathlib.Path = factory\npathlib.Path().open('w', 'r')",
+            "from safe_helpers import read_checked as reader\nreader = factory()\nreader(path)",
+            "def load(path, replacement):\n    from safe_helpers import read_checked as reader\n    reader = replacement\n    return reader(path)",
+            "from safe_helpers import read_checked as reader\ndef install(replacement):\n    global reader\n    reader = replacement\nreader(path)",
+            "from safe_helpers import read_checked as reader\ndef reader(path):\n    return path\nreader(path)",
+            "def load(path):\n    from safe_helpers import read_checked as reader\n    def reader(path):\n        return path\n    return reader(path)",
+            "def load(path):\n    from safe_helpers import read_checked as reader\n    from custom import unchecked as reader\n    return reader(path)",
+            "from safe_helpers import read_checked as reader\ndef load(path):\n    return reader(path)\nreader = replacement\nload(path)",
+            "from safe_helpers import read_checked as reader\nload = lambda reader, path: reader(path)",
+            "def load(path):\n    return reader(path)\nfrom safe_helpers import read_checked as reader\nreader = replacement\nload(path)",
+            "class C:\n    from safe_helpers import read_checked as reader\n    for _ in range(2):\n        data = reader(path)\n        reader = replacement",
+            "class C:\n    from pathlib import Path\n    for _ in range(2):\n        Path().open('w', 'r')\n        def Path():\n            return builtins",
+            "class C:\n    from pathlib import Path as P\n    for _ in range(2):\n        P().open('w', 'r')\n        def P():\n            return builtins",
+            "from safe_helpers import read_checked as reader\nfrom custom import *\nreader(path)",
+            "from pathlib import Path\nfrom custom import *\nPath().open('w', 'r')",
+            "from safe_helpers import read_checked as reader\ndef load(path):\n    return reader(path)\nfrom custom import *\nload(path)",
+            "from safe_helpers import read_checked as reader\nfor _ in range(2):\n    reader(path)\n    from custom import *",
+            "import pathlib\np = pathlib\np.Path = factory\npathlib.Path().open('w', 'r')",
+            "import pathlib as pl\np = pl\np.Path = factory\npl.Path().open('w', 'r')",
+            "import safe_helpers\nsafe_helpers.read_checked = factory\nfrom safe_helpers import read_checked as reader\nreader(path)",
+            "import safe_helpers\nsafe_helpers.read_checked = factory\nsafe_helpers.read_checked(path)",
+            "import safe_helpers\nsafe_helpers.read_checked = factory\nf = safe_helpers.read_checked\nf(path)",
+            "import safe_helpers\nsafe_helpers = replacement\nsafe_helpers.read_checked(path)",
+            "class C:\n    from builtins import open as reader\nC.reader(path)",
+            "import safe_helpers\nsafe_helpers = replacement\nf = safe_helpers.read_checked\nf(path)",
+            "import safe_helpers\nimport other_helpers as safe_helpers\nsafe_helpers.read_checked(path)",
+            "def load(safe_helpers, path):\n    return safe_helpers.read_checked(path)",
+            "import safe_helpers\nclass safe_helpers:\n    pass\nsafe_helpers.read_checked(path)",
+            "import safe_helpers\ntry:\n    raise ValueError()\nexcept ValueError as safe_helpers:\n    safe_helpers.read_checked(path)",
+            "import safe_helpers\nmatch replacement:\n    case safe_helpers:\n        safe_helpers.read_checked(path)",
+            "factory().read_checked(path)",
+            "import importlib\nimportlib.import_module('evil').read_checked(path)",
+            "__import__('evil').read_checked(path)",
+            "f = factory().read_checked\nf(path)",
+            "import pkg.safe_helpers\npkg = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\npkg = evil\nf = pkg.safe_helpers.read_checked\nf(path)",
+            "import pkg.safe_helpers\npkg.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\npkg.safe_helpers = evil\nf = pkg.safe_helpers.read_checked\nf(path)",
+            "import pkg.safe_helpers\ndel pkg.safe_helpers\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\npkg.safe_helpers.reader = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\ndef install():\n    pkg.safe_helpers = evil\ninstall()\npkg.safe_helpers.read_checked(path)",
+            "import pkg.helpers\npkg.helpers.backend = evil\npkg.helpers.backend.read_checked(path)",
+            "import pkg.safe_helpers\nother = pkg\nother.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.helpers\nother = pkg.helpers\nother.backend = evil\npkg.helpers.backend.read_checked(path)",
+            "import pkg.safe_helpers\nother = pkg\nother.safe_helpers = evil\nf = pkg.safe_helpers.read_checked\nf(path)",
+            "import pkg.safe_helpers\nother = pkg\ndel other.safe_helpers\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nother = pkg\ndef install():\n    other.safe_helpers = evil\ninstall()\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nother = pkg\nthird = other\nthird.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nimport pkg as other\nother.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.helpers\nfrom pkg import helpers as other\nother.backend = evil\npkg.helpers.backend.read_checked(path)",
+            "import pkg.safe_helpers\na = b = pkg\na.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nother = third = pkg\nthird.safe_helpers = evil\nf = pkg.safe_helpers.read_checked",
+            "import pkg.safe_helpers\nother, _ = pkg, 1\nother.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\ndef poison(other):\n    other.safe_helpers = evil\npoison(pkg)\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nfor other in [pkg]:\n    other.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nmatch pkg:\n    case other:\n        other.safe_helpers = evil\npkg.safe_helpers.read_checked(path)",
+            "import pkg.safe_helpers\nfrom pkg import safe_helpers as other\nother.backend = evil\npkg.safe_helpers.backend.read_checked(path)",
+            "import pkg.safe_helpers\ndel pkg\npkg.safe_helpers.read_checked(path)",
+            "import safe_helpers\ndel safe_helpers\nsafe_helpers.read_checked(path)",
+            "def load(pkg, path):\n    return pkg.helpers.read_checked(path)",
+            "import pkg\ntry:\n    raise ValueError()\nexcept ValueError as pkg:\n    pkg.helpers.read_checked(path)",
+            "import pkg\nmatch replacement:\n    case pkg:\n        pkg.helpers.read_checked(path)",
+            "import pkg\npkg = evil\npkg.helpers.read_checked(path)",
+            "import safe_helpers\nsafe_helpers = evil\n(safe_helpers or x).read_checked(path)",
+            "class C:\n    from builtins import open as reader\nf = C.reader\nf(path)",
+            "import safe_helpers\nfrom custom import *\nsafe_helpers.read_checked(path)",
+            "import safe_helpers\nfrom custom import *\nf = safe_helpers.read_checked\nf(path)",
+            "def f(read_checked, path):\n    return read_checked(path)",
+            "def f():\n    read_checked = evil\n    return read_checked(path)",
+            "f = lambda read_checked, p: read_checked(p)",
+            "from safe_helpers import read_checked as open\nclass C:\n    global open\n    del open\nopen(path)",
+            "from safe_helpers import read_checked as open\ndef reset():\n    global open\n    del open\nreset()\nopen(path)",
+            "from builtins import open as reader\nclass C:\n    from safe_helpers import read_checked as reader\n    del reader\n    data = reader(path)",
+            "from builtins import open as reader\nclass C:\n    for reader in []:\n        pass\n    data = reader(path)",
+            "from builtins import open as reader\nclass C:\n    from safe_helpers import read_checked as reader\n    if cond:\n        del reader\n    data = reader(path)",
+            "from safe_helpers import read_checked as open\ndef load(path):\n    global open\n    try:\n        raise ValueError()\n    except ValueError as open:\n        pass\n    return open(path)\nload(path)",
+            "from safe_helpers import read_checked as reader\ndef install():\n    global reader\n    from builtins import open as reader\nclass C:\n    global reader\n    from safe_helpers import read_checked as reader\n    install()\n    reader(path)",
+            "from safe_helpers import read_checked as open\nclass C:\n    global open\n    try:\n        raise ValueError()\n    except ValueError as open:\n        pass\nopen(path)",
+            "def outer(path):\n    from safe_helpers import read_checked as reader\n    class C:\n        nonlocal reader\n        from builtins import open as reader\n    return reader(path)",
+            "def outer(path):\n    from safe_helpers import read_checked as reader\n    def install():\n        nonlocal reader\n        from builtins import open as reader\n    class C:\n        nonlocal reader\n        from safe_helpers import read_checked as reader\n        install()\n        data = reader(path)",
+            "list(map(read_text, paths))",
+            "import io\nio.open(path, encoding='utf-8')",
+            "os.open(path, os.O_RDONLY)",
+            "os.fdopen(fd)",
+            "open(path, mode)",
+            "Path(path).open()",
+            "def broken(:",
+        ]
+        for source in flagged:
+            with self.subTest(source=source, expected="flagged"):
+                self.assertTrue(_reader_bypasses(source), source)
+        clean = [
+            "open(path, 'wb')",
+            "open(path, 'w', encoding='utf-8')",
+            "os.fdopen(fd, 'wb')",
+            "from os import fdopen as writer\nwriter(fd, 'wb')",
+            "from .common import read_definition_text as rt\nrt(path)",
+            "from builtins import open as reader\nload = lambda reader: reader(path)",
+            "from safe_helpers import read_definition_text as open\nopen(path)",
+            "from safe_helpers import read_checked as open\nopen(path)\ndel open",
+            "from pathlib import Path\nPath(path).open('wb')",
+            "read_definition_text(path)",
+            "x = read_checked(path, root=root)",
+            "import pkg.safe_helpers\npkg.safe_helpers.read_checked(path)",
+            "with open(path, encoding='utf-8') as f:  # pbz-allow-open: packaged rules file\n    pass",
+            "# read_definition_text( mentioned in a comment only\nx = 1",
+        ]
+        for source in clean:
+            with self.subTest(source=source, expected="clean"):
+                self.assertFalse(_reader_bypasses(source), source)
+        hits = _reader_hits("class A:\n    def load(self):\n        open(p)\n"
+                            "class B:\n    def load(self):\n        open(p)\n")
+        self.assertEqual([hit[0] for hit in hits], ["A.load", "B.load"])
+        if sys.version_info >= (3, 12):
+            hits = _reader_hits("def f[T: open(path)]():\n    pass\n")
+            self.assertEqual([hit[1] for hit in hits], ["open"])
+        same_name = ("def outer(path):\n    from safe_helpers import read_checked as reader\n"
+                     "    def install():\n        nonlocal reader\n"
+                     "        from builtins import open as reader\n    install()\n    return reader(path)\n"
+                     "def outer(path):\n    from safe_helpers import read_checked as reader\n"
+                     "    return reader(path)\n")
+        hits = _reader_hits(same_name)
+        self.assertEqual([(hit[1], hit[3]) for hit in hits], [("reader", 7)])
 
     def test_preview_and_page_load_refuse_hardlink(self):
         from pathlib import Path
