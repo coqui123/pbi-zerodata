@@ -63,23 +63,30 @@ class CapabilitiesTests(unittest.TestCase):
                 self.assertEqual(out["features"][name]["status"], status, name)
 
     def test_report_validator_matches_validate_detection(self):
-        present = "available" if os.path.exists(validate.REPORT_AUTHOR) else "unavailable"
+        present = "available" if os.path.isfile(validate.REPORT_AUTHOR) else "unavailable"
         self.assertEqual(capabilities.matrix()["features"]["report_validator"]["status"], present)
-        for validator_exists, expected in ((True, "available"), (False, "unavailable")):
+        for validator_isfile, expected in ((True, "available"), (False, "unavailable")):
             queried = []
 
-            def fake_exists(path):
+            def fake_isfile(path):
                 queried.append(path)
-                return validator_exists and path == capabilities.REPORT_AUTHOR
+                return validator_isfile and path == capabilities.REPORT_AUTHOR
 
-            with patch("pbz.capabilities.os.path.exists", side_effect=fake_exists):
+            with patch("pbz.capabilities.os.path.isfile", side_effect=fake_isfile):
                 out = capabilities.matrix()
             status = out["features"]["report_validator"]["status"]
             self.assertEqual(status, expected)
-            if validator_exists:
+            if validator_isfile:
                 self.assertEqual(set(queried), {capabilities.REPORT_AUTHOR})
             for bucket in ("available", "unavailable"):
                 self.assertEqual("report_validator" in out["buckets"].get(bucket, []), status == bucket)
+
+    def test_validator_directory_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory, patch("pbz.capabilities.REPORT_AUTHOR", directory):
+            out = capabilities.matrix()
+        self.assertEqual(out["features"]["report_validator"]["status"], "unavailable")
+        self.assertIn("report_validator", out["buckets"]["unavailable"])
+        self.assertNotIn("report_validator", out["buckets"].get("available", []))
 
     def test_report_validator_relocation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +103,7 @@ class CapabilitiesTests(unittest.TestCase):
         def wrong_path_matrix():
             out = real_matrix()
             out["features"]["report_validator"]["status"] = (
-                "available" if capabilities.os.path.exists("/nonexistent/unrelated-validator-path") else "unavailable"
+                "available" if capabilities.os.path.isfile("/nonexistent/unrelated-validator-path") else "unavailable"
             )
             return out
 

@@ -665,6 +665,34 @@ assert peak < 2000000, peak
             self.assertEqual(body["outcome"], "UNKNOWN")
             self.assertIn("recover", body["recovery"])
 
+    def test_invalid_cli_output_is_not_forwarded(self):
+        for raw in (b'{private-marker', b'["private-marker"]', b'"private-marker"', b'987654321', b'{"private-marker":NaN}',
+                    b'{"private-marker":Infinity}', b'{"private-marker":-Infinity}'):
+            with self.subTest(raw=raw):
+                with patch.object(mcp, "_bounded_output", return_value=(0, raw, None)):
+                    result = mcp.call_tool("rename", {"kind": "column", "old": "A", "new": "B"}, os.getcwd(), None)
+                self.assertNotIn("private-marker", json.dumps(result))
+                self.assertNotIn(raw.decode(), json.dumps(result))
+                self.assertTrue(result["isError"])
+                body = json.loads(result["content"][0]["text"])
+                self.assertEqual(body["error"], "INTERNAL_ERROR")
+                self.assertEqual(body["outcome"], "UNKNOWN")
+                self.assertIn("recover", body["recovery"])
+
+    def test_cli_envelope_forwarded_byte_identical(self):
+        raw = '{ "ok":true,  "result": {"name":"café", "value":1.00} }'.encode("utf-8")
+        with patch.object(mcp, "_bounded_output", return_value=(0, raw, None)):
+            result = mcp.call_tool("status", {}, os.getcwd(), None)
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["content"][0]["text"].encode("utf-8"), raw)
+
+    def test_cli_pbz_error_forwarded_byte_identical(self):
+        raw = '{ "ok":false,  "error":"REFUSED", "detail":"café" }'.encode("utf-8")
+        with patch.object(mcp, "_bounded_output", return_value=(1, raw, None)):
+            result = mcp.call_tool("status", {}, os.getcwd(), None)
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"].encode("utf-8"), raw)
+
     def test_empty_output_writer_gets_recovery_fields(self):
         # Empty stdout means the CLI may have written before dying: a writable
         # tool's body must carry the outcome/recovery fields _operation_error

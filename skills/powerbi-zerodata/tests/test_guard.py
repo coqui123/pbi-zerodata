@@ -439,11 +439,12 @@ def _tally_invariant(cases, helper_returns, helper_added, legacy_checks,
                       + legacy_checks["memo"] + legacy_checks["link"]
                       + legacy_checks["log"] - phantom + legacy_checks["link_shell"])
     check("standalone identity", accounted_total == expected_total)
-    check("five standalone records by name",
+    check("six standalone records by name",
           Counter(n for n, _ in standalone) == Counter({
               "standalone skill junctions": 1, "standalone hook canon": 1,
               "standalone sessionstart ws": 1, "standalone sessionstart other": 1,
-              "standalone sessionstart synthetic": 1}))
+              "standalone sessionstart synthetic": 1,
+              "standalone empty stdin fails closed": 1}))
     check("self-check record present", any(n == "accounting self-checks" for n, _ in _RECORDS))
 
     # Fixed split-block multiplicities and the upstream-skip rule, in both
@@ -539,6 +540,19 @@ def main() -> int:
 
     cases = [
         # (name, event, expected reason fragment or None)
+        ("generic file tool malformed path", pre("view_file", {"path": 3}, ws), "error"),
+        ("read missing target is malformed", pre("Read", {}, ws), "error"),
+        ("edit wrong target type is malformed", pre("Edit", {"file_path": 3}, ws), "error"),
+        ("write empty target is malformed", pre("Write", {"file_path": ""}, ws), "error"),
+        ("notebook edit missing target is malformed", pre("NotebookEdit", {}, ws), "error"),
+        ("multi edit missing target is malformed", pre("MultiEdit", {}, ws), "error"),
+        ("shell missing command is malformed", pre("Bash", {}, ws), "error"),
+        ("shell empty command is malformed", pre("PowerShell", {"command": ""}, ws), "error"),
+        ("shell malformed argv is malformed", pre("Bash", {"command": ["echo", 3]}, ws), "error"),
+        ("apply patch empty text is malformed", pre("apply_patch", {"text": ""}, ws), "error"),
+        ("webfetch missing url is malformed", pre("WebFetch", {}, ws), "error"),
+        ("webfetch wrong url type is malformed", pre("WebFetch", {"url": []}, ws), "error"),
+        ("navigate empty url is malformed", pre("navigate", {"url": ""}, ws), "error"),
         ("read real tmdl", pre("Read", {"file_path": j(ws, "Demo.SemanticModel", "definition", "tables", "T.tmdl")}, ws), "definition files"),
         ("read mirror tmdl", pre("Read", {"file_path": j(ws, "pbz-workspace", "Demo.SemanticModel", "definition", "tables", "T.tmdl")}, ws), None),
         ("read pbism", pre("Read", {"file_path": j(ws, "Demo.SemanticModel", "definition.pbism")}, ws), None),
@@ -641,6 +655,17 @@ def main() -> int:
         for agent in ("claude", "codex"):
             _eval_case(name, event, expect, agent)
     loop_records = list(_RECORDS[_loop_mark:])
+
+    empty_stdin = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", "claude"],
+                                 input=b"", capture_output=True, timeout=60)
+    try:
+        empty_out = json.loads(empty_stdin.stdout.decode()) if empty_stdin.stdout.strip() else None
+        empty_ok = (empty_stdin.returncode == 0 and _shape_ok(empty_out)
+                    and verdict(empty_out) is not None
+                    and "error" in verdict(empty_out).lower())
+    except (ValueError, UnicodeDecodeError, TypeError, AttributeError):
+        empty_ok = False
+    _collect("standalone empty stdin fails closed", empty_ok)
 
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), "install"))
     import install as pbz_install

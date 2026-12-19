@@ -175,6 +175,21 @@ class CioutJUnitFingerprintingTests(unittest.TestCase):
         bad_tree = ET.parse(bad_report_path)
         self.assertEqual(bad_tree.getroot().find("testcase").get("name"), "pbz")
 
+    def test_invalid_options_leave_no_baseline(self):
+        for index, options in enumerate(({"fail_on": "new"}, {"fail_on": "typo"}, {"ci": "unknown"},
+                                         {"fmt": "junit"}, {"fmt": "unknown", "report": "out.xml"})):
+            with self.subTest(options=options):
+                name = f"invalid-{index}"
+                with self.assertRaises(common.PbzError) as caught:
+                    ciout.attach(self.ws, {}, self._sample_findings(1), save=name, **options)
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertFalse(os.path.exists(ciout._baseline_path(self.ws, name)))
+
+    def test_selected_refuses_unknown_fail_on(self):
+        with self.assertRaises(common.PbzError) as caught:
+            ciout._selected(self._sample_findings(1), "typo", None)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
     def test_baseline_size_boundary_and_preservation(self):
         """Save refuses baselines > 1,000,000 bytes and preserves existing baseline on refusal."""
         # Baseline with exactly 14,084 fingerprints serializes to 1,000,000 bytes
