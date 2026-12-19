@@ -24,7 +24,7 @@ import re
 import uuid
 
 from . import deps, governance as gv, lexers, modeling as md, move, pbir, rename, scaffold, similar, tmdl, usage
-from .common import PbzError, commit_bytes, read_definition_text, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .tokens import TOKEN_RE, apply_edits
 
 MODEL_AREAS = ("measures", "calculated_columns", "calculation_items", "calculated_tables", "format_strings",
@@ -56,7 +56,7 @@ def _write_ops(items: list[tuple[str, str]]) -> list[tuple]:
     """('write', path, text, bom) for commit_bytes. A missing path snapshots as None inside the commit."""
     ops = []
     for path, text in items:
-        bom = read_text(path)[1] if os.path.exists(path) else b""
+        bom = read_definition_text(path)[1] if os.path.exists(path) else b""
         ops.append(("write", path, text, bom))
     return ops
 
@@ -453,9 +453,9 @@ def merge(ws, project, dup: str, into: str, keep_alias: bool | None = None, forc
         for path in pbir.report_files(rdir):
             rel = os.path.relpath(path, ws.mirror).replace("\\", "/")
             try:
-                text0 = read_text(path)[0]
+                text0 = read_definition_text(path)[0]
                 root = pbir.parse_json(text0)
-            except (pbir.JsonError, IndexError, ValueError):
+            except (pbir.JsonError, IndexError, ValueError, PbzError):
                 bad.append(rel)
                 continue
             fkind = usage._file_kind(os.path.relpath(path, ddir).replace("\\", "/"))
