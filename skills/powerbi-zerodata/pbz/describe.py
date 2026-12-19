@@ -61,7 +61,8 @@ def field_usage(project, model) -> dict:
         if not os.path.isfile(pjson):
             continue
         proot = pbir.parse_json(read_text_checked(pjson, root=os.path.dirname(project.mirror_report))[0])
-        pname = proot.get("displayName").value if isinstance(proot.get("displayName"), pbir.JStr) else pid
+        pname = (proot.get("displayName").value
+                 if isinstance(proot, pbir.JObj) and isinstance(proot.get("displayName"), pbir.JStr) else pid)
         for ref in pbir.walk_fields(proot, model):
             use.setdefault((ref.kind, ref.table, ref.name), set()).add(f"{pname} | (page filter)")
         vdir = os.path.join(pages_dir, pid, "visuals")
@@ -70,7 +71,7 @@ def field_usage(project, model) -> dict:
             if not os.path.isfile(vjson):
                 continue
             vroot = pbir.parse_json(read_text_checked(vjson, root=os.path.dirname(project.mirror_report))[0])
-            v = vroot.get("visual")
+            v = vroot.get("visual") if isinstance(vroot, pbir.JObj) else None
             vt = v.get("visualType").value if isinstance(v, pbir.JObj) and isinstance(v.get("visualType"), pbir.JStr) else "?"
             for ref in pbir.walk_fields(vroot, model):
                 kind = "column" if ref.kind in ("aggregation", "hierarchy") else ref.kind

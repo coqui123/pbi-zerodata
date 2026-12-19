@@ -237,9 +237,12 @@ def registered_in(data) -> dict[str, dict]:
 
 def registered(report_json_text: str) -> dict[str, dict]:
     try:
-        return registered_in(json.loads(report_json_text))
-    except ValueError:
-        return {}
+        reg, unreadable = _registration(json.loads(report_json_text))
+    except (ValueError, RecursionError):
+        raise PbzError("REFUSED", "definition/report.json") from None
+    if unreadable:
+        raise PbzError("REFUSED", "definition/report.json")
+    return reg
 
 
 def _parse_report(project):
@@ -433,8 +436,8 @@ def resolve(ws, project, raw: str) -> str:
     name = raw.strip()
     if name.lower().startswith("image:"):
         name = name[6:].strip()
-    text = read_definition_text(_report_json(project.mirror_report))[0] if os.path.exists(_report_json(project.mirror_report)) else ""
-    reg = registered(text)
+    path = _report_json(project.mirror_report)
+    reg = registered(read_definition_text(path)[0]) if os.path.exists(path) else {}
     if name in reg:
         return name
     hits = [i for i in reg if display_name(i).lower() == name.lower()]

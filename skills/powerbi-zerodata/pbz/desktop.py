@@ -380,9 +380,9 @@ def engine_port(pid: int, deadline: float | None = None) -> int | None:
                 raw = None
             _check_deadline(deadline)
             if raw is not None:
-                txt = raw.decode("utf-16-le" if raw[1:2] == b"\x00" else "utf-8", errors="ignore")
-                digits = re.sub(r"\D", "", txt)
-                if digits:
+                encoding = "utf-16-le" if raw.startswith(b"\xff\xfe") or raw[1:2] == b"\x00" else "utf-8"
+                digits = raw.decode(encoding, errors="replace").strip(" \t\r\n\ufeff\x00")
+                if re.fullmatch("[0-9]{1,5}", digits) and 1 <= int(digits) <= 65535:
                     return int(digits)
         ports = _ps(f"Get-NetTCPConnection -OwningProcess {int(m['ProcessId'])} -State Listen -ErrorAction "
                     "SilentlyContinue | Select-Object -ExpandProperty LocalPort", deadline=deadline)
@@ -390,10 +390,10 @@ def engine_port(pid: int, deadline: float | None = None) -> int | None:
             raise PbzError("ENGINE_UNAVAILABLE", "Desktop process probe failed")
         if not ports.strip():
             continue
-        nums = [int(x) for x in ports.split() if x.isdigit()]
+        nums = {int(x) for x in ports.split() if re.fullmatch("[0-9]{1,5}", x) and 1 <= int(x) <= 65535}
         if nums:
             _check_deadline(deadline)
-            return min(nums)
+            return nums.pop() if len(nums) == 1 else None
     _check_deadline(deadline)
     return None
 
@@ -583,7 +583,9 @@ def require_port(project: Project) -> int:
         raise PbzError("ENGINE_UNAVAILABLE", "Desktop is open but its engine port was not found yet")
     res = engine_call("connect", {"private_dir": project.ws.private, "port": port}, timeout=120)
     if not res.get("ok"):
-        raise PbzError(res.get("class", "ENGINE_UNAVAILABLE"), "engine did not accept the connection")
+        klass = res.get("class")
+        raise PbzError(klass if isinstance(klass, str) else "ENGINE_UNAVAILABLE",
+                       "engine did not accept the connection")
     from . import tmdl
     expected = set(tmdl.load_model(os.path.join(project.model_dir, "definition")).tables)
     live = set(res.get("tables", []))

@@ -19,7 +19,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from pbz.common import PbzError, Workspace  # noqa: E402
-from pbz import guard, policy  # noqa: E402
+from pbz import checks, ciout, guard, policy  # noqa: E402
 from pbz.cli import admin  # noqa: E402
 
 MALFORMED = "policy is malformed; fix or remove .pbz/policy.json by hand in your own terminal"
@@ -1027,6 +1027,85 @@ class PolicyUnsafeRefusalTests(unittest.TestCase):
                     "content": json.dumps({"version": 1, "unsafe": True}),
                 },
             }), "policy")
+
+    def test_tighten_bare_string_refuses_without_mutating_policy(self):
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        with open(self.ws.policy_path, "wb") as handle:
+            handle.write(b'{"version": 1, "deny": []}\n')
+        with open(self.ws.policy_path, "rb") as handle:
+            before = handle.read()
+        with self.assertRaises(PbzError) as caught:
+            policy.tighten(self.ws, deny="secret.csv")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, MALFORMED)
+        with open(self.ws.policy_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_invalid_tighten_arguments_preserve_policy(self):
+        for kwargs in ({"deny": 123}, {"deny_scripts": "script.py"},
+                       {"sensitive_hosts": "example.invalid"}, {"deny": ["file.csv", 3]}):
+            with self.subTest(kwargs=kwargs):
+                self._write_policy('{"version": 1, "deny": []}\n')
+                before = self._read_policy_bytes()
+                with patch.object(policy, "save", wraps=policy.save) as save:
+                    with self.assertRaises(PbzError) as caught:
+                        policy.tighten(self.ws, **kwargs)
+                save.assert_not_called()
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, MALFORMED)
+                self.assertEqual(self._read_policy_bytes(), before)
+
+    def test_save_unserializable_unknown_value_preserves_policy(self):
+        self._write_policy('{"version": 1, "deny": []}\n')
+        before = self._read_policy_bytes()
+        with self.assertRaises(PbzError) as caught:
+            policy.save(self.ws, {"version": 1, "unknown": object()})
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, MALFORMED)
+        self.assertEqual(self._read_policy_bytes(), before)
+
+    def test_refused_operations_have_no_composed_persisted_side_effects(self):
+        import datetime as dt
+
+        baseline = ciout._baseline_path(self.ws, "synthetic")
+        policy_bytes = b'{"version": 1, "deny": []}\n'
+        os.makedirs(os.path.dirname(self.ws.policy_path), exist_ok=True)
+        with open(self.ws.policy_path, "wb") as handle:
+            handle.write(policy_bytes)
+        os.makedirs(self.ws.private, exist_ok=True)
+        state = checks._state_path(self.ws)
+        state_bytes = json.dumps({"day": dt.date.today().isoformat(), "ledger": "", "checks": 0}).encode()
+        with open(state, "wb") as handle:
+            handle.write(state_bytes)
+
+        findings = [{"severity": "error", "code": "SYNTHETIC", "message": "synthetic"}]
+        refused = []
+        try:
+            ciout.attach(self.ws, {}, findings, fail_on="unknown", save="synthetic")
+        except PbzError:
+            refused.append(True)
+        else:
+            refused.append(False)
+        try:
+            policy.tighten(self.ws, deny="secret.csv")
+        except PbzError:
+            refused.append(True)
+        else:
+            refused.append(False)
+        try:
+            checks.spend(self.ws, "checks")
+        except PbzError:
+            refused.append(True)
+        else:
+            refused.append(False)
+
+        with open(self.ws.policy_path, "rb") as handle:
+            policy_unchanged = handle.read() == policy_bytes
+        with open(state, "rb") as handle:
+            state_unchanged = handle.read() == state_bytes
+        self.assertEqual((os.path.exists(baseline), policy_unchanged,
+                          state_unchanged, refused),
+                         (False, True, True, [True, True, True]))
 
     def test_policy_loosened_treats_unsafe_key_and_bundled_loosening_as_loosened(self):
         for val in (True, False, "yes"):

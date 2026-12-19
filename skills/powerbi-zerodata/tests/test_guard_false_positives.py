@@ -58,6 +58,24 @@ class GuardFalsePositives(unittest.TestCase):
                     guard._reset()
                 self.assertIsNone(guard.check_shell(cmd, self.root), cmd)
 
+    def test_legitimate_tool_payload_variants_remain_allowed(self):
+        variants = [
+            {"tool_name": "Bash", "cwd": self.root,
+             "tool_input": {"command": "echo synthetic"}},
+            {"tool_name": "Read", "cwd": self.root,
+             "tool_input": {"file_path": os.path.join(self.root, "notes.md")}},
+            {"tool_name": "WebFetch", "cwd": self.root,
+             "tool_input": {"url": "https://example.invalid/docs"}},
+            # Regex-shaped MCP tools can be legitimate non-file operations and
+            # do not acquire a required path field merely from their name.
+            {"tool_name": "mcp__pbz__status", "cwd": self.root, "tool_input": {}},
+            {"tool_name": "apply_patch", "cwd": self.root,
+             "tool_input": {"command": ["*** Begin Patch", "*** End Patch"]}},
+        ]
+        for event in variants:
+            with self.subTest(tool=event["tool_name"]):
+                self.assertIsNone(guard.decide(event))
+
 
 if __name__ == "__main__":
     unittest.main()

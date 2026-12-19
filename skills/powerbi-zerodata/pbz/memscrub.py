@@ -30,8 +30,22 @@ def scrub_text(text: str, clf: Classifier | None) -> tuple[str, int]:
         text, k = rx.subn(rep, text)
         n += k
     if clf and clf.key:
-        spans = [s for s in clf.free_text(text) if s[2] != "num"]
-        for s, e, _lab in reversed(spans):
+        spans = []
+        for span in clf.free_text(text):
+            if (not isinstance(span, (tuple, list)) or len(span) != 3
+                    or type(span[0]) is not int or type(span[1]) is not int or not isinstance(span[2], str)):
+                raise PbzError("REFUSED", "classifier spans are malformed")
+            start, end, label = span
+            start, end = max(0, start), min(len(text), end)
+            if label != "num" and start < end:
+                spans.append((start, end))
+        merged = []
+        for start, end in sorted(spans):
+            if merged and start < merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        for s, e in reversed(merged):
             text = text[:s] + "[name]" + text[e:]
             n += 1
     return text, n
@@ -189,12 +203,17 @@ def _read_checked(path: str, directory: str, ident: tuple) -> tuple[str, bytes]:
         if not _within(_canonical(path), directory):
             raise PbzError("UNSAFE_PATH", "memory file is outside approved roots")
         data = handle.read()
+    except OSError:
+        raise PbzError("UNSAFE_PATH", "memory file is outside approved roots") from None
     finally:
         handle.close()
     bom = b""
     if data.startswith(b"\xef\xbb\xbf"):
         bom, data = data[:3], data[3:]
-    return data.decode("utf-8"), bom
+    try:
+        return data.decode("utf-8"), bom
+    except UnicodeError:
+        raise PbzError("UNSAFE_PATH", "memory file is outside approved roots") from None
 
 
 def run(ws, project, memory_dir: str, apply: bool = False, show: str | None = None, human: bool = False) -> dict:

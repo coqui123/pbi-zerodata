@@ -453,6 +453,57 @@ class ImageTests(unittest.TestCase):
         check([x["status"] for x in listed_after_push["images"]] == ["present", "present"], "list after push")
         return li, bi, asset, logo, bgp, v, btn, rjp, rrd
 
+    def test_dropped_refuses_malformed_new_report(self):
+        item = "logo123456.png"
+        old = json.dumps({"resourcePackages": [{"name": "RegisteredResources",
+                                                "items": [{"type": "Image", "name": item}]}]})
+        self.assertEqual(images.dropped(old, "{}"), [item])
+        with self.assertRaises(PbzError) as caught:
+            images.dropped(old, "{broken")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("definition/report.json", caught.exception.detail)
+
+    def test_push_unreadable_registration_never_deletes_images(self):
+        self.enterContext(patch.object(mirror.desktop, "find_instance", return_value=None))
+        item = "logo123456.png"
+        report = os.path.join(self.project.report_dir, "definition", "report.json")
+        doc = load(report)
+        package = next(pkg for pkg in doc["resourcePackages"] if pkg["name"] == "RegisteredResources")
+        package["items"].append({"name": item, "path": item, "type": "Image"})
+        save(report, doc)
+        path = os.path.join(self.project.report_dir, "StaticResources", "RegisteredResources", item)
+        with open(path, "wb") as f:
+            f.write(png(2, 2))
+        before = sha(path)
+        mirror.pull(self.ws, self.project)
+        staged = os.path.join(self.project.mirror_report, "definition", "report.json")
+        doc = load(staged)
+        doc["resourcePackages"] = None
+        save(staged, doc)
+        with patch.object(images, "delete", wraps=images.delete) as delete:
+            self.refused(mirror.push, self.ws, self.project, code="REFUSED")
+            delete.assert_not_called()
+        self.assertEqual(sha(path), before)
+
+    def test_registered_refuses_decoder_depth(self):
+        depth = 20000
+        raw = '{"resourcePackages":' + "[" * depth + "]" * depth + "}"
+        with self.assertRaises(PbzError) as caught:
+            images.registered(raw)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("definition/report.json", caught.exception.detail)
+
+    def test_registered_refuses_unreadable_items(self):
+        raw = '{"resourcePackages":[{"name":"RegisteredResources","items":null}]}'
+        with self.assertRaises(PbzError) as caught:
+            images.registered(raw)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertIn("definition/report.json", caught.exception.detail)
+
+    def test_resolve_missing_report_is_not_found(self):
+        self.assertFalse(os.path.exists(os.path.join(self.project.mirror_report, "definition", "report.json")))
+        self.refused(images.resolve, self.ws, self.project, "image:logo123456.png", code="NOT_FOUND")
+
     def test_remove_chain(self):
         check, refused, collect = self.check, self.refused, self.collect
         root, ws, project = self.root, self.ws, self.project

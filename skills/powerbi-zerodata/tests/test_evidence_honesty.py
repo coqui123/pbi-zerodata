@@ -292,6 +292,85 @@ class EvidenceHonestyTests(unittest.TestCase):
             "smoke", None, {"ok": False, "summary": {"PASS": 1},
                             "visuals": [{"page": "P", "status": "PASS"}]}))
 
+    def test_summary_rejects_malformed_row_collections_and_status_types(self):
+        cases = [
+            ("validate", {"ok": True, "findings": ["bad"]}),
+            ("health", {"ok": True, "errors": {"bad": 1}, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": False, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": "", "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": {}, "unprocessed_tables": []}),
+            ("health", {"ok": True, "objects_in_error": False, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": False}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": ""}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": {}}),
+            ("health", {"ok": True, "errors": [], "objects_in_error": False,
+                        "unprocessed_tables": []}),
+            ("check", {"ok": True, "results": ["bad"]}),
+            ("smoke", {"ok": True, "summary": {"PASS": 1}, "visuals": ["bad"]}),
+        ]
+        for verb, out in cases:
+            with self.subTest(verb=verb, out=out):
+                try:
+                    result = evidence.summarize(verb, None, out)
+                except Exception as exc:
+                    self.fail(f"malformed {verb} rows raised {type(exc).__name__}")
+                self.assertIsNone(result)
+        try:
+            interactions = evidence.summarize(
+                "interactions", None,
+                {"ok": True, "stage": "STATIC_CONTRACT", "spec_digest": "s" + "a" * 12,
+                 "results": [{"id": "synthetic", "status": []}]},
+            )
+        except Exception as exc:
+            self.fail(f"malformed interaction status raised {type(exc).__name__}")
+        self.assertEqual(interactions[1]["counts"], {"UNKNOWN": 1})
+        try:
+            scoped = evidence._scoped_summaries(
+                "smoke", None,
+                {"ok": True, "summary": {"PASS": 1}, "visuals": ["bad"]},
+            )
+        except Exception as exc:
+            self.fail(f"malformed scoped smoke rows raised {type(exc).__name__}")
+        self.assertEqual(scoped, [])
+        self.assertEqual(
+            evidence.summarize("health", None, {"ok": True, "errors": [],
+                                                "objects_in_error": [{"object": "Sales"}],
+                                                "unprocessed_tables": []}),
+            ("EXECUTED", {"health_errors": 1, "unprocessed_tables": 0,
+                          "outcome": "FAIL", "executed": True}))
+        for verb, key, row in (("check", "results", {"id": "a", "status": "PASS"}),
+                               ("snapshot", "queries", {"id": "a", "result": "SAME"})):
+            self.assertEqual(
+                evidence._scoped_summaries(verb, None, {"ok": True, key: [row, "bad"]}), [])
+        self.assertEqual(
+            evidence._scoped_summaries(
+                "smoke", None,
+                {"ok": True, "summary": {"PASS": 1},
+                 "visuals": [{"page": "P", "status": "PASS"}, "bad"]}),
+            [])
+
+    def test_evidence_record_refuses_mixed_valid_invalid_batch_without_append(self):
+        path = self._write_log(_line("validate", "PARSED", "validate",
+                                     {"errors": 0, "warnings": 0, "outcome": "PASS"}) + "\n")
+        with open(path, "rb") as handle:
+            before = handle.read()
+        events = [
+            ("PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"}),
+            ("PARSED", "validate:bad", {"synthetic_unusable": True}),
+        ]
+        with patch("pbz.evidence.mirror_rev", return_value=M), \
+             patch("pbz.evidence.real_rev", return_value=R), \
+             patch("pbz.evidence._scoped_summaries", return_value=events), \
+             patch("pbz.evidence._append_lines", wraps=evidence._append_lines) as append_lines:
+            with self.assertRaises(PbzError) as caught:
+                evidence.record(self.ws, self.project, "validate", None,
+                                {"ok": True, "errors": [], "warnings": 0})
+        append_lines.assert_not_called()
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, "UNUSABLE")
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
     def test_malformed_scope_revision_stage_sentinels_are_skipped(self):
         good = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
         bad = [

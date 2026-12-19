@@ -291,8 +291,24 @@ def _load_state(ws) -> dict:
     if loaded is None:
         raise PbzError("REFUSED", _STATE_MALFORMED)
     st = loaded
-    ledger = st.get("ledger") or {"constants": {}, "authored": []}
-    for th, hs in (st.get("constants") or {}).items():  # migrate the old daily constants
+    ledger = st.get("ledger", {"constants": {}, "authored": []})
+    if not isinstance(ledger, dict):
+        raise PbzError("REFUSED", _STATE_MALFORMED)
+    constants = ledger.get("constants", {})
+    authored = ledger.get("authored", [])
+    legacy = st.get("constants", {})
+    per_target = st.get("per_target", {})
+    if (not isinstance(constants, dict) or any(not isinstance(v, list) or any(
+            not isinstance(e, dict) or not isinstance(e.get("h"), str) or
+            ("day" in e and not isinstance(e["day"], str)) for e in v) for v in constants.values()) or
+            not isinstance(authored, list) or any(not isinstance(v, str) for v in authored) or
+            not isinstance(legacy, dict) or any(not isinstance(v, list) or any(not isinstance(h, str) for h in v)
+                                                for v in legacy.values()) or
+            not isinstance(per_target, dict) or any(type(v) is not int or v < 0 for v in per_target.values()) or
+            ("day" in st and not isinstance(st["day"], str))):
+        raise PbzError("REFUSED", _STATE_MALFORMED)
+    ledger = {**ledger, "constants": constants, "authored": authored}
+    for th, hs in legacy.items():  # migrate the old daily constants
         if st.get("day") == today:
             ledger["constants"].setdefault(th, []).extend({"h": h, "day": today} for h in hs)
     if st.get("day") != today:
@@ -484,6 +500,8 @@ def _save_state(ws, st: dict) -> None:
 
     The destination is not opened for write, so a crash mid-write cannot truncate the ledger.
     """
+    if _reparse_link(ws.private):
+        raise PbzError("UNSAFE_PATH", "refusing to write through a link")
     os.makedirs(ws.private, exist_ok=True)
     path = _state_path(ws)
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -493,8 +511,19 @@ def _save_state(ws, st: dict) -> None:
             json.dump(st, handle)
             handle.flush()
             os.fsync(handle.fileno())
+        if _reparse_link(ws.private) or _reparse_link(path):
+            raise PbzError("UNSAFE_PATH", "refusing to write through a link")
         os.replace(tmp, path)
         tmp = ""
+        if os.name != "nt":
+            try:
+                dfd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
     finally:
         if tmp:
             try:

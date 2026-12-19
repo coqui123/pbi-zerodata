@@ -665,6 +665,34 @@ assert peak < 2000000, peak
             self.assertEqual(body["outcome"], "UNKNOWN")
             self.assertIn("recover", body["recovery"])
 
+    def test_invalid_cli_output_is_not_forwarded(self):
+        for raw in (b'{private-marker', b'["private-marker"]', b'"private-marker"', b'987654321', b'{"private-marker":NaN}',
+                    b'{"private-marker":Infinity}', b'{"private-marker":-Infinity}'):
+            with self.subTest(raw=raw):
+                with patch.object(mcp, "_bounded_output", return_value=(0, raw, None)):
+                    result = mcp.call_tool("rename", {"kind": "column", "old": "A", "new": "B"}, os.getcwd(), None)
+                self.assertNotIn("private-marker", json.dumps(result))
+                self.assertNotIn(raw.decode(), json.dumps(result))
+                self.assertTrue(result["isError"])
+                body = json.loads(result["content"][0]["text"])
+                self.assertEqual(body["error"], "INTERNAL_ERROR")
+                self.assertEqual(body["outcome"], "UNKNOWN")
+                self.assertIn("recover", body["recovery"])
+
+    def test_cli_envelope_forwarded_byte_identical(self):
+        raw = '{ "ok":true,  "result": {"name":"café", "value":1.00} }'.encode("utf-8")
+        with patch.object(mcp, "_bounded_output", return_value=(0, raw, None)):
+            result = mcp.call_tool("status", {}, os.getcwd(), None)
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["content"][0]["text"].encode("utf-8"), raw)
+
+    def test_cli_pbz_error_forwarded_byte_identical(self):
+        raw = '{ "ok":false,  "error":"REFUSED", "detail":"café" }'.encode("utf-8")
+        with patch.object(mcp, "_bounded_output", return_value=(1, raw, None)):
+            result = mcp.call_tool("status", {}, os.getcwd(), None)
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"].encode("utf-8"), raw)
+
     def test_empty_output_writer_gets_recovery_fields(self):
         # Empty stdout means the CLI may have written before dying: a writable
         # tool's body must carry the outcome/recovery fields _operation_error
@@ -757,13 +785,14 @@ assert peak < 2000000, peak
             _code, raw, error = self.run_child("import os; os.write(1, 'é'.encode()*11)")
             self.assertEqual((raw, error), (b"", "OUTPUT_LIMIT"))
             for count in (10, 11):
-                with patch.object(mcp, "_bounded_output", return_value=(0, b"x"*count, None)):
+                payload = b'{"x":1234}' if count == 10 else b'{"x":12345}'
+                with patch.object(mcp, "_bounded_output", return_value=(0, payload, None)):
                     result = mcp.call_tool("status", {}, os.getcwd(), None)
                 self.assertEqual(result["isError"], count > 10)
                 if count > 10:
                     self.assertEqual(json.loads(result["content"][0]["text"])["error"], "OUTPUT_LIMIT")
                 else:
-                    self.assertEqual(result["content"][0]["text"], "x" * 10)
+                    self.assertEqual(result["content"][0]["text"], '{"x":1234}')
 
     def test_wire_fallback_discards_original_error_and_huge_id(self):
         with patch.object(mcp, "WIRE_LIMIT", 1024):
@@ -806,15 +835,17 @@ assert peak < 2000000, peak
     def test_production_budget_uses_real_request_id(self):
         mid = "id" * 100
         envelope = {"jsonrpc": "2.0", "id": mid, "result": {
-            "content": [{"type": "text", "text": "x" * 20}], "isError": False}}
+            "content": [{"type": "text", "text": '{"v":"' + "x" * 12 + '"}'}], "isError": False}}
         with patch.object(mcp, "WIRE_LIMIT", len(mcp._encode(envelope))):
-            self.assertEqual(self.run_child("import os; os.write(1,b'x'*20)", mid=mid), (0, b"x"*20, None))
-            _code, raw, error = self.run_child("import os; os.write(1,b'x'*21)", mid=mid)
+            payload20 = b'{"v":"' + b"x" * 12 + b'"}'
+            self.assertEqual(self.run_child("import os; os.write(1,b'{\"v\":\"' + b'x'*12 + b'\"}')", mid=mid), (0, payload20, None))
+            _code, raw, error = self.run_child("import os; os.write(1,b'{\"v\":\"' + b'x'*13 + b'\"}')", mid=mid)
             self.assertEqual((raw, error), (b"", "OUTPUT_LIMIT"))
             bounded = mcp._bounded_output
             for count in (20, 21):
                 def child(*args):
-                    return bounded([sys.executable, "-c", f"import os; os.write(1,b'x'*{count})"],
+                    return bounded([sys.executable, "-c",
+                                    "import os; os.write(1, b'{\"v\":\"' + b'x'*%d + b'\"}')" % (count - 8)],
                                    *args[1:])
                 with patch.object(mcp, "_bounded_output", side_effect=child):
                     response = mcp.handle(rpc(mid, "tools/call", {"name": "status", "arguments": {}}),

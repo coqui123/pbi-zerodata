@@ -533,6 +533,25 @@ def test_offline(tmp: Path) -> None:
         desktop.require_port, memory.engine_call, engine_mod.ENGINE_EXE = real_port, real_call, real_exe
 
 
+def test_unhashable_engine_class(tmp: Path) -> None:
+    ws = fixture_copy(tmp, "invalid-class")
+    real_port, real_call = desktop.require_port, memory.engine_call
+    try:
+        desktop.require_port = lambda project: 1
+        memory.engine_call = lambda verb, req, timeout: {"ok": False, "class": []}
+        try:
+            memory.run(ws, ws.project())
+        except PbzError as exc:
+            code = exc.code
+        except TypeError:
+            code = "TypeError"
+        else:
+            code = None
+        expect("wrapper: unhashable class gives ENGINE_UNAVAILABLE", code == "ENGINE_UNAVAILABLE", {"code": code})
+    finally:
+        desktop.require_port, memory.engine_call = real_port, real_call
+
+
 def test_detector_census(tmp: Path) -> None:
     node_detectors = ("numbers", "bad_bands", "stray_strings")
     sorting_detectors = ("name_sorted", "all_sorted")
@@ -713,6 +732,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="pbz-memory-test-"))
     try:
         test_offline(tmp)
+        test_unhashable_engine_class(tmp)
         test_detector_census(tmp)
         if args.live:
             if not args.ws or not (Path(args.ws) / "Canary.pbip").is_file():

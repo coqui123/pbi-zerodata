@@ -6689,6 +6689,40 @@ class ProjectionTests(unittest.TestCase):
                                          "verdict": verdict, "ratio_verdict": ratio}
                     self.assertEqual(perf.expect(ws, project, "EVALUATE {1}")["status"], status)
 
+    def test_perf_invalid_options_refuse_before_port_or_budget(self):
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            project = common.Project(ws, "One")
+            invalid = [
+                {"runs": True}, {"runs": 1.5}, {"runs": "2"},
+                {"runs": 0}, {"runs": 21}, {"action": "unknown"},
+                {"action": "save", "baseline": "  "},
+                {"action": "compare", "baseline": 7},
+            ]
+            with patch("pbz.perf.desktop.require_port") as require_port, \
+                 patch("pbz.perf.checks.spend") as spend:
+                for options in invalid:
+                    with self.subTest(options=options):
+                        with self.assertRaises(common.PbzError) as caught:
+                            perf.run(ws, project, "EVALUATE {1}", **options)
+                        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                require_port.assert_not_called()
+                spend.assert_not_called()
+
+    def test_perf_unhashable_engine_class_fails_closed(self):
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            project = common.Project(ws, "One")
+            with patch("pbz.perf.desktop.require_port", return_value=1), \
+                 patch("pbz.perf.checks.spend", return_value=True), \
+                 patch("pbz.perf.engine_call", return_value={"ok": False, "class": []}):
+                with self.assertRaises(Exception) as caught:
+                    perf.run(ws, project, "EVALUATE {1}")
+            self.assertIsInstance(caught.exception, common.PbzError)
+            self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+
     def test_probe_requires_verb(self):
         request = {"table": "Sales", "columns": ["Amount"], "disclosure": "shape"}
         response = {"ok": True, "table": "Sales", "columns": []}

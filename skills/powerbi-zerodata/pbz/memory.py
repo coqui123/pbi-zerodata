@@ -173,7 +173,7 @@ def run(ws, project, predicates: bool = True) -> dict:
                                  "predicates": bool(predicates)}, timeout=1800)
     if not isinstance(res, dict) or res.get("ok") is not True:
         klass = res.get("class") if isinstance(res, dict) else None
-        raise PbzError(klass if klass in CLOSED_CLASS else "ENGINE_UNAVAILABLE")
+        raise PbzError(klass if isinstance(klass, str) and klass in CLOSED_CLASS else "ENGINE_UNAVAILABLE")
     body = closed(res)
     if disclosure != "shape":
         body = _strip_bands(body)

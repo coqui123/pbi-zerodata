@@ -63,6 +63,8 @@ def _high(finding: dict) -> bool:
 
 
 def _selected(findings, fail_on: str | None, baseline: set[str] | None, version: int = 1):
+    if fail_on not in (None, "", "new", "high", "any"):
+        raise PbzError("BAD_REQUEST", "--fail-on must be new, high or any")
     if fail_on == "new":
         if baseline is None:
             raise PbzError("BAD_REQUEST", "--fail-on new requires --since")
@@ -292,6 +294,22 @@ def _write_report(fmt: str, path: str, findings, root: str) -> None:
 
 def attach(ws, out: dict, findings, *, fail_on: str | None = None, since: str | None = None,
            save: str | None = None, ci: str | None = None, fmt: str | None = None, report: str | None = None) -> dict:
+    if fail_on == "":
+        fail_on = None
+    if ci == "":
+        ci = None
+    if fmt == "":
+        fmt = None
+    if fail_on not in (None, "new", "high", "any"):
+        raise PbzError("BAD_REQUEST", "--fail-on must be new, high or any")
+    if fail_on == "new" and not since:
+        raise PbzError("BAD_REQUEST", "--fail-on new requires --since")
+    if ci is not None and ci not in ("github", "azdo"):
+        raise PbzError("BAD_REQUEST", "ci must be github or azdo")
+    if fmt is not None and fmt not in ("sarif", "trx", "junit"):
+        raise PbzError("BAD_REQUEST", "format must be sarif, trx or junit")
+    if fmt is not None and not report:
+        raise PbzError("BAD_REQUEST", "--format requires --out")
     if since:
         version, baseline = load_baseline(ws, since, return_version=True)
         if version == 0:
@@ -306,16 +324,12 @@ def attach(ws, out: dict, findings, *, fail_on: str | None = None, since: str | 
         out["gate_on"] = fail_on
         out["gate_count"] = len(gated)
     if ci:
-        if ci not in ("github", "azdo"):
-            raise PbzError("BAD_REQUEST", "ci must be github or azdo")
         annotated = gated if fail_on else findings
         out["annotations"] = _annotations(annotated)
         out["annotations_total"] = len(annotated)
         out["annotations_truncated"] = len(annotated) > 200
         _stderr(_ci_lines(ci, annotated))
     if fmt:
-        if not report:
-            raise PbzError("BAD_REQUEST", "--format requires --out")
         _write_report(fmt, report, findings, _workspace_root(ws))
         out["report"] = os.path.basename(report)
         out["report_format"] = fmt

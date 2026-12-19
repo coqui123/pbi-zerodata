@@ -68,6 +68,38 @@ class PreviewTests(unittest.TestCase):
     def codes(self, result):
         return {f['code'] for f in result['findings']}
 
+    def test_malformed_nested_containers_raise_bad_json(self):
+        for key, value in (
+            ('position', []), ('visual', None), ('visualType', []),
+            ('objects', []), ('title', {}), ('title', [None]),
+            ('title', [{'selector': [1]}]), ('title', [{'properties': None}]),
+            ('title', [{'properties': {'text': {'expr': []}}}]),
+            ('title', [{'properties': {'text': {'expr': {'Literal': None}}}}]),
+            ('general', [{'properties': {'paragraphs': [None]}}]),
+            ('general', [{'properties': {'paragraphs': [{'textRuns': [{'textStyle': []}]}]}}]),
+            ('fill', [{'properties': {'fillColor': {'solid': []}}}]),
+        ):
+            with self.subTest(key=key, value=value):
+                obj = self.visual('v', 'textbox', [0, 0, 100, 100])
+                if key in ('position', 'visual'):
+                    obj[key] = value
+                elif key in ('visualType', 'objects'):
+                    obj['visual'][key] = value
+                else:
+                    obj['visual']['objects'][key] = value
+                save(self.page / 'visuals/v/visual.json', obj)
+                with self.assertRaises(PbzError) as caught:
+                    preview.run(self.ws, self.project)
+                self.assertEqual(caught.exception.code, 'BAD_JSON')
+
+    def test_malformed_page_objects_raise_bad_json(self):
+        for objects in ([], {'background': [None]}, {'outspace': [{'properties': None}]}):
+            with self.subTest(objects=objects):
+                save(self.page / 'page.json', {'name': 'p1', 'objects': objects})
+                with self.assertRaises(PbzError) as caught:
+                    preview.run(self.ws, self.project)
+                self.assertEqual(caught.exception.code, 'BAD_JSON')
+
     def test_synthetic_svg_never_copies_labels_values_or_images(self):
         secret = 'CANARY PRIVATE BUSINESS TITLE'
         obj = self.visual('card1', 'card', [110,20,120,80], secret)

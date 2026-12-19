@@ -143,6 +143,86 @@ class HandoffAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "FAILED")
         self.assertEqual(open(self.state, encoding="utf-8").read(), raw)
 
+    def test_non_string_accepted_cursor_refused_byte_identical(self):
+        # A-handoff-1: a persisted accepted cursor that is not a string is
+        # refused before anything is written, and every byte stays identical.
+        self._log(json.dumps({"project": "Parity", "stamp": "2026-01-01T00:00:00",
+                              "objects": ["+ measure Total"]}))
+        cases = {
+            "null": None,
+            "integer": 20260101,
+            "float": 1.5,
+            "boolean": True,
+            "list": ["2026-01-01T00:00:00"],
+            "object": {"stamp": "2026-01-01T00:00:00"},
+        }
+        for label, accepted in cases.items():
+            with self.subTest(case=label):
+                raw = json.dumps({"version": 2, "projects": {"Parity": {
+                    "generated": "2026-01-01T00:00:00",
+                    "accepted": accepted}}})
+                with open(self.state, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(raw)
+                before = _files(self.tmp.name)
+                with patch("pbz.evidence.mirror_rev", return_value="m"), \
+                        patch("pbz.evidence.real_rev", return_value="r"):
+                    with self.assertRaises(PbzError) as caught:
+                        handoff.build(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(_files(self.tmp.name), before)
+                self.assertEqual(caught.exception.detail, "handoff state is malformed")
+                self.assertEqual(Path(self.state).read_bytes(), raw.encode("utf-8"))
+                self.assertEqual(list(Path(self.tmp.name).rglob("HANDOFF.md")), [])
+
+    def test_invalid_push_fields_refuse_before_write(self):
+        for fields in ({"stamp": 3}, {"objects": "measure"}, {"objects": ["ok", 3]}):
+            with self.subTest(fields=fields):
+                self._log(json.dumps({"project": "Parity", "stamp": "2026-01-01", **fields}))
+                before = _files(self.tmp.name)
+                with self.assertRaises(PbzError) as caught:
+                    handoff.build(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "push log is malformed")
+                self.assertEqual(_files(self.tmp.name), before)
+
+    def test_accept_invalid_generated_keeps_state(self):
+        self._log(json.dumps({"project": "Parity", "stamp": "2026-01-01", "objects": []}))
+        with patch("pbz.evidence.mirror_rev", return_value="m"), \
+                patch("pbz.evidence.real_rev", return_value="r"):
+            handoff.build(self.ws, self.project)
+        state = Path(self.state)
+        cursor = json.loads(state.read_bytes())
+        for generated in (123, ""):
+            with self.subTest(generated=generated):
+                cursor["projects"]["Parity"]["generated"] = generated
+                raw = json.dumps(cursor).encode()
+                state.write_bytes(raw)
+                self.assertFalse(handoff.accept_generated(self.ws, self.project, "m", "r"))
+                self.assertEqual(state.read_bytes(), raw)
+
+    def test_page_name_falls_back_to_pid(self):
+        page = Path(self.project.mirror_report, "definition", "pages", "synthetic", "page.json")
+        page.parent.mkdir(parents=True)
+        self._log(json.dumps({"project": "Parity", "stamp": "2026-01-01",
+                              "objects": ["/pages/synthetic/"]}))
+        for doc in ([], {"displayName": 123}):
+            with self.subTest(doc=doc):
+                page.write_text(json.dumps(doc), encoding="utf-8")
+                with patch("pbz.evidence.mirror_rev", return_value="m"), \
+                        patch("pbz.evidence.real_rev", return_value="r"):
+                    out = handoff.build(self.ws, self.project)
+                self.assertIn("## synthetic\n- [ ] page settings changed", out["checklist"])
+
+    def test_nothing_new_omits_non_string_packet(self):
+        os.makedirs(self.ws.pbz_dir, exist_ok=True)
+        Path(self.state).write_text(json.dumps({"version": 2, "projects": {
+            "Parity": {"packet": 123}}}), encoding="utf-8")
+        Path(self.ws.mirror, "HANDOFF.md").write_text("# checklist", encoding="utf-8")
+        out = handoff.build(self.ws, self.project)
+        self.assertEqual(out["result"], "NOTHING_NEW")
+        self.assertEqual(out["file"], "pbz-workspace/HANDOFF.md")
+        self.assertNotIn("packet", out)
+
     def test_page_segment_skips_escape(self):
         if os.name != "nt":
             self.skipTest("a backslash relative path designates an escape only on Windows")

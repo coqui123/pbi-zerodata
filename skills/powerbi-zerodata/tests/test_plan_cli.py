@@ -97,6 +97,21 @@ class PlanCliParseTests(unittest.TestCase):
         self.assertEqual(caption.caption, "Ventes")
         self.assertIsNone(caption.export)
 
+    def test_invalid_numeric_options_exit_two(self):
+        for command, flag, invalid, valid in (
+            (["perf", "--dax", "EVALUATE {1}"], "--runs", ("0", "21"), ("1", "20")),
+            (["similar"], "--threshold", ("-0.5", "1.1", "nan", "inf"), ("0", "1")),
+            (["synth-test", "run"], "--tol", ("-0.5", "nan", "inf"), ("0", "10")),
+        ):
+            for value in valid:
+                args = self.parser.parse_args([*command, flag, value])
+                self.assertEqual(getattr(args, flag[2:]), float(value))
+            for value in invalid:
+                with self.subTest(flag=flag, value=value), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        self.parser.parse_args([*command, flag, value])
+                    self.assertEqual(caught.exception.code, 2)
+
     def test_similar_models_parses(self):
         args = self.parser.parse_args(["similar", "--models", "A", "--models", "B", "--against", "C"])
         self.assertEqual(args.models, ["A", "B"])

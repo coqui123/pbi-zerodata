@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -70,6 +70,51 @@ class ConsumerRefusalTests(unittest.TestCase):
 
     def _reg(self, ws) -> str:
         return os.path.join(ws.root, ".pbz", "consumers.json")
+
+    def test_malformed_cache_is_reparsed_and_replaced(self):
+        ws, project = self._project()
+        entry = {"kind": "manual", "id": "sample", "objects": ["[Keep]"]}
+        path = consumers._cache_path(ws, entry["id"])
+        consumers.evaluate(ws, project, entry)
+        with open(path, encoding="utf-8") as handle:
+            sig = json.load(handle)["sig"]
+        results = [None, {"refs": {}}, {"refs": [1]}, {"gaps": []}, {"binding": []},
+                   {"status": 1}, {"coverage": 1}, {"known": {}}, {"known": [1]}, {"report_names": {}}]
+        results.extend({"refs": [{key: 1}]} for key in "ktnlv")
+        envelopes = [[], {"sig": sig}]
+        for result in results:
+            if isinstance(result, dict):
+                result = {"refs": [], "status": "ok", **result}
+            envelopes.append({"sig": sig, "result": result})
+        for envelope in envelopes:
+            with self.subTest(envelope=envelope):
+                _write(path, json.dumps(envelope))
+                parser = Mock(return_value={"refs": [], "status": "ok"})
+                with patch.dict(consumers.PARSERS, manual=parser):
+                    fresh = consumers.evaluate(ws, project, entry)
+                parser.assert_called_once_with(entry, project)
+                self.assertEqual(fresh["status"], "ok")
+                self.assertEqual(fresh["refs"], [])
+                with open(path, encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle), {"sig": sig, "result": fresh})
+
+    def test_cache_decoder_depth_is_reparsed_and_replaced(self):
+        ws, project = self._project()
+        entry = {"kind": "manual", "id": "sample", "objects": ["[Keep]"]}
+        path = consumers._cache_path(ws, entry["id"])
+        consumers.evaluate(ws, project, entry)
+        with open(path, encoding="utf-8") as handle:
+            sig = json.load(handle)["sig"]
+        depth = 20000
+        _write(path, "[" * depth + "]" * depth)
+        parser = Mock(return_value={"refs": [], "status": "ok"})
+        with patch.dict(consumers.PARSERS, manual=parser):
+            fresh = consumers.evaluate(ws, project, entry)
+        parser.assert_called_once_with(entry, project)
+        self.assertEqual(fresh["status"], "ok")
+        self.assertEqual(fresh["refs"], [])
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), {"sig": sig, "result": fresh})
 
     def test_missing_registry_stays_none_and_allows_remove(self):
         ws, project = self._project()
