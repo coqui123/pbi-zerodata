@@ -1416,7 +1416,12 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
         return "EXECUTED", {"smoke": counts, "partial_filters": _smoke_partial(rows),
                             "outcome": base, "executed": bool(counts)}
     if verb == "synth-test" and action == "run":
-        return "SYNTHETIC", {"test": out.get("name"), "result": out.get("result"),
+        result = out.get("result")
+        # Only closed engine error classes (see _verdict) like "ERROR:SYNTAX" canonicalize to "ERROR";
+        # unknown or malformed ERROR forms stay as-is so record() refuses them.
+        if isinstance(result, str) and result.startswith("ERROR:") and _verdict(result) == result:
+            result = "ERROR"
+        return "SYNTHETIC", {"test": out.get("name"), "result": result,
                              "outcome": _outcome([str(out.get("result", "UNKNOWN"))])}
     if verb == "handoff" and out.get("file") and out.get("result") != "NOTHING_NEW":
         return "HANDOFF", {"file": "HANDOFF.md", "outcome": "GENERATED"}
@@ -1487,6 +1492,9 @@ def _scoped_summaries(verb: str, action: str | None, out: dict) -> list[tuple[st
 
 
 def record(ws, project, verb: str, action: str | None, out: dict) -> None:
+    if verb == "interactions" and action == "check":
+        # The CLI passes the action; evidence stores the bare interactions verb and scope.
+        action = None
     events = _scoped_summaries(verb, action, out)
     if not events or project is None:
         return

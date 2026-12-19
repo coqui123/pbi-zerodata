@@ -133,7 +133,7 @@ def _synthetic(arg: str, schema: dict):
     if kind == "integer":
         return "7", 7
     if kind == "number":
-        return "1.5", 1.5
+        return "0.5", 0.5
     if kind == "object":
         return "{}", "{}"
     return f"syn-{arg}", f"syn-{arg}"

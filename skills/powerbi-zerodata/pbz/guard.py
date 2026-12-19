@@ -198,7 +198,7 @@ REASONS = {
     "selfprotect": "Guard, skill, hook and agent-rule files are read-only from a zero-data workspace session. Edit them from a session in the pbi-zerodata repo.",
     "memory": "Memory notes must not hold data values (amounts, percentages, counts, emails). Rewrite qualitatively; keep names of tables, measures, pages and visuals.",
     "unsafe": "Unsafe mode (--unsafe / PBZ_UNSAFE=1) is for the human owner in their own terminal only, never for agent calls.",
-    "error": "pbz guard could not evaluate this call safely, so it is blocked. Retry with a simpler command or use pbz.",
+    "error": "Guard error: pbz guard could not evaluate this call safely, so it is blocked. Retry with a simpler command or use pbz.",
 }
 
 
