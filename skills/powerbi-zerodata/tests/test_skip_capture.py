@@ -67,6 +67,10 @@ APPROVED_WINDOWS = {
              'POSIX flock only'),
             ('__main__.StateAtomicTests.test_allocator_replaced_path_refused',
              'cannot rename an open lock on Windows'),
+            ('__main__.StateAtomicTests.test_save_state_rechecks_private_after_sync',
+             'rename directory containing an open file'),
+            ('__main__.StateAtomicTests.test_spend_survives_post_replace_directory_sync_failure',
+             'POSIX directory sync'),
         ]
     ],
     'snapshot_store': [
