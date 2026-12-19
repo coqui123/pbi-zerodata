@@ -509,6 +509,31 @@ class WatchCountTests(unittest.TestCase):
             report_only = watch.run(ws, project, once=True)
         self.assertEqual(report_only["passes"][0]["bpa"], 3)
 
+    def test_unchanged_filesystem_does_not_trigger_another_pass(self):
+        findings = [{"severity": "error"}, {"severity": "warning"}]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = Workspace(tmp.name)
+        project = type("Project", (), {})()
+        calls = {"n": 0}
+
+        def stop_on_second_sleep(*_args):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise KeyboardInterrupt
+
+        with patch("pbz.watch.validate.run_mirror", return_value=findings) as run_mirror, \
+                patch("pbz.watch.bpa.run", return_value={"model": {"findings": 4}}) as bpa_run, \
+                patch("pbz.watch.time.sleep", side_effect=stop_on_second_sleep) as sleep:
+            polled = watch.run(ws, project, once=False, seconds=9)
+        self.assertEqual(polled, {"verb": "watch", "once": False, "passes": [
+            {"validate": 2, "validate_errors": 1, "bpa": 4},
+        ]})
+        self.assertEqual(run_mirror.call_count, 1)
+        self.assertEqual(bpa_run.call_count, 1)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(9)
+
 
 class PlanFixTests(unittest.TestCase):
     def test_vendor_host_is_a_domain_not_a_suffix(self):
