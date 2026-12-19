@@ -450,7 +450,10 @@ def get_hook_mode(repo_root: Path | None) -> str:
     rc, git_dir_out = _run_git(["rev-parse", "--git-path", "hooks/pre-push"], cwd=repo_root)
     if rc != 0 or not git_dir_out:
         return "unknown"
-    hook_file = (repo_root / git_dir_out).resolve()
+    try:
+        hook_file = (repo_root / git_dir_out).resolve()
+    except (OSError, RuntimeError):
+        return "unknown"
 
     if not hook_file.is_file():
         return "not_installed"
@@ -469,7 +472,10 @@ def get_hook_mode(repo_root: Path | None) -> str:
 
     if hook_type == "delegating":
         # Transitively validate the delegated target script
-        target_file = (repo_root / "scripts" / "git-hooks" / "pre-push").resolve()
+        try:
+            target_file = (repo_root / "scripts" / "git-hooks" / "pre-push").resolve()
+        except (OSError, RuntimeError):
+            return "unknown"
         if not target_file.is_file():
             return "foreign"
         if sys.platform != "win32" and not os.access(target_file, os.X_OK):
@@ -1614,7 +1620,7 @@ def _serial_skip_status(serial_doc, candidate_dir: Path, approved_for_plat: dict
         return _res(approved_count, None, "unknown", "LANE_MISMATCH")
     if (
         not isinstance(doc, dict)
-        or doc.get("schema") != 1
+        or type(doc.get("schema")) is not int or doc.get("schema") != 1
         or not isinstance(doc.get("shard"), str) or not doc.get("shard").strip()
         or "executed" not in doc
         or "sha" not in doc
@@ -2102,7 +2108,7 @@ def posix_exemption_status(doc, expected_ids: list | None) -> dict:
     def _res(st, rsn, lane="posix"):
         return {"status": st, "reason": rsn, "lane": lane}
 
-    if not isinstance(doc, dict) or doc.get("schema") != 1 or doc.get("lane") != "posix":
+    if not isinstance(doc, dict) or type(doc.get("schema")) is not int or doc.get("schema") != 1 or doc.get("lane") != "posix":
         return _res("unknown", "PARSE_ERROR", None)
     if not isinstance(doc.get("os"), str) or not doc.get("os").strip():
         return _res("unknown", "PARSE_ERROR")
@@ -2379,6 +2385,12 @@ def cmd_doctor_ci(
         if storage is not None:
             storage.cleanup()
     desktop_present, desktop_reason = get_desktop_evidence(ws_path, expected_sha=sha)
+    final_sha, _final_sha_reason = get_head_sha(repo_root)
+    final_dirty, final_dirty_reason = get_dirty_status(repo_root)
+    if final_sha != sha:
+        dirty, dirty_reason = None, "DIFF_INDEX_FAILED"
+    elif dirty is False and final_dirty is not False:
+        dirty, dirty_reason = final_dirty, final_dirty_reason
     if hook_mode == "full":
         hook_mode_reason = None
     elif hook_mode == "main-offline-required":
