@@ -36,6 +36,31 @@ def no_tmp(root):
     return True
 
 
+# Green2 contract: _tokenize_boundary_problems(sources) takes a mapping of
+# module filenames to Python source and returns a list of problem strings.
+# Only mirror.py may call tokenize_pbir, exactly once inside _tokenize.
+class TokenizeBoundaryTests(unittest.TestCase):
+    def test_recognized_calls_are_confined_to_mirror(self):
+        for binding, call in (("from . import tokens", "tokens.tokenize_pbir"),
+                              ("from pbz import tokens as tok", "tok.tokenize_pbir"),
+                              ("from .tokens import tokenize_pbir as tp", "tp")):
+            with self.subTest(binding=binding):
+                source = f"{binding}\ndef _tokenize(x):\n    return {call}(x)\n"
+                self.assertEqual(_tokenize_boundary_problems({"mirror.py": source}), [])
+                self.assertTrue(_tokenize_boundary_problems(
+                    {"mirror.py": source, "other.py": source}))
+
+    def test_stray_references_and_docstrings(self):
+        mirror = "from . import tokens\ndef _tokenize(x):\n    return tokens.tokenize_pbir(x)\n"
+        for source, flagged in (("from . import tokens\nf = tokens.tokenize_pbir", True),
+                                ("from . import tokens\ngetattr(tokens, 'tokenize_pbir')(x)", True),
+                                ("name = 'tokenize_pbir'", True),
+                                ('"""See tokens.tokenize_pbir."""', False)):
+            with self.subTest(source=source):
+                problems = _tokenize_boundary_problems({"mirror.py": mirror, "other.py": source})
+                self.assertEqual(bool(problems), flagged)
+
+
 class PullRefusalTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

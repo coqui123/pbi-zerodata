@@ -7541,6 +7541,34 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_filename_less_walk_error_uses_supplied_root(self):
+        def broken(root, onerror):
+            onerror(OSError('injected'))
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = scan([tmp], patterns=[], walk=broken)
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['completed'])
+        self.assertEqual(result['failures'], [
+            {'path': str(Path(tmp).absolute()), 'reason': 'enumeration error'}])
+
+    def test_derived_comma_grouping_and_boundaries(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for digits, grouped in [('1234', '1,234'), ('12345', '12,345'),
+                                ('123456', '123,456'), ('1234567', '1,234,567'),
+                                ('0123456789', '0,123,456,789')]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [digits + '.5']):
+                patterns = scan_patterns(False)
+            for form in ('{}', '({})', '{}.', 'x{}', '{}x', '{}.56', '{},567',
+                         '9{}', '{}9', '.{}', '9,{}'):
+                with self.subTest(length=len(digits), form=form):
+                    matched = any(p.search(form.format(grouped)) for p in patterns)
+                    self.assertEqual(matched, form in ('{}', '({})', '{}.'))
+
     def test_excluded_root_is_not_traversed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

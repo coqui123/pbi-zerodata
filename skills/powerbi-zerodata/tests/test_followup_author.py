@@ -432,6 +432,35 @@ class FollowupAuthorTests(unittest.TestCase):
         path, _doc = self._exported({"Total Sales": TOTAL + " + 1"})
         self.assertEqual(scripts.apply(self.ws, self.project, path)["result"], "CHANGED")
 
+    def test_select_list_exact_or_empty(self):
+        cases = [
+            ("a + b", []),
+            ("COALESCE(a,b) AS c", ["c"]),
+            ("a + b AS c", ["c"]),
+            ("Alpha, *", []),
+            ("[My Col], [Other]", ["My Col", "Other"]),
+            ("t.[First, Last] AS [Full Name]", ["Full Name"]),
+            ("Alpha, Beta", ["Alpha", "Beta"]),
+            ("DISTINCT Alpha", ["Alpha"]),
+            ("TOP 10 Alpha", ["Alpha"]),
+            ("TOP (10) PERCENT Alpha", ["Alpha"]),
+            ("t.Alpha, Beta AS B", ["Alpha", "B"]),
+            ("t.Alpha A", ["A"]),
+            ("COUNT(*) AS n", ["n"]),
+            ("Alpha, COALESCE(a,b AS c", []),
+            ("Alpha, [Broken", []),
+            ("'a,b' AS label", []),
+            ("'a) b' AS label", []),
+            ("'it''s, fine' AS label", []),
+            ("'a AS b' AS label", []),
+            ("CASE WHEN a=1 THEN 'x,y' ELSE b END AS result", []),
+            ("'unfinished AS label", []),
+            ("Alpha, 'a,b' AS label", []),
+        ]
+        for projection, expected in cases:
+            with self.subTest(projection=projection):
+                self.assertEqual(sourceline._select_list(f"SELECT {projection} FROM Fact"), expected)
+
     def test_native_sql_balances_database_call(self):
         secret_server = "ServerSecretXYZ"
         secret_db = "DatabaseSecretXYZ"
@@ -439,6 +468,10 @@ class FollowupAuthorTests(unittest.TestCase):
             "Parsed": (
                 f'let Source = Value.NativeQuery(Sql.Database("{secret_server}", "{secret_db}"), '
                 '"SELECT Alpha, Beta FROM Fact", null, [EnableFolding=true]) in Source'
+            ),
+            "Combined": (
+                'let Source = Value.NativeQuery(Sql.Database("s", "d"), '
+                '"SELECT COALESCE(Alpha, Beta) AS Combined, Gamma FROM Fact") in Source'
             ),
             "Nested": (
                 'let Source = Value.NativeQuery(Sql.Database("ser,ver(1)", "db"), '
@@ -531,6 +564,8 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertNotIn("columns", by_table["Concat"])
         self.assertNotIn("Amount", json.dumps(by_table["Concat"]))
         self.assertEqual(by_table["Plain"]["status"], "OPAQUE")
+        self.assertEqual(by_table["Combined"]["status"], "PARSED")
+        self.assertEqual(by_table["Combined"]["columns"], ["Combined", "Gamma"])
 
     def test_native_sql_record_lookup_is_one_argument(self):
         source = (
@@ -822,6 +857,10 @@ class FollowupAuthorTests(unittest.TestCase):
              ("PARSED", ["RealCommentAfterCol"], None, None),
              ("CommentAfterSrv", "CommentAfterDb")),
         ])
+
+    def test_m_numeric_range(self):
+        self.assertEqual([(tok.kind, tok.text) for tok in lexers.lex_m("{1..10}")],
+                         [("op", "{"), ("num", "1"), ("op", ".."), ("num", "10"), ("op", "}")])
 
     def test_native_sql_lexer_tokenization_controls(self):
         tokens = [(tok.kind, tok.text) for tok in lexers.lex_m(

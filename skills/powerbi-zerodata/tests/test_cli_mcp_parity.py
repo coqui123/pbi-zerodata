@@ -261,10 +261,40 @@ def _enums(tool: mcp.Tool, arg: str) -> set[str]:
     return found
 
 
+class RecordingStream(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def reconfigure(self, **kwargs):
+        self.calls.append(kwargs)
+
+
 class CliMcpParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.commands = _subcommands(cli.argument_parser())
+
+    def test_parser_construction_preserves_streams_and_argv(self):
+        for build in (cli.argument_parser, lambda: cli.main(parser_only=True)):
+            out, err = RecordingStream(), RecordingStream()
+            argv = ["pbz", "synth", "test", "run"]
+            with self.subTest(builder=build.__name__), patch.object(sys, "argv", argv.copy()), \
+                    patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                parser = build()
+                self.assertEqual(sys.argv, argv)
+                self.assertEqual(parser.prog, "pbz")
+                self.assertEqual(parser.parse_args(["status"]).cmd, "status")
+                self.assertEqual((out.calls, err.calls), ([], []))
+
+    def test_help_reconfigures_both_streams_once(self):
+        out, err = RecordingStream(), RecordingStream()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err), \
+                self.assertRaises(SystemExit) as exit_info:
+            cli.main(["--help"])
+        self.assertEqual(exit_info.exception.code, 0)
+        expected = [{"encoding": "utf-8", "errors": "replace"}]
+        self.assertEqual((out.calls, err.calls), (expected, expected))
 
     def test_mcp_argv_matches_cli(self):
         for tool in mcp.TOOLS:

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -94,6 +95,11 @@ def sha(path) -> str | None:
             return hashlib.sha256(f.read()).hexdigest()
     except FileNotFoundError:
         return None
+
+
+THEME_PNG = f"data:image/png;base64,{MARKS['theme']}{B64}"
+THEME_SVG = ("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><text>"
+             f"{MARKS['svg']}</text></svg>")
 
 
 def plant(root: str) -> None:
@@ -195,6 +201,59 @@ class ImageTests(unittest.TestCase):
               "DAX SVG measure: the template should stay readable, the logo hidden")
         return rep, mrep, mtheme, mtb, mhours
 
+    def _theme_edit(self, edit):
+        rep, mrep, text, _, _ = self._embedded_pull()
+        rel = os.path.join("StaticResources", "RegisteredResources", "Corp.json")
+        real, mirror_path = os.path.join(rep, rel), os.path.join(mrep, rel)
+        styles = self.parse_json(text)["visualStyles"]
+        png = styles["page"]["*"]["background"][0]["image"]["url"]
+        svg = styles["actionButton"]["*"]["icon"][0]["image"]["url"]
+        tokens = re.findall(r"«payload:image#\d+»", text)
+        self.check(len(set(tokens)) == 2 and set(tokens) == {png, svg}, "expected distinct theme tokens")
+        edited = edit(text, png, svg)
+        with open(mirror_path, "w", encoding="utf-8") as handle:
+            handle.write(edited)
+        return real, mirror_path
+
+    def test_renumbered_theme_token(self):
+        # Regression lock: unknown tokens already refuse before validation.
+        unknown = "«payload:image#999»"
+
+        def renumber(text, png, svg):
+            self.check(unknown not in text, "replacement token already present")
+            return text.replace(svg, unknown)
+
+        real, mirror_path = self._theme_edit(renumber)
+        before = sha(real)
+        self.assertIsNotNone(before)
+        result = mirror.push(self.ws, self.project)
+        self.assertEqual(result["result"], "UNKNOWN_TOKEN")
+        self.assertEqual(result["tokens"], [unknown])
+        self.assertEqual(sha(real), before)
+        self.check(unknown in text_of(mirror_path), "refusal repaired the mirror edit")
+
+    def _assert_theme_edit(self, edit, expected_png, expected_svg):
+        real, _ = self._theme_edit(edit)
+        result = mirror.push(self.ws, self.project)
+        self.assertEqual(result["result"], "PUSHED")
+        styles = load(real)["visualStyles"]
+        self.check(styles["page"]["*"]["background"][0]["image"]["url"] == expected_png,
+                   "unexpected background URL after token edit")
+        self.check(styles["actionButton"]["*"]["icon"][0]["image"]["url"] == expected_svg,
+                   "unexpected icon URL after token edit")
+
+    def test_deleted_theme_token(self):
+        self._assert_theme_edit(lambda text, png, svg: text.replace(svg, ""), THEME_PNG, "")
+
+    def test_duplicated_theme_token(self):
+        self._assert_theme_edit(lambda text, png, svg: text.replace(svg, svg + svg), THEME_PNG, THEME_SVG * 2)
+
+    def test_swapped_theme_tokens(self):
+        def swap(text, png, svg):
+            return re.sub(r"«payload:image#\d+»", lambda match: svg if match.group() == png else png, text)
+
+        self._assert_theme_edit(swap, THEME_SVG, THEME_PNG)
+
     def test_embedded_hidden_round_trip(self):
         check, collect = self.check, self.collect
         root, ws, project = self.root, self.ws, self.project
@@ -215,8 +274,8 @@ class ImageTests(unittest.TestCase):
         for k in collect(r):
             check(False, f"embedded image ({k}) visible after push")
         rt = load(os.path.join(rep, "StaticResources", "RegisteredResources", "Corp.json"))
-        check(rt["visualStyles"]["page"]["*"]["background"][0]["image"]["url"] == f"data:image/png;base64,{MARKS['theme']}{B64}"
-              and MARKS["svg"] in rt["visualStyles"]["actionButton"]["*"]["icon"][0]["image"]["url"]
+        check(rt["visualStyles"]["page"]["*"]["background"][0]["image"]["url"] == THEME_PNG
+              and rt["visualStyles"]["actionButton"]["*"]["icon"][0]["image"]["url"] == THEME_SVG
               and rt["dataColors"][1] == "#C55A11", "theme payloads not restored exactly")
         check(f"Logo data:image/png;base64,{MARKS['text']}{B64} end" in text_of(
             os.path.join(rep, "definition", "pages", "530d248092b44ccf9450", "visuals", "e9a4b1c7d3f8260e1b7a", "visual.json")),

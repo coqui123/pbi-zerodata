@@ -92,6 +92,21 @@ class PlanPureTests(unittest.TestCase):
     def _closed_desktop(self):
         return patch("pbz.desktop.require_port", side_effect=PbzError("ENGINE_UNAVAILABLE", "closed"))
 
+    def test_dax_numeric_dots(self):
+        for expr, expected in (
+            ("1..2", [("num", "1"), ("op", ".."), ("num", "2")]),
+            ("1...2", [("num", "1"), ("op", "..."), ("num", "2")]),
+            ("1..", [("num", "1"), ("op", "..")]),
+            ("1.", [("num", "1.")]),
+            ("1.5", [("num", "1.5")]),
+            (".5", [("num", ".5")]),
+            ("1.5..2.5", [("num", "1.5"), ("op", ".."), ("num", "2.5")]),
+            ("1e3..2", [("num", "1e3"), ("op", ".."), ("num", "2")]),
+        ):
+            with self.subTest(expr=expr):
+                tokens = lexers.significant(lexers.lex_dax(expr))
+                self.assertEqual([(tok.kind, tok.text) for tok in tokens], expected)
+
     def test_token_patterns_are_refused_and_dot_is_not(self):
         token = "«lit#1»"
         self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(token))
@@ -168,6 +183,26 @@ class PlanPureTests(unittest.TestCase):
         fuzzed = ruleset.fuzz()
         self.assertEqual(fuzzed["fuzz_errors"], 0)
         self.assertGreaterEqual(fuzzed["cases"], 1)
+
+    def test_ruleset_depth_refuses_size(self):
+        chain = " and ".join(["true"] * 200)
+        for name, expression in (
+            ("parentheses", "(" * 500 + "Name" + ")" * 500),
+            ("negations", "!" * 1000 + "IsHidden"),
+            ("calls", "Regex.IsMatch(" * 100 + "Name" + ', "x")' * 100),
+            ("and chain", chain),
+            ("or chain", " or ".join(["false"] * 200)),
+            ("member chain", "Table" + ".Name" * 200),
+        ):
+            with self.subTest(shape=name):
+                self.assertEqual(ruleset.classify(expression), ("REFUSED", "SIZE"))
+        document = ruleset.load_document(json.dumps({"Rules": [
+            {"ID": "DEEP", "Name": "deep", "Scope": "Measure", "Expression": chain},
+        ]}))
+        self.assertEqual(document["rules"][0]["status"], "REFUSED")
+        self.assertEqual(ruleset.evaluate(self._model(), document)["executed"], 0)
+        for expression in ("(" * 32 + "Name" + ")" * 32, " and ".join(["true"] * 32)):
+            self.assertEqual(ruleset.classify(expression), ("SUPPORTED", ""))
 
     def test_rewrite_unused_var_removes_var_and_return(self):
         with self._closed_desktop():
