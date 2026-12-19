@@ -1186,8 +1186,8 @@ class MirrorReaderLinks(unittest.TestCase):
         self.assertFalse(_reader_bypasses("open(path, encoding='utf-8')  # pbz-allow-open: packaged rules file"))
 
     def test_scan_is_structural(self):
-        # T26-2: AST scanner fixtures. Each flagged form evaded or was
-        # misjudged by the substring scanner.
+        # T26-2: These fixtures assert the AST scanner flags each listed form,
+        # including forms the substring scanner already flagged and forms that evaded it or were misjudged by it.
         flagged = [
             "open(path, 'rb')",
             "open(path,\n     encoding='utf-8')",
