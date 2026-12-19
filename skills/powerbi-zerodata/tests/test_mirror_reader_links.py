@@ -587,7 +587,7 @@ def _reader_hits(text: str) -> list[tuple]:
                                 branch_scopes[-1]["imports"][local] = original
                         for local in seed.get("deleted", ()):
                             if branch_scopes[-1]["imports"].get(local, "<absent>") is None:
-                                branch_scopes[-1]["imports"][local] = "<deleted>" 
+                                branch_scopes[-1]["imports"][local] = "<deleted>"
                     if isinstance(node, (ast.For, ast.AsyncFor)) and part is node.body:
                         apply_bindings(branch_scopes[-1], node.target)
                     visit_body(part, branch_scopes, chain)
@@ -605,7 +605,7 @@ def _reader_hits(text: str) -> list[tuple]:
                               for branch in branches]
                     flagged = [v for v in values if v not in (None, "<absent>", "<deleted>")]
                     if "<deleted>" in values and not flagged:
-                        scopes[-1]["imports"][local] = "<deleted>" 
+                        scopes[-1]["imports"][local] = "<deleted>"
                     elif flagged:
                         scopes[-1]["imports"][local] = flagged[0]
                     elif all(v is None for v in values):
@@ -679,7 +679,7 @@ def _reader_hits(text: str) -> list[tuple]:
         stack.extend(ast.iter_child_nodes(n))
     for local in module_scope.get("deleted", ()):
         if module_scope["imports"].get(local, "<absent>") is None:
-            module_scope["imports"][local] = "<deleted-seed>" 
+            module_scope["imports"][local] = "<deleted-seed>"
     module_final = dict(module_scope["imports"])
     nonlocal_routed = {}
     fn_chains = {}
