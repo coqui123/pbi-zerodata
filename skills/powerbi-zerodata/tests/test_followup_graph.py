@@ -238,8 +238,30 @@ class EvidenceTipTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.active))
         self.assertEqual(evidence._tip(self.ws), self._mac("d"))
 
-    def test_empty_log_uses_the_anchor(self):
+    def test_no_history_uses_genesis(self):
         self.assertEqual(evidence._tip(self.ws), evidence.GENESIS)
+
+    def test_anchor_only_without_any_log_uses_the_anchor(self):
+        self._record("e")
+        self._write(self.anchor, json.dumps({"anchor": self._mac("e")}) + "\n")
+        self.assertFalse(os.path.lexists(self.active))
+        self.assertFalse(os.path.lexists(self.segs))
+        self.assertNotEqual(self._mac("e"), evidence.GENESIS)
+        self.assertEqual(evidence._tip(self.ws), self._mac("e"))
+        batch = [{"fixture": "appended"}]
+        evidence._append_lines(self.ws, batch)
+        self.assertEqual(batch[0]["chain_prev"], self._mac("e"))
+        self.assertEqual(evidence._tip(self.ws), batch[0]["chain_mac"])
+
+    def test_anchor_with_legacy_only_logs_uses_the_anchor(self):
+        self._record("e")
+        self._write(self.anchor, json.dumps({"anchor": self._mac("e")}) + "\n")
+        self._write(os.path.join(self.segs, "0001.jsonl"), '{"legacy": true}\n\n')
+        self._write(self.active, '{"legacy": true}\n\n')
+        self.assertEqual(evidence._tip(self.ws), self._mac("e"))
+        batch = [{"fixture": "appended"}]
+        evidence._append_lines(self.ws, batch)
+        self.assertEqual(batch[0]["chain_prev"], self._mac("e"))
 
 
 class CircularDependencyTests(unittest.TestCase):
