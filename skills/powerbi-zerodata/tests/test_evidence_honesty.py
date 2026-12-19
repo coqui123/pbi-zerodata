@@ -296,6 +296,15 @@ class EvidenceHonestyTests(unittest.TestCase):
         cases = [
             ("validate", {"ok": True, "findings": ["bad"]}),
             ("health", {"ok": True, "errors": {"bad": 1}, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": False, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": "", "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": {}, "unprocessed_tables": []}),
+            ("health", {"ok": True, "objects_in_error": False, "unprocessed_tables": []}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": False}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": ""}),
+            ("health", {"ok": True, "errors": [], "unprocessed_tables": {}}),
+            ("health", {"ok": True, "errors": [], "objects_in_error": False,
+                        "unprocessed_tables": []}),
             ("check", {"ok": True, "results": ["bad"]}),
             ("smoke", {"ok": True, "summary": {"PASS": 1}, "visuals": ["bad"]}),
         ]
@@ -323,6 +332,22 @@ class EvidenceHonestyTests(unittest.TestCase):
         except Exception as exc:
             self.fail(f"malformed scoped smoke rows raised {type(exc).__name__}")
         self.assertEqual(scoped, [])
+        self.assertEqual(
+            evidence.summarize("health", None, {"ok": True, "errors": [],
+                                                "objects_in_error": [{"object": "Sales"}],
+                                                "unprocessed_tables": []}),
+            ("EXECUTED", {"health_errors": 1, "unprocessed_tables": 0,
+                          "outcome": "FAIL", "executed": True}))
+        for verb, key, row in (("check", "results", {"id": "a", "status": "PASS"}),
+                               ("snapshot", "queries", {"id": "a", "result": "SAME"})):
+            self.assertEqual(
+                evidence._scoped_summaries(verb, None, {"ok": True, key: [row, "bad"]}), [])
+        self.assertEqual(
+            evidence._scoped_summaries(
+                "smoke", None,
+                {"ok": True, "summary": {"PASS": 1},
+                 "visuals": [{"page": "P", "status": "PASS"}, "bad"]}),
+            [])
 
     def test_evidence_record_refuses_mixed_valid_invalid_batch_without_append(self):
         path = self._write_log(_line("validate", "PARSED", "validate",

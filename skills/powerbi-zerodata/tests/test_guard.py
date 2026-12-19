@@ -660,9 +660,9 @@ def main() -> int:
                                  input=b"", capture_output=True, timeout=60)
     try:
         empty_out = json.loads(empty_stdin.stdout.decode()) if empty_stdin.stdout.strip() else None
-        empty_ok = (empty_stdin.returncode == 0 and _shape_ok(empty_out)
+        empty_ok = (empty_stdin.returncode == 1 and _shape_ok(empty_out)
                     and verdict(empty_out) is not None
-                    and "error" in verdict(empty_out).lower())
+                    and "could not evaluate" in verdict(empty_out).lower())
     except (ValueError, UnicodeDecodeError, TypeError, AttributeError):
         empty_ok = False
     _collect("standalone empty stdin fails closed", empty_ok)

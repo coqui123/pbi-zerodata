@@ -69,6 +69,8 @@ class GuardFalsePositives(unittest.TestCase):
             # Regex-shaped MCP tools can be legitimate non-file operations and
             # do not acquire a required path field merely from their name.
             {"tool_name": "mcp__pbz__status", "cwd": self.root, "tool_input": {}},
+            {"tool_name": "apply_patch", "cwd": self.root,
+             "tool_input": {"command": ["*** Begin Patch", "*** End Patch"]}},
         ]
         for event in variants:
             with self.subTest(tool=event["tool_name"]):

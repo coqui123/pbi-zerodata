@@ -785,13 +785,14 @@ assert peak < 2000000, peak
             _code, raw, error = self.run_child("import os; os.write(1, 'é'.encode()*11)")
             self.assertEqual((raw, error), (b"", "OUTPUT_LIMIT"))
             for count in (10, 11):
-                with patch.object(mcp, "_bounded_output", return_value=(0, b"x"*count, None)):
+                payload = b'{"x":1234}' if count == 10 else b'{"x":12345}'
+                with patch.object(mcp, "_bounded_output", return_value=(0, payload, None)):
                     result = mcp.call_tool("status", {}, os.getcwd(), None)
                 self.assertEqual(result["isError"], count > 10)
                 if count > 10:
                     self.assertEqual(json.loads(result["content"][0]["text"])["error"], "OUTPUT_LIMIT")
                 else:
-                    self.assertEqual(result["content"][0]["text"], "x" * 10)
+                    self.assertEqual(result["content"][0]["text"], '{"x":1234}')
 
     def test_wire_fallback_discards_original_error_and_huge_id(self):
         with patch.object(mcp, "WIRE_LIMIT", 1024):
@@ -834,15 +835,17 @@ assert peak < 2000000, peak
     def test_production_budget_uses_real_request_id(self):
         mid = "id" * 100
         envelope = {"jsonrpc": "2.0", "id": mid, "result": {
-            "content": [{"type": "text", "text": "x" * 20}], "isError": False}}
+            "content": [{"type": "text", "text": '{"v":"' + "x" * 12 + '"}'}], "isError": False}}
         with patch.object(mcp, "WIRE_LIMIT", len(mcp._encode(envelope))):
-            self.assertEqual(self.run_child("import os; os.write(1,b'x'*20)", mid=mid), (0, b"x"*20, None))
-            _code, raw, error = self.run_child("import os; os.write(1,b'x'*21)", mid=mid)
+            payload20 = b'{"v":"' + b"x" * 12 + b'"}'
+            self.assertEqual(self.run_child("import os; os.write(1,b'{\"v\":\"' + b'x'*12 + b'\"}')", mid=mid), (0, payload20, None))
+            _code, raw, error = self.run_child("import os; os.write(1,b'{\"v\":\"' + b'x'*13 + b'\"}')", mid=mid)
             self.assertEqual((raw, error), (b"", "OUTPUT_LIMIT"))
             bounded = mcp._bounded_output
             for count in (20, 21):
                 def child(*args):
-                    return bounded([sys.executable, "-c", f"import os; os.write(1,b'x'*{count})"],
+                    return bounded([sys.executable, "-c",
+                                    "import os; os.write(1, b'{\"v\":\"' + b'x'*%d + b'\"}')" % (count - 8)],
                                    *args[1:])
                 with patch.object(mcp, "_bounded_output", side_effect=child):
                     response = mcp.handle(rpc(mid, "tools/call", {"name": "status", "arguments": {}}),

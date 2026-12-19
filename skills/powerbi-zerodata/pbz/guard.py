@@ -2102,9 +2102,12 @@ def decide(event: dict) -> str | None:
         return "pbi_mcp"
     if session_root and (UI_TOOLS.search(tool) or BROWSER_READ_TOOLS.match(tool)):
         return "ui"
-    if tool == "WebFetch" or re.match(r"^mcp__Claude_Browser__(navigate|preview_start|tabs_create)$", tool) \
+    if tool in ("WebFetch", "navigate") or re.match(r"^mcp__Claude_Browser__(navigate|preview_start|tabs_create)$", tool) \
             or re.match(r"(?i)^mcp__claude-in-chrome__navigate$", tool):
         url = ti.get("url")
+        if (tool in ("WebFetch", "navigate") or tool.lower().endswith("__navigate")) and (
+                not isinstance(url, str) or not url.strip()):
+            return "error"
         if isinstance(url, str) and url and host_blocked(url, spol, bool(session_root)):
             return "web"
         return None
@@ -2112,8 +2115,12 @@ def decide(event: dict) -> str | None:
     if tool in ("Bash", "PowerShell", "shell", "exec_command", "local_shell", "unified_exec"):
         cmd = ti.get("command") if "command" in ti else ti.get("cmd")
         if isinstance(cmd, list):
-            cmd = " ".join(str(c) for c in cmd)
-        return check_shell(cmd, cwd) if isinstance(cmd, str) else None
+            if not all(isinstance(c, str) for c in cmd):
+                return "error"
+            cmd = " ".join(cmd)
+        if not isinstance(cmd, str) or not cmd.strip():
+            return "error"
+        return check_shell(cmd, cwd)
 
     if tool == "Grep":
         return check_grep(ti, cwd, session_root)
@@ -2122,18 +2129,26 @@ def decide(event: dict) -> str | None:
 
     writes = False
     if tool == "apply_patch":
-        text = ti.get("command") or ti.get("patch") or ti.get("input") or ""
-        paths = [norm(p, cwd) for p in patch_paths(" ".join(map(str, text)) if isinstance(text, list) else str(text))]
+        text = ti.get("command") or ti.get("patch") or ti.get("input") or ti.get("text")
+        if isinstance(text, list) and text and all(isinstance(part, str) for part in text):
+            text = "\n".join(text)
+        if not isinstance(text, str) or not text.strip():
+            return "error"
+        paths = [norm(p, cwd) for p in patch_paths(text)]
         writes = True
     elif tool in ("Read", "Edit", "Write", "NotebookEdit", "MultiEdit"):
         p = ti.get("file_path") or ti.get("notebook_path") or ti.get("path")
-        paths = [norm(p, cwd)] if isinstance(p, str) and p else []
+        if not isinstance(p, str) or not p.strip():
+            return "error"
+        paths = [norm(p, cwd)]
         writes = tool != "Read"
     elif FILEISH_TOOLS.search(tool) or _MUTATING_TOOL.search(tool):
         paths = [norm(s, cwd) for s in string_values(ti) if looks_like_path(s)]
         for key in ("file_path", "notebook_path", "path"):
             val = ti.get(key)
-            if isinstance(val, str) and val:
+            if key in ti and not isinstance(val, str):
+                return "error"
+            if val:
                 shaped = norm(val, cwd)
                 if shaped not in paths:
                     paths.append(shaped)
@@ -2211,7 +2226,7 @@ def main() -> int:
     agent = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv[:-1] else "claude"
     try:
         raw = _stdin_text()
-        event = json.loads(raw) if raw.strip() else {}
+        event = json.loads(raw)
     except (ValueError, RecursionError):
         return _fail_closed()
     if not isinstance(event, dict):

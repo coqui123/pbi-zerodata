@@ -167,7 +167,9 @@ def accept_generated(ws, project, mirror_revision: str, real_revision: str) -> b
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:20]
     if digest != match.group(1):
         return False
-    if current.get("revision") != {"mirror": mirror_revision, "real": real_revision} or not current.get("generated"):
+    if not isinstance(current.get("generated"), str) or not current["generated"]:
+        return False
+    if current.get("revision") != {"mirror": mirror_revision, "real": real_revision}:
         return False
     current["accepted"] = current["generated"]
     commit_bytes([("write", path, json.dumps(state), b"")], roots={path: _workspace_root(ws)})
@@ -191,7 +193,11 @@ def build(ws, project, include_all: bool = False) -> dict:
     current = cursor["projects"].get(project.name, {})
     if not isinstance(current, dict):
         current = {}
-    since = "" if include_all else current.get("accepted", "")
+    since = current.get("accepted", "")
+    if not isinstance(since, str):
+        raise PbzError("REFUSED", "handoff state is malformed")
+    if include_all:
+        since = ""
     entries = []
     if os.path.lexists(log):
         try:
@@ -212,7 +218,13 @@ def build(ws, project, include_all: bool = False) -> dict:
                 raise PbzError("REFUSED", "push log is malformed")
             if "unsafe_waivers" in e and valid_unsafe_waivers(e["unsafe_waivers"]) is None:
                 raise PbzError("REFUSED", "push log is malformed")
-            if e.get("project") == project.name and e.get("stamp", "") > since:
+            if e.get("project") != project.name:
+                continue
+            objects = e.get("objects", [])
+            if (not isinstance(e.get("stamp", ""), str) or not isinstance(objects, list)
+                    or not all(isinstance(obj, str) for obj in objects)):
+                raise PbzError("REFUSED", "push log is malformed")
+            if e.get("stamp", "") > since:
                 entries.append(e)
     if not entries:
         out = {"verb": "handoff", "project": project.name, "result": "NOTHING_NEW"}
@@ -220,7 +232,7 @@ def build(ws, project, include_all: bool = False) -> dict:
         preflight_regular(packet_path, root=ws.mirror)
         if os.path.isfile(packet_path):
             out["file"] = "pbz-workspace/HANDOFF.md"
-            if current.get("packet"):
+            if isinstance(current.get("packet"), str) and current["packet"]:
                 out["packet"] = current["packet"]
         return out
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
@@ -254,7 +266,9 @@ def build(ws, project, include_all: bool = False) -> dict:
                     except OSError:
                         raise PbzError("UNSAFE_PATH", "refusing to write through a link") from None
                     try:
-                        pname = json.loads(raw.decode("utf-8-sig")).get("displayName", pid)
+                        page_doc = json.loads(raw.decode("utf-8-sig"))
+                        if isinstance(page_doc, dict) and isinstance(page_doc.get("displayName"), str):
+                            pname = page_doc["displayName"]
                     except (ValueError, UnicodeError):
                         pass
                 if vid:

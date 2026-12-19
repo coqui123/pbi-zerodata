@@ -1353,6 +1353,12 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
     # `pbz check --validate-only` proves nothing about the model; do not append a line.
     if verb == "check" and (action in ("validate", "validate-only") or str(out.get("verb") or "") == "check validate"):
         return None
+    row_key = {"validate": "findings", "push": "findings", "check": "results",
+               "snapshot": "queries", "smoke": "visuals", "interactions": "results"}.get(verb)
+    if row_key:
+        rows = out.get(row_key, [])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return None
     blocked = out.get("status") or out.get("error") or out.get("class")
     if verb == "validate":
         f = out.get("findings") or []
@@ -1379,9 +1385,17 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
     if verb == "health":
         if out.get("status") in ("ERROR", "FAIL"):
             return "EXECUTED", {"outcome": "FAIL", "status": out["status"], "executed": False}
-        bad = out.get("errors") or out.get("objects_in_error") or []
-        unprocessed = out.get("unprocessed_tables") or []
-        count = len(bad) if isinstance(bad, list) else bad
+        unprocessed = out.get("unprocessed_tables", [])
+        if not isinstance(unprocessed, list):
+            return None
+        counts = []
+        for key in ("errors", "objects_in_error"):
+            if key in out:
+                value = out[key]
+                if not isinstance(value, list) and not (type(value) is int and value >= 0):
+                    return None
+                counts.append(len(value) if isinstance(value, list) else value)
+        count = max(counts, default=0)
         return "EXECUTED", {"health_errors": count, "unprocessed_tables": len(unprocessed),
                             "outcome": "FAIL" if count else "INCOMPLETE" if unprocessed else "PASS", "executed": True}
     if verb == "check":
@@ -1407,12 +1421,12 @@ def summarize(verb: str, action: str | None, out: dict) -> tuple[str, dict] | No
     if verb == "handoff" and out.get("file") and out.get("result") != "NOTHING_NEW":
         return "HANDOFF", {"file": "HANDOFF.md", "outcome": "GENERATED"}
     if verb == "interactions" and out.get("stage") == "STATIC_CONTRACT":
-        res = [r for r in (out.get("results") or []) if isinstance(r, dict)]
+        res = out.get("results", [])
         counts: dict = {}
         for row in res:
             status = row.get("status")
-            if status not in _STATIC_RESULTS:
-                status = "OTHER"
+            if not isinstance(status, str) or status not in _STATIC_RESULTS:
+                status = "UNKNOWN"
             counts[status] = counts.get(status, 0) + 1
         digest = out.get("spec_digest")
         if not isinstance(digest, str) or not re.fullmatch(r"s[0-9a-f]{12}", digest):
@@ -1434,18 +1448,24 @@ def _scoped_summaries(verb: str, action: str | None, out: dict) -> list[tuple[st
         return []
     stage, summary = base
     if verb == "check" and out.get("results"):
+        if not isinstance(out["results"], list) or not all(isinstance(r, dict) for r in out["results"]):
+            return []
         return [(stage, "check:" + str(r.get("id", "?")),
                  {"id": r.get("id"), "status": _verdict(r.get("status", "UNKNOWN")),
                   "outcome": _outcome([r.get("status", "UNKNOWN")]),
                   "executed": r.get("status") not in ("BUDGET", "UNSUPPORTED")})
                 for r in out["results"] if isinstance(r, dict)]
     if verb == "snapshot" and out.get("queries"):
+        if not isinstance(out["queries"], list) or not all(isinstance(r, dict) for r in out["queries"]):
+            return []
         return [(stage, "snapshot:" + str(out.get("name", "?")) + ":" + str(r.get("id", "?")),
                  {"snapshot": out.get("name"), "id": r.get("id"), "result": _verdict(r.get("result", "UNKNOWN")),
                   "outcome": _outcome([r.get("result", "UNKNOWN")]), "executed": True})
                 for r in out["queries"] if isinstance(r, dict)]
     if verb == "smoke" and out.get("visuals"):
         pages: dict[str, list] = {}
+        if not isinstance(out["visuals"], list) or not all(isinstance(r, dict) for r in out["visuals"]):
+            return []
         for r in out["visuals"]:
             pages.setdefault(str(r.get("page", "?")), []).append(r)
         return [(stage, "smoke:" + page,
@@ -1481,7 +1501,10 @@ def record(ws, project, verb: str, action: str | None, out: dict) -> None:
         return
     lines = []
     for stage, scope, summary in events:
-        lines.append({**shared, "stage": stage, "scope": scope, "summary": summary})
+        line = {**shared, "stage": stage, "scope": scope, "summary": summary}
+        if _validate_payload(line, project.name) is None:
+            raise PbzError("REFUSED", "UNUSABLE")
+        lines.append(line)
     _append_lines(ws, lines)
 
 
