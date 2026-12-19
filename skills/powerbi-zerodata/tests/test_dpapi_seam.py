@@ -167,6 +167,26 @@ class DpapiSeamTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('interop ok', child.stdout)
 
+    def test_invalid_decrypted_key_length_is_not_regenerated(self):
+        for size in (5, 33):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                child = self._child('''
+                    import sys
+                    from pathlib import Path
+                    from pbz import dpapi
+                    path = Path(sys.argv[1], 'key.bin')
+                    blob = dpapi.protect(b'x' * int(sys.argv[2]))
+                    path.write_bytes(blob)
+                    try:
+                        dpapi.load_key(sys.argv[1])
+                    except OSError as exc:
+                        assert str(exc) == 'workspace key is invalid', exc
+                    else:
+                        raise AssertionError('invalid key accepted')
+                    assert path.read_bytes() == blob
+                ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp, str(size))
+                self.assertEqual(child.returncode, 0, child.stderr)
+
     def test_fake_provider_covers_key_and_file_call_sites(self):
         with tempfile.TemporaryDirectory() as tmp:
             child = self._child(_BOOM + textwrap.dedent('''

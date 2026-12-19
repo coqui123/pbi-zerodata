@@ -29,6 +29,10 @@ def _meta(project) -> tuple[str, dict, bytes]:
             raise PbzError("REFUSED", rel)
         if not isinstance(meta, dict):
             raise PbzError("REFUSED", rel)
+        if "items" in meta and meta["items"] is not None and (
+            not isinstance(meta["items"], list) or any(not isinstance(item, dict) for item in meta["items"])
+        ):
+            raise PbzError("REFUSED", rel)
         return path, meta, bom
     return path, {"$schema": f"{SCHEMA}/bookmarksMetadata/1.0.0/schema.json", "items": []}, b""
 
@@ -39,7 +43,9 @@ def _all(project) -> dict[str, dict]:
     for f in sorted(list_names(d)) if os.path.isdir(d) else []:
         if f.endswith(".bookmark.json"):
             try:
-                out[f[:-len(".bookmark.json")]] = json.loads(read_definition_text(os.path.join(d, f))[0])
+                value = json.loads(read_definition_text(os.path.join(d, f))[0])
+                if isinstance(value, dict):
+                    out[f[:-len(".bookmark.json")]] = value
             except ValueError:
                 continue
     return out
@@ -114,7 +120,8 @@ def add(ws, project, name: str, page: str, hide: list[str] | None = None, show: 
           "explorationState": {"version": "1.3", "activeSection": pid, "sections": {pid: {"visualContainers": containers}}}}
     path = os.path.join(_bdir(project), bid + ".bookmark.json")
     mpath, meta, bom = _meta(project)
-    meta.setdefault("items", []).append({"name": bid})
+    meta["items"] = meta.get("items") or []
+    meta["items"].append({"name": bid})
     commit_bytes([
         ("write", path, json.dumps(bm, indent=2, ensure_ascii=False) + "\n", b""),
         ("write", mpath, json.dumps(meta, indent=2, ensure_ascii=False) + "\n", bom),
@@ -149,11 +156,23 @@ def remove(ws, project, ref: str) -> dict:
 def list_(ws, project) -> dict:
     rows = []
     for bid, b in _all(project).items():
-        es = b.get("explorationState") or {}
-        secs = es.get("sections") or {}
-        hidden = sum(1 for s in secs.values() for c in (s.get("visualContainers") or {}).values()
-                     if ((c.get("singleVisual") or {}).get("display") or {}).get("mode") == "hidden")
-        opts = b.get("options") or {}
+        es = b.get("explorationState")
+        es = es if isinstance(es, dict) else {}
+        secs = es.get("sections")
+        secs = secs if isinstance(secs, dict) else {}
+        hidden = 0
+        for section in secs.values():
+            section = section if isinstance(section, dict) else {}
+            containers = section.get("visualContainers")
+            for c in (containers.values() if isinstance(containers, dict) else []):
+                c = c if isinstance(c, dict) else {}
+                single = c.get("singleVisual")
+                single = single if isinstance(single, dict) else {}
+                display = single.get("display")
+                display = display if isinstance(display, dict) else {}
+                hidden += display.get("mode") == "hidden"
+        opts = b.get("options")
+        opts = opts if isinstance(opts, dict) else {}
         rows.append({"name": bid, "display_name": b.get("displayName", ""), "page": es.get("activeSection"),
                      "hidden_visuals": hidden, "captures_data": not opts.get("suppressData", False),
                      **({"only": opts.get("targetVisualNames")} if opts.get("applyOnlyToTargetVisuals") else {})})

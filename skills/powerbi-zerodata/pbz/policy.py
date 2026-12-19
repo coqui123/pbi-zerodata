@@ -121,7 +121,10 @@ def save(ws: Workspace, pol: dict) -> None:
     if not security_values_ok(pol):
         raise PbzError("REFUSED", MALFORMED)
     path = _guard_policy_paths(ws)
-    body = json.dumps(pol, indent=2, ensure_ascii=False) + "\n"
+    try:
+        body = json.dumps(pol, indent=2, ensure_ascii=False) + "\n"
+    except (TypeError, ValueError):
+        raise PbzError("REFUSED", MALFORMED) from None
     write_text(path, body, root=ws.root)
 
 
@@ -197,6 +200,9 @@ def _pause_for_tighten_hold() -> None:
 
 def tighten(ws: Workspace, deny=(), deny_scripts=(), sensitive_hosts=()) -> dict:
     """Add entries (never removes). Returns what was added."""
+    for items in (deny, deny_scripts, sensitive_hosts):
+        if not isinstance(items, (list, tuple)) or not all(isinstance(item, str) for item in items):
+            raise PbzError("REFUSED", MALFORMED)
     with tokens.WorkspaceLock(ws.private):
         pol = load(ws)
         added = {"deny": [], "deny_scripts": [], "sensitive_hosts": []}
