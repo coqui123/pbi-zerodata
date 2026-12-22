@@ -239,26 +239,28 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_all_canonical_category_codes_covered(self):
         """Ensure all canonical BLOCKED, UNAVAILABLE, and INVALID set members map cleanly."""
-        for code in outcomes.BLOCKED:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "BLOCKED")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 3)
-            self.assertEqual(env["outcome"]["exit_code"], 3)
-
-        for code in outcomes.UNAVAILABLE:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "UNAVAILABLE")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 4)
-            self.assertEqual(env["outcome"]["exit_code"], 4)
-
-        for code in outcomes.INVALID:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "INVALID")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 2)
-            self.assertEqual(env["outcome"]["exit_code"], 2)
+        categories = (
+            ("BLOCKED", outcomes.BLOCKED, 3, {"INCONCLUSIVE_EVIDENCE"}),
+            ("UNAVAILABLE", outcomes.UNAVAILABLE, 4, set()),
+            ("INVALID", outcomes.INVALID, 2, {"VALIDATION_FAILED"}),
+        )
+        cases_by_status = {}
+        for _payload, status, code, _rc in CASES:
+            cases_by_status.setdefault(status, set()).add(code)
+        for status, codes, expected_rc, derived in categories:
+            with self.subTest(status=status):
+                self.assertTrue(codes)
+                self.assertEqual(cases_by_status.get(status, set()), set(codes) | derived)
+            for code in sorted(codes):
+                shapes = (("result", {"result": code}),
+                          ("error", {"ok": False, "error": code}))
+                for shape, payload in shapes:
+                    with self.subTest(code=code, shape=shape):
+                        env, rc = outcomes.envelope(payload)
+                        self.assertEqual(env["outcome"]["status"], status)
+                        self.assertEqual(env["outcome"]["code"], code)
+                        self.assertEqual(rc, expected_rc)
+                        self.assertEqual(env["outcome"]["exit_code"], expected_rc)
 
     def test_recover_unknown_id_is_not_found(self):
         out = mirror.recover(self.ws, self.project, "does-not-exist")
