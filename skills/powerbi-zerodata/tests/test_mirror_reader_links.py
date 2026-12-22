@@ -7,11 +7,13 @@ import ast
 import collections
 import errno
 import io
+import json
 import os
 import sys
 import tempfile
 import textwrap
 import tokenize
+import types
 import unittest
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,6 +91,15 @@ GATED = {
     "suggest.py": "read_definition_text",
     "usage.py": "read_definition_text",
     "consolidate.py": "read_definition_text",
+}
+# T26-4 scans these whole-file too (26 modules total). freshness has no checked-helper call to pin.
+SCANNED_EXTRA = {
+    "evidence.py": "read_checked",
+    "handoff.py": "read_checked",
+    "mirror.py": "read_text_checked",
+    "recipes.py": "read_checked",
+    "synth.py": "read_text_checked",
+    "freshness.py": None,
 }
 
 
@@ -1019,12 +1030,9 @@ def _calls_helper(text: str, needle: str) -> bool:
     return False
 
 
-# Every scanner hit in a GATED module (marker-exempted ones too) must be listed here.
+# Every scanner hit in a scanned module (GATED or SCANNED_EXTRA, marker-exempted ones too) must be listed here.
 # (filename, qualified_function, callee, discriminator) -> (expected_count, reason)
 READER_EXEMPTIONS = {
-    ("validate.py", "_declared_unpublished_report_schema", "open", 'os.path.join(rdir, "definition", "report.json")'):
-        (1, "mirror definition/report.json read; checked-helper fix lands in T26-4 under design amendment, "
-            "entry removed there"),
     ("style.py", "catalog", "open", "path"): (1, "packaged rules file, not mirror content"),
     ("images.py", "_sha", "open", "path"): (1, "image binary resource hash/sniff, not definition JSON"),
     ("images.py", "_facts", "open", "path"): (1, "image binary resource hash/sniff, not definition JSON"),
@@ -1042,15 +1050,42 @@ READER_EXEMPTIONS = {
     ("visuals.py", "_read_file", "open", "path"):
         (1, "custom-visual package file after containment check, not mirror definition"),
     ("visuals.py", "read_pbiviz", "open", "path"): (1, "user-supplied custom-visual package file"),
-    ("usage.py", "bound_reports", "read_text", 'os.path.join(rdir, "definition.pbir")'):
-        (1, "mirror definition.pbir read; checked-helper fix lands in T26-4 under design amendment, "
-            "entry removed there"),
-    ("consolidate.py", "_write_ops", "read_text", "path"):
-        (1, "mirror file BOM read; checked-helper fix lands in T26-4 under design amendment, "
-            "entry removed there"),
-    ("consolidate.py", "merge", "read_text", "path"):
-        (1, "mirror report file read; checked-helper fix lands in T26-4 under design amendment, "
-            "entry removed there"),
+    ("evidence.py", "_refresh_state", "read_text", "report_json"):
+        (1, "real-side project report.json, not mirror content"),
+    ("mirror.py", "load_manifest", "open", "path"): (1, "private manifest, link refused before open"),
+    ("mirror.py", "_read_prepared", "read_text", "path"):
+        (1, "pull capture of real project files and private mirror-base reads, callers link-check first"),
+    ("mirror.py", "pull", "os.open", "lock"): (1, "private commit lock creation, write only"),
+    ("mirror.py", "pending_recovery", "open", "path"): (1, "private transaction journal, link refused before open"),
+    ("mirror.py", "_copy_atomic", "open", "source"): (1, "staged resource copy from private stage tree"),
+    ("mirror.py", "_begin_transaction", "open", "target"):
+        (1, "before-image backup read after containment check on workspace or private target"),
+    ("mirror.py", "_install_before_image", "os.open", "target"): (1, "exclusive write-only before-image install"),
+    ("mirror.py", "_restore_transaction", "open", 'os.path.join(directory, "before", entry["backup"])'):
+        (2, "private transaction before-image, sha validated before restore"),
+    ("mirror.py", "_restore_transaction", "open", "quarantine"):
+        (1, "renamed current target captured during restore"),
+    ("mirror.py", "recover", "os.open", "guard"): (1, "private recovery guard lock"),
+    ("mirror.py", "recover", "os.open", "lock"): (2, "private commit lock creation, write only"),
+    ("mirror.py", "_recover", "open", "lock"): (1, "private commit lock owner read, link refused before open"),
+    ("mirror.py", "_recover", "open", "journal_path"): (1, "private transaction journal, link refused before open"),
+    ("mirror.py", "_push", "read_text", "srj"): (1, "staged report.json in private stage tree"),
+    ("mirror.py", "_push", "read_text", "real_rj"): (1, "real-side project report.json"),
+    ("mirror.py", "_push", "read_text", "bpath"): (2, "private mirror-base authored text"),
+    ("mirror.py", "_push", "open", "real"): (1, "real-side file backup read after containment check"),
+    ("mirror.py", "push", "os.open", "lock"): (1, "private commit lock creation, write only"),
+    ("mirror.py", "snapshot", "open", "snap_path"): (1, "private history snapshot index, link refused before open"),
+    ("mirror.py", "history_list", "open", "snap_path"):
+        (1, "private history snapshot index, link refused before open"),
+    ("synth.py", "_is_synthetic_root", "open", 'os.path.join(root, ".pbz", "policy.json")'):
+        (1, "private synth marker"),
+    ("synth.py", "_verified_owned", "open", 'os.path.join(root, ".pbz", "synth.json")'):
+        (1, "private synth marker, marker comment on the line"),
+    ("synth.py", "_capture_source", "open", "path"):
+        (1, "inventoried source capture, opened handle identity and single-link checked before read"),
+    ("synth.py", "_publish_candidate", "open", "path"): (1, "staged candidate tree in private synth staging"),
+    ("synth.py", "build_info", "open", 'os.path.join(root, ".pbz", "synth.json")'): (1, "private synth marker"),
+    ("synth.py", "status", "open", 'os.path.join(root, ".pbz", "synth.json")'): (1, "private synth marker"),
 }
 
 
@@ -1135,10 +1170,12 @@ class MirrorReaderLinks(unittest.TestCase):
     def test_gated_sources_do_not_raw_open_mirror_json(self):
         root = os.path.join(SKILL, "pbz")
         problems = []
-        for name, needle in GATED.items():
+        scanned_files = {**GATED, **SCANNED_EXTRA}
+        for name, needle in scanned_files.items():
             with open(os.path.join(root, name), encoding="utf-8") as handle:
                 text = handle.read()
-            self.assertTrue(_calls_helper(text, needle), (name, needle))
+            if needle is not None:
+                self.assertTrue(_calls_helper(text, needle), (name, needle))
             found = collections.Counter((name,) + hit[:3] for hit in _reader_hits(text))
             expected = {key: count for key, (count, _) in READER_EXEMPTIONS.items() if key[0] == name}
             for key, count in found.items():
@@ -1150,7 +1187,7 @@ class MirrorReaderLinks(unittest.TestCase):
                 if key not in found:
                     problems.append(f"{name}: stale READER_EXEMPTIONS entry {key}")
         for key in READER_EXEMPTIONS:
-            if key[0] not in GATED:
+            if key[0] not in scanned_files:
                 problems.append(f"READER_EXEMPTIONS entry for unscanned file {key}")
         self.assertEqual(problems, [], "\n".join(problems))
         import inspect
@@ -1174,6 +1211,108 @@ class MirrorReaderLinks(unittest.TestCase):
                     break
             self.assertNotEqual(broken, source, fn.__name__)
             self.assertTrue(_reader_bypasses(broken), fn.__name__)
+
+    def test_bound_reports_refuses_hardlinked_definition_pbir(self):
+        from pbz import usage
+        from pbz.common import Project, Workspace
+        pbir_text = json.dumps({"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            project = Project(ws, "Mini")
+            outside = os.path.join(tmp, "outside.pbir")
+            with open(outside, "w", encoding="utf-8") as handle:
+                handle.write(pbir_text)
+            linked = os.path.join(ws.mirror, "Other.Report")
+            bound = os.path.join(ws.mirror, "Bound.Report")
+            os.makedirs(linked)
+            os.makedirs(bound)
+            _hardlink(self, outside, os.path.join(linked, "definition.pbir"))
+            with open(os.path.join(bound, "definition.pbir"), "w", encoding="utf-8") as handle:
+                handle.write(pbir_text)
+            graph = types.SimpleNamespace(incomplete=False, warnings=[])
+            out = usage.bound_reports(ws, project, graph)
+            self.assertEqual([name for name, _ in out], ["Bound"])
+            self.assertTrue(graph.incomplete)
+            self.assertTrue(any(w.get("code") == "UNREADABLE_REPORT_FILE" and w.get("report") == "Other"
+                                for w in graph.warnings), graph.warnings)
+
+    def test_write_ops_refuses_hardlinked_mirror_file(self):
+        from pbz import consolidate
+        with tempfile.TemporaryDirectory() as tmp:
+            tables = os.path.join(tmp, "pbz-workspace", "Mini.SemanticModel", "definition", "tables")
+            os.makedirs(tables)
+            outside = os.path.join(tmp, "outside.tmdl")
+            with open(outside, "wb") as handle:
+                handle.write(b"\xef\xbb\xbftable Sales\n")
+            path = os.path.join(tables, "Sales.tmdl")
+            _hardlink(self, outside, path)
+            with self.assertRaises(PbzError) as caught:
+                consolidate._write_ops([(path, "new text")])
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            regular = os.path.join(tables, "Other.tmdl")
+            with open(regular, "wb") as handle:
+                handle.write(b"\xef\xbb\xbftable Other\n")
+            self.assertEqual(consolidate._write_ops([(regular, "new text")]),
+                             [("write", regular, "new text", b"\xef\xbb\xbf")])
+
+    def test_merge_refuses_hardlinked_report_file(self):
+        from pbz import consolidate
+        from pbz.common import Project, Workspace
+        visual = {
+            "name": "PBZ_CANARY_MERGE",
+            "visual": {"query": {"queryState": {"Y": {"projections": [
+                {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Copy"}},
+                 "queryRef": "Sales.Copy"}
+            ]}}}},
+        }
+
+        def write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Workspace(tmp)
+            ws.private = os.path.join(tmp, "private")
+            os.makedirs(ws.private)
+            write(os.path.join(tmp, "Mini.pbip"), "{}")
+            project = Project(ws, "Mini")
+            mdef = os.path.join(project.mirror_model, "definition")
+            write(os.path.join(mdef, "tables", "Sales.tmdl"), "table Sales\n\n\tmeasure Keep = 1\n\n\tmeasure Copy = 1\n\n")
+            write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Sales\n")
+            write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1400\n")
+            outside = os.path.join(tmp, "outside-visual.json")
+            write(outside, json.dumps(visual))
+            vdir = os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals", "v1")
+            os.makedirs(vdir)
+            _hardlink(self, outside, os.path.join(vdir, "visual.json"))
+            os.makedirs(project.model_dir, exist_ok=True)
+            with self.assertRaises(PbzError) as caught:
+                consolidate.merge(ws, project, "Copy", "Keep", dry_run=True)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertIn("visual.json", caught.exception.detail)
+            self.assertNotIn("PBZ_CANARY_MERGE", str(caught.exception))
+            self.assertNotIn("PBZ_CANARY_MERGE", caught.exception.detail)
+
+    def test_declared_schema_refuses_hardlinked_report_json(self):
+        from pbz import validate
+        report = json.dumps({"$schema": "https://developer.microsoft.com/json-schemas/fabric/item/report/"
+                                        "definition/report/3.4.0/schema.json"}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = os.path.join(tmp, "outside-report.json")
+            with open(outside, "wb") as handle:
+                handle.write(report)
+            linked, regular, bom = (os.path.join(tmp, name) for name in ("X.Report", "Y.Report", "Z.Report"))
+            for rdir in (linked, regular, bom):
+                os.makedirs(os.path.join(rdir, "definition"))
+            _hardlink(self, outside, os.path.join(linked, "definition", "report.json"))
+            with open(os.path.join(regular, "definition", "report.json"), "wb") as handle:
+                handle.write(report)
+            with open(os.path.join(bom, "definition", "report.json"), "wb") as handle:
+                handle.write(b"\xef\xbb\xbf" + report)
+            self.assertIsNone(validate._declared_unpublished_report_schema(linked))
+            self.assertEqual(validate._declared_unpublished_report_schema(regular), "3.4.0")
+            self.assertEqual(validate._declared_unpublished_report_schema(bom), "3.4.0")
 
     def test_scan_rejects_unchecked_reads(self):
         self.assertTrue(_reader_bypasses("read_text(path)"))

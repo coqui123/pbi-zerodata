@@ -21,7 +21,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import deps, pbir, tmdl
-from .common import PbzError, read_definition_text, read_text, list_names
+from .common import PbzError, read_definition_text, list_names
 
 STATES = ("used", "used_external", "locked", "used_by_unused", "unused", "unknown")
 UNSEEN = ["service reports", "Excel / Analyze in Excel", "paginated reports", "composite models",
@@ -499,8 +499,8 @@ def bound_reports(ws, project, graph: Graph | None = None) -> list[tuple[str, st
         if not (name.lower().endswith(".report") and os.path.isdir(rdir)):
             continue
         try:
-            ref = json.loads(read_text(os.path.join(rdir, "definition.pbir"))[0])
-        except (OSError, ValueError):
+            ref = json.loads(read_definition_text(os.path.join(rdir, "definition.pbir"))[0])
+        except (OSError, ValueError, PbzError):
             ref = None
         if not isinstance(ref, dict):
             if graph is not None:
