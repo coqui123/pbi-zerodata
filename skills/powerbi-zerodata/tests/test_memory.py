@@ -182,11 +182,12 @@ def write_policy(ws: Workspace, pol: dict) -> None:
 
 
 def probes_used(ws: Workspace) -> int:
-    """Probe counter from the private state.json; 0 only when the file is absent.
+    """Probe counter from the private state.json; an absent file defaults to 0.
 
-    Any other OSError and malformed JSON (ValueError from json.load) propagate,
-    and a document that is not an object with an int "probes" is a ValueError,
-    so a broken state file cannot pass for an uncharged budget.
+    Existing state must be a JSON object with a non-bool int "probes", which
+    is returned unchanged; anything else is a ValueError. Any other OSError
+    and malformed JSON (ValueError from json.load) propagate, so a broken
+    state file cannot pass for an uncharged budget.
     """
     try:
         with open(os.path.join(ws.private, "state.json"), encoding="utf-8") as f:
@@ -428,9 +429,10 @@ def test_offline(tmp: Path) -> None:
         expect(f"closed(): coverage {coverage} is preserved on an otherwise empty response",
                got == {"tables": [], "relationships": [], "coverage": coverage}, got)
 
-    # PKG-T2-23 (T45-4): probes_used reads 0 only for an absent state file;
-    # a corrupt, mistyped or unreadable state file raises instead of passing
-    # for an uncharged budget. Synthetic state on its own fixture copy.
+    # PKG-T2-23 (T45-4): probes_used defaults to 0 for an absent state file
+    # and returns a valid int counter unchanged; a corrupt, mistyped or
+    # unreadable state file raises instead of passing for an uncharged budget.
+    # Synthetic state on its own fixture copy.
     pws = fixture_copy(tmp, "probe-state")
     os.makedirs(pws.private, exist_ok=True)
     state_path = Path(pws.private) / "state.json"
