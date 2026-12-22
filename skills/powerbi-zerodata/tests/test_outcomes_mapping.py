@@ -145,11 +145,15 @@ class OutcomeMappingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        private = os.path.join(self.tmp.name, "private")
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
         self.ws = common.Workspace(root)
-        self.ws.private = os.path.join(self.tmp.name, "private")
-        os.makedirs(self.ws.private)
+        self.assertEqual(self.ws.private, os.path.join(private, self.ws.id))
+        os.makedirs(self.ws.private, exist_ok=True)
         self.project = self.ws.project()
         mirror.pull(self.ws, self.project)
 
