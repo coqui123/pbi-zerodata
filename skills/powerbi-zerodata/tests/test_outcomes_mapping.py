@@ -60,7 +60,7 @@ CASES = [
     ({"findings": [{"severity": "error"}]}, "INVALID", "VALIDATION_FAILED", 2),
 
     # BLOCKED (rc=3: locks, state unknown, inconclusive evidence, budget)
-    # All 20 canonical BLOCKED codes:
+    # All canonical BLOCKED codes:
     ({"result": "DESKTOP_OPEN"}, "BLOCKED", "DESKTOP_OPEN", 3),
     ({"result": "DESKTOP_DIRTY"}, "BLOCKED", "DESKTOP_DIRTY", 3),
     ({"result": "DESKTOP_STATE_UNKNOWN"}, "BLOCKED", "DESKTOP_STATE_UNKNOWN", 3),
@@ -81,6 +81,16 @@ CASES = [
     ({"result": "AMBIGUOUS_DESKTOP"}, "BLOCKED", "AMBIGUOUS_DESKTOP", 3),
     ({"result": "NOT_COMPARABLE"}, "BLOCKED", "NOT_COMPARABLE", 3),
     ({"ok": False, "error": "LOCAL_STATE_UNAVAILABLE"}, "BLOCKED", "LOCAL_STATE_UNAVAILABLE", 3),
+    ({"result": "ADOPTION_CLAIMED"}, "BLOCKED", "ADOPTION_CLAIMED", 3),
+    ({"result": "ADOPTION_IN_PROGRESS"}, "BLOCKED", "ADOPTION_IN_PROGRESS", 3),
+    ({"result": "ADOPTION_RECOVERY_BLOCKED"}, "BLOCKED", "ADOPTION_RECOVERY_BLOCKED", 3),
+    ({"result": "AMBIGUOUS_PROJECT"}, "BLOCKED", "AMBIGUOUS_PROJECT", 3),
+    ({"result": "IDENTITY_IN_USE"}, "BLOCKED", "IDENTITY_IN_USE", 3),
+    ({"result": "LEGACY_BASELINE_UNADOPTED"}, "BLOCKED", "LEGACY_BASELINE_UNADOPTED", 3),
+    ({"result": "PROJECT_IDENTITY_CHANGED"}, "BLOCKED", "PROJECT_IDENTITY_CHANGED", 3),
+    ({"result": "PROJECT_IDENTITY_DUPLICATE"}, "BLOCKED", "PROJECT_IDENTITY_DUPLICATE", 3),
+    ({"result": "PROJECT_IDENTITY_UNBOUND"}, "BLOCKED", "PROJECT_IDENTITY_UNBOUND", 3),
+    ({"result": "REGISTRY_MISSING"}, "BLOCKED", "REGISTRY_MISSING", 3),
     # Inconclusive evidence rules:
     ({"verb": "smoke", "visuals": [{"status": "OK", "coverage": "PARTIAL", "note": "filter"}],
       "summary": {"executed": {"OK": 1}, "not_executed": {"UNSUPPORTED": 1}}},
@@ -101,6 +111,7 @@ CASES = [
     ({"result": "NOT_AVAILABLE"}, "UNAVAILABLE", "NOT_AVAILABLE", 4),
     ({"result": "NOT_READY"}, "UNAVAILABLE", "NOT_READY", 4),
     ({"result": "CLI_UNAVAILABLE"}, "UNAVAILABLE", "CLI_UNAVAILABLE", 4),
+    ({"result": "ENGINE_VERSION"}, "UNAVAILABLE", "ENGINE_VERSION", 4),
 ]
 
 
