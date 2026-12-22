@@ -399,24 +399,42 @@ class AuditTests(test_parity.CheckCase):
     def test_memory_band_variants(self):
         check = self.check
         self.publish_index()
-        # a tiny model: shares say nothing worth fixing; strict disclosure: no bands, predicates still count
-        for variant, want, unwanted in [
-                ({"model": {"size_band": "1-10 MiB"}, "tables": [{"name": "Sales", "columns": [
-                    {"name": "Comment", "size_band": "1-10 MiB", "share_band": ">=20%", "dictionary_heavy": True}]}]},
-                 [("UNUSED_HIGH_CARDINALITY", "'Sales'[Amount Copy]")],
-                 [("MEMORY_HOTSPOT", None), ("UNUSED_HIGH_CARDINALITY", "'Sales'[Comment]")]),
-                ({"tables": [{"name": "Sales", "columns": [{"name": "DueDateKey", "dictionary_heavy": False, "time_part": True}]}]},
-                 [("DATETIME_TIME_PART", "'Sales'[DueDateKey]")], [("MEMORY_HOTSPOT", None)])]:
-            with self.subTest(variant=sorted(variant)):
-                with mock.patch.object(audit, "_memory", lambda ws_, project_, v=variant: dict(v, stale=False)):
-                    rv = audit.run(self.ws, self.project)
-                got = rules_of(rv)
-                check(all(w in got for w in want)
-                      and not any(find(rv, rule) if obj is None else (rule, obj) in got for rule, obj in unwanted),
-                      f"memory variant {sorted(variant)}: {[(f['rule'], f['object']) for f in rv['findings'] if 'memory' in str(f['evidence'])]}")
-                if ("DATETIME_TIME_PART", "'Sales'[DueDateKey]") in want:
-                    tp = self.find_one(rv, "DATETIME_TIME_PART")
-                    check(tp["severity"] == "low" and "withheld" in tp["evidence"][0], f"strict bands withheld: {tp}")
+        # a tiny model under shape policy: shares say nothing worth fixing; a bandless DueDateKey under strict and
+        # then shape policy: no bands either way, the time-part predicate still counts, and the policy shows on
+        # the index evidence of UNUSED_HIGH_CARDINALITY (distinct bucket under shape only)
+        tiny = {"model": {"size_band": "1-10 MiB"}, "tables": [{"name": "Sales", "columns": [
+            {"name": "Comment", "size_band": "1-10 MiB", "share_band": ">=20%", "dictionary_heavy": True}]}]}
+        bandless = {"tables": [{"name": "Sales", "columns": [{"name": "DueDateKey", "dictionary_heavy": False, "time_part": True}]}]}
+        pol = policy.load(self.ws)
+        try:
+            for disclosure, variant, want, unwanted in [
+                    ("shape", tiny, [("UNUSED_HIGH_CARDINALITY", "'Sales'[Amount Copy]")],
+                     [("MEMORY_HOTSPOT", None), ("UNUSED_HIGH_CARDINALITY", "'Sales'[Comment]")]),
+                    ("strict", bandless, [("DATETIME_TIME_PART", "'Sales'[DueDateKey]")], [("MEMORY_HOTSPOT", None)]),
+                    ("shape", bandless, [("DATETIME_TIME_PART", "'Sales'[DueDateKey]")], [("MEMORY_HOTSPOT", None)])]:
+                with self.subTest(variant=sorted(variant), disclosure=disclosure):
+                    policy.save(self.ws, dict(pol, disclosure=disclosure))
+                    with mock.patch.object(audit, "_memory", lambda ws_, project_, v=variant: dict(v, stale=False)):
+                        rv = audit.run(self.ws, self.project)
+                    got = rules_of(rv)
+                    check(all(w in got for w in want)
+                          and not any(find(rv, rule) if obj is None else (rule, obj) in got for rule, obj in unwanted),
+                          f"memory variant {sorted(variant)} ({disclosure}): {[(f['rule'], f['object']) for f in rv['findings'] if 'memory' in str(f['evidence'])]}")
+                    if ("DATETIME_TIME_PART", "'Sales'[DueDateKey]") in want:
+                        tp = self.find_one(rv, "DATETIME_TIME_PART", "'Sales'[DueDateKey]")
+                        copy = self.find_one(rv, "UNUSED_HIGH_CARDINALITY", "'Sales'[Amount Copy]")
+                        if disclosure == "strict":
+                            check(tp["severity"] == "low" and "withheld" in tp["evidence"][0], f"strict bands withheld: {tp}")
+                            check(not any("10k+" in e or "(index)" in e for e in copy["evidence"]),
+                                  f"strict policy withholds the distinct bucket: {copy['evidence']}")
+                        else:
+                            check(tp["severity"] == "low" and "predicate: time part present" in tp["evidence"]
+                                  and not any("MiB" in e or "10k+" in e for e in tp["evidence"]),
+                                  f"shape predicate counts without band values: {tp}")
+                            check("distinct: 10k+ (index)" in copy["evidence"],
+                                  f"shape policy keeps the distinct bucket: {copy['evidence']}")
+        finally:
+            policy.save(self.ws, pol)
 
     def test_memory_saved_file_fresh_until_mirror_edit(self):
         ws, project, check = self.ws, self.project, self.check
