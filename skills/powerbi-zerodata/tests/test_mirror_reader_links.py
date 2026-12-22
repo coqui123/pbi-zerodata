@@ -1285,6 +1285,219 @@ def _file_sha_callers(text):
     return callers
 
 
+def _unrooted_load_calls(text):
+    """Qualified enclosing name of each unrooted load_model call and each bare load_model reference, in source order.
+
+    Names: "<module>" at module level, else the enclosing def and class names joined by dots ("outer.inner", "C.m";
+    code directly in the body of class C is "C"). A lambda body adds "<lambda>" ("f.<lambda>", or "<lambda>" at
+    module level); comprehensions add nothing. Decorators, defaults, annotations and type parameters of a def,
+    defaults of a lambda, and decorators, bases, keywords and type parameters of a class resolve in and are named
+    after the enclosing scope.
+
+    Bindings: from .tmdl import load_model [as x] and from pbz.tmdl import load_model [as x] bind the function;
+    from . import tmdl [as t], from pbz import tmdl [as t] and import pbz.tmdl as t bind the module; import pbz.tmdl,
+    import pbz and import pbz.<sub> bind pbz to the package, as import pbz as p binds p, and .tmdl.load_model on a
+    package name resolves (pbz.tmdl.load_model). Star imports bind nothing. Each module, class, def, lambda and
+    comprehension scope is collected before it is visited, so a binding anywhere in a scope holds for the whole
+    scope. Any other binding of a name shadows it in that scope and wins over an import of it there: def and lambda
+    parameters; assignment, annotated assignment, augmented assignment, for, with, except, walrus and comprehension
+    targets; match captures; other imports; def and class names. A global or nonlocal declaration unbinds alias
+    tracking for the name in that scope, conservatively flagging any load_model spelling through it. A walrus inside
+    a comprehension binds in the nearest enclosing non-comprehension scope. Lookup runs from the innermost scope
+    outward and skips enclosing class scopes.
+
+    Matches: a call whose callee is a name bound to the function, .load_model on a name bound to the module, or
+    .tmdl.load_model on a name bound to the package. The same expression anywhere else in Load context is a bare
+    reference and counts once; a callee never also counts as a bare reference, and t.load_model.x counts only its
+    inner t.load_model. A call is unrooted unless it passes texts (a second positional argument or texts=) or root=;
+    any *args or **kwargs makes it unrooted even beside texts= or root=. One ast.NodeVisitor pass walks the tree;
+    scope bindings come from a local scan of each scope, and hits are ordered by (line, column).
+    """
+    FUNCTION, MODULE, PACKAGE, OTHER, DECLARED = "function", "module", "package", "other", "declared"
+
+    def params(args):
+        return args.posonlyargs + args.args + args.kwonlyargs + [a for a in (args.vararg, args.kwarg) if a]
+
+    def header(node):
+        """Expressions of a def, lambda or class that run in the enclosing scope."""
+        if isinstance(node, ast.ClassDef):
+            exprs = node.decorator_list + node.bases + [k.value for k in node.keywords]
+        else:
+            exprs = node.args.defaults + [d for d in node.args.kw_defaults if d is not None]
+            if not isinstance(node, ast.Lambda):
+                exprs += node.decorator_list + [a.annotation for a in params(node.args) if a.annotation]
+                exprs += [node.returns] if node.returns else []
+        return exprs + list(getattr(node, "type_params", ()))
+
+    def comprehension_inner(node):
+        """Comprehension parts that run in its own scope, except the targets."""
+        gens = node.generators
+        return ([g.iter for g in gens[1:]] + [c for g in gens for c in g.ifs]
+                + ([node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]))
+
+    def import_binding(node, alias):
+        """(local name, kind) that one import alias binds."""
+        if isinstance(node, ast.Import):
+            if alias.asname:
+                return alias.asname, {"pbz.tmdl": MODULE, "pbz": PACKAGE}.get(alias.name, OTHER)
+            top = alias.name.split(".")[0]
+            return top, PACKAGE if top == "pbz" else OTHER
+        source = (node.level, node.module)
+        if alias.name == "load_model" and source in ((1, "tmdl"), (0, "pbz.tmdl")):
+            kind = FUNCTION
+        elif alias.name == "tmdl" and source in ((1, None), (0, "pbz")):
+            kind = MODULE
+        else:
+            kind = OTHER
+        return alias.asname or alias.name, kind
+
+    def collect(roots, names=()):
+        """{name: kinds} one scope binds; nested def, class and lambda bodies and comprehension targets excluded."""
+        bound = {}
+
+        def bind(name, kind):
+            bound.setdefault(name, set()).add(kind)
+
+        for name in names:
+            bind(name, OTHER)
+        stack = list(roots)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                if not isinstance(n, ast.Lambda):
+                    bind(n.name, OTHER)
+                stack.extend(header(n))
+                continue
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                stack.extend([n.generators[0].iter] + comprehension_inner(n))
+                continue
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for alias in n.names:
+                    if alias.name != "*":
+                        bind(*import_binding(n, alias))
+            elif isinstance(n, (ast.Global, ast.Nonlocal)):
+                # Conservative: alias tracking is unbound for the name, so any load_model
+                # spelling through it flags rather than resolving to the outer binding.
+                for name in n.names:
+                    bind(name, DECLARED)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                bind(n.id, OTHER)
+            elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+                bind(n.name, OTHER)
+            elif isinstance(n, ast.MatchMapping) and n.rest:
+                bind(n.rest, OTHER)
+            stack.extend(ast.iter_child_nodes(n))
+        return bound
+
+    class Matcher(ast.NodeVisitor):
+        def __init__(self, tree):
+            self.scopes = [(False, collect(tree.body))]  # (is class scope, bindings), innermost last
+            self.names = []
+            self.hits = []
+
+        def kinds(self, name):
+            """Kinds name resolves to here; empty when unbound or shadowed."""
+            for depth, (is_class, bound) in enumerate(reversed(self.scopes)):
+                if is_class and depth:
+                    continue
+                if name in bound:
+                    kinds = bound[name]
+                    if DECLARED in kinds:
+                        # global/nonlocal declaration: conservative matching cannot be
+                        # suppressed by an assignment or unrelated import of the name, but
+                        # only for a load_model spelling or a name bound to a tracked
+                        # import in this or an enclosing scope; other declared names never match.
+                        outer = [b for _, b in self.scopes[:len(self.scopes) - depth]]
+                        if name in ("load_model", "tmdl", "pbz") or any(
+                                b.get(name, set()) & {FUNCTION, MODULE, PACKAGE} for b in outer):
+                            return {FUNCTION, MODULE, PACKAGE}
+                        return ()
+                    return () if OTHER in kinds else kinds
+            return ()
+
+        def is_load_model(self, node):
+            if isinstance(node, ast.Name):
+                return FUNCTION in self.kinds(node.id)
+            if not (isinstance(node, ast.Attribute) and node.attr == "load_model"):
+                return False
+            if isinstance(node.value, ast.Name):
+                return MODULE in self.kinds(node.value.id)
+            return (isinstance(node.value, ast.Attribute) and node.value.attr == "tmdl"
+                    and isinstance(node.value.value, ast.Name) and PACKAGE in self.kinds(node.value.value.id))
+
+        def hit(self, node):
+            self.hits.append((node.lineno, node.col_offset, ".".join(self.names) or "<module>"))
+
+        def enter(self, label, is_class, bound, children):
+            self.scopes.append((is_class, bound))
+            if label:
+                self.names.append(label)
+            for child in children:
+                self.visit(child)
+            if label:
+                self.names.pop()
+            self.scopes.pop()
+
+        def visit_FunctionDef(self, node):
+            for expr in header(node):
+                self.visit(expr)
+            self.enter(node.name, False, collect(node.body, [a.arg for a in params(node.args)]), node.body)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Lambda(self, node):
+            for expr in header(node):
+                self.visit(expr)
+            self.enter("<lambda>", False, collect([node.body], [a.arg for a in params(node.args)]), [node.body])
+
+        def visit_ClassDef(self, node):
+            for expr in header(node):
+                self.visit(expr)
+            self.enter(node.name, True, collect(node.body), node.body)
+
+        def visit_ListComp(self, node):
+            self.visit(node.generators[0].iter)
+            targets = [g.target for g in node.generators]
+            self.enter(None, False, collect(targets), targets + comprehension_inner(node))
+
+        visit_SetComp = visit_GeneratorExp = visit_DictComp = visit_ListComp
+
+        def visit_Call(self, node):
+            if self.is_load_model(node.func):
+                spread = (any(isinstance(a, ast.Starred) for a in node.args)
+                          or any(k.arg is None for k in node.keywords))
+                supplied = len(node.args) > 1 or any(k.arg in ("texts", "root") for k in node.keywords)
+                if spread or not supplied:
+                    self.hit(node)
+                # Matched callee counts once; its constituent names are not revisited.
+            else:
+                self.visit(node.func)
+            for child in node.args + node.keywords:
+                self.visit(child)
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and self.is_load_model(node):
+                self.hit(node)
+
+        def visit_Attribute(self, node):
+            if isinstance(node.ctx, ast.Load) and self.is_load_model(node):
+                self.hit(node)
+                return
+            self.visit(node.value)
+
+    tree = ast.parse(text)
+    matcher = Matcher(tree)
+    matcher.visit(tree)
+    return [name for _, _, name in sorted(matcher.hits, key=lambda hit: hit[:2])]
+
+
+def _recorded_count_mismatches(found_counts, allowed_counts):
+    """{(file, function): (allowed, found)} for every key in either mapping whose counts differ; missing counts 0."""
+    return {key: (allowed_counts.get(key, 0), found_counts.get(key, 0))
+            for key in set(found_counts) | set(allowed_counts)
+            if allowed_counts.get(key, 0) != found_counts.get(key, 0)}
+
+
 class MirrorReaderLinks(unittest.TestCase):
     def test_inventory_is_committed(self):
         from pbz import pbir
@@ -2155,6 +2368,213 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
 
 
+# T26-13: These fixtures state the matcher contract. A call or bare reference that reaches tmdl.load_model is one
+# hit under its qualified function name unless it passes texts or root explicitly; shadowed names never match.
+class UnrootedLoadCallMatcherTests(unittest.TestCase):
+    def test_from_import_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f(d):
+                load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_aliased_from_import_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from pbz.tmdl import load_model as lm
+            def f(d):
+                lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_aliased_module_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl as t
+            def f(d):
+                t.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_module_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from pbz import tmdl
+            def f(d):
+                tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_shadowing_parameter_is_not_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f(load_model, d):
+                load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_shadowing_assignment_is_not_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d):
+                tmdl = other
+                tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_bare_reference_is_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f():
+                return load_model
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_nested_call_carries_qualified_name(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def outer(d):
+                def inner():
+                    tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner"])
+
+    def test_module_level_call_is_attributed_to_module(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["<module>"])
+
+    def test_rooted_calls_are_not_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, texts, t, r):
+                tmdl.load_model(d, texts)
+                tmdl.load_model(d, texts=t)
+                tmdl.load_model(d, root=r)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_star_arguments_are_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, *a, **k):
+                tmdl.load_model(d, *a)
+                tmdl.load_model(d, **k)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f", "f"])
+
+    def test_each_call_in_one_function_is_counted(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, e):
+                tmdl.load_model(d)
+                tmdl.load_model(e)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f", "f"])
+
+    def test_global_declaration_flags_despite_assignment(self):
+        source = textwrap.dedent("""
+            from pbz.tmdl import load_model
+            def f(d):
+                global load_model
+                load_model = replacement
+                load_model(d)
+                return load_model
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f", "f"])
+
+    def test_nonlocal_declaration_flags_despite_assignment(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def outer(d):
+                def inner():
+                    nonlocal tmdl
+                    tmdl = replacement
+                    tmdl.load_model(d)
+                    return tmdl.load_model
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner", "outer.inner"])
+
+    def test_global_declaration_flags_despite_unrelated_import(self):
+        source = textwrap.dedent("""
+            def f(d):
+                global load_model
+                from os import path as load_model
+                load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_global_package_call_counts_once(self):
+        source = textwrap.dedent("""
+            def probe(d):
+                global pbz
+                pbz.tmdl.load_model(d)
+                return pbz.tmdl.load_model
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["probe", "probe"])
+
+    def test_nonlocal_package_call_counts_once_and_rooted_is_clean(self):
+        source = textwrap.dedent("""
+            def outer(d, r):
+                def inner():
+                    nonlocal pbz
+                    pbz.tmdl.load_model(d)
+                    pbz.tmdl.load_model(d, root=r)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner"])
+
+    def test_accumulated_import_kinds_still_shadow(self):
+        source = textwrap.dedent("""
+            from pbz.tmdl import load_model as x
+            from pbz import tmdl as x
+            import pbz as x
+            x = replacement
+            x(d)
+            x.load_model(d)
+            x.tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_global_unrelated_name_is_not_flagged(self):
+        source = textwrap.dedent("""
+            def f():
+                global _WORDS
+                if _WORDS is None:
+                    _WORDS = load_words()
+                return _WORDS()
+            def g():
+                global _fake_provider
+                return _fake_provider()
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_global_aliased_import_same_scope_is_flagged(self):
+        source = textwrap.dedent("""
+            def f(d):
+                global _lm
+                from pbz.tmdl import load_model as _lm
+                _lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_nonlocal_aliased_import_enclosing_scope_is_flagged(self):
+        source = textwrap.dedent("""
+            def outer(d):
+                from pbz.tmdl import load_model as _lm
+                def inner():
+                    nonlocal _lm
+                    _lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner"])
+
+    def test_recorded_count_mismatches(self):
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 2}, {("a.py", "f"): 2}), {})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 1}, {("a.py", "f"): 2}), {("a.py", "f"): (2, 1)})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 3}, {("a.py", "f"): 2}), {("a.py", "f"): (2, 3)})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "g"): 1}, {}), {("a.py", "g"): (0, 1)})
+        self.assertEqual(_recorded_count_mismatches({}, {("a.py", "f"): 1}), {("a.py", "f"): (1, 0)})
+
+
 class CurrentMirrorCollectionTests(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, os.path.dirname(__file__))
@@ -2446,42 +2866,34 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertNotIn("INERT_ERROR_PAYLOAD", caught.exception.detail)
 
     def test_directory_model_loads_are_rooted_or_explicitly_allowed(self):
-        import ast
-        # Real-side reads intentionally operate outside the sanitized mirror.
+        # Real-side reads intentionally operate outside the sanitized mirror. Counts are pinned per function, so a
+        # second unrooted load in an allowed function, or one anywhere else, fails the check.
         allowlist = {
             "mirror.py": "real_model reads the real project; pull uses prepared texts",
             "desktop.py": "Desktop compares expected tables against the real project",
             "memscrub.py": "classifies real model literals before sanitizing memory",
-            "synth.py": "synthesis loads supplied model texts",
-            "changes.py": "change comparison loads supplied document texts",
             "checks.py": "model_literals and validation compare the real model",
             "consumers.py": "catalog scanning reads external consumer models",
         }
-        # Pin functions too, so adding a mirror read to an allowed file cannot bypass the check.
-        allowed_functions = {"mirror.py": {"real_model"}, "desktop.py": {"require_port"},
-                             "memscrub.py": {"run"}, "checks.py": {"model_literals", "run_checks"},
-                             "consumers.py": {"_parse_model", "_binding_only"}}
-        found = []
+        allowed_counts = {
+            ("mirror.py", "real_model"): 1,
+            ("desktop.py", "require_port"): 1,
+            ("memscrub.py", "run"): 1,
+            ("checks.py", "model_literals"): 1,
+            ("checks.py", "run_checks"): 1,
+            ("consumers.py", "_parse_model"): 1,
+            ("consumers.py", "_binding_only"): 1,
+        }
+        self.assertEqual(set(allowlist), {name for name, _ in allowed_counts})
+        found_counts = collections.Counter()
         for name in sorted(os.listdir(os.path.join(SKILL, "pbz"))):
             if not name.endswith(".py"):
                 continue
             with open(os.path.join(SKILL, "pbz", name), encoding="utf-8") as handle:
-                tree = ast.parse(handle.read())
-            for node in ast.walk(tree):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "tmdl"
-                        and node.func.attr == "load_model"):
-                    continue
-                if len(node.args) > 1 or any(k.arg in ("root", "texts") for k in node.keywords):
-                    continue
-                functions = [f for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
-                             and f.lineno <= node.lineno <= f.end_lineno]
-                fn = max(functions, key=lambda f: f.lineno).name if functions else "<module>"
-                found.append((name, fn))
-                self.assertIn(name, allowlist, (name, node.lineno))
-                self.assertIn(fn, allowed_functions.get(name, set()), (name, fn, node.lineno))
-        self.assertCountEqual(found, [(name, fn) for name, functions in allowed_functions.items()
-                                      for fn in functions])
+                text = handle.read()
+            found_counts.update((name, fn) for fn in _unrooted_load_calls(text))
+        mismatches = _recorded_count_mismatches(found_counts, allowed_counts)
+        self.assertEqual(mismatches, {}, mismatches)
 
 
 if __name__ == "__main__":
