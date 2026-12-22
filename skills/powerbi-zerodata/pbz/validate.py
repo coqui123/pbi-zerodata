@@ -9,7 +9,7 @@ from collections import Counter
 
 from . import daxcatalog, deps, lint, pbir, pbircheck, schemaversions, tmdl, tokens
 from .classify import PII_IN_TEXT
-from .common import TOOLS_BIN, child_env, definition_root, engine_call, open_mirror_file_readonly, walk_tree
+from .common import PbzError, TOOLS_BIN, child_env, definition_root, engine_call, open_mirror_file_readonly, read_definition_text, walk_tree
 from .tokens import ESC_TOKEN_RE, TOKEN_RE
 
 REPORT_AUTHOR = os.path.join(TOOLS_BIN, "powerbi-report-author.cmd")
@@ -112,9 +112,9 @@ def _declared_unpublished_report_schema(rdir: str) -> str | None:
     Returns None on any read, decode, parse, shape, or lookup failure.
     """
     try:
-        with open(os.path.join(rdir, "definition", "report.json"), "rb") as fh:
-            root = pbir.parse_json(fh.read().decode("utf-8-sig"))
-    except (OSError, UnicodeError, ValueError, RecursionError):
+        root = pbir.parse_json(read_definition_text(
+            os.path.join(rdir, "definition", "report.json"))[0])
+    except (OSError, UnicodeError, ValueError, RecursionError, PbzError):
         return None
     if not isinstance(root, pbir.JObj):
         return None
