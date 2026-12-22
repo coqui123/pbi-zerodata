@@ -60,7 +60,7 @@ CASES = [
     ({"findings": [{"severity": "error"}]}, "INVALID", "VALIDATION_FAILED", 2),
 
     # BLOCKED (rc=3: locks, state unknown, inconclusive evidence, budget)
-    # All 20 canonical BLOCKED codes:
+    # All canonical BLOCKED codes:
     ({"result": "DESKTOP_OPEN"}, "BLOCKED", "DESKTOP_OPEN", 3),
     ({"result": "DESKTOP_DIRTY"}, "BLOCKED", "DESKTOP_DIRTY", 3),
     ({"result": "DESKTOP_STATE_UNKNOWN"}, "BLOCKED", "DESKTOP_STATE_UNKNOWN", 3),
@@ -81,6 +81,16 @@ CASES = [
     ({"result": "AMBIGUOUS_DESKTOP"}, "BLOCKED", "AMBIGUOUS_DESKTOP", 3),
     ({"result": "NOT_COMPARABLE"}, "BLOCKED", "NOT_COMPARABLE", 3),
     ({"ok": False, "error": "LOCAL_STATE_UNAVAILABLE"}, "BLOCKED", "LOCAL_STATE_UNAVAILABLE", 3),
+    ({"result": "ADOPTION_CLAIMED"}, "BLOCKED", "ADOPTION_CLAIMED", 3),
+    ({"result": "ADOPTION_IN_PROGRESS"}, "BLOCKED", "ADOPTION_IN_PROGRESS", 3),
+    ({"result": "ADOPTION_RECOVERY_BLOCKED"}, "BLOCKED", "ADOPTION_RECOVERY_BLOCKED", 3),
+    ({"result": "AMBIGUOUS_PROJECT"}, "BLOCKED", "AMBIGUOUS_PROJECT", 3),
+    ({"result": "IDENTITY_IN_USE"}, "BLOCKED", "IDENTITY_IN_USE", 3),
+    ({"result": "LEGACY_BASELINE_UNADOPTED"}, "BLOCKED", "LEGACY_BASELINE_UNADOPTED", 3),
+    ({"result": "PROJECT_IDENTITY_CHANGED"}, "BLOCKED", "PROJECT_IDENTITY_CHANGED", 3),
+    ({"result": "PROJECT_IDENTITY_DUPLICATE"}, "BLOCKED", "PROJECT_IDENTITY_DUPLICATE", 3),
+    ({"result": "PROJECT_IDENTITY_UNBOUND"}, "BLOCKED", "PROJECT_IDENTITY_UNBOUND", 3),
+    ({"result": "REGISTRY_MISSING"}, "BLOCKED", "REGISTRY_MISSING", 3),
     # Inconclusive evidence rules:
     ({"verb": "smoke", "visuals": [{"status": "OK", "coverage": "PARTIAL", "note": "filter"}],
       "summary": {"executed": {"OK": 1}, "not_executed": {"UNSUPPORTED": 1}}},
@@ -101,6 +111,7 @@ CASES = [
     ({"result": "NOT_AVAILABLE"}, "UNAVAILABLE", "NOT_AVAILABLE", 4),
     ({"result": "NOT_READY"}, "UNAVAILABLE", "NOT_READY", 4),
     ({"result": "CLI_UNAVAILABLE"}, "UNAVAILABLE", "CLI_UNAVAILABLE", 4),
+    ({"result": "ENGINE_VERSION"}, "UNAVAILABLE", "ENGINE_VERSION", 4),
 ]
 
 
@@ -239,26 +250,28 @@ class OutcomeMappingTests(unittest.TestCase):
 
     def test_all_canonical_category_codes_covered(self):
         """Ensure all canonical BLOCKED, UNAVAILABLE, and INVALID set members map cleanly."""
-        for code in outcomes.BLOCKED:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "BLOCKED")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 3)
-            self.assertEqual(env["outcome"]["exit_code"], 3)
-
-        for code in outcomes.UNAVAILABLE:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "UNAVAILABLE")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 4)
-            self.assertEqual(env["outcome"]["exit_code"], 4)
-
-        for code in outcomes.INVALID:
-            env, rc = outcomes.envelope({"ok": False, "error": code})
-            self.assertEqual(env["outcome"]["status"], "INVALID")
-            self.assertEqual(env["outcome"]["code"], code)
-            self.assertEqual(rc, 2)
-            self.assertEqual(env["outcome"]["exit_code"], 2)
+        categories = (
+            ("BLOCKED", outcomes.BLOCKED, 3, {"INCONCLUSIVE_EVIDENCE"}),
+            ("UNAVAILABLE", outcomes.UNAVAILABLE, 4, set()),
+            ("INVALID", outcomes.INVALID, 2, {"VALIDATION_FAILED"}),
+        )
+        cases_by_status = {}
+        for _payload, status, code, _rc in CASES:
+            cases_by_status.setdefault(status, set()).add(code)
+        for status, codes, expected_rc, derived in categories:
+            with self.subTest(status=status):
+                self.assertTrue(codes)
+                self.assertEqual(cases_by_status.get(status, set()), set(codes) | derived)
+            for code in sorted(codes):
+                shapes = (("result", {"result": code}),
+                          ("error", {"ok": False, "error": code}))
+                for shape, payload in shapes:
+                    with self.subTest(code=code, shape=shape):
+                        env, rc = outcomes.envelope(payload)
+                        self.assertEqual(env["outcome"]["status"], status)
+                        self.assertEqual(env["outcome"]["code"], code)
+                        self.assertEqual(rc, expected_rc)
+                        self.assertEqual(env["outcome"]["exit_code"], expected_rc)
 
     def test_recover_unknown_id_is_not_found(self):
         out = mirror.recover(self.ws, self.project, "does-not-exist")
