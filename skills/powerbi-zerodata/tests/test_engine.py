@@ -7602,6 +7602,22 @@ class CanaryScanTests(unittest.TestCase):
                 with self.subTest(derived=derived, text=text):
                     self.assertEqual(any(p.search(text) for p in patterns), expected)
 
+    def test_derived_grouped_after_comma_delimiter(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for derived, cases in [
+                ('1234.5', [('Revenue,1,234.50', True), (',1,234.5', True), ('a,b,1,234.5,c', True),
+                            ('9,1,234.50', False), ('Revenue,1,234.51', False)]),
+                ('1234', [('Revenue,1,234', True), ('Revenue,1,234,x', True),
+                          ('9,1,234', False), ('Revenue,1,234.5', False)])]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [derived]):
+                patterns = scan_patterns(False)
+            for text, expected in cases:
+                with self.subTest(derived=derived, text=text):
+                    self.assertEqual(any(p.search(text) for p in patterns), expected)
+
     def test_excluded_root_is_not_traversed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

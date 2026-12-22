@@ -100,8 +100,9 @@ def scan_patterns(for_files: bool) -> list[re.Pattern]:
         frac = n.split(".", 1)[1].rstrip("0") if "." in n else ""
         forms = [re.escape(grouped),
                  re.escape(grouped) + (r"\." + re.escape(frac) + "0*" if frac else r"\.0+")]
+        # a comma before the value is a delimiter (CSV) unless a digit precedes it (larger number)
         for form in forms:
-            pats.append(re.compile(r"(?<![0-9A-Za-z.,])" + form
+            pats.append(re.compile(r"(?<![0-9A-Za-z.])(?<![0-9],)" + form
                                    + r"(?![0-9A-Za-z]|\.[0-9]|,[0-9])"))
     return pats
 
