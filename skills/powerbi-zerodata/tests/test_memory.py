@@ -14,8 +14,10 @@ appears in engine stdout/stderr, the wrapper result or the saved .pbz/memory.jso
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 import re
@@ -63,6 +65,16 @@ def expect(name: str, cond, detail=None) -> bool:
             line += " :: (detail not printable)"
     print(line, flush=True)
     return ok
+
+
+def _run_section(name: str, fn) -> bool:
+    # one section raising must not skip the rest; only the exception type is reported
+    try:
+        fn()
+    except Exception as exc:
+        expect(name + ": section completed without exception", False, {"error": type(exc).__name__})
+        return False
+    return True
 
 
 def engine(req: dict | None, label: str, raw: bytes | None = None) -> dict | None:
@@ -729,19 +741,47 @@ def main() -> int:
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")
         return 2
-    tmp = Path(tempfile.mkdtemp(prefix="pbz-memory-test-"))
+
+    def _raise() -> None:
+        raise RuntimeError("synthetic self-check failure")
+
+    snapshot = list(RESULTS)
     try:
-        test_offline(tmp)
-        test_unhashable_engine_class(tmp)
-        test_detector_census(tmp)
-        if args.live:
-            if not args.ws or not (Path(args.ws) / "Canary.pbip").is_file():
-                expect("live: --ws points at a folder holding Canary.pbip", False, {"ws": args.ws})
-            else:
-                test_live(Path(args.ws).resolve(), tmp)
+        with contextlib.redirect_stdout(io.StringIO()):
+            raised_ok = _run_section("self-check", _raise)
+        raised_added = RESULTS[len(snapshot):]
+        mark = len(RESULTS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            clean_ok = _run_section("self-check", lambda: None)
+        clean_added = RESULTS[mark:]
+    finally:
+        RESULTS[:] = snapshot
+    expect("self-check: a raising section returns False and records exactly one FAIL",
+           raised_ok is False and len(raised_added) == 1 and raised_added[0][1] is False,
+           {"returned": raised_ok, "added": raised_added})
+    expect("self-check: a clean section returns True and records nothing",
+           clean_ok is True and not clean_added, {"returned": clean_ok, "added": clean_added})
+
+    tmp = Path(tempfile.mkdtemp(prefix="pbz-memory-test-"))
+
+    def live() -> None:
+        if not args.ws or not (Path(args.ws) / "Canary.pbip").is_file():
+            expect("live: --ws points at a folder holding Canary.pbip", False, {"ws": args.ws})
+        else:
+            test_live(Path(args.ws).resolve(), tmp)
+
+    def canary_scan() -> None:
         hits = [label for label, text in OUTPUTS if TE.canary_hits(text, TE.OUT_PATTERNS)]
         expect(f"canary scan: {len(OUTPUTS)} outputs (engine stdout/stderr, wrapper result, saved file) are clean",
                not hits, {"labels": hits})
+
+    try:
+        _run_section("offline", lambda: test_offline(tmp))
+        _run_section("unhashable engine class", lambda: test_unhashable_engine_class(tmp))
+        _run_section("detector census", lambda: test_detector_census(tmp))
+        if args.live:
+            _run_section("live", live)
+        _run_section("canary scan", canary_scan)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok in RESULTS if not ok]
