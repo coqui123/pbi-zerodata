@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import deps, lexers, pbir, tmdl, usage
-from .common import PbzError, read_text
+from .common import PbzError, read_text_checked
 
 RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 CUTOFFS = {"model": (75, 300, 600, 900, 1200), "report": (50, 100, 150, 250, 300)}
@@ -170,7 +170,7 @@ def _load_report(name: str, rdir: str, model) -> dict:
     for path in pbir.report_files(rdir):
         rel = os.path.relpath(path, ddir).replace("\\", "/")
         try:
-            text = read_text(path)[0]
+            text = read_text_checked(path, root=rdir)[0]
             root = pbir.parse_json(text)
         except (OSError, UnicodeDecodeError, pbir.JsonError):
             continue  # usage.build already reports unreadable files (and FIX_INVALID_REFERENCES sees them)

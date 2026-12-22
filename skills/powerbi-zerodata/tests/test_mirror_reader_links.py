@@ -39,7 +39,8 @@ def _hardlink(tc, src, dst):
             tc.skipTest("hardlinks unavailable")
         raise
 
-# Committed inventory. GATED call sites must use the helper. DEFERRED stays residual #8.
+# Committed inventory of mirror readers. Every entry names a GATED or SCANNED_EXTRA module; GATED call sites
+# must use the helper. pbz modules with no mirror file read are listed in NON_READER_MODULES instead.
 READER_INVENTORY = [
     "pbz/interactiontest.py:_load_json",
     "pbz/preview.py:_read",
@@ -52,7 +53,6 @@ READER_INVENTORY = [
     "pbz/evidence.py:read_checked",
     "pbz/mirror.py:rebase mine read_text_checked",
     "pbz/synth.py:ownership marker read_text_checked",
-    "pbz/status.py:no mirror file read",
     "pbz/freshness.py:compare loads a spec, not mirror JSON",
     "pbz/filters.py:_load_page",
     "pbz/layout.py:_load",
@@ -69,6 +69,21 @@ READER_INVENTORY = [
     "pbz/suggest.py:report files",
     "pbz/usage.py:_report",
     "pbz/consolidate.py:_implicit_visuals",
+    "pbz/bpa.py:_load_report read_text_checked",
+    "pbz/calendars.py:add_calendar/set_kpi",
+    "pbz/daxfmt.py:run",
+    "pbz/fix.py:run",
+    "pbz/governance.py:culture and perspective reads",
+    "pbz/modeling.py:compat and function reads",
+    "pbz/move.py:plan_pbir/move_measure",
+    "pbz/pa.py:_visuals open_mirror_file_readonly",
+    "pbz/props.py:run",
+    "pbz/refreshpolicy.py:set_policy",
+    "pbz/rewrite.py:_write_expr",
+    "pbz/scaffold.py:date_table",
+    "pbz/scripts.py:apply",
+    "pbz/synthtest.py:model_hash",
+    "pbz/unused.py:mirror rereads",
 ]
 GATED = {
     "interactiontest.py": "open_mirror_file_readonly",
@@ -91,8 +106,23 @@ GATED = {
     "suggest.py": "read_definition_text",
     "usage.py": "read_definition_text",
     "consolidate.py": "read_definition_text",
+    "bpa.py": "read_text_checked",
+    "calendars.py": "read_definition_text",
+    "daxfmt.py": "read_definition_text",
+    "fix.py": "read_definition_text",
+    "governance.py": "read_definition_text",
+    "modeling.py": "read_definition_text",
+    "move.py": "read_definition_text",
+    "pa.py": "open_mirror_file_readonly",
+    "props.py": "read_definition_text",
+    "refreshpolicy.py": "read_definition_text",
+    "rewrite.py": "read_definition_text",
+    "scaffold.py": "read_definition_text",
+    "scripts.py": "read_definition_text",
+    "synthtest.py": "read_definition_text",
+    "unused.py": "read_definition_text",
 }
-# T26-4 scans these whole-file too (26 modules total). freshness has no checked-helper call to pin.
+# Scanned whole-file too (41 scanned modules total with GATED). freshness has no checked-helper call to pin.
 SCANNED_EXTRA = {
     "evidence.py": "read_checked",
     "handoff.py": "read_checked",
@@ -100,6 +130,58 @@ SCANNED_EXTRA = {
     "recipes.py": "read_checked",
     "synth.py": "read_text_checked",
     "freshness.py": None,
+}
+# Every other pbz module: no mirror file read. Scanned whole-file with no helper needle, so any new reader hit
+# must be added to READER_EXEMPTIONS or the module moved to GATED. filename -> reason
+NON_READER_MODULES = {
+    "__init__.py": "package marker, no reads",
+    "audit.py": "model audit over checked loads, no direct file read",
+    "capabilities.py": "closed capability matrix, no file read",
+    "changes.py": "snapshot diff over checked loads, no direct file read",
+    "checks.py": "private snapshot state and locks only, exact-site exemptions",
+    "ciout.py": "CI report formatting, no file read",
+    "classify.py": "sensitivity classification, dictionary file exempted",
+    "cli.py": "command dispatch, private log and home settings exempted",
+    "common.py": "checked reader primitives and generic helpers, exact-site exemptions",
+    "consent.py": "user consent source identity-verified, archive member exempted",
+    "consumers.py": "registered external consumer files and private registry, exact-site exemptions",
+    "control.py": "user spec identity-verified read exempted",
+    "daxcatalog.py": "offline DAX catalog in code, no file read",
+    "deps.py": "dependency resolution over loaded model, false-positive flag exempted",
+    "desktop.py": "Desktop control, engine port file exempted",
+    "doctor.py": "diagnostics over private evidence and packaged manifests, exact-site exemptions",
+    "dpapi.py": "private key and protected records, link refused first",
+    "engdeps.py": "engine dependency compare over checked loads, no direct file read",
+    "engine.py": "engine wrapper, packaged contract schema exempted",
+    "expand.py": "measure expansion over loaded model, no file read",
+    "findreplace.py": "find replace over checked mirror loads, no direct file read",
+    "guard.py": "hook guard, policy and script reads exact-site exempted",
+    "identity.py": "workspace identity anchors, directory fd exempted",
+    "index_store.py": "category index generations via checked paths, no direct flagged read",
+    "lexers.py": "DAX and M lexers over supplied text, no file read",
+    "lint.py": "model lint over loaded model, no file read",
+    "mcp.py": "MCP stdio server, false-positive counters exempted",
+    "memory.py": "VertiPaq memory report over engine data, no file read",
+    "memscrub.py": "memory note scrub, approved-root identity-verified read exempted",
+    "mirror_txn.py": "private transaction journals and locks, exact-site exemptions",
+    "mlineage.py": "M lineage over checked mirror loads, no direct file read",
+    "outcomes.py": "closed outcome vocabulary, no file read",
+    "pathedit.py": "generic mirror visual editing via checked helpers, no flagged read",
+    "pbir.py": "PBIR parsing over supplied text, no file read",
+    "perf.py": "performance bands, private baseline hash exempted",
+    "policy.py": "workspace policy via checked paths, no direct flagged read",
+    "relate.py": "relationship edits over checked loads, no direct flagged read",
+    "rename.py": "structured rename over checked loads, no direct flagged read",
+    "requirements.py": "requirement coverage over private state via checked paths, no flagged read",
+    "ruleset.py": "BPA rules subset, user rules file exempted",
+    "scan.py": "real workspace inventory, mirror trees pruned, exact-site exemption",
+    "schemaversions.py": "schema version inventory in code, no file read",
+    "similar.py": "duplicate measure detection over loaded model, no file read",
+    "sourceline.py": "source lineage over loaded model, no file read",
+    "tmdl.py": "TMDL parser, root=None real model branch exact-site exempted",
+    "tokens.py": "tokenization, private locks and directory fd exempted",
+    "watch.py": "validation rerun orchestration, no direct file read",
+    "zipdash.py": "zip archive builder, self-created temp hash exempted",
 }
 
 
@@ -1030,7 +1112,8 @@ def _calls_helper(text: str, needle: str) -> bool:
     return False
 
 
-# Every scanner hit in a scanned module (GATED or SCANNED_EXTRA, marker-exempted ones too) must be listed here.
+# Every scanner hit in any pbz module (GATED, SCANNED_EXTRA or NON_READER_MODULES, marker-exempted ones too)
+# must be listed here.
 # (filename, qualified_function, callee, discriminator) -> (expected_count, reason)
 READER_EXEMPTIONS = {
     ("style.py", "catalog", "open", "path"): (1, "packaged rules file, not mirror content"),
@@ -1086,12 +1169,159 @@ READER_EXEMPTIONS = {
     ("synth.py", "_publish_candidate", "open", "path"): (1, "staged candidate tree in private synth staging"),
     ("synth.py", "build_info", "open", 'os.path.join(root, ".pbz", "synth.json")'): (1, "private synth marker"),
     ("synth.py", "status", "open", 'os.path.join(root, ".pbz", "synth.json")'): (1, "private synth marker"),
+    ('bpa.py', '_overlay', 'open', 'rules_path'): (1, 'user-supplied rules overlay file'),
+    ('bpa.py', 'catalog', 'open', 'os.path.join(RULES_DIR, f"{name}.json")'): (1, 'packaged BPA rules catalog, fixed names'),
+    ('checks.py', '_SnapshotPair.read_journal', 'open', 'self.journal'): (1, 'private snapshot journal under ws.private'),
+    ('checks.py', '_SnapshotPair.staged_bytes', '.read_bytes', '<no-args>'): (1, 'private staged snapshot spec, hash matched to journal'),
+    ('checks.py', '_StateLock.__enter__', 'os.open', 'self.path'): (1, 'private state lock file, link checks around open'),
+    ('checks.py', '_ensure_project_namespace_inner', 'os.open', 'guard'): (1, 'private snapshot guard lock creation'),
+    ('checks.py', '_load_pair_doc', 'open', 'path'): (1, 'private snapshot pair doc, link refused before open'),
+    ('checks.py', '_save_state', 'os.open', 'directory'): (1, 'private state directory fd for fsync'),
+    ('checks.py', '_snapshot_hash', 'open', 'path'): (1, 'private snapshot file hash only, compared to journal'),
+    ('checks.py', '_snapshot_open_lock', 'os.open', 'path'): (3, 'private snapshot lock/guard fd, flock only'),
+    ('checks.py', '_snapshot_sync_dir', 'os.open', 'directory'): (1, 'private snapshot directory fd for fsync'),
+    ('classify.py', 'common_english', 'open', 'path'): (1, 'local Hunspell dictionary file'),
+    ('cli.py', 'admin', 'open', 'path'): (1, 'private engine log under ws.private, link refused first'),
+    ('cli.py', 'cmd_status', 'open', 'settings'): (1, 'fixed home Claude settings file'),
+    ('common.py', '_append_existing', 'os.open', 'path'): (1, 'checked append primitive, single-link verified'),
+    ('common.py', 'append_checked', 'os.open', 'path'): (2, 'checked append primitive, preflight and containment verified'),
+    ('common.py', 'commit_bytes', 'read_checked', 'path'): (1, 'checked commit primitive reads via read_checked'),
+    ('common.py', 'file_sha', 'open', 'path'): (1, 'hash-only helper, caller set pinned in scan, compare-then-refuse callers'),
+    ('common.py', 'open_mirror_file_readonly', 'read_checked', 'target'): (1, 'checked reader primitive delegating to read_checked'),
+    ('common.py', 'read_checked', 'open', 'path'): (1, 'core checked reader, link containment identity verified before read'),
+    ('common.py', 'read_definition_text', 'read_text_checked', 'path'): (1, 'checked definition reader primitive'),
+    ('common.py', 'read_text', 'open', 'path'): (1, 'unchecked generic helper, mirror callers scanned or exempted exact-site'),
+    ('common.py', 'read_text_checked', 'open_mirror_file_readonly', 'path'): (1, 'checked text reader primitive'),
+    ('consent.py', '_bytes', 'os.fdopen', 'fd'): (1, 'user consent source, O_NOFOLLOW identity verified'),
+    ('consent.py', '_bytes', 'os.open', 'str(canonical)'): (1, 'user consent source, O_NOFOLLOW identity verified'),
+    ('consent.py', '_xml', 'archive.open', 'name'): (1, 'xlsx archive member from consent-checked bytes'),
+    ('consumers.py', '_binding_only', 'read_text', 'os.path.join(path, "definition.pbir")'): (1, 'external consumer report under user discover folder, walk link-checked'),
+    ('consumers.py', '_parse_pbir', 'read_text', 'legacy'): (1, 'registered external consumer report, mirror rejected at add'),
+    ('consumers.py', '_parse_pbir', 'read_text', 'os.path.join(rdir, "definition.pbir")'): (1, 'registered external consumer report, mirror rejected at add'),
+    ('consumers.py', '_parse_pbir', 'read_text', 'path'): (1, 'registered external consumer report, mirror rejected at add'),
+    ('consumers.py', '_parse_xlsx', 'z.open', 'n'): (1, 'external xlsx archive member, name filtered'),
+    ('consumers.py', '_read_any', 'open', 'path'): (1, 'registered external consumer file, size capped'),
+    ('consumers.py', 'detect_kind', 'open', 'p'): (1, 'user-supplied consumer path sniff, mirror paths rejected'),
+    ('consumers.py', 'evaluate', 'open', 'cpath'): (1, 'private consumers cache, link refused first'),
+    ('consumers.py', 'load_registry', 'open', 'path'): (1, 'private consumers registry, link refused first'),
+    ('control.py', '_read_spec', 'os.open', 'path'): (1, 'user spec file, link containment identity verified, O_NOFOLLOW'),
+    ('deps.py', 'm_bindings', 'uncertain', '<bare-reference>'): (2, 'local bool flag, not a file read'),
+    ('desktop.py', 'engine_port', 'open', 'pf'): (1, 'Desktop engine port file, numeric content only'),
+    ('doctor.py', '_api_get_bytes', 'opener.open', 'req'): (1, 'HTTPS GitHub API opener, not a file read'),
+    ('doctor.py', '_graft_lines', 'graft_file.read_text', '<no-args>'): (1, 'repo git info/grafts file'),
+    ('doctor.py', '_posix_lane_report', '.read_text', '<no-args>'): (2, 'packaged posix manifest and private evidence report'),
+    ('doctor.py', '_read_hosted_serial', 'archive.open', 'reports[0]'): (1, 'hosted artifact zip member, traversal checked'),
+    ('doctor.py', '_serial_skip_status', 'path.read_text', '<no-args>'): (1, 'private evidence sidecar'),
+    ('doctor.py', 'get_desktop_evidence', 'log_file.read_text', '<no-args>'): (1, 'private evidence log'),
+    ('doctor.py', 'get_hook_mode', 'hook_file.read_bytes', '<no-args>'): (1, 'repo git hook files, resolved paths'),
+    ('doctor.py', 'get_hook_mode', 'target_file.read_bytes', '<no-args>'): (1, 'repo git hook files, resolved paths'),
+    ('doctor.py', 'get_skips_status', 'f.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('doctor.py', 'get_skips_status', 'manifest_path.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('doctor.py', 'get_skips_status', 'prov_file.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('doctor.py', 'get_skips_status', 'prov_file_serial.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('doctor.py', 'get_skips_status', 'serial_file.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('doctor.py', 'get_skips_status', 'suites_path.read_text', '<no-args>'): (1, 'private evidence files and packaged skip/suite manifests'),
+    ('dpapi.py', '_read_key_file', 'open', 'path'): (1, 'private key file, link refused first'),
+    ('dpapi.py', 'read_protected', 'open', 'path'): (1, 'private protected record, link refused first'),
+    ('engine.py', '_contract_project', '.read_text', '<no-args>'): (1, 'packaged engine contract schema'),
+    ('engine.py', '_project', '.read_text', '<no-args>'): (1, 'packaged engine contract schema'),
+    ('guard.py', 'check_shell', 'open', 'p'): (1, 'interpreter script named in shell command, classify checked'),
+    ('guard.py', 'edited_text', 'open', 'path'): (1, 'workspace policy file, checked load first'),
+    ('guard.py', 'read_policy_file', 'open', 'path'): (1, 'workspace policy file, link single-link identity verified'),
+    ('identity.py', '_durable_replace', 'os.open', 'parent'): (1, 'parent directory fd for fsync after contained replace'),
+    ('mcp.py', '_bounded_output.read.account', 'decoded_total', '<bare-reference>'): (1, 'local output counters, not a file read'),
+    ('mcp.py', '_bounded_output.read.account', 'pending', '<bare-reference>'): (1, 'local output counters, not a file read'),
+    ('mcp.py', '_bounded_output.read.account', 'started', '<bare-reference>'): (2, 'local output counters, not a file read'),
+    ('mcp.py', '_bounded_output.read.account', 'wire_text', '<bare-reference>'): (1, 'local output counters, not a file read'),
+    ('memscrub.py', '_read_checked', 'open', 'path'): (1, 'approved external memory note, link containment identity verified'),
+    ('mirror_txn.py', '_install_no_clobber', 'os.open', 'path'): (1, 'exclusive write-only install, containment verified'),
+    ('mirror_txn.py', '_load_journal', 'open', 'os.path.join(directory, "journal.json")'): (1, 'private transaction journal'),
+    ('mirror_txn.py', '_save', 'open', 'path'): (1, 'private journal fsync fd and directory fd'),
+    ('mirror_txn.py', '_save', 'os.open', 'directory'): (1, 'private journal fsync fd and directory fd'),
+    ('mirror_txn.py', 'transaction', 'open', 'os.path.join(directory, "journal.json")'): (1, 'private transaction journal and commit lock'),
+    ('mirror_txn.py', 'transaction', 'os.open', 'lock'): (1, 'private transaction journal and commit lock'),
+    ('pa.py', 'load', 'open', 'path'): (1, 'user-supplied Performance Analyzer export'),
+    ('perf.py', '_baseline_store_state', 'open', 'os.path.join(store, name)'): (1, 'private perf baseline store, hash only'),
+    ('ruleset.py', 'load_path', 'open', 'path'): (1, 'user-supplied BPA rules file'),
+    ('scan.py', 'scan', 'open', 'p'): (1, 'real workspace inventory, mirror and definition trees pruned'),
+    ('scripts.py', 'apply', 'open', 'path'): (1, 'user measure script, workspace containment link checked'),
+    ('tmdl.py', 'load_model', 'open', 'p'): (1, 'root=None real/external model branch, tree link-checked, mirror callers pass root'),
+    ('tmdl.py', 'parse', 'unclosed_fence', '<bare-reference>'): (1, 'local parser flag, not a file read'),
+    ('tokens.py', 'TokenMap.save', 'os.open', 'directory'): (1, 'private token directory fd for fsync'),
+    ('tokens.py', 'WorkspaceLock.__enter__', 'os.open', 'path'): (1, 'private workspace lock, link identity verified'),
+    ('tokens.py', '_note_tighten_blocked', 'os.open', 'os.path.join(hold, "blocked-" + str(os.getpid()))'): (1, 'env-gated test seam marker, write only'),
+    ('unused.py', 'restore', 'read_text', 'bpath'): (1, 'private trash backup, manifest checked and sha verified'),
+    ('zipdash.py', '_sha256_of', 'open', 'path'): (1, 'self-created temp zip, identity verified after read'),
 }
+
+
+def _discovered_pbz_modules(root):
+    found = set()
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            if name.endswith(".py"):
+                found.add(os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/"))
+    return found
+
+
+def _file_sha_callers(text):
+    tree = ast.parse(text)
+    parent = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+    callers = collections.Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Name) and node.func.id == "file_sha")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "file_sha")):
+            chain = []
+            cur = node
+            while cur in parent:
+                cur = parent[cur]
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    chain.append(cur.name)
+            callers[".".join(reversed(chain)) or "<module>"] += 1
+    return callers
 
 
 class MirrorReaderLinks(unittest.TestCase):
     def test_inventory_is_committed(self):
-        self.assertGreaterEqual(len(READER_INVENTORY), 3)
+        from pbz import pbir
+        scanned = set(GATED) | set(SCANNED_EXTRA)
+        inventory_files = set()
+        for entry in READER_INVENTORY:
+            rel = entry.split(":", 1)[0]
+            self.assertTrue(rel.startswith("pbz/"), entry)
+            self.assertTrue(os.path.isfile(os.path.join(SKILL, *rel.split("/"))), entry)
+            inventory_files.add(rel[len("pbz/"):])
+        self.assertEqual(inventory_files, scanned)
+        discovered = _discovered_pbz_modules(os.path.join(SKILL, "pbz"))
+        self.assertEqual(set(GATED) & set(SCANNED_EXTRA), set())
+        self.assertEqual(scanned & set(NON_READER_MODULES), set())
+        self.assertEqual(discovered, scanned | set(NON_READER_MODULES))
+        for name, reason in NON_READER_MODULES.items():
+            self.assertTrue(isinstance(reason, str) and reason.strip(), name)
+        for key, (count, reason) in READER_EXEMPTIONS.items():
+            self.assertTrue(isinstance(count, int) and count > 0, key)
+            self.assertTrue(isinstance(reason, str) and reason.strip(), key)
+        # Readers skip unreadable files with except (OSError, UnicodeError, ValueError / JsonError); a link
+        # refusal must not be swallowed by those handlers.
+        for base in (OSError, UnicodeError, ValueError, pbir.JsonError):
+            self.assertFalse(issubclass(PbzError, base), base)
+
+    def test_discovery_is_recursive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_bytes(os.path.join(tmp, "a.py"), b"")
+            self._write_bytes(os.path.join(tmp, "sub", "deep", "b.py"), b"")
+            self._write_bytes(os.path.join(tmp, "sub", "note.txt"), b"")
+            self.assertEqual(_discovered_pbz_modules(tmp), {"a.py", "sub/deep/b.py"})
+
+    def test_file_sha_caller_pin_is_qualified(self):
+        approved = "def restore():\n    return file_sha(p)\n"
+        moved = "def other():\n    return file_sha(p)\n"
+        self.assertEqual(_file_sha_callers(approved), {"restore": 1})
+        self.assertNotEqual(_file_sha_callers(moved), {"restore": 1})
 
     def test_regular_file_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1170,12 +1400,28 @@ class MirrorReaderLinks(unittest.TestCase):
     def test_gated_sources_do_not_raw_open_mirror_json(self):
         root = os.path.join(SKILL, "pbz")
         problems = []
-        scanned_files = {**GATED, **SCANNED_EXTRA}
+        scanned_files = {**GATED, **SCANNED_EXTRA, **{name: None for name in NON_READER_MODULES}}
         for name, needle in scanned_files.items():
             with open(os.path.join(root, name), encoding="utf-8") as handle:
                 text = handle.read()
-            if needle is not None:
-                self.assertTrue(_calls_helper(text, needle), (name, needle))
+            if needle is not None and not _calls_helper(text, needle):
+                problems.append(f"{name}: checked helper {needle} not called")
+            if name == "bpa.py":
+                load = next((n for n in ast.walk(ast.parse(text))
+                             if isinstance(n, ast.FunctionDef) and n.name == "_load_report"), None)
+                if load is None:
+                    problems.append("bpa._load_report not found")
+                    calls = []
+                else:
+                    calls = [n for n in ast.walk(load) if isinstance(n, ast.Call) and (
+                        (isinstance(n.func, ast.Name) and n.func.id == "read_text_checked")
+                        or (isinstance(n.func, ast.Attribute) and n.func.attr == "read_text_checked"))]
+                if not calls:
+                    problems.append("bpa._load_report must call read_text_checked")
+                for call in calls:
+                    root_kw = next((k.value for k in call.keywords if k.arg == "root"), None)
+                    if not (isinstance(root_kw, ast.Name) and root_kw.id == "rdir"):
+                        problems.append("bpa._load_report read_text_checked root must be rdir")
             found = collections.Counter((name,) + hit[:3] for hit in _reader_hits(text))
             expected = {key: count for key, (count, _) in READER_EXEMPTIONS.items() if key[0] == name}
             for key, count in found.items():
@@ -1189,6 +1435,22 @@ class MirrorReaderLinks(unittest.TestCase):
         for key in READER_EXEMPTIONS:
             if key[0] not in scanned_files:
                 problems.append(f"READER_EXEMPTIONS entry for unscanned file {key}")
+        # file_sha is an unchecked read; its qualified callers are pinned so a new mirror caller cannot slip in.
+        sha_callers = {}
+        for name in sorted(scanned_files):
+            with open(os.path.join(root, name), encoding="utf-8") as handle:
+                callers = _file_sha_callers(handle.read())
+            if callers:
+                sha_callers[name] = dict(callers)
+        expected_sha = {
+            "mirror.py": {"_begin_transaction": 2, "_pull_body": 2, "_push": 6,
+                          "_restore_transaction": 6, "_staged_inventory": 1},
+            "evidence.py": {"_refresh_state": 1},
+            "cli.py": {"cmd_status": 1},
+            "unused.py": {"restore": 1},
+        }
+        if sha_callers != expected_sha:
+            problems.append(f"file_sha callers {sha_callers}")
         self.assertEqual(problems, [], "\n".join(problems))
         import inspect
         from pbz import consolidate, evidence, handoff, mirror, recipes, synth, usage
@@ -1313,6 +1575,210 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertIsNone(validate._declared_unpublished_report_schema(linked))
             self.assertEqual(validate._declared_unpublished_report_schema(regular), "3.4.0")
             self.assertEqual(validate._declared_unpublished_report_schema(bom), "3.4.0")
+
+    @staticmethod
+    def _write_bytes(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+
+    def _pa_project(self, tmp):
+        mirror = os.path.join(tmp, "pbz-workspace")
+        return types.SimpleNamespace(name="Mini", ws=types.SimpleNamespace(mirror=mirror),
+                                     mirror_report=os.path.join(mirror, "Mini.Report"),
+                                     mirror_model=os.path.join(mirror, "Mini.SemanticModel"))
+
+    def _pa_visual(self, project, page, visual):
+        return os.path.join(project.mirror_report, "definition", "pages", page, "visuals", visual, "visual.json")
+
+    def test_pa_visuals_refuses_hardlinked_visual(self):
+        from pbz import pa
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._pa_project(tmp)
+            self._write_bytes(self._pa_visual(project, "p", "v"), b'{"name":"v1"}')
+            outside = os.path.join(tmp, "outside-visual.json")
+            self._write_bytes(outside, b'{"name":"PBZ_CANARY_PA"}')
+            linked = self._pa_visual(project, "p", "w")
+            os.makedirs(os.path.dirname(linked))
+            _hardlink(self, outside, linked)
+            with self.assertRaises(PbzError) as caught:
+                pa._visuals(project)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_PA", str(caught.exception))
+
+    def test_pa_visuals_skips_bom_and_malformed(self):
+        from pbz import pa
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._pa_project(tmp)
+            self._write_bytes(self._pa_visual(project, "p", "bom"), b'\xef\xbb\xbf{"name":"bom1"}')
+            self._write_bytes(self._pa_visual(project, "p", "bad"), b'{"name":')
+            self.assertEqual(pa._visuals(project), {})
+
+    def test_pa_visuals_finds_valid_visual(self):
+        from pbz import pa
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._pa_project(tmp)
+            path = self._pa_visual(project, "p", "v")
+            self._write_bytes(path, b'{"name":"v1"}')
+            # The mapped value is the basename of the visual folder's parent (pa._visuals contract).
+            self.assertEqual(pa._visuals(project), {"v1": "visuals"})
+
+    def _bpa_report(self, rdir):
+        ddir = os.path.join(rdir, "definition")
+        self._write_bytes(os.path.join(ddir, "report.json"), b"{}")
+        self._write_bytes(os.path.join(ddir, "pages", "p1", "page.json"),
+                          json.dumps({"name": "p1", "displayName": "Page One"}).encode("utf-8"))
+        return ddir
+
+    def test_bpa_load_report_refuses_hardlinked_definition_json(self):
+        from pbz import bpa
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = os.path.join(tmp, "X.Report")
+            ddir = self._bpa_report(rdir)
+            outside = os.path.join(tmp, "outside-visual.json")
+            self._write_bytes(outside, json.dumps({"name": "PBZ_CANARY_BPA"}).encode("utf-8"))
+            linked = os.path.join(ddir, "pages", "p1", "visuals", "v1", "visual.json")
+            os.makedirs(os.path.dirname(linked))
+            _hardlink(self, outside, linked)
+            with self.assertRaises(PbzError) as caught:
+                bpa._load_report("X", rdir, None)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_BPA", str(caught.exception))
+
+    def test_bpa_load_report_plain_dir_and_skips_unreadable(self):
+        from pbz import bpa
+        with tempfile.TemporaryDirectory() as tmp:
+            # No .Report suffix: the trust root is the report dir itself, not definition_root.
+            rdir = os.path.join(tmp, "plain")
+            ddir = self._bpa_report(rdir)
+            self._write_bytes(os.path.join(ddir, "pages", "p2", "page.json"), b'{"name":')
+            self._write_bytes(os.path.join(ddir, "pages", "p3", "page.json"), b'{"name":"\xff"}')
+            rep = bpa._load_report("plain", rdir, None)
+            self.assertIsInstance(rep, dict)
+            self.assertIsNotNone(rep["report"])
+            self.assertEqual(sorted(rep["pages"]), ["p1"])
+            self.assertEqual(rep["pages"]["p1"].name, "Page One")
+
+    def test_bpa_load_report_extra_plain_dir_hardlink_refused(self):
+        from pbz import bpa
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = os.path.join(tmp, "plain")
+            ddir = self._bpa_report(rdir)
+            outside = os.path.join(tmp, "outside-visual.json")
+            self._write_bytes(outside, json.dumps({"name": "PBZ_CANARY_BPA"}).encode("utf-8"))
+            linked = os.path.join(ddir, "pages", "p1", "visuals", "v1", "visual.json")
+            os.makedirs(os.path.dirname(linked))
+            _hardlink(self, outside, linked)
+            with self.assertRaises(PbzError) as caught:
+                bpa._load_report("plain", rdir, None)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertNotIn("PBZ_CANARY_BPA", str(caught.exception))
+
+    def test_bpa_load_report_linked_root_refused(self):
+        from pbz import bpa
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real")
+            self._bpa_report(real)
+            link_root = os.path.join(tmp, "linkroot")
+            try:
+                os.symlink(real, link_root, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            with self.assertRaises(PbzError) as caught:
+                bpa._load_report("linkroot", link_root, None)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def _fix_run_case(self, tmp, rel, hardlink):
+        import contextlib
+        from unittest import mock
+        from pbz import fix
+        mirror_model = os.path.join(tmp, "pbz-workspace", "Proj.SemanticModel")
+        mdef = os.path.join(mirror_model, "definition")
+        os.makedirs(os.path.join(mdef, "tables"), exist_ok=True)
+        if hardlink:
+            outside = os.path.join(tmp, "outside.tmdl")
+            self._write_bytes(outside, b"table T\n")
+            _hardlink(self, outside, os.path.join(mdef, *rel.split("/")))
+        project = types.SimpleNamespace(name="Proj", mirror_model=mirror_model)
+        node = types.SimpleNamespace(file=rel)
+        hit = types.SimpleNamespace(node=node, obj="T")
+        doc = types.SimpleNamespace(text="table T\n")
+        model = types.SimpleNamespace(docs={rel: doc})
+        cx = types.SimpleNamespace(model=model)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(fix.usage, "build", return_value=object()))
+            stack.enter_context(mock.patch.object(fix.bpa, "Cx", return_value=cx))
+            stack.enter_context(mock.patch.object(fix.bpa, "catalog", return_value=[{"id": "HIDE_FOREIGN_KEYS"}]))
+            stack.enter_context(mock.patch.dict(fix.bpa.CHECKS, {"HIDE_FOREIGN_KEYS": lambda c, r: (1, [hit])}))
+            stack.enter_context(mock.patch.object(fix.bpa, "ignored_on", return_value=set()))
+            stack.enter_context(mock.patch.object(fix.tmdl, "prop_edit", return_value=[(0, 0, "isHidden\n")]))
+            return fix.run(object(), project, ["HIDE_FOREIGN_KEYS"], dry_run=True)
+
+    def test_fix_run_unsafe_propagates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PbzError) as caught:
+                self._fix_run_case(tmp, "tables/T.tmdl", hardlink=True)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def test_fix_run_missing_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PbzError) as caught:
+                self._fix_run_case(tmp, "tables/Missing.tmdl", hardlink=False)
+            self.assertEqual(caught.exception.code, "REFUSED")
+
+    def _mdef(self, tmp):
+        return os.path.join(tmp, "pbz-workspace", "Proj.SemanticModel", "definition")
+
+    def test_modeling_compat_level_refuses_hardlinked_database(self):
+        from pbz import modeling
+        with tempfile.TemporaryDirectory() as tmp:
+            mdef = self._mdef(tmp)
+            os.makedirs(mdef)
+            outside = os.path.join(tmp, "outside.tmdl")
+            self._write_bytes(outside, b"database\n\tcompatibilityLevel: 1600\n")
+            _hardlink(self, outside, os.path.join(mdef, "database.tmdl"))
+            with self.assertRaises(PbzError) as caught:
+                modeling.compat_level(mdef)
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def test_modeling_compat_level_and_upgrade_keep_bom(self):
+        from pbz import modeling
+        with tempfile.TemporaryDirectory() as tmp:
+            mdef = self._mdef(tmp)
+            path = os.path.join(mdef, "database.tmdl")
+            self._write_bytes(path, b"database\n\tcompatibilityLevel: 1600\n")
+            self.assertEqual(modeling.compat_level(mdef), (1600, path))
+            self._write_bytes(path, b"\xef\xbb\xbfdatabase\n\tcompatibilityLevel: 1400\n")
+            self.assertEqual(modeling.compat_upgrade_text(mdef, "function"),
+                             (path, "database\n\tcompatibilityLevel: 1702\n", b"\xef\xbb\xbf"))
+            self.assertIsNone(modeling.compat_upgrade_text(mdef, "ols"))
+
+    def test_governance_write_op_refuses_hardlink(self):
+        from pbz import governance
+        with tempfile.TemporaryDirectory() as tmp:
+            mdef = self._mdef(tmp)
+            outside = os.path.join(tmp, "outside.tmdl")
+            self._write_bytes(outside, b"\xef\xbb\xbfculture de-DE\n")
+            os.makedirs(os.path.join(mdef, "cultures"))
+            _hardlink(self, outside, os.path.join(mdef, "cultures", "de-DE.tmdl"))
+            with self.assertRaises(PbzError) as caught:
+                governance._write_op(mdef, "cultures/de-DE.tmdl", "new")
+            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def test_governance_write_op_keeps_bom(self):
+        from pbz import governance
+        with tempfile.TemporaryDirectory() as tmp:
+            mdef = self._mdef(tmp)
+            bom_path = os.path.join(mdef, "cultures", "fr-FR.tmdl")
+            plain_path = os.path.join(mdef, "cultures", "it-IT.tmdl")
+            self._write_bytes(bom_path, b"\xef\xbb\xbfculture fr-FR\n")
+            self._write_bytes(plain_path, b"culture it-IT\n")
+            self.assertEqual(governance._write_op(mdef, "cultures/fr-FR.tmdl", "new"),
+                             ("write", bom_path, "new", b"\xef\xbb\xbf"))
+            self.assertEqual(governance._write_op(mdef, "cultures/it-IT.tmdl", "new"),
+                             ("write", plain_path, "new", b""))
+            self.assertEqual(governance._write_op(mdef, "cultures/es-ES.tmdl", "new"),
+                             ("write", os.path.join(mdef, "cultures", "es-ES.tmdl"), "new", b""))
 
     def test_scan_rejects_unchecked_reads(self):
         self.assertTrue(_reader_bypasses("read_text(path)"))

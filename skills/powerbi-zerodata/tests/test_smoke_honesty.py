@@ -367,7 +367,7 @@ class CultureMoveTests(unittest.TestCase):
     def test_moves_every_measure_hit(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        mdef = os.path.join(tmp.name, "definition")
+        mdef = os.path.join(tmp.name, "pbz-workspace", "definition")
         os.makedirs(os.path.join(mdef, "cultures"))
         text = (
             "cultureInfo en-US\n\n"

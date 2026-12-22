@@ -7,7 +7,7 @@ import json
 import os
 
 from . import deps, lexers, pbir, tmdl
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .tokens import apply_edits
 
 
@@ -106,7 +106,7 @@ def plan_pbir(ws, report_dir, edit_fn) -> list[tuple]:
     bad, shared, plans = [], [], []
     for path in pbir.report_files(report_dir):
         rel = _mirror_rel(ws, path)
-        text, bom = read_text(path)
+        text, bom = read_definition_text(path)
         try:
             root = pbir.parse_json(text)
         except (pbir.JsonError, IndexError, ValueError):
@@ -292,12 +292,12 @@ def move_measure(ws, project, name: str, target: str) -> dict:
         if final == texts[rel]:
             continue
         path = os.path.join(mdef, *rel.split("/"))
-        _t, bom = read_text(path)
+        _t, bom = read_definition_text(path)
         ops.append(("write", path, final, bom))
         changed.append(f"{project.name}.SemanticModel/definition/{rel}")
     for rel, text in cultures.items():
         path = os.path.join(mdef, *rel.split("/"))
-        _t, bom = read_text(path)
+        _t, bom = read_definition_text(path)
         ops.append(("write", path, text, bom))
         changed.append(f"{project.name}.SemanticModel/definition/{rel}")
     for path, text, bom, rel in pbir_plans:
