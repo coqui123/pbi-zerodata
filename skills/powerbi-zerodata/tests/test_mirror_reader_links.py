@@ -1285,6 +1285,33 @@ def _file_sha_callers(text):
     return callers
 
 
+def _unrooted_load_calls(text):
+    """Innermost enclosing def name (or "<module>") of each unrooted tmdl.load_model call, in ast.walk order.
+
+    A call counts as unrooted when it has at most one positional argument and no root or texts keyword.
+    """
+    tree = ast.parse(text)
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "tmdl"
+                and node.func.attr == "load_model"):
+            continue
+        if len(node.args) > 1 or any(k.arg in ("root", "texts") for k in node.keywords):
+            continue
+        functions = [f for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and f.lineno <= node.lineno <= f.end_lineno]
+        found.append(max(functions, key=lambda f: f.lineno).name if functions else "<module>")
+    return found
+
+
+def _recorded_count_mismatches(found_counts, allowed_counts):
+    """{(file, function): (allowed, found)} for every key in either mapping whose counts differ; missing counts 0."""
+    return {key: (allowed_counts.get(key, 0), found_counts.get(key, 0))
+            for key in set(found_counts) | set(allowed_counts)
+            if allowed_counts.get(key, 0) != found_counts.get(key, 0)}
+
+
 class MirrorReaderLinks(unittest.TestCase):
     def test_inventory_is_committed(self):
         from pbz import pbir
@@ -2155,6 +2182,118 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertNotIn("PBZ_CANARY_PAGE", str(caught.exception))
 
 
+# T26-13: These fixtures state the matcher contract. A call or bare reference that reaches tmdl.load_model is one
+# hit under its qualified function name unless it passes texts or root explicitly; shadowed names never match.
+class UnrootedLoadCallMatcherTests(unittest.TestCase):
+    def test_from_import_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f(d):
+                load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_aliased_from_import_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from pbz.tmdl import load_model as lm
+            def f(d):
+                lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_aliased_module_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl as t
+            def f(d):
+                t.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_module_call_is_flagged(self):
+        source = textwrap.dedent("""
+            from pbz import tmdl
+            def f(d):
+                tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_shadowing_parameter_is_not_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f(load_model, d):
+                load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_shadowing_assignment_is_not_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d):
+                tmdl = other
+                tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_bare_reference_is_flagged(self):
+        source = textwrap.dedent("""
+            from .tmdl import load_model
+            def f():
+                return load_model
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_nested_call_carries_qualified_name(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def outer(d):
+                def inner():
+                    tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner"])
+
+    def test_module_level_call_is_attributed_to_module(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            tmdl.load_model(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["<module>"])
+
+    def test_rooted_calls_are_not_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, texts, t, r):
+                tmdl.load_model(d, texts)
+                tmdl.load_model(d, texts=t)
+                tmdl.load_model(d, root=r)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_star_arguments_are_flagged(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, *a, **k):
+                tmdl.load_model(d, *a)
+                tmdl.load_model(d, **k)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f", "f"])
+
+    def test_each_call_in_one_function_is_counted(self):
+        source = textwrap.dedent("""
+            from . import tmdl
+            def f(d, e):
+                tmdl.load_model(d)
+                tmdl.load_model(e)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f", "f"])
+
+    def test_recorded_count_mismatches(self):
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 2}, {("a.py", "f"): 2}), {})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 1}, {("a.py", "f"): 2}), {("a.py", "f"): (2, 1)})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 3}, {("a.py", "f"): 2}), {("a.py", "f"): (2, 3)})
+        self.assertEqual(_recorded_count_mismatches({("a.py", "g"): 1}, {}), {("a.py", "g"): (0, 1)})
+        self.assertEqual(_recorded_count_mismatches({}, {("a.py", "f"): 1}), {("a.py", "f"): (1, 0)})
+
+
 class CurrentMirrorCollectionTests(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, os.path.dirname(__file__))
@@ -2446,42 +2585,34 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertNotIn("INERT_ERROR_PAYLOAD", caught.exception.detail)
 
     def test_directory_model_loads_are_rooted_or_explicitly_allowed(self):
-        import ast
-        # Real-side reads intentionally operate outside the sanitized mirror.
+        # Real-side reads intentionally operate outside the sanitized mirror. Counts are pinned per function, so a
+        # second unrooted load in an allowed function, or one anywhere else, fails the check.
         allowlist = {
             "mirror.py": "real_model reads the real project; pull uses prepared texts",
             "desktop.py": "Desktop compares expected tables against the real project",
             "memscrub.py": "classifies real model literals before sanitizing memory",
-            "synth.py": "synthesis loads supplied model texts",
-            "changes.py": "change comparison loads supplied document texts",
             "checks.py": "model_literals and validation compare the real model",
             "consumers.py": "catalog scanning reads external consumer models",
         }
-        # Pin functions too, so adding a mirror read to an allowed file cannot bypass the check.
-        allowed_functions = {"mirror.py": {"real_model"}, "desktop.py": {"require_port"},
-                             "memscrub.py": {"run"}, "checks.py": {"model_literals", "run_checks"},
-                             "consumers.py": {"_parse_model", "_binding_only"}}
-        found = []
+        allowed_counts = {
+            ("mirror.py", "real_model"): 1,
+            ("desktop.py", "require_port"): 1,
+            ("memscrub.py", "run"): 1,
+            ("checks.py", "model_literals"): 1,
+            ("checks.py", "run_checks"): 1,
+            ("consumers.py", "_parse_model"): 1,
+            ("consumers.py", "_binding_only"): 1,
+        }
+        self.assertEqual(set(allowlist), {name for name, _ in allowed_counts})
+        found_counts = collections.Counter()
         for name in sorted(os.listdir(os.path.join(SKILL, "pbz"))):
             if not name.endswith(".py"):
                 continue
             with open(os.path.join(SKILL, "pbz", name), encoding="utf-8") as handle:
-                tree = ast.parse(handle.read())
-            for node in ast.walk(tree):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "tmdl"
-                        and node.func.attr == "load_model"):
-                    continue
-                if len(node.args) > 1 or any(k.arg in ("root", "texts") for k in node.keywords):
-                    continue
-                functions = [f for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
-                             and f.lineno <= node.lineno <= f.end_lineno]
-                fn = max(functions, key=lambda f: f.lineno).name if functions else "<module>"
-                found.append((name, fn))
-                self.assertIn(name, allowlist, (name, node.lineno))
-                self.assertIn(fn, allowed_functions.get(name, set()), (name, fn, node.lineno))
-        self.assertCountEqual(found, [(name, fn) for name, functions in allowed_functions.items()
-                                      for fn in functions])
+                text = handle.read()
+            found_counts.update((name, fn) for fn in _unrooted_load_calls(text))
+        mismatches = _recorded_count_mismatches(found_counts, allowed_counts)
+        self.assertEqual(mismatches, {}, mismatches)
 
 
 if __name__ == "__main__":
