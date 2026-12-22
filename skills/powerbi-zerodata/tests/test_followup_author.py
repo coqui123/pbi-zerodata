@@ -881,6 +881,23 @@ class FollowupAuthorTests(unittest.TestCase):
             ("COALESCE(" * 4000 + "a" + ")" * 4000 + " AS x", []),
             ("(" * 64 + "a" + ")" * 64 + " AS x", ["x"]),
             ("SUM(a) OVER (ORDER BY " * 3 + "b" + ")" * 3 + " AS s", ["s"]),
+            # The cap is cumulative: enclosing levels + the OVER body + its own levels (40+1+23 = 64).
+            ("(" * 40 + "SUM(a) OVER (ORDER BY " + "(" * 23 + "b" + ")" * 24 + ")" * 40 + " AS s", ["s"]),
+            ("(" * 40 + "SUM(a) OVER (ORDER BY " + "(" * 24 + "b" + ")" * 25 + ")" * 40 + " AS s", []),
+            ("(" * 40 + "SUM(a) OVER (ORDER BY " + "(" * 40 + "b" + ")" * 41 + ")" * 40 + " AS s", []),
+            # Reserved scalar functions need arguments; a non-reserved niladic call does not.
+            ("COALESCE() AS x", []),
+            ("NULLIF() AS x", []),
+            ("CONVERT() AS x", []),
+            ("LEFT() AS x", []),
+            ("coalesce( ) AS x", []),
+            ("RIGHT() AS x", []),
+            ("TRY_CONVERT() AS x", []),
+            ("Alpha + LEFT() AS x", []),
+            ("COALESCE(NULLIF(), 1) AS x", []),
+            ("GETDATE() + 1 AS d", ["d"]),
+            ("COALESCE(GETDATE(), 1) AS d", ["d"]),
+            ("LEFT(GETDATE(), 1) AS d", ["d"]),
             # Frame offsets past bigint fail closed, never ValueError from int()'s digit limit.
             ("SUM(a) OVER (ORDER BY b ROWS BETWEEN " + "9" * 5000 + " PRECEDING AND 1 PRECEDING) AS s", []),
             ("SUM(a) OVER (ORDER BY b ROWS BETWEEN 1 PRECEDING AND " + "9" * 5000 + " PRECEDING) AS s", []),
@@ -1136,6 +1153,24 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertFalse(sourceline._expr_complete("(" * 65 + "a" + ")" * 65))
         self.assertTrue(sourceline._expr_complete("(" * 64 + "a" + ")" * 64))
         self.assertFalse(sourceline._window_complete(["ORDER", "BY", "b"], level=65))
+        # Cumulative across OVER bodies: 64 total open levels pass, 65 fail.
+        for outer in (0, 1, 32, 63):
+            for inner, ok in ((63 - outer, True), (64 - outer, False)):
+                expr = ("(" * outer + "SUM(a) OVER (ORDER BY " + "(" * inner + "b" + ")" * inner
+                        + ")" + ")" * outer)
+                with self.subTest(outer=outer, inner=inner):
+                    self.assertIs(sourceline._expr_complete(expr), ok)
+        self.assertTrue(sourceline._window_complete(["ORDER", "BY"] + ["("] * 63 + ["b"] + [")"] * 63, level=1))
+        self.assertFalse(sourceline._window_complete(["ORDER", "BY"] + ["("] * 64 + ["b"] + [")"] * 64, level=1))
+        self.assertTrue(sourceline._expr_complete("SUM(a) OVER (ORDER BY " * 64 + "b" + ")" * 64))
+        self.assertFalse(sourceline._expr_complete("SUM(a) OVER (ORDER BY " * 65 + "b" + ")" * 65))
+        # Reserved scalar calls never take zero arguments; GETDATE() still does.
+        for name in ("COALESCE", "NULLIF", "CONVERT", "LEFT", "right", "Try_Convert"):
+            with self.subTest(name=name):
+                self.assertFalse(sourceline._expr_complete(f"{name}()"))
+                self.assertFalse(sourceline._expr_complete(f"{name} ( )"))
+        self.assertTrue(sourceline._expr_complete("GETDATE()"))
+        self.assertTrue(sourceline._expr_complete("COALESCE(GETDATE(), 1)"))
         self.assertEqual(sourceline._unwrap_parens("(" * 65 + "a" + ")" * 65), "")
         self.assertEqual(sourceline._unwrap_parens("-(" * 3 + "a" + ")" * 3), "a")
 

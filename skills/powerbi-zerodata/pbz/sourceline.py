@@ -423,7 +423,8 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
     CAST/TRY_CAST ((a AS x), COALESCE(a AS b, 1)), an incomplete window item and OVER
     not right after a call (Alpha OVER (...), f() OVER () OVER ()). COUNT(*),
     CAST(a AS int), CASE ... END, BETWEEN ... AND and f() [WITHIN GROUP (...)] OVER (...)
-    stay valid. More than _MAX_DEPTH open levels (stack or nested OVER bodies) fails closed.
+    stay valid. More than _MAX_DEPTH open levels in total (level, the open levels of the
+    enclosing expressions and OVER bodies, plus this stack) fails closed.
     """
     if level > _MAX_DEPTH:
         return False
@@ -469,7 +470,8 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 stack.append("case")
             elif low == "when" and prev == "case" and stack[-1:] == ["case"]:
                 stack[-1] = "when"
-            elif tok == ")" and prev == "(" and stack[-1:] == ["call"]:  # GETDATE()
+            elif tok == ")" and prev == "(" and stack[-1:] == ["call"] and (
+                    toks[i - 2].lower() not in _RESERVED_CALLS):  # GETDATE(); not COALESCE(), LEFT()
                 closed = stack.pop()
                 want = False
             elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"]:  # COUNT(*), not (*)
@@ -574,11 +576,12 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 if depth == 0:
                     break
                 i += 1
-            if depth or not _window_complete(toks[opened + 1:i], within=low == "within", level=level + 1):
+            if depth or not _window_complete(
+                    toks[opened + 1:i], within=low == "within", level=level + len(stack) + 1):
                 return False
         else:
             return False
-        if len(stack) > _MAX_DEPTH:
+        if level + len(stack) > _MAX_DEPTH:
             return False
         i += 1
     return not want and not stack
