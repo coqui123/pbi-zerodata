@@ -253,7 +253,27 @@ for node in doc.nodes:
     state["fenced"][name] = declaration.partition("=")[2].lstrip().startswith("```")
 print(json.dumps(state))
 """
-    return json.loads(subprocess.check_output([sys.executable, "-c", script, SKILL, str(path)]))
+    def text(stream):
+        if stream is None:
+            return ""
+        if isinstance(stream, bytes):
+            return stream.decode("utf-8", "replace")
+        return stream
+
+    try:
+        done = subprocess.run([sys.executable, "-c", script, SKILL, str(path)],
+                              capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as err:
+        raise AssertionError(
+            f"role-state parser timed out after {err.timeout}s for {path}\n"
+            f"stdout:\n{text(err.stdout)}\nstderr:\n{text(err.stderr)}"
+        ) from None
+    if done.returncode != 0:
+        raise AssertionError(
+            f"role-state parser failed for {path} with return code {done.returncode}\n"
+            f"stdout:\n{text(done.stdout)}\nstderr:\n{text(done.stderr)}"
+        )
+    return json.loads(done.stdout)
 
 
 class RoleStateSupervisionTests(unittest.TestCase):
