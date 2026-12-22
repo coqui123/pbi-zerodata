@@ -403,15 +403,18 @@ class AuditTests(test_parity.CheckCase):
         for variant, want, unwanted in [
                 ({"model": {"size_band": "1-10 MiB"}, "tables": [{"name": "Sales", "columns": [
                     {"name": "Comment", "size_band": "1-10 MiB", "share_band": ">=20%", "dictionary_heavy": True}]}]},
-                 [], ["MEMORY_HOTSPOT", "UNUSED_HIGH_CARDINALITY"]),
+                 [("UNUSED_HIGH_CARDINALITY", "'Sales'[Amount Copy]")],
+                 [("MEMORY_HOTSPOT", None), ("UNUSED_HIGH_CARDINALITY", "'Sales'[Comment]")]),
                 ({"tables": [{"name": "Sales", "columns": [{"name": "DueDateKey", "dictionary_heavy": False, "time_part": True}]}]},
-                 ["DATETIME_TIME_PART"], ["MEMORY_HOTSPOT"])]:
+                 [("DATETIME_TIME_PART", "'Sales'[DueDateKey]")], [("MEMORY_HOTSPOT", None)])]:
             with self.subTest(variant=sorted(variant)):
                 with mock.patch.object(audit, "_memory", lambda ws_, project_, v=variant: dict(v, stale=False)):
                     rv = audit.run(self.ws, self.project)
-                check(all(find(rv, w) for w in want) and not any(find(rv, u, "Comment") for u in unwanted),
+                got = rules_of(rv)
+                check(all(w in got for w in want)
+                      and not any(find(rv, rule) if obj is None else (rule, obj) in got for rule, obj in unwanted),
                       f"memory variant {sorted(variant)}: {[(f['rule'], f['object']) for f in rv['findings'] if 'memory' in str(f['evidence'])]}")
-                if want:
+                if ("DATETIME_TIME_PART", "'Sales'[DueDateKey]") in want:
                     tp = self.find_one(rv, "DATETIME_TIME_PART")
                     check(tp["severity"] == "low" and "withheld" in tp["evidence"][0], f"strict bands withheld: {tp}")
 
