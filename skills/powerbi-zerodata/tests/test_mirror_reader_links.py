@@ -1404,8 +1404,14 @@ def _unrooted_load_calls(text):
                     kinds = bound[name]
                     if DECLARED in kinds:
                         # global/nonlocal declaration: conservative matching cannot be
-                        # suppressed by an assignment or unrelated import of the name.
-                        return {FUNCTION, MODULE, PACKAGE}
+                        # suppressed by an assignment or unrelated import of the name, but
+                        # only for a load_model spelling or a name bound to a tracked
+                        # import in this or an enclosing scope; other declared names never match.
+                        outer = [b for _, b in self.scopes[:len(self.scopes) - depth]]
+                        if name in ("load_model", "tmdl", "pbz") or any(
+                                b.get(name, set()) & {FUNCTION, MODULE, PACKAGE} for b in outer):
+                            return {FUNCTION, MODULE, PACKAGE}
+                        return ()
                     return () if OTHER in kinds else kinds
             return ()
 
@@ -2528,6 +2534,38 @@ class UnrootedLoadCallMatcherTests(unittest.TestCase):
             x.tmdl.load_model(d)
         """)
         self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_global_unrelated_name_is_not_flagged(self):
+        source = textwrap.dedent("""
+            def f():
+                global _WORDS
+                if _WORDS is None:
+                    _WORDS = load_words()
+                return _WORDS()
+            def g():
+                global _fake_provider
+                return _fake_provider()
+        """)
+        self.assertEqual(_unrooted_load_calls(source), [])
+
+    def test_global_aliased_import_same_scope_is_flagged(self):
+        source = textwrap.dedent("""
+            def f(d):
+                global _lm
+                from pbz.tmdl import load_model as _lm
+                _lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["f"])
+
+    def test_nonlocal_aliased_import_enclosing_scope_is_flagged(self):
+        source = textwrap.dedent("""
+            def outer(d):
+                from pbz.tmdl import load_model as _lm
+                def inner():
+                    nonlocal _lm
+                    _lm(d)
+        """)
+        self.assertEqual(_unrooted_load_calls(source), ["outer.inner"])
 
     def test_recorded_count_mismatches(self):
         self.assertEqual(_recorded_count_mismatches({("a.py", "f"): 2}, {("a.py", "f"): 2}), {})
