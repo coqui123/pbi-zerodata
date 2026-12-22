@@ -477,6 +477,10 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
             elif name or low == "null" or low in _RESERVED_OPERANDS or tok[0] in "0123456789" or (
                     tok[0] == "." and len(tok) > 1) or (
                     low in _RESERVED_CALLS and nxt == "("):  # LEFT(a, 1); not LEFT.Beta
+                # An exponent with no digits (1e, 1e+, .5E-) is never an operand: 1e+ + Beta,
+                # 1e + [Beta] fail closed; 1e2+Beta, 1e+2+Beta stay valid. Not hex (0xE).
+                if re.fullmatch(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)e[+-]?", tok, re.I):
+                    return False
                 want = False
             else:
                 return False
