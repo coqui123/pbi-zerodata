@@ -367,6 +367,8 @@ def _expr_word(tok: str) -> bool:
     return _EXPR_WORD.fullmatch(tok) is not None and unicodedata.category(tok[0])[0] != "N"
 _BINARY_OPS = {"+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "<>", "!=", "!<", "!>", "&", "|", "^",
                "and", "or", "like", "in", "is", "between", "collate"}
+# Binary operators whose result is a predicate (IS and BETWEEN are tracked on their own).
+_COMPARISON_OPS = {"=", "<", ">", "<=", ">=", "<>", "!=", "!<", "!>", "like", "in"}
 # Every Transact-SQL reserved keyword (Microsoft's "Reserved Keywords (Transact-SQL)" table;
 # WITHIN GROUP as "within" and "group") is never a name, part or alias unbracketed
 # (Alpha AS WHERE, Alpha AS PERCENT, DEFAULT + 1); bracketed ([PERCENT]) it is.
@@ -434,6 +436,16 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
     stack: list[str] = []
     want = True  # expecting an operand
     closed = ""  # what the last ")" closed: a stack kind, "within" or "over"
+    # Predicate state per scope (preds[0] top level, preds[k] inside stack[k - 1]), low bits
+    # (& 3): 0 none, 1 after BETWEEN ... AND (its high operand may still grow: a BETWEEN 1 AND
+    # 2 + 3), 2 after IS [NOT] NULL or a group closing over a predicate. AND, OR, a comma or a
+    # CASE keyword resets them. A predicate is never IS's or BETWEEN's operand, nor (2) another
+    # operator's. Flag 4: AND, OR, a comparison or NOT joined this scope, so a group over it is
+    # a predicate too ((a IS NULL OR b = 1) IS NULL, (b = 1) IS NULL, (NOT a) IS NULL); a
+    # BETWEEN bound, low or high, with a comparison or NOT fails closed. Flag 8: this group is an operator's operand (1 + (...)).
+    # Flag 16: a comparison joined this operand chain since the last AND, OR, comma or CASE
+    # keyword, so no IS, BETWEEN or other comparison may follow (a = 1 IS NULL, a = 1 = 2).
+    preds = [0]
     i = 0
     while i < len(toks):
         tok, low = toks[i], toks[i].lower()
@@ -458,7 +470,14 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 want = False
             elif tok in ("+", "-", "~") or low == "not" or (
                     low in ("distinct", "all") and prev == "(" and stack[-1:] == ["call"]):
-                pass
+                if low == "not":  # (NOT a) IS NULL: a negation is a predicate
+                    if preds[-1] & 3 == 1:  # a BETWEEN 1 AND NOT b: a negation is no high bound
+                        return False
+                    # NOT starts a predicate only: never an arithmetic, comparison or unary
+                    # operator's operand (1 + NOT a, -NOT a, ~NOT a, a = NOT b)
+                    if prev in ("+", "-", "~") or prev in _BINARY_OPS - {"and", "or"}:
+                        return False
+                    preds[-1] |= 4
             elif len(tok) == 1 and unicodedata.category(tok) == "Sc":
                 # $5, $-5: prefix of an amount; a bare $ is a money literal of 0
                 want = bool(nxt) and nxt[0] in "0123456789.+-"
@@ -466,13 +485,17 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 # a IN (1, 2) takes a comma list; any other group is one expression, so
                 # (Alpha, Beta), ((Alpha, Beta)) and COALESCE((Alpha, Beta), 1) fail closed
                 stack.append("list" if prev == "in" else "group")
+                # NOT, AND, OR, a comma or a CASE keyword may take a predicate group; others not
+                preds.append(8 if prev in _BINARY_OPS - {"and", "or"} or prev == "~" else 0)
             elif low == "case":
                 stack.append("case")
+                preds.append(0)
             elif low == "when" and prev == "case" and stack[-1:] == ["case"]:
                 stack[-1] = "when"
             elif tok == ")" and prev == "(" and stack[-1:] == ["call"] and (
                     toks[i - 2].lower() not in _RESERVED_CALLS):  # GETDATE(); not COALESCE(), LEFT()
                 closed = stack.pop()
+                preds.pop()
                 want = False
             elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"]:  # COUNT(*), not (*)
                 want = False
@@ -486,16 +509,25 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 want = False
             else:
                 return False
+        elif low in ("between", "is") and (preds[-1] & 19 or stack[-1:] == ["between"]):
+            # a IS NULL IS NULL, a BETWEEN 1 AND 2 BETWEEN 3 AND 4, a BETWEEN b IS NULL AND 1,
+            # (a IS NULL) IS NULL, a BETWEEN 1 AND IIF(c IS NULL, 1, 2) IS NULL, a = 1 IS NULL
+            return False
         elif low == "between":  # x BETWEEN lo AND hi: the AND is owed before the expression may end
             stack.append("between")
+            preds.append(0)
             want = True
         elif low == "and" and stack[-1:] == ["between"]:
             stack.pop()
+            if preds.pop():  # a BETWEEN (b IS NULL) AND 1: a grouped predicate is no low bound
+                return False
+            preds[-1] = preds[-1] & ~3 | 1
             want = True
         elif low == "is":  # IS [NOT] NULL only: not Beta IS Gamma, Beta IS NOT Gamma
             i += 2 if nxt == "not" else 1
             if i >= len(toks) or toks[i].lower() != "null":
                 return False
+            preds[-1] = preds[-1] & ~3 | 2
         elif low == "as" and stack[-1:] == ["cast"]:  # CAST(a AS int); not (a AS x), COALESCE(a AS b, 1)
             # The type is one name with an optional (max), (n) or (p, s), then CAST's ")":
             # not CAST(a AS 1), CAST(a AS int + 1), TRY_CAST(a AS (b+c)).
@@ -519,9 +551,13 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
             if toks[i:i + 1] != [")"]:
                 return False
             closed = stack.pop()
+            preds.pop()
         elif low == "collate":
             # Beta COLLATE Latin1_General_CI_AS: exactly one plain collation name, never an
             # operand (COLLATE 1, COLLATE NULL, COLLATE (Gamma+1)), a bracket or a name part.
+            # A finished predicate takes none: a IS NULL COLLATE x, (a = 1) COLLATE x.
+            if preds[-1] & 3 == 2:
+                return False
             i += 1
             if i >= len(toks) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", toks[i]) or (
                     toks[i].lower() in _RESERVED or toks[i + 1:i + 2] in (["."], ["("])):
@@ -531,6 +567,16 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
             # splits the BETWEEN (Beta BETWEEN 1 OR 5 AND Gamma); inside a group it is an operand
             if low == "or" and stack[-1:] == ["between"]:
                 return False
+            if low in ("and", "or"):
+                preds[-1] = preds[-1] & 8 | 4
+            elif preds[-1] & 3 == 2:  # a IS NULL + 1, (a IS NULL) = 1
+                return False
+            elif low in _COMPARISON_OPS:  # (b = 1) IS NULL: a comparison is a predicate
+                # a BETWEEN 1 AND b = 2: a comparison is no high bound; a = 1 = 2,
+                # a = 1 LIKE b: nor another comparison's operand
+                if preds[-1] & 3 == 1 or preds[-1] & 16:
+                    return False
+                preds[-1] |= 20
             want = True
         elif low == "not" and nxt in ("in", "like", "between"):
             pass  # x NOT IN (...): NOT joins the operator after it
@@ -543,6 +589,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                     prev in _RESERVED - _RESERVED_CALLS):
                 return False
             stack.append("cast" if prev in ("cast", "try_cast") else "call")
+            preds.append(0)
             want = True
         elif tok in (")", ","):
             # CAST takes no comma and closes only after its AS type.
@@ -550,13 +597,29 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 return False
             if tok == ")":
                 closed = stack.pop()
+                # A group over a predicate is one: (a IS NULL) IS NULL, (a OR b) IS NULL; a
+                # call's value is not. 1 + (a IS NULL), a BETWEEN 1 AND (b OR c) fail closed.
+                inner = preds.pop()
+                if inner & 7 and closed == "list":  # a IN (b IS NULL), a IN (1, (b = 2)): no predicate element
+                    return False
+                if inner & 7 and closed == "group":
+                    if inner & 8 or preds[-1] & 3 == 1:
+                        return False
+                    preds[-1] = preds[-1] & ~3 | 2
+                elif closed == "list":  # a IN (1) + 1, a IN (1) IS NULL: the list ends the predicate
+                    preds[-1] = preds[-1] & ~3 | 2
             else:
+                if preds[-1] & 7 and stack[-1] == "list":  # a IN (b = 1, 2), a IN (NOT b, 2)
+                    return False
                 want = True
+                preds[-1] = 0
         elif low in ("when", "then", "else", "end"):
             if not stack or low not in _CASE_NEXT.get(stack[-1], ()):
                 return False
+            preds[-1] = 0
             if low == "end":
                 stack.pop()
+                preds.pop()
             else:
                 stack[-1] = low
                 want = True
