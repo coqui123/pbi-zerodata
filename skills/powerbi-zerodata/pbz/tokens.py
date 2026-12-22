@@ -174,6 +174,14 @@ def _flush_windows_directory(directory: str) -> None:
         raise PbzError("REFUSED", "token map directory durability could not be established") from None
 
 
+def _safe_label(label: str) -> str:
+    cleaned = re.sub(r'[«»"\\\x00-\x1f\x7f]', "_", label)
+    # Reserve space for # and seven counter digits in the 300-character interior.
+    if len(cleaned) > 292:
+        return cleaned[:283] + "~" + sha(label)[:8]
+    return cleaned
+
+
 class TokenMap:
     def __init__(self, private_dir: str):
         self.path = os.path.join(private_dir, "tokens.bin")
@@ -262,9 +270,10 @@ class TokenMap:
         existing = self.data["keys"].get(key)
         if existing:
             return existing
-        n = self.data["next"].get(label, 0) + 1
-        self.data["next"][label] = n
-        tok = f"«{label}#{n}»"
+        safe = _safe_label(label)
+        n = self.data["next"].get(safe, 0) + 1
+        self.data["next"][safe] = n
+        tok = f"«{safe}#{n}»"
         rec["label"] = label
         self.data["tokens"][tok] = rec
         self.data["keys"][key] = tok
@@ -1262,16 +1271,11 @@ def tokenize_pbir(text: str, relpath: str, model, clf, tm: TokenMap) -> str:
                 _free_text_edits(text, site.node, value, clf, tm, edits, numbers=False, avoid=(*deneb, *uris))
                 continue
         label = None
-        if vtype in ("string", "int", "double", "bool", "datetime"):
-            clf_vtype = "string" if vtype == "string" else "number" if vtype in ("int", "double") else vtype
+        if vtype in ("string", "int", "double", "bool", "datetime", "datetimeoffset"):
+            clf_vtype = {"int": "number", "double": "number", "datetimeoffset": "datetime"}.get(vtype, vtype)
             label = clf.literal(value, clf_vtype, site.column)
         if label:
-            record_vtype = vtype
-            if vtype == "datetime" and site.raw.startswith("datetimeoffset'"):
-                # decode maps both date spellings to "datetime"; keep the offset
-                # spelling distinct in the record so the two forms never share a token
-                record_vtype = "datetimeoffset"
-            edits.append((site.node.start, site.node.end, '"' + tm.lit(label, value, record_vtype, "pbir_full", raw_full) + '"'))
+            edits.append((site.node.start, site.node.end, '"' + tm.lit(label, value, vtype, "pbir_full", raw_full) + '"'))
         elif vtype == "string" and isinstance(value, str):
             uris = _uri_edits(text, site.node, tm)
             edits.extend(uris)
@@ -1424,6 +1428,18 @@ def detokenize_pbir(text: str, tm: TokenMap) -> tuple[str, list[str]]:
         raws = rec.get("raws", {})
         if "pbir_inner" in raws:
             return raws["pbir_inner"]
+        full_raw = raws.get("pbir_full")
+        # An inner lit token (free text such as a title) restores the value
+        # (North, 12, 3.5) however often it occurs. Only a raw payload restores the
+        # interior of its stored JSON string literal verbatim: it is already the
+        # exact escaped spelling (https:\/\/, A).
+        if (rec.get("kind") == "raw" and isinstance(full_raw, str)
+                and full_raw[:1] == '"' and full_raw[-1:] == '"'):
+            try:
+                if isinstance(json.loads(full_raw), str):
+                    return full_raw[1:-1]
+            except ValueError:
+                pass
         return _json_escape(str(rec.get("value", "")))
 
     text = FULL_JSON_TOKEN_RE.sub(full, text)

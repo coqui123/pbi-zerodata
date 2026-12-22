@@ -73,7 +73,7 @@ def _lit_dax(raw: str, tm) -> tuple[str | None, bool]:
         return str(v), False
     if vtype == "bool":
         return ("TRUE()" if v else "FALSE()"), False
-    if vtype == "datetime" and isinstance(v, str):
+    if vtype in ("datetime", "datetimeoffset") and isinstance(v, str):
         return _date_dax(v)
     return None, False
 

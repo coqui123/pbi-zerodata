@@ -7569,6 +7569,39 @@ class CanaryScanTests(unittest.TestCase):
                     matched = any(p.search(form.format(grouped)) for p in patterns)
                     self.assertEqual(matched, form in ('{}', '({})', '{}.'))
 
+    def test_derived_grouped_decimal_forms(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        with patch.object(canary_scan, 'CAN', empty), patch.object(
+                canary_scan, 'DERIVED', ['1234.56', '1234567.00']):
+            patterns = scan_patterns(False)
+        for text, expected in [('1,234.56', True), ('$1,234.56', True),
+                               ('1,234,567.00', True), ('1,234,5678', False),
+                               ('1,234.567', False), ('x1,234.56', False)]:
+            with self.subTest(text=text):
+                self.assertEqual(any(p.search(text) for p in patterns), expected)
+
+    def test_derived_grouped_decimal_trailing_zeros(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for derived, cases in [
+                ('1234.5', [('1,234.5', True), ('1,234.50', True), ('1,234.500', True),
+                            ('1,234.51', False), ('1,234.05', False), ('1,234.5x', False)]),
+                ('1234.0', [('1,234.0', True), ('1,234.00', True), ('1,234.000', True),
+                            ('1,234.01', False), ('1,234.', True)]),
+                ('1234.50', [('1,234.5', True), ('1,234.50', True), ('1,234.501', False)]),
+                # an integer derived value also matches its grouped form with a zero fraction
+                ('1234', [('1,234', True), ('1,234.0', True), ('1,234.00', True),
+                          ('1,234.56', False), ('1,234.01', False)])]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [derived]):
+                patterns = scan_patterns(False)
+            for text, expected in cases:
+                with self.subTest(derived=derived, text=text):
+                    self.assertEqual(any(p.search(text) for p in patterns), expected)
+
     def test_excluded_root_is_not_traversed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

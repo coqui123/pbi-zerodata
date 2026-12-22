@@ -45,6 +45,16 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertEqual(modeling._blank_params("(a, b)", "a + b + [a]"),
                          "BLANK() + BLANK() + [a]")
         self.assertEqual(modeling._blank_params("()", '"x"'), '"x"')
+        self.assertEqual(modeling._blank_params("(year)", "YEAR(d) + year + Year"),
+                         "YEAR(d) + BLANK() + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR (d) + year"),
+                         "YEAR (d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR /* note */ (d) + year"),
+                         "YEAR /* note */ (d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR // note\n(d) + year"),
+                         "YEAR // note\n(d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR -- note\n(d) + year"),
+                         "YEAR -- note\n(d) + BLANK()")
 
     def _project(self):
         tmp = tempfile.TemporaryDirectory()

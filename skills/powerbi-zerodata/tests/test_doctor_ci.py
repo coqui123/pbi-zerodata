@@ -4124,6 +4124,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         bad_code = self.test_root / "serial-bad-code"
         self._write_serial(bad_code, {"schema": 1, "shard": "serial", "sha": sha, "ok": True, "executed": [{"id": "s", "exit_code": 1, "error": None, "skip_reasons": []}]}, "posix")
         self.assertEqual(doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=bad_code, expected_sha=sha, platform="posix")["reason"], "SUITE_FAILED")
+        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s", "argv": ["tests/test_s.py"], "windows": False, "engine": False}]), encoding="utf-8")
         amb = self.test_root / "serial-amb"
         self._write_serial(amb, {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,

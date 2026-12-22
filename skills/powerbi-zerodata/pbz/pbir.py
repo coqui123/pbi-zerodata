@@ -211,7 +211,7 @@ def decode_literal(raw: str):
         return None, "null"
     if m.group("dt") is not None:
         return m.group("dt"), "datetime"
-    return m.group("dto"), "datetime"
+    return m.group("dto"), "datetimeoffset"
 
 
 def encode_literal(value, vtype: str) -> str:

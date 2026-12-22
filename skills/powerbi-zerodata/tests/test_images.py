@@ -30,7 +30,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import author, common, images, mirror, pbircheck, repair, style, validate  # noqa: E402
+from pbz import author, common, images, mirror, pbircheck, repair, style, tokens, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -247,6 +247,133 @@ class ImageTests(unittest.TestCase):
 
     def test_duplicated_theme_token(self):
         self._assert_theme_edit(lambda text, png, svg: text.replace(svg, svg + svg), THEME_PNG, THEME_SVG * 2)
+
+    def test_duplicated_inner_literal_restores_value_and_raw_payload_exact(self):
+        tm = tokens.TokenMap(self.enterContext(tempfile.TemporaryDirectory(prefix="pbz-inner-")))
+        # a duplicated lit token restores the escaped value, never the stored literal spelling
+        records = [
+            ("Label", "it's \"q\"", "string", "'it''s \"q\"'", 'it\'s \\"q\\"'),
+            ("Count", 12, "int", "12L", "12"),
+            ("Ratio", 3.5, "double", "3.5D", "3.5"),
+            ("When", "2024-01-02T03:04:05Z", "datetimeoffset", "datetimeoffset'2024-01-02T03:04:05Z'",
+             "2024-01-02T03:04:05Z"),
+        ]
+        for label, value, vtype, raw, shown in records:
+            with self.subTest(vtype=vtype):
+                tok = tm.lit(label, value, vtype, "pbir_full", json.dumps(raw))
+                self.assertEqual(tokens.detokenize_pbir(f"x {tok} y {tok}", tm), (f"x {shown} y {shown}", []))
+        # a duplicated raw payload restores its noncanonical escapes verbatim, not re-encoded
+        for label, raw in [
+            ("Url", '"\\u0027https:\\/\\/x\\/a\\u0027"'),
+            ("Uni", '"\\u0027\\u0041\\u00e9\\u0027"'),
+            ("Mixed", '"' + "'" + r'A\/\"' + "'" + '"'),
+        ]:
+            with self.subTest(label=label):
+                tok = tm.raw("payload:" + label, raw, "pbir_full")
+                self.assertEqual(tokens.detokenize_pbir(f"x {tok} y {tok}", tm),
+                                 (f"x {raw[1:-1]} y {raw[1:-1]}", []))
+        # free-text interpolation: lit tokens inside title text restore the value
+        # (North unquoted, 12, 3.5), once or repeated
+        tok = tm.lit("Region", "North", "string", "pbir_full", json.dumps("'North'"))
+        self.assertEqual(tokens.detokenize_pbir(f"Sales in {tok} region", tm),
+                         ("Sales in North region", []))
+        self.assertEqual(tokens.detokenize_pbir(f"{tok} beats {tok}", tm), ("North beats North", []))
+        for label, value, vtype, raw, shown in [("Qty", 12, "int", "12L", "12"),
+                                                ("Rate", 3.5, "double", "3.5D", "3.5")]:
+            with self.subTest(single=vtype):
+                tok = tm.lit(label, value, vtype, "pbir_full", json.dumps(raw))
+                self.assertEqual(tokens.detokenize_pbir(f"x {tok} y", tm), (f"x {shown} y", []))
+        # a duplicated raw payload whose stored full raw is not a valid JSON string literal
+        # falls back to the escaped value instead of raising: valid JSON but not a string,
+        # malformed, and a non-string stored raw (corrupted map)
+        not_str = tm.raw("payload:NotStr", "12", "pbir_full", 'n"3')
+        broken = tm.raw("payload:Broken", '"bad"tail"', "pbir_full", 'v"1')
+        corrupt = tm.raw("payload:Corrupt", '"w"', "pbir_full", 'w"2')
+        tm.data["tokens"][corrupt]["raws"]["pbir_full"] = 12
+        for tok, shown in [(not_str, 'n\\"3'), (broken, 'v\\"1'), (corrupt, 'w\\"2')]:
+            with self.subTest(fallback=tok):
+                self.assertEqual(tokens.detokenize_pbir(f"x {tok} y {tok}", tm), (f"x {shown} y {shown}", []))
+
+    def test_filter_literal_and_title_text_round_trip_byte_identical(self):
+        # End to end: North as a filter literal beside a title that is exactly 'North' or
+        # embeds it ('Sales in North region') tokenizes, hides every North and detokenizes
+        # back to the exact original bytes, with the token sharing stated explicitly.
+        class RegionClassifier:
+            mode = "heuristic"
+
+            def literal(self, value, vtype, column):
+                return "Region" if value == "North" else None
+
+            def free_text(self, text, numbers=False):
+                return [(m.start(), m.end(), "Region") for m in re.finditer("North", text)]
+
+            def label(self, table, column):
+                return "Region"
+
+            def column_class(self, table, column):
+                return "unknown"
+
+            def _specific(self, value):
+                return False
+
+        def field(alias):
+            return {"Column": {"Expression": {"SourceRef": {"Source": alias} if alias else {"Entity": "Sales"}},
+                               "Property": "Region"}}
+
+        def literal(value):
+            return {"expr": {"Literal": {"Value": value}}}
+
+        relpath = "definition/pages/p/visuals/v1/visual.json"
+        for title, shared in (("'North'", True), ("'Sales in North region'", False)):
+            with self.subTest(title=title):
+                body = {
+                    "$schema": tokens.PBIR_SCHEMA_PREFIX + "visualContainer/2.4.0/schema.json",
+                    "name": "v1",
+                    "visual": {
+                        "visualType": "card",
+                        "visualContainerObjects": {"title": [{"properties": {"text": literal(title)}}]},
+                    },
+                    "filterConfig": {"filters": [{
+                        "name": "regionFilter", "type": "Categorical", "field": field(None),
+                        "filter": {"Version": 2, "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+                                   "Where": [{"Condition": {"In": {
+                                       "Expressions": [field("s")],
+                                       "Values": [[{"Literal": {"Value": "'North'"}}]],
+                                   }}}]},
+                    }]},
+                }
+                text = json.dumps(body, indent=2, ensure_ascii=False)
+                tm = tokens.TokenMap(self.enterContext(tempfile.TemporaryDirectory(prefix="pbz-north-")))
+                out = tokens.tokenize_pbir(text, relpath, None, RegionClassifier(), tm)
+                self.assertNotIn("North", out)
+                self.assertEqual(len(re.findall(r"«Region#\d+»", out)), 2)
+                tokenized = json.loads(out)
+                filter_tok = (tokenized["filterConfig"]["filters"][0]["filter"]["Where"][0]
+                              ["Condition"]["In"]["Values"][0][0]["Literal"]["Value"])
+                title_raw = (tokenized["visual"]["visualContainerObjects"]["title"][0]
+                             ["properties"]["text"]["expr"]["Literal"]["Value"])
+                self.assertRegex(filter_tok, r"\A«Region#\d+»\Z")
+                filter_rec = tm.get(filter_tok)
+                self.assertEqual((filter_rec["kind"], filter_rec["value"], filter_rec["raws"]),
+                                 ("lit", "North", {"pbir_full": json.dumps("'North'")}))
+                if shared:
+                    # The whole title literal is the same value: one shared literal token.
+                    self.assertEqual(title_raw, filter_tok)
+                else:
+                    # Embedded North gets its own inner token. Sharing the filter's literal
+                    # token would restore the quoted 'North' inside the title text.
+                    match = re.fullmatch(r"'Sales in («Region#\d+») region'", title_raw)
+                    self.assertIsNotNone(match, title_raw)
+                    title_tok = match.group(1)
+                    self.assertNotEqual(title_tok, filter_tok)
+                    title_rec = tm.get(title_tok)
+                    self.assertEqual((title_rec["kind"], title_rec["value"], title_rec["raws"]),
+                                     ("raw", "North", {"pbir_inner": "North"}))
+                restored, unknown = tokens.detokenize_pbir(out, tm)
+                self.assertEqual(unknown, [])
+                self.assertEqual(restored.encode("utf-8"), text.encode("utf-8"))
+                # Tokenizing the same bytes again reuses the same tokens.
+                self.assertEqual(tokens.tokenize_pbir(text, relpath, None, RegionClassifier(), tm), out)
 
     def test_swapped_theme_tokens(self):
         def swap(text, png, svg):

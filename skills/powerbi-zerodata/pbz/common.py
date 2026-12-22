@@ -673,11 +673,8 @@ def _append_flags(max_bytes: int | None, *, create: bool = False) -> int:
     flags = os.O_APPEND | os.O_WRONLY
     if create:
         flags |= os.O_CREAT | os.O_EXCL
-    if create or max_bytes is not None:
-        # Creation is always binary so a new file stores raw bytes on
-        # Windows; the existing uncapped append flags are preserved exactly.
-        flags |= getattr(os, "O_BINARY", 0)
-    return flags
+    # Keep payload bytes exact on Windows, including uncapped appends.
+    return flags | getattr(os, "O_BINARY", 0)
 
 
 def _write_all(fd: int, payload: bytes) -> None:
@@ -737,8 +734,7 @@ def append_checked(path: str, text: str, *, root: str | None, max_bytes: int | N
     FileExistsError re-enters the identity-checked existing-file path, so a
     file created between the absence check and the write is appended to,
     never replaced. When the cap is set it is checked before any byte is
-    written. An existing uncapped file is opened with O_APPEND|O_WRONLY
-    only, preserving its byte behavior on every platform. The uncapped
+    written. Existing files also use binary mode with or without a cap. The uncapped
     exclusive create passes mode 0o600, preserving the permissions the old
     write_text path produced via mkstemp; capped creation passes no
     explicit mode, as before. A write failure after exclusive creation

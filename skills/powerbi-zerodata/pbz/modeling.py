@@ -475,15 +475,18 @@ def _blank_params(params: str, body: str) -> str:
     inner = params.strip()
     if inner.startswith("(") and inner.endswith(")"):
         inner = inner[1:-1]
-    names = []
+    names = set()
     for part in inner.split(","):
         m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)", part)
         if m:
-            names.append(m.group(1))
-    expr = body
-    for name in sorted(names, key=len, reverse=True):
-        expr = re.sub(rf"\b{re.escape(name)}\b", "BLANK()", expr)
-    return expr
+            names.add(m.group(1).lower())
+    # An identifier whose next significant token (past whitespace and comments)
+    # is "(" is a function call (YEAR /* c */ (d)), not a parameter.
+    toks = [t for t in lexers.lex_dax(body) if t.kind not in ("ws", "comment")]
+    edits = [(tok.start, tok.end, "BLANK()") for i, tok in enumerate(toks)
+             if tok.kind == "ident" and tok.text.lower() in names
+             and not (i + 1 < len(toks) and toks[i + 1].text == "(")]
+    return apply_edits(body, edits)
 
 
 def _compile_functions(ws, project, model, items: list[tuple[str, str, str]]) -> str:
