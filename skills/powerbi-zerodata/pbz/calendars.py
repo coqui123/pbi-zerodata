@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 
 from . import lexers, tmdl
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 
 
 def _model(project):
@@ -67,7 +67,7 @@ def add_calendar(ws, project, table: str, name: str, column: str, unit: str = "D
              f"{ind}\t\tunit: {unit}\n")
     doc = model.docs[found.node.file]
     path = _definition_path(mdef, doc)
-    text, bom = read_text(path)
+    text, bom = read_definition_text(path)
     previous = bom + text.encode("utf-8")
     if text != doc.text:
         raise PbzError("RECOVERY_REQUIRED", "file changed since it was read")
@@ -112,7 +112,7 @@ def set_kpi(ws, project, measure: str, target: str | None, status: str | None, t
         lines.append(f"{ind}\ttrendExpression = {trend}")
     doc = model.docs[found.node.file]
     path = _definition_path(mdef, doc)
-    text, bom = read_text(path)
+    text, bom = read_definition_text(path)
     previous = bom + text.encode("utf-8")
     if text != doc.text:
         raise PbzError("RECOVERY_REQUIRED", "file changed since it was read")

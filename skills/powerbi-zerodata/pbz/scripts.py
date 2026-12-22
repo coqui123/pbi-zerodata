@@ -12,7 +12,7 @@ import os
 import re
 
 from . import tmdl
-from .common import PbzError, commit_bytes, read_text, write_text, _workspace_root
+from .common import PbzError, commit_bytes, read_definition_text, write_text, _workspace_root
 from .tokens import TOKEN_RE
 
 
@@ -135,7 +135,7 @@ def apply(ws, project, path: str) -> dict:
         if not _expressions_only(rel, before, text, expected):
             raise PbzError("REFUSED", "script did not keep the measure")
         path_ = os.path.join(project.mirror_model, "definition", *rel.split("/"))
-        _old, bom = read_text(path_)
+        _old, bom = read_definition_text(path_)
         expected_bytes[path_] = bom + before.encode("utf-8")
         ops.append(("write", path_, text, bom))
     if ops:

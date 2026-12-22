@@ -12,7 +12,7 @@ import math
 import os
 
 from . import perf
-from .common import PbzError, _reparse_link, walk_tree
+from .common import PbzError, _reparse_link, open_mirror_file_readonly, walk_tree
 
 _UNSAFE = PbzError("UNSAFE_PATH", "refusing to write through a link")
 
@@ -61,7 +61,7 @@ def _visuals(project) -> dict[str, str]:
             if _reparse_link(path):
                 raise _UNSAFE
             try:
-                doc = json.loads(open(path, encoding="utf-8").read())
+                doc = json.loads(open_mirror_file_readonly(path, mirror_root=report).decode("utf-8"))
             except (OSError, UnicodeError, ValueError):
                 continue
             ident = str(doc.get("name") or "")

@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 
 from . import bpa, tmdl, usage
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .tokens import apply_edits
 
 # rule id -> (property, value) set on each offending column; value None = bare flag line
@@ -68,7 +68,7 @@ def run(ws, project, rules: list[str], dry_run: bool = False) -> dict:
         files.append(shown)
         path = os.path.join(mdef, *rel.split("/"))
         try:
-            _text, bom = read_text(path)
+            _text, bom = read_definition_text(path)
         except (OSError, UnicodeError, ValueError):
             raise PbzError("REFUSED", shown) from None
         expected[path] = bom + model.docs[rel].text.encode("utf-8")

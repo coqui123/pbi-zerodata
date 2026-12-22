@@ -17,7 +17,7 @@ import re
 import uuid
 
 from . import deps, lexers, tmdl
-from .common import PbzError, commit_bytes, preflight_regular, read_checked, read_text, write_text
+from .common import PbzError, commit_bytes, preflight_regular, read_checked, read_definition_text, write_text
 from .governance import _eol, _model, _q, _role, _write
 from .tokens import TOKEN_RE, apply_edits
 
@@ -36,7 +36,7 @@ def compat_level(mdef: str) -> tuple[int | None, str]:
     path = os.path.join(mdef, "database.tmdl")
     if not os.path.exists(path):
         return None, path
-    m = re.search(r"(?m)^\s*compatibilityLevel:\s*(\d+)", read_text(path)[0])
+    m = re.search(r"(?m)^\s*compatibilityLevel:\s*(\d+)", read_definition_text(path)[0])
     return (int(m.group(1)) if m else None), path
 
 
@@ -46,7 +46,7 @@ def compat_upgrade_text(mdef: str, feature: str) -> tuple[str, str, bytes] | Non
     cur, path = compat_level(mdef)
     if cur is None or cur >= need:
         return None
-    text, bom = read_text(path)
+    text, bom = read_definition_text(path)
     new = re.sub(r"(?m)^(\s*compatibilityLevel:\s*)\d+", lambda mm: mm.group(1) + str(need), text, count=1)
     return path, new, bom
 
@@ -231,7 +231,7 @@ def format_expression(ws, project, measure: str, dax: str | None, upgrade: bool 
         dropped = _remove_prop(doc, m.node, "formatString")
         edits += dropped
     path = os.path.join(mdef, *m.node.file.split("/"))
-    _t, bom = read_text(path)
+    _t, bom = read_definition_text(path)
     ops = ([db_op] if db_op else []) + [("write", path, apply_edits(doc.text, edits), bom)]
     commit_bytes(ops)
     out = {"verb": "format-expr", "measure": m.name, "result": "REMOVED" if dax is None else "SET",
@@ -301,8 +301,8 @@ def function_add(ws, project, name: str, params: str, body: str, upgrade: bool =
         ops.append(("write", path, text, bom))
         note = f"compatibility level raised from {cur} to {need}"
     path = os.path.join(mdef, FN_FILE)
-    text = read_text(path)[0] if os.path.exists(path) else ""
-    bom = read_text(path)[1] if os.path.exists(path) else b""
+    text = read_definition_text(path)[0] if os.path.exists(path) else ""
+    bom = read_definition_text(path)[1] if os.path.exists(path) else b""
     eol = _eol(text) if text else ("\r\n" if any("\r\n" in d.text for d in model.docs.values()) else "\n")
     new = (text.rstrip("\r\n") + eol + eol if text.strip() else "") + _fn_text(name, params, body, eol, _tag())
     ops.append(("write", path, new, bom))
@@ -375,7 +375,7 @@ def function_rename(ws, project, name: str, new: str) -> dict:
     ops = []
     for rel, eds in edits.items():
         path = os.path.join(mdef, *rel.split("/"))
-        _t, bom = read_text(path)
+        _t, bom = read_definition_text(path)
         ops.append(("write", path, apply_edits(model.docs[rel].text, sorted(set(eds))), bom))
     commit_bytes(ops)
     calls = sum(len(v) for v in edits.values()) - 1
@@ -538,7 +538,7 @@ def function_import(ws, project, path: str) -> dict:
         raise PbzError("COMPAT_LEVEL", f"function needs compatibility level {need}; the model is at {cur}")
     compile_status = _compile_functions(ws, project, model, items)
     fn_path = os.path.join(mdef, FN_FILE)
-    text, bom = read_text(fn_path) if os.path.exists(fn_path) else ("", b"")
+    text, bom = read_definition_text(fn_path) if os.path.exists(fn_path) else ("", b"")
     eol = _eol(text) if text else ("\r\n" if any("\r\n" in d.text for d in model.docs.values()) else "\n")
     for name, params, body in items:
         text = (text.rstrip("\r\n") + eol + eol if text.strip() else "") + _fn_text(name, params, body, eol, _tag())

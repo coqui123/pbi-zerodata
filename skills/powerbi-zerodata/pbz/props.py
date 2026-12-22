@@ -14,7 +14,7 @@ import re
 import uuid
 
 from . import tmdl
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .lexers import dax_table_name, tmdl_name
 from .tokens import TOKEN_RE, apply_edits
 
@@ -356,7 +356,7 @@ def run(ws, project, target: str | None = None, sets: list[str] | None = None, u
         files.append(f"{project.name}.SemanticModel/definition/{rel}")
         if not dry_run:
             path = os.path.join(mdef, *rel.split("/"))
-            _t, bom = read_text(path)
+            _t, bom = read_definition_text(path)
             ops.append(("write", path, apply_edits(model.docs[rel].text, sorted(set(eds))), bom))
     if ops:
         commit_bytes(ops)

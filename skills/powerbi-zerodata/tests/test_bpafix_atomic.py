@@ -127,7 +127,7 @@ class BpaFixAtomicTests(unittest.TestCase):
             raise UnicodeError("secret-bytes")
 
         for dry_run in (True, False):
-            with patch("pbz.fix.read_text", wrapped), patch("pbz.fix.commit_bytes") as commit:
+            with patch("pbz.fix.read_definition_text", wrapped), patch("pbz.fix.commit_bytes") as commit:
                 with self.subTest(dry_run=dry_run):
                     with self.assertRaises(common.PbzError) as caught:
                         fix.run(self.ws, self.project, [self.rule], dry_run=dry_run)
@@ -155,7 +155,7 @@ class BpaFixAtomicTests(unittest.TestCase):
         return {os.path.join(tables, name + ".tmdl") for name in ("Customer", "Sales")}
 
     def test_edit_before_reread_refuses_whole_fix(self):
-        real = fix.read_text
+        real = fix.read_definition_text
         seen = []
         after = {}
 
@@ -167,7 +167,7 @@ class BpaFixAtomicTests(unittest.TestCase):
                 after.update(file_map(self.project.mirror_model))
             return real(path)
 
-        with patch("pbz.fix.read_text", edit_then_read):
+        with patch("pbz.fix.read_definition_text", edit_then_read):
             with self.assertRaises(common.PbzError) as caught:
                 fix.run(self.ws, self.project, [self.rule])
         self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
