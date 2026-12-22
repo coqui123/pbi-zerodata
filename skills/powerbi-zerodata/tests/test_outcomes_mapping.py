@@ -336,12 +336,16 @@ class OutcomeMappingTests(unittest.TestCase):
         evidence.record(self.ws, self.project, "synth-test", "run", {"name": "alpha", "result": "ERROR:SYNTAX"})
         evidence.record(self.ws, self.project, "synth-test", "run", {"name": "beta", "result": "SAME"})
         with open(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), encoding="utf-8") as f:
-            lines = f.read().splitlines()
-        scopes = [json.loads(line)["scope"] for line in lines]
+            records = [json.loads(line) for line in f if line.strip()]
+        scopes = [record["scope"] for record in records]
         self.assertIn("synth-test:alpha", scopes)
         self.assertIn("synth-test:beta", scopes)
-        alpha = json.loads([line for line in lines if "alpha" in line][0])
-        self.assertNotEqual(alpha["summary"]["outcome"], "PASS")
+        alpha = [record for record in records if record["scope"] == "synth-test:alpha"]
+        beta = [record for record in records if record["scope"] == "synth-test:beta"]
+        self.assertEqual(len(alpha), 1)
+        self.assertEqual(len(beta), 1)
+        self.assertEqual(alpha[0]["summary"]["outcome"], "FAIL")
+        self.assertEqual(beta[0]["summary"]["outcome"], "PASS")
 
     def test_identical_errors_never_same(self):
         gold = {"error": "SYNTAX", "columns": [], "rows": []}
@@ -383,8 +387,12 @@ class OutcomeMappingTests(unittest.TestCase):
         self.assertNotIn('"PASS"', blob)
         self.assertIn("ERROR:SYNTAX", blob)
         with open(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), encoding="utf-8") as f:
-            logged = f.read()
-        self.assertNotIn('"outcome": "PASS"', logged)
+            records = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual([record["scope"] for record in records],
+                         ["synth-test:err", "synth-test:err"])
+        self.assertEqual([record["summary"]["outcome"] for record in records],
+                         ["FAIL", "FAIL"])
 
 
 if __name__ == "__main__":
