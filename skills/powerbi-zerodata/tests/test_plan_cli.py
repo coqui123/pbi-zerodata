@@ -205,6 +205,7 @@ class PlanCliWireTests(unittest.TestCase):
         self.root = os.path.join(self.tmp.name, "ws")
         test_parity.build(self.root)
         self.ws = common.Workspace(self.root)
+        self.assertEqual(self.ws.private, os.path.join(private, self.ws.id))
         self.project = self.ws.project()
         mirror.pull(self.ws, self.project)
 
