@@ -299,6 +299,13 @@ class PerfDisclosureTests(unittest.TestCase):
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         self.ws = Workspace(self.root)
+        self.ws.private = os.path.join(self.tmp.name, "private")
+
+    def test_private_storage_stays_inside_temporary_directory(self):
+        self.assertEqual(
+            os.path.commonpath([self.ws.private, self.tmp.name]),
+            self.tmp.name,
+        )
 
     def _strict(self) -> None:
         pol = policy.load(self.ws)
