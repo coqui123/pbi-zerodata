@@ -353,7 +353,9 @@ class OutcomeMappingTests(unittest.TestCase):
         compared = synthtest.compare(gold, now)
         self.assertNotEqual(compared["result"], "SAME")
         self.assertTrue(str(compared["result"]).startswith("ERROR"))
-        os.environ["PBZ_SYNTH_ROOT"] = os.path.join(self.tmp.name, "synth")
+        env_patch = patch.dict(os.environ, {"PBZ_SYNTH_ROOT": os.path.join(self.tmp.name, "synth")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = synth.synth_project(self.ws, self.project).ws.root
         os.makedirs(os.path.join(root, ".pbz"), exist_ok=True)
         built = (datetime.now() + timedelta(days=1)).isoformat(timespec="seconds")
