@@ -8,7 +8,7 @@ import re
 import uuid
 
 from . import lexers, tmdl
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .tokens import TOKEN_RE, apply_edits
 
 TI_ITEMS = {  # calculation item name -> DAX template ({date} = the date column), optional format string
@@ -88,7 +88,7 @@ def _write_table(project, mdef: str, model, name: str, text: str, model_flags: l
     ops = []
     for path, body in _plan_table(mdef, model, name, text, model_flags):
         rel = os.path.relpath(path, mdef).replace("\\", "/")
-        bom = read_text(path)[1] if rel == "model.tmdl" else b""
+        bom = read_definition_text(path)[1] if rel == "model.tmdl" else b""
         ops.append(("write", path, body, bom))
         files.append(f"{project.name}.SemanticModel/definition/{rel}")
     commit_bytes(ops)
@@ -173,11 +173,11 @@ def date_table(ws, project, name: str, start: int, end: int, relate: list[str] =
     for path, body in planned:
         rel = os.path.relpath(path, mdef).replace("\\", "/")
         files.append(f"{project.name}.SemanticModel/definition/{rel}")
-        bom = read_text(path)[1] if os.path.isfile(path) else b""
+        bom = read_definition_text(path)[1] if os.path.isfile(path) else b""
         ops.append(("write", path, body, bom))
     if relate:
         rpath = os.path.join(mdef, "relationships.tmdl")
-        bom = read_text(rpath)[1] if os.path.isfile(rpath) else b""
+        bom = read_definition_text(rpath)[1] if os.path.isfile(rpath) else b""
         ops.append(("write", rpath, rel_text, bom))
         files.append(f"{project.name}.SemanticModel/definition/relationships.tmdl")
     commit_bytes(ops)

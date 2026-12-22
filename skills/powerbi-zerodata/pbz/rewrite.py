@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 
 from . import deps, lexers, suggest, tmdl
-from .common import PbzError, commit_bytes, read_text
+from .common import PbzError, commit_bytes, read_definition_text
 from .daxcatalog import compile_candidate as _compile_candidate_imported, compile_note
 
 ACTIONS = ("unused-var", "qualify", "divide", "format", "description")
@@ -51,7 +51,7 @@ def _write_expr(ws, project, model, measure, new_expr: str, mdef: str):
     doc, reg = _region(model, measure)
     text = doc.text[:reg.start] + new_expr + doc.text[reg.end:]
     path = os.path.join(mdef, *measure.node.file.split("/"))
-    _old, bom = read_text(path)
+    _old, bom = read_definition_text(path)
     commit_bytes([("write", path, text, bom)], root=ws.root)
 
 
