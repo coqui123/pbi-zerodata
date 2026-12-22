@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 
 from . import lexers, tmdl
-from .common import PbzError, commit_bytes, read_text, write_text
+from .common import PbzError, commit_bytes, read_definition_text, write_text
 from .tokens import apply_edits
 
 WIDTH = 90
@@ -19,7 +19,7 @@ OPENERS, CLOSERS = {"(": ")", "{": "}"}, {")", "}"}
 
 class _Group:
     def __init__(self, fn: str | None, open_: str):
-        self.fn, self.open, self.args = fn, open_, [[]]
+        self.fn, self.open_paren, self.args = fn, open_, [[]]
 
 
 def _tree(sig, udfs: set[str]):
@@ -44,7 +44,7 @@ def _tree(sig, udfs: set[str]):
             stack[-1].args[-1].append(g)
             stack.append(g)
         elif t.kind == "op" and t.text in CLOSERS:
-            if len(stack) == 1 or OPENERS[stack[-1].open] != t.text:
+            if len(stack) == 1 or OPENERS[stack[-1].open_paren] != t.text:
                 return None
             stack.pop()
         elif t.kind == "op" and t.text == "," and len(stack) > 1:
@@ -80,7 +80,7 @@ def _flat(items) -> str:
 
 def _flat_group(g: _Group) -> str:
     inner = ", ".join(_flat(a) for a in g.args if a or len(g.args) > 1)
-    return (g.fn or "") + g.open + inner + OPENERS[g.open]
+    return (g.fn or "") + g.open_paren + inner + OPENERS[g.open_paren]
 
 
 def _render(items, ind: int) -> list[str]:
@@ -116,14 +116,14 @@ def _render_seq(items, ind: int) -> list[str]:
     head = _flat(items[:k])
     g = items[k]
     tail = _flat(items[k + 1:])
-    lines = [pad + (head + " " if head and not head.endswith(("(", "{")) else head) + (g.fn or "") + g.open]
+    lines = [pad + (head + " " if head and not head.endswith(("(", "{")) else head) + (g.fn or "") + g.open_paren]
     args = [a for a in g.args if a or len(g.args) > 1]
     for j, a in enumerate(args):
         sub = _render(a, ind + 1)
         if j < len(args) - 1:
             sub[-1] += ","
         lines += sub
-    lines.append(pad + OPENERS[g.open] + ((" " + tail) if tail and not tail.startswith((",", ")")) else tail))
+    lines.append(pad + OPENERS[g.open_paren] + ((" " + tail) if tail and not tail.startswith((",", ")")) else tail))
     return lines
 
 
@@ -205,7 +205,7 @@ def run(ws, project, apply: bool = False, target: str | None = None) -> dict:
         expected = {}
         for rel, eds in edits.items():
             path = os.path.join(mdef, *rel.split("/"))
-            _t, bom = read_text(path)
+            _t, bom = read_definition_text(path)
             expected[path] = bom + model.docs[rel].text.encode("utf-8")
             ops.append(("write", path, apply_edits(model.docs[rel].text, sorted(eds)), bom))
         commit_bytes(ops, expected=expected)

@@ -27,7 +27,7 @@ import stat
 from fractions import Fraction
 
 from . import lexers, synth, tmdl
-from .common import PbzError, commit_bytes, pbz_state_path, preflight_regular, read_checked, read_text, write_text, list_names
+from .common import PbzError, commit_bytes, pbz_state_path, preflight_regular, read_checked, read_definition_text, write_text, list_names
 
 DIR = (".pbz", "synth-tests")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$")
@@ -80,7 +80,7 @@ def model_hash(project) -> str:
     h = hashlib.sha256()
     for p in _model_files(project):
         h.update(os.path.relpath(p, mdef).replace("\\", "/").encode("utf-8") + b"\0")
-        h.update(read_text(p)[0].replace("\r\n", "\n").encode("utf-8") + b"\0")
+        h.update(read_definition_text(p)[0].replace("\r\n", "\n").encode("utf-8") + b"\0")
     return h.hexdigest()[:16]
 
 

@@ -9,7 +9,7 @@ import re
 import uuid
 
 from . import lexers, mlineage, tmdl
-from .common import PbzError, commit_bytes, read_text, write_text
+from .common import PbzError, commit_bytes, read_definition_text, write_text
 from .tokens import apply_edits
 
 UNITS = ("day", "month", "quarter", "year")
@@ -79,7 +79,7 @@ def _model(project):
 
 def _write(mdef: str, rel: str, text: str) -> None:
     path = os.path.join(mdef, *rel.split("/"))
-    bom = read_text(path)[1] if os.path.exists(path) else b""
+    bom = read_definition_text(path)[1] if os.path.exists(path) else b""
     write_text(path, text, bom)
 
 
@@ -107,7 +107,7 @@ def _params(mdef: str, model) -> tuple[list[str], str | None]:
     have = {e.lower() for e in model.expressions}
     made = []
     path = os.path.join(mdef, "expressions.tmdl")
-    text = read_text(path)[0] if os.path.exists(path) else ""
+    text = read_definition_text(path)[0] if os.path.exists(path) else ""
     eol = "\r\n" if "\r\n" in text else "\n"
     for name, (y, mo) in (("RangeStart", (2024, 1)), ("RangeEnd", (2024, 2))):
         if name.lower() in have:
@@ -183,10 +183,10 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
     ops = []
     if expr is not None:
         epath = os.path.join(mdef, "expressions.tmdl")
-        ebom = read_text(epath)[1] if os.path.exists(epath) else b""
+        ebom = read_definition_text(epath)[1] if os.path.exists(epath) else b""
         ops.append(("write", epath, expr, ebom))
     ppath = os.path.join(mdef, *p.file.split("/"))
-    _t, pbom = read_text(ppath)
+    _t, pbom = read_definition_text(ppath)
     ops.append(("write", ppath, apply_edits(doc.text, sorted(edits)), pbom))
     commit_bytes(ops)
     files = [f"{project.name}.SemanticModel/definition/{p.file}"] + (

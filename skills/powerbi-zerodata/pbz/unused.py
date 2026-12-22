@@ -9,7 +9,7 @@ import os
 import re
 
 from . import lexers, pbir, tmdl, usage
-from .common import PbzError, commit_bytes, file_sha, read_checked, read_text, sha, list_names, refuse_below
+from .common import PbzError, commit_bytes, file_sha, read_checked, read_definition_text, read_text, sha, list_names, refuse_below
 from .usage import key
 
 KIND_ORDER = ["table", "column", "measure", "hierarchy", "calc_item", "relationship", "m_query", "function",
@@ -397,11 +397,11 @@ def _round_ops(ws, tdir, stamp, changes, originals, manifest_files, backed, remo
             raise PbzError("BAD_REQUEST", "mirror path is not inside the project")
         if rel not in originals:
             if os.path.isfile(path):
-                originals[rel] = read_text(path)
+                originals[rel] = read_definition_text(path)
             else:
                 originals[rel] = (None, b"")
         text0, bom0 = originals[rel]
-        bom_write = read_text(path)[1] if os.path.isfile(path) else b""
+        bom_write = read_definition_text(path)[1] if os.path.isfile(path) else b""
         if new is None:
             mirror_ops.append(("delete", path))
             after = None
@@ -529,7 +529,7 @@ def _plan(ws, project, g, todo, rep, m_step, skipped) -> dict[str, str | None]:
     def doc(rel: str) -> _Doc:
         if rel not in docs:
             docs[rel] = _Doc(model.docs[rel].text if rel in model.docs else
-                             read_text(os.path.join(ws.mirror, *rel.split("/")))[0])
+                             read_definition_text(os.path.join(ws.mirror, *rel.split("/")))[0])
         return docs[rel]
 
     tables = {g.objects[k].name.lower() for k in todo if k[0] == "table"}
@@ -748,7 +748,7 @@ def _json_drop(ddir: str, rel: str, base: str, out: dict, pick) -> None:
     path = os.path.join(ddir, *rel.split("/"))
     if not os.path.exists(path):
         return
-    text = out.get(base + rel) or read_text(path)[0]
+    text = out.get(base + rel) or read_definition_text(path)[0]
     root = pbir.parse_json(text)
     victims = {id(n) for n in pick(root)}
     if not victims:

@@ -10,7 +10,7 @@ import os
 import re
 
 from . import deps, lexers, mirror_txn, tmdl, tokens
-from .common import PbzError, definition_root, commit_bytes, preflight_regular, read_checked, read_text, sha, write_text, list_names
+from .common import PbzError, definition_root, commit_bytes, preflight_regular, read_checked, read_definition_text, sha, write_text, list_names
 from .tokens import TOKEN_RE, TokenMap, apply_edits
 
 CODE_RE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
@@ -38,7 +38,7 @@ def _rel(project, rel: str) -> str:
 
 def _write_op(mdef: str, rel: str, text: str) -> tuple:
     path = os.path.join(mdef, *rel.split("/"))
-    bom = read_text(path)[1] if os.path.exists(path) else b""
+    bom = read_definition_text(path)[1] if os.path.exists(path) else b""
     return ("write", path, text, bom)
 
 
@@ -75,7 +75,7 @@ def _destination(mdef: str, folder: str, name: str) -> str:
 
 def _write(mdef: str, rel: str, text: str) -> None:
     path = os.path.join(mdef, *rel.split("/"))
-    bom = read_text(path)[1] if os.path.exists(path) else b""
+    bom = read_definition_text(path)[1] if os.path.exists(path) else b""
     write_text(path, text, bom)
 
 
@@ -88,7 +88,7 @@ def _ref_line(mdef: str, kind: str, name: str, add: bool):
     path = os.path.join(mdef, "model.tmdl")
     if not os.path.isfile(path):
         raise PbzError("NO_MIRROR", "model.tmdl is missing; run `pbz pull` first")
-    text, bom = read_text(path)
+    text, bom = read_definition_text(path)
     eol = _eol(text)
     pat = re.compile(rf"(?m)^ref {kind} ('(?:[^']|'')*'|\S+)[ \t]*(?:\r?\n|$)")
     hits = [m for m in pat.finditer(text) if tmdl.unquote(m.group(1)).lower() == name.lower()]
@@ -117,7 +117,7 @@ def culture_docs(mdef: str) -> dict:
         raise PbzError("REFUSED", "culture files could not be listed") from None
     for f in sorted(list_names(cdir)):
         if f.lower().endswith(".tmdl"):
-            out[f"cultures/{f}"] = tmdl.parse(f"cultures/{f}", read_text(os.path.join(cdir, f))[0])
+            out[f"cultures/{f}"] = tmdl.parse(f"cultures/{f}", read_definition_text(os.path.join(cdir, f))[0])
     return out
 
 
@@ -380,7 +380,7 @@ def translate(ws, project, code: str, target: str, caption: str | None = None, d
     rel, path = _culture(mdef, code)
     kind, table, name = _target(model, target)
     mname = model.model_node.name if model.model_node is not None else "Model"
-    text = read_text(path)[0]
+    text = read_definition_text(path)[0]
 
     def parse():
         return tmdl.parse(rel, text)
@@ -603,14 +603,14 @@ def translation_import(ws, project, path: str) -> dict:
         rel = f"cultures/{code}.tmdl"
         full = os.path.join(mdef, *rel.split("/"))
         if os.path.exists(full):
-            texts[rel] = read_text(full)[0]
+            texts[rel] = read_definition_text(full)[0]
         else:
             texts[rel] = f"cultureInfo {code}\n\n\ttranslations\n\n\t\tmodel {_q(mname)}\n"
     for code, kind, table, name, prop, value in planned:
         rel = f"cultures/{code}.tmdl"
         texts[rel] = _apply_one(texts[rel], rel, model, code, kind, table, name, prop, value)
     model_path = os.path.join(mdef, "model.tmdl")
-    model_text, model_bom = read_text(model_path)
+    model_text, model_bom = read_definition_text(model_path)
     new_model = model_text
     for code in sorted(cultures):
         new_model = _add_ref_text(new_model, "cultureInfo", code)
@@ -652,7 +652,7 @@ def culture_missing(ws, project, code: str) -> dict:
     code = _require_code(code)
     mdef, model = _model(project)
     rel, path = _culture(mdef, code)
-    done = _translated(tmdl.parse(rel, read_text(path)[0]))
+    done = _translated(tmdl.parse(rel, read_definition_text(path)[0]))
     missing = []
     for t in model.tables.values():
         if t.private or t.hidden:
@@ -761,7 +761,7 @@ def perspective_edit(ws, project, name: str, targets: list[str], include: bool) 
                 if ch is not None:
                     text = apply_edits(text, [tmdl.block_span(doc, ch) + ("",)])
                     changed.append(f"- {kind} {tname}.{obj}")
-    if text != read_text(os.path.join(mdef, *rel.split("/")))[0]:
+    if text != read_definition_text(os.path.join(mdef, *rel.split("/")))[0]:
         _write(mdef, rel, text)
     return {"verb": "perspective", "action": "include" if include else "exclude", "perspective": name,
             "changes": changed, "files": [_rel(project, rel)] if changed else [], "next": "pbz diff, pbz push"}
