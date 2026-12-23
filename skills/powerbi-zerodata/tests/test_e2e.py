@@ -326,11 +326,27 @@ def _segments(kind: str, label: str, text: str):
 
 
 def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_exempt):
-    """Leaks as (canary, "kind:label") and errors naming malformed eligible JSON sources.
+    """Return leaks as (canary, "kind:label") and errors for containment or malformed eligible JSON.
+
+    Before scanning, fail closed with a single counts-only error if, within any one exemption
+    scope (one category column, or the identifier scope), a canary non-exempt in that scope
+    properly contains an exempt string, or an exempt string properly contains a string canary
+    non-exempt in that scope. Both containment checks use casefolded text; pairs are deduplicated
+    across scopes. A string exempt in one scope is non-exempt in every other scope.
 
     category_exempt maps a column ("Table[Column]") to its exempt strings: a category occurrence is
     exempt only inside a span bound to that column. An identifier occurrence is exempt only inside an
     identifier span; numbers are never exempt; a stem is exempt only inside an exempt string occurrence."""
+    pairs = set()
+    for scope in [set(identifier_exempt), *(set(v) for v in category_exempt.values())]:
+        non_exempt = {s.casefold() for s in set(strings) - scope}
+        canaries = non_exempt | {s.casefold() for s in numbers} | {s.casefold() for s in stems}
+        for e in {s.casefold() for s in scope}:
+            pairs |= {tuple(sorted((e, c))) for c in canaries if e != c and e in c}
+            pairs |= {tuple(sorted((e, s))) for s in non_exempt if e != s and s in e}
+    if pairs:
+        return [], [f"{len(pairs)} canary containment pair(s)"]
+
     leaks, errors = [], []
     for kind, label, text in records:
         src = f"{kind}:{label}"
@@ -628,11 +644,57 @@ def scan_witness(expect) -> None:
                f"T54-2 witness: malformed {kind} JSON must be raw-scanned and reported, got {len(leaks)} leak(s),"
                f" {len(errors)} error(s)")
     long_lab = f"SYNTH-LABEL-{num}"
-    leaks, _ = scan_corpus([(out, sv, j({"values": [long_lab]}))], [long_lab], [num], [],
-                           {"Project[Status]": {long_lab}}, set())
+    leaks, errors = scan_corpus([(out, sv, j({"values": [long_lab]}))], [long_lab], [num], [],
+                                {"Project[Status]": {long_lab}}, set())
     got = {c for c, _ in leaks}
-    expect(num in got and long_lab not in got,
-           f"T54-2 witness: number inside an eligible label must leak, {len(got)} canary(ies) flagged")
+    expect(got == {num} and not errors,
+           f"T54-2/T54-5 witness: number inside exempt label, {len(leaks)} leak(s), {len(errors)} error(s)")
+    leaks, errors = scan_corpus([(err, sv, num)], [num[:3]], [num], [],
+                                {"Project[Status]": {num[:3]}}, set())
+    expect(not leaks and errors == ["1 canary containment pair(s)"],
+           f"T54-5 witness: number containing exempt, {len(leaks)} leak(s), {len(errors)} error(s)")
+
+    containing = f"prefix-{lab.lower()}"
+    stem = lab[:-1]
+    for witness, strings, witness_stems, exemptions, identifiers, hidden in (
+        ("casefolded containment", [lab, containing], [], approved, set(), (lab, containing)),
+        ("reverse containment", [lab, stem], [], {}, {lab}, (lab, stem)),
+        ("stem containment", [lab], [containing], approved, set(), (lab, containing)),
+        ("cross-scope containment", [lab, containing], [],
+         {"Project[Status]": {lab}, "ExceptionType[Label]": {containing}}, set(), (lab, containing)),
+    ):
+        leaks, errors = scan_corpus([(err, sv, " ".join(hidden))], strings, [], witness_stems,
+                                    exemptions, identifiers)
+        expect(not leaks and len(errors) == 1 and errors[0] == "1 canary containment pair(s)"
+               and all(value.casefold() not in errors[0].casefold() for value in (*hidden, sv)),
+               f"T54-5 witness: {witness}, {len(leaks)} leak(s), {len(errors)} error(s)")
+
+    overlap = f"{lab[6:]}-suffix"
+    for witness, records, strings, numbers, witness_stems, exemptions, want in (
+        ("stem inside exempt label", [(out, sv, j({"values": [lab]}))],
+         [lab], [], [stem], approved, []),
+        ("stem in stderr", [(err, sv, stem)], [lab], [], [stem], approved, [(stem, f"{err}:{sv}")]),
+        ("partial overlap eligible", [(out, sv, j({"values": ["SYNTH-ABCDE-SUFFIX"]}))],
+         ["SYNTH-ABCDE", "CDE-SUFFIX"], [], [], {"Project[Status]": {"SYNTH-ABCDE"}},
+         [("CDE-SUFFIX", f"{out}:{sv}")]),
+        ("partial overlap ineligible", [(err, sv, "SYNTH-ABCDE-SUFFIX")],
+         ["SYNTH-ABCDE", "CDE-SUFFIX"], [], [], {"Project[Status]": {"SYNTH-ABCDE"}},
+         [("SYNTH-ABCDE", f"{err}:{sv}"), ("CDE-SUFFIX", f"{err}:{sv}")]),
+        ("equal casefold", [(out, sv, j({"values": ["ALPHA"]}))],
+         ["Alpha", "ALPHA"], [], [], {"Project[Status]": {"Alpha"}}, [("ALPHA", f"{out}:{sv}")]),
+        ("overlapping exempt labels", [(out, sv, j({"values": [lab + "-suffix"]}))],
+         [lab, overlap], [], [], {"Project[Status]": {lab, overlap}}, []),
+        ("mixed eligibility", [(out, sv, j({"values": [lab]})), (err, sv, lab)],
+         [lab], [], [], approved, [(lab, f"{err}:{sv}")]),
+        ("split digits", [(out, sv, j({"values": [num[:3], lab, num[3:]]}))],
+         [lab], [num], [], approved, []),
+        ("joined digits", [(out, sv, j({"values": [lab, num]}))],
+         [lab], [num], [], approved, [(num, f"{out}:{sv}")]),
+    ):
+        leaks, errors = scan_corpus(records, strings, numbers, witness_stems, exemptions, set())
+        expect(set(leaks) == set(want) and not errors,
+               f"T54-5 witness: {witness}, {len(leaks)} leak(s), {len(errors)} error(s)")
+
     dec = f"{num}.50"  # json re-serializes the number as 123456.5: only the raw text keeps it
     leaks, errors = scan_corpus([(out, sv, f'{{"values": [{dec}]}}')], [lab], [dec], [], approved, set())
     expect(dec in {c for c, _ in leaks} and not errors,
@@ -1308,7 +1370,7 @@ def main() -> int:
         category_exempt, identifier_exempt = {}, identifier_canaries
         corpus = list(r.records)
     leaks, errors = scan_corpus(corpus, strings, numbers, stems, category_exempt, identifier_exempt)
-    expect(not errors, f"{len(errors)} eligible JSON source(s) did not parse")
+    expect(not errors, f"{len(errors)} corpus scan error(s)")
     expect(not leaks, leak_summary(leaks))
     print(f"exempt by design: {len(set().union(*category_exempt.values()))} category in {len(category_exempt)} "
           f"column(s), {len(identifier_exempt)} identifier")
