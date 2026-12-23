@@ -279,6 +279,60 @@ class AuditTests(test_parity.CheckCase):
         check(not any(set(f["members"]) & {"[Total Sales YTD]", "[Inner X PY]"} for f in find(r, "PARAMETERIZED_FAMILY")),
               "family members are not reported again as parameterized")
 
+    def test_copy_column_exact_shape(self):
+        self.append("tables/Sales.tmdl", """
+\tcolumn Flag
+\t\tdataType: boolean
+\t\tlineageTag: 20000000-0000-0000-0000-000000000050
+\t\tsummarizeBy: none
+\t\tsourceColumn: Flag
+
+\tcolumn 'Copy Paren' = ([Amount])
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000051
+\t\tsummarizeBy: none
+
+\tcolumn 'Copy Qual' = 'Sales'[Amount]
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000052
+\t\tsummarizeBy: none
+
+\tcolumn 'Copy Paren Qual' = ('Sales'[Amount])
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000053
+\t\tsummarizeBy: none
+
+\tcolumn 'Neg Amount' = -[Amount]
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000054
+\t\tsummarizeBy: none
+
+\tcolumn 'Pos Amount' = +[Amount]
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000055
+\t\tsummarizeBy: none
+
+\tcolumn 'Not Flag' = NOT [Flag]
+\t\tdataType: boolean
+\t\tlineageTag: 20000000-0000-0000-0000-000000000056
+\t\tsummarizeBy: none
+
+\tcolumn 'Neg Paren' = -([Amount])
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000057
+\t\tsummarizeBy: none
+
+\tcolumn 'Plus Zero' = [Amount] + 0
+\t\tdataType: double
+\t\tlineageTag: 20000000-0000-0000-0000-000000000058
+\t\tsummarizeBy: none
+""")
+        r = audit.run(self.ws, self.project)
+        got = {obj for rule, obj in rules_of(r) if rule == "COPY_COLUMN"}
+        # A-audit-5 signed/NOT forms are not pure copies.
+        self.assertEqual(got, {"'Sales'[Amount Copy]", "'Sales'[Copy Paren]",
+                               "'Sales'[Copy Qual]", "'Sales'[Copy Paren Qual]"})
+
     def test_static_design_rules(self):
         check = self.check
         r = audit.run(self.ws, self.project)
