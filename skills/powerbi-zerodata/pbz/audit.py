@@ -342,13 +342,13 @@ def _norm_steps(src: str) -> list[str] | None:
     steps, _result = mlineage.split_steps(src)
     if not steps:
         return None
-    names = {n.lower(): i for i, (n, _t) in enumerate(steps) if n}
+    names = {n: i for i, (n, _t) in enumerate(steps) if n}
     out = []
     for _n, toks in steps:
         words = []
         for t in toks:
             key = (t.value or t.text) if t.kind == "qident" else t.text
-            words.append(f"${names[key.lower()]}" if t.kind in ("ident", "qident") and key.lower() in names else t.text)
+            words.append(f"${names[key]}" if t.kind in ("ident", "qident") and key in names else t.text)
         out.append(" ".join(words))
     return out
 
