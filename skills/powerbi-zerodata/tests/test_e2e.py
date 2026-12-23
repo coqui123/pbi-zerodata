@@ -2,8 +2,12 @@
 
 Proves that the canaries planted in tests/fixture (listed in CANARIES.md) never appear in anything an
 agent can see: pbz stdout/stderr, the mirror (pbz-workspace/) and .pbz/ (policy, logs, push log, handoff).
-Two kinds of canary are visible by design and exempted explicitly: values of category columns (labels
-are readable in the mirror) and identifiers written into DAX (formulas are readable).
+Two kinds of canary are visible by design and exempted per occurrence, only where they belong: values of
+the category columns allowlisted in CANARIES.md `canary-exempt-columns`, inside the `values` lists of
+`pbz values` / `pbz describe` stdout and inside filter literals of mirror visual.json / page.json, each
+bound to its column (the verb's target, the filter's field / In column) and exempt only for that column; and
+identifiers written into DAX, inside the `dax` field of `pbz describe` stdout and inside formulas of the
+mirror's semantic-model TMDL. Any other occurrence (stderr, keys, other fields or files, .pbz/, synth) is a leak.
 
 Run: python tests/test_e2e.py     (opens a Desktop instance on a temp copy; several minutes)
 """
@@ -17,7 +21,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(SKILL, "pbz", "cli.py")
@@ -28,7 +31,7 @@ from pbz import dpapi  # noqa: E402
 from pbz.common import Workspace  # noqa: E402
 
 REQUIRED_BLOCKS = ("canary-strings", "canary-blob-strings", "canary-numbers",
-                   "canary-derived-numbers", "canary-request-strings", "canary-stems")
+                   "canary-derived-numbers", "canary-request-strings", "canary-stems", "canary-exempt-columns")
 
 
 def blocks(text: str | None = None) -> dict[str, list[str]]:
@@ -49,7 +52,7 @@ def blocks_witness(expect) -> None:
     the renamed block raises a bare KeyError at access, and CRLF parses to {}
     (the green fix adds the guards and CRLF tolerance; not done here)."""
     names = ["canary-strings", "canary-blob-strings", "canary-numbers",
-             "canary-derived-numbers", "canary-request-strings", "canary-stems"]
+             "canary-derived-numbers", "canary-request-strings", "canary-stems", "canary-exempt-columns"]
 
     def synth(empty=None, rename=None, eol="\n"):
         parts = []
@@ -69,7 +72,611 @@ def blocks_witness(expect) -> None:
                    f"T54-6 witness: {label} block must fail naming canary-stems, got {type(e).__name__}: {e}")
     got = blocks(synth(eol="\r\n"))
     expect(got == {n: [f"synthetic-{n}-value"] for n in names},
-           f"T54-6 witness: CRLF CANARIES variant must parse all six blocks, got {sorted(got)}")
+           f"T54-6 witness: CRLF CANARIES variant must parse all required blocks, got {sorted(got)}")
+
+
+_VISUAL_JSON = re.compile(r"(?:^|/)[^/]+\.Report/definition/pages/[^/]+/visuals/[^/]+/visual\.json$")
+_PAGE_JSON = re.compile(r"(?:^|/)[^/]+\.Report/definition/pages/[^/]+/page\.json$")
+_TMDL_META = re.compile(r"^[A-Za-z][A-Za-z0-9]*\s*:")
+
+
+class _Pairs(list):
+    """A JSON object as its (key, value) pairs, so duplicate keys are all scanned."""
+
+
+def _occurrences(needle: str, text: str) -> list[tuple[int, int]]:
+    """Overlapping case-insensitive occurrences, as offsets into text."""
+    return [(m.start(1), m.end(1)) for m in re.finditer(f"(?=({re.escape(needle)}))", text, re.I)]
+
+
+def _get(node, key):
+    """Value at key of a _Pairs object or index of a list; None if absent, duplicated or the wrong shape."""
+    if isinstance(node, _Pairs):
+        vals = [v for k, v in node if k == key]
+        return vals[0] if len(vals) == 1 else None
+    if isinstance(node, list) and isinstance(key, int) and 0 <= key < len(node):
+        return node[key]
+    return None
+
+
+def _dig(node, *keys):
+    for k in keys:
+        node = _get(node, k)
+    return node
+
+
+def _col(entity, prop) -> str | None:
+    return (f"{entity}[{prop}]" if isinstance(entity, str) and isinstance(prop, str) and entity and prop
+            and entity != _INVALID else None)
+
+
+def _column_key(target: str) -> str | None:
+    """'Table'[Column] or Table[Column] as Table[Column]; None if target is not a column reference."""
+    m = re.fullmatch(r"(?:'((?:[^']|'')+)'|([^'\[\]]+))\[([^\[\]]+)\]", target.strip())
+    return _col(m.group(1).replace("''", "'") if m.group(1) else m.group(2), m.group(3)) if m else None
+
+
+def _aliases(from_list) -> dict:
+    """Source alias -> Entity of a query's From list; an alias bound to two entities maps to None."""
+    out = {}
+    for item in from_list if isinstance(from_list, list) else []:
+        n, e = _get(item, "Name"), _get(item, "Entity")
+        if isinstance(n, str) and isinstance(e, str):
+            out[n] = e if out.get(n, e) == e else None
+    return out
+
+
+_INVALID = "<invalid binding>"  # a column binding that is present but unusable: never exempt, never restored
+
+
+def _bind(col, c):
+    """Combine an enclosing binding with a new one: absent (None) yields, invalid or conflicting is _INVALID."""
+    if col == _INVALID or c == _INVALID:
+        return _INVALID
+    if col is None or c is None or col == c:
+        return c if col is None else col
+    return _INVALID
+
+
+def _ref_entity(ref, aliases: dict):
+    """Table of a SourceRef: its Entity, or its Source via aliases. With both keys present the Source
+    must resolve to the same table as the Entity, else _INVALID (ambiguous binding)."""
+    ent = _get(ref, "Entity")
+    if not (isinstance(ref, _Pairs) and any(k == "Source" for k, _ in ref)):
+        return ent
+    src = _get(ref, "Source")
+    resolved = aliases.get(src) if isinstance(src, str) else None
+    if not any(k == "Entity" for k, _ in ref):
+        return resolved
+    return ent if isinstance(ent, str) and resolved == ent else _INVALID
+
+
+def _in_column(node, aliases: dict) -> str:
+    """Column of an In condition with exactly one expression (SourceRef Entity, Source via aliases, or
+    both agreeing); _INVALID when Expressions is missing, not exactly one, or its binding does not resolve."""
+    exprs = _get(node, "Expressions")
+    if not isinstance(exprs, list) or len(exprs) != 1:
+        return _INVALID
+    c = _dig(exprs, 0, "Column")
+    return _col(_ref_entity(_dig(c, "Expression", "SourceRef"), aliases), _get(c, "Property")) or _INVALID
+
+
+_FILTERCONFIG_HEAD = ("filterConfig", "filters", int, "filter", "Where", int, "Condition")
+_OBJECTS_HEAD = ("visual", "objects", str, int, "properties", "filter", "filter", "Where", int, "Condition")
+_LITERAL_TAIL = ("In", "Values", int, int, "Literal", "Value")
+
+
+def _seg(p, t) -> bool:
+    if t is int:
+        return isinstance(p, int) and not isinstance(p, bool)
+    return isinstance(p, str) if t is str else p == t
+
+
+def _filter_literal(path: tuple, heads: tuple) -> bool:
+    """path is exactly one of heads, then zero or more (And|Or)[i].Condition groups, then
+    In.Values[j][k].Literal.Value; no other intermediate segment is allowed."""
+    n = len(_LITERAL_TAIL)
+    for head in heads:
+        mid = path[len(head):len(path) - n]
+        if (len(path) >= len(head) + n and len(mid) % 3 == 0
+                and all(map(_seg, path, head)) and all(map(_seg, path[-n:], _LITERAL_TAIL))
+                and all(mid[i] in ("And", "Or") and _seg(mid[i + 1], int) and mid[i + 2] == "Condition"
+                        for i in range(0, len(mid), 3))):
+            return True
+    return False
+
+
+def _json_tokens(node, kind: str, label: str, path: tuple = (), col=None, aliases=None):
+    """(text, exemption kind, column) for every key, string leaf and scalar leaf of a parsed JSON source.
+
+    A mirror filter literal is bound to the column of its filterConfig filter `field` and of every
+    enclosing In condition's expression (alias resolved via the query's From). An In without exactly
+    one resolvable expression, an unresolvable field, or a conflict gives _INVALID, which no
+    descendant can restore."""
+    if isinstance(node, _Pairs):
+        sub = {}
+        if kind == "mirror":
+            if any(k == "From" for k, _ in node):
+                aliases = _aliases(_get(node, "From"))
+            if path[-1:] == ("In",):
+                col = _bind(col, _in_column(node, aliases or {}))
+            if len(path) >= 3 and path[0] == "filterConfig" and path[-2] == "filters" and isinstance(path[-1], int):
+                f = _dig(node, "field", "Column")
+                faliases = _aliases(_dig(node, "filter", "From"))  # the field's Source names the filter's From
+                fcol = _col(_ref_entity(_dig(f, "Expression", "SourceRef"), faliases), _get(f, "Property"))
+                has_field = any(k == "field" for k, _ in node)
+                sub["filter"] = _bind(col, fcol if fcol or not has_field else _INVALID)
+        for k, v in node:
+            yield k, None, None
+            yield from _json_tokens(v, kind, label, path + (k,), sub.get(k, col), aliases)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _json_tokens(v, kind, label, path + (i,), col, aliases)
+    elif isinstance(node, str):
+        if kind == "output-stdout":
+            if len(path) == 2 and path[0] == "values" and isinstance(path[1], int):
+                yield node, "category", col
+            elif label.split(":", 1)[0] == "describe" and path == ("dax",):
+                yield node, "identifier", None
+            else:
+                yield node, None, None
+        else:
+            heads = (_FILTERCONFIG_HEAD, _OBJECTS_HEAD) if _VISUAL_JSON.search(label) else (_FILTERCONFIG_HEAD,)
+            yield (node, "category", col) if _filter_literal(path, heads) else (node, None, None)
+    else:
+        yield json.dumps(node), None, None
+
+
+def _decl_eq(line: str) -> int | None:
+    """Offset just past the "=" of a measure / column declaration, outside its (quoted) name; None if absent."""
+    if not line.startswith("\t") or line.startswith("\t\t"):
+        return None  # a table member sits at exactly one tab; deeper lines are formula / property text
+    prefix = next((p for p in ("measure ", "column ") if line.startswith(p, 1)), None)
+    if prefix is None:
+        return None
+    i, n = 1 + len(prefix), len(line)
+    while i < n and line[i].isspace():
+        i += 1
+    start = i
+    if i < n and line[i] == "'":
+        i += 1
+        while True:
+            q = line.find("'", i)
+            if q < 0:
+                return None  # unclosed quoted name
+            if line.startswith("''", q):
+                i = q + 2
+                continue
+            if q == start + 1:
+                return None  # empty quoted name
+            i = q + 1
+            break
+    else:
+        while i < n and not line[i].isspace() and line[i] != "=":
+            i += 1
+        if i == start:
+            return None  # empty name
+    while i < n and line[i].isspace():
+        i += 1
+    return i + 1 if i < n and line[i] == "=" else None
+
+
+def _tmdl_spans(text: str) -> list[tuple[int, int, str, None]]:
+    """Offsets of the DAX formula text of measure / column declarations in a TMDL file."""
+    lines = text.split("\n")
+    starts = [0]
+    for ln in lines:
+        starts.append(starts[-1] + len(ln) + 1)
+    spans, i = [], 0
+    while i < len(lines):
+        eq = _decl_eq(lines[i])
+        if eq is None:  # not a declaration, or no "=" after its name: no formula span
+            i += 1
+            continue
+        expr = lines[i][eq:]
+        if expr.strip().startswith("```"):
+            body = eq + expr.index("```") + 3
+            same = lines[i].find("```", body)
+            if same >= 0:  # closing fence on the opening line: the formula ends there
+                spans.append((starts[i] + body, starts[i] + same, "identifier", None))
+                i += 1
+                continue
+            close = None  # search stops at the first non-blank line indented under 2 tabs
+            for j in range(i + 1, len(lines)):
+                if not lines[j].strip():
+                    continue
+                if not lines[j].startswith("\t\t"):
+                    break
+                if lines[j].strip().startswith("```"):
+                    close = j
+                    break
+            if close is None:  # unclosed fence: no formula span
+                i += 1
+                continue
+            spans.append((starts[i] + body, starts[close], "identifier", None))
+            i = close + 1
+        elif expr.strip():  # single line: the formula only, never its continuation lines
+            spans.append((starts[i] + eq, starts[i] + len(lines[i].rstrip("\r")), "identifier", None))
+            i += 1
+        else:  # unfenced multi-line: lines indented 3+ tabs (properties sit at 2) until one is not, or metadata
+            j = i + 1
+            while (j < len(lines) and lines[j].startswith("\t\t\t") and not lines[j].strip().startswith("annotation ")
+                   and not _TMDL_META.match(lines[j].strip())):
+                j += 1
+            if j > i + 1:
+                spans.append((starts[i + 1], starts[j - 1] + len(lines[j - 1].rstrip("\r")), "identifier", None))
+            i = j
+    return spans
+
+
+def _segments(kind: str, label: str, text: str):
+    """(text, exempt spans) pieces of one source; None if an eligible JSON source does not parse."""
+    verb, _, target = label.partition(":")
+    if (kind == "output-stdout" and verb in ("values", "describe")) or (
+            kind == "mirror" and (_VISUAL_JSON.search(label) or _PAGE_JSON.search(label))):
+        col = _column_key(target) if kind == "output-stdout" and target else None
+        try:  # tokens materialized inside: walking a too-deep tree raises RecursionError too
+            root = json.loads(text, object_pairs_hook=_Pairs)
+            return [(t, [(0, len(t), k, c)] if k else []) for t, k, c in _json_tokens(root, kind, label, col=col)]
+        except (ValueError, RecursionError):
+            return None
+    if kind == "mirror" and ".SemanticModel/definition/" in label and label.endswith(".tmdl"):
+        return [(text, _tmdl_spans(text))]
+    return [(text, [])]
+
+
+def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_exempt):
+    """Leaks as (canary, "kind:label") and errors naming malformed eligible JSON sources.
+
+    category_exempt maps a column ("Table[Column]") to its exempt strings: a category occurrence is
+    exempt only inside a span bound to that column. An identifier occurrence is exempt only inside an
+    identifier span; numbers are never exempt; a stem is exempt only inside an exempt string occurrence."""
+    leaks, errors = [], []
+    for kind, label, text in records:
+        src = f"{kind}:{label}"
+        segs = _segments(kind, label, text)
+        if segs is None:
+            errors.append(f"{src}: malformed or too deeply nested JSON, scanned without exemptions")
+            segs = [(text, [])]
+        views, joined, off = [], [], 0
+        for t, spans in segs:
+            ok = []
+            for s in strings:
+                for a, b in _occurrences(s, t):
+                    if any(sa <= a and b <= sb and (s in category_exempt.get(c, ()) if k == "category"
+                                                    else k == "identifier" and s in identifier_exempt)
+                           for sa, sb, k, c in spans):
+                        ok.append((a, b))
+                    else:
+                        leaks.append((s, src))
+            views.append((t, ok))
+            joined += [(a + off, b + off) for a, b in ok]
+            off += len(t) + 1
+        if len(segs) > 1:  # anti-splice: the tokens joined with NUL separators too
+            views.append(("\x00".join(t for t, _ in segs), joined))
+        for t in [text] + [t for t, _ in views]:  # numbers also on the raw text: re-serialized JSON numbers differ
+            leaks += [(n, src) for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", t)]
+        for t, ok in views:
+            leaks += [(st, src) for st in stems
+                      if any(not any(ea <= a and b <= eb for ea, eb in ok) for a, b in _occurrences(st, t))]
+    return leaks, errors
+
+
+def safe_exception_summary(exc: BaseException) -> str:
+    """The exception type name only: its message or traceback could quote a canary."""
+    return type(exc).__name__
+
+
+def safe_summary(obj) -> str:
+    """Shape only, for failure messages: a response's values and even its keys could carry a canary."""
+    if isinstance(obj, dict):
+        return f"dict keys={len(obj)}"
+    if isinstance(obj, (list, tuple, set)):
+        return f"{type(obj).__name__} len={len(obj)}"
+    return type(obj).__name__
+
+
+def leak_summary(leaks) -> str:
+    """Counts and source kinds only: never a canary or a source label."""
+    return (f"CANARY LEAK: {len(set(leaks))} canary/source pair(s) in "
+            f"{sorted({src.split(':', 1)[0] for _, src in leaks})}")
+
+
+def category_exemption(categories, class_of, strings, allowlist):
+    """(column -> exempt canary strings, stray count) from the category values per column label.
+
+    Only an allowlisted column classified "category" contributes; a canary in any other category
+    column counts as stray; a column of another class contributes nothing."""
+    by_column, stray = {}, 0
+    for lab, vals in categories.items():
+        t, c = lab[:lab.index("[")], lab[lab.index("[") + 1:-1]
+        if class_of(t, c) != "category":
+            continue
+        # the scanner matches case-insensitively inside a value: so does stray detection
+        folded = [v.casefold() for v in vals if isinstance(v, str)]
+        hits = {s for s in strings if any(s.casefold() in v for v in folded)}
+        if lab in allowlist:
+            by_column[lab] = hits
+        else:
+            stray += len(hits)
+    return by_column, stray
+
+
+def scan_witness(expect) -> None:
+    """T54-2 witness: synthetic values only. scan_corpus exempts a label / identifier only at its
+    permitted locations, and never exempts numbers, keys, stderr, .pbz/ or synth."""
+    lab, ident, sec, num = "SYNTH-LABEL-1", "SYNTH_NOCOL_9", "SYNTH-SECRET-7", "123456"
+    vis = "pbz-workspace/S.Report/definition/pages/P1/visuals/V1/visual.json"
+    page = "pbz-workspace/S.Report/definition/pages/P1/page.json"
+    bm = "pbz-workspace/S.Report/definition/bookmarks/B1.bookmark.json"
+    rep = "pbz-workspace/S.Report/definition/report.json"
+    tm = "pbz-workspace/S.SemanticModel/definition/tables/T.tmdl"
+    j = json.dumps
+    out, err, mir = "output-stdout", "output-stderr", "mirror"
+    sv, ev = "values:'Project'[Status]", "describe:'ExceptionType'[Label]"  # allowlisted targets
+
+    def ref(entity=None, source=None, prop="Status"):
+        sr = {"Entity": entity} if entity else {"Source": source}
+        return {"Column": {"Expression": {"SourceRef": sr}, "Property": prop}}
+
+    lit = [[{"Literal": {"Value": f"'{lab}'"}}]]
+
+    def where(exprs=None, values_key="Values", values=None):
+        cond = {values_key: lit if values is None else values}
+        if exprs is not None:
+            cond["Expressions"] = exprs
+        return [{"Condition": {"In": cond}}]
+
+    def fc(entity, prop, exprs=..., values_key="Values", values=None, filt="filter"):
+        """A filterConfig with one field-bound filter; exprs defaults to the agreeing alias expression,
+        None omits Expressions."""
+        exprs = [ref(source="s", prop=prop)] if exprs is ... else exprs
+        return {"filters": [{"name": "f", "field": ref(entity, prop=prop),
+                             filt: {"Version": 2, "From": [{"Name": "s", "Entity": entity, "Type": 0}],
+                                    "Where": where(exprs, values_key, values)}}]}
+
+    def nested(outer_exprs):  # an approved inner In filter inside the Values of an outer In
+        inner = {"filter": {"Version": 2, "From": [{"Name": "s", "Entity": "Project", "Type": 0}],
+                            "Where": where([ref(source="s", prop="Status")])}}
+        return {"filterConfig": fc("Project", "Status", outer_exprs, values=[[inner]])}
+
+    def dual(in_sr, field_sr=None, from_entity="Project"):  # explicit SourceRefs for the In and the field
+        def col(sr):
+            return {"Column": {"Expression": {"SourceRef": sr}, "Property": "Status"}}
+        filt = {"Version": 2, "From": [{"Name": "s", "Entity": from_entity, "Type": 0}],
+                "Where": where([col(in_sr)])}
+        return {"filterConfig": {"filters": [{"name": "f", "field": col(field_sr or {"Entity": "Project"}),
+                                              "filter": filt}]}}
+
+    both, both_zz = {"Entity": "Project", "Source": "s"}, {"Entity": "Project", "Source": "zz"}
+
+    def general(entity):  # a visual objects general filter whose In column is a From alias
+        q = {"Version": 2, "From": [{"Name": "e", "Entity": entity, "Type": 0}],
+             "Where": where([ref(source="e", prop="Label")])}
+        return {"visual": {"objects": {"general": [{"properties": {"filter": {"filter": q}}}]}}}
+
+    def compound(*ops, exprs=...):  # the approved In wrapped in ops[0][0].Condition.ops[1][0].Condition...
+        node = where([ref(source="s")] if exprs is ... else exprs)[0]
+        for op in reversed(ops):
+            node = {"Condition": {op: [node]}}
+        f = fc("Project", "Status")
+        f["filters"][0]["filter"]["Where"] = [node]
+        return {"filterConfig": f}
+
+    bare = {"Version": 2, "From": [{"Name": "s", "Entity": "Project", "Type": 0}],  # a valid Project[Status] In
+            "Where": where([ref(source="s")])}
+
+    cases = (  # (case, kind, label, text, canary, flagged)
+        ("label in stderr of values", err, sv, j({"values": [lab]}), lab, True),
+        ("label in stdout values list", out, sv, j({"values": [lab]}), lab, False),
+        ("label in stdout values of sensitive column", out, "values:'Person'[Name]", j({"values": [lab]}), lab, True),
+        ("label in stdout values without target", out, "values", j({"values": [lab]}), lab, True),
+        ("label in stdout values other field", out, sv, j({"note": lab}), lab, True),
+        ("label in stdout of another verb", out, "probe", j({"values": [lab]}), lab, True),
+        ("label in describe values list", out, ev, j({"values": [lab]}), lab, False),
+        ("label in describe of a table", out, "describe:ExceptionType", j({"values": [lab]}), lab, True),
+        ("label in describe other field", out, ev, j({"folder": lab}), lab, True),
+        ("label in describe dax", out, ev, j({"dax": lab}), lab, True),
+        ("label in nested values key", out, sv, j({"x": {"values": [lab]}}), lab, True),
+        ("label case variant in stderr", err, sv, lab.lower(), lab, True),
+        ("identifier in describe dax", out, "describe", j({"dax": f"SUM(T[{ident}])"}), ident, False),
+        ("identifier in describe folder", out, "describe", j({"folder": ident}), ident, True),
+        ("identifier in describe values list", out, "describe", j({"values": [ident]}), ident, True),
+        ("identifier in stderr", err, "describe", ident, ident, True),
+        ("label in page filter of approved column", mir, page, j({"filterConfig": fc("Project", "Status")}), lab, False),
+        ("label in page filter of sensitive column", mir, page, j({"filterConfig": fc("Person", "Name")}), lab, True),
+        ("label in page filter, In column agrees", mir, page,
+         j({"filterConfig": fc("Project", "Status", [ref(source="s", prop="Status")])}), lab, False),
+        ("label in page filter, In column conflicts", mir, page,
+         j({"filterConfig": fc("Project", "Status", [ref("Person", prop="Name")])}), lab, True),
+        ("label in page filter, In without Expressions", mir, page,
+         j({"filterConfig": fc("Project", "Status", None)}), lab, True),
+        ("label in page filter, In alias unresolved", mir, page,
+         j({"filterConfig": fc("Project", "Status", [ref(source="zz", prop="Status")])}), lab, True),
+        ("label in page filter, In with two expressions", mir, page,
+         j({"filterConfig": fc("Project", "Status", [ref(source="s", prop="Status")] * 2)}), lab, True),
+        ("label in page filter, In Entity and Source agree", mir, page, j(dual(both)), lab, False),
+        ("label in page filter, In Entity and Source conflict", mir, page, j(dual(both, from_entity="Person")),
+         lab, True),
+        ("label in page filter, In Entity with unresolved Source", mir, page, j(dual(both_zz)), lab, True),
+        ("label in page filter, field Entity and Source agree", mir, page, j(dual({"Entity": "Project"}, both)),
+         lab, False),
+        ("label in page filter, field Entity and Source conflict", mir, page,
+         j(dual({"Entity": "Project"}, both, from_entity="Person")), lab, True),
+        ("label in page filter, field Entity with unresolved Source", mir, page,
+         j(dual({"Entity": "Project"}, both_zz)), lab, True),
+        ("label in approved In nested under In with unresolved Source", mir, page,
+         j(nested([{"Column": {"Expression": {"SourceRef": both_zz}, "Property": "Status"}}])), lab, True),
+        ("label in page filter, field unresolvable", mir, page,
+         j({"filterConfig": {"filters": [dict(fc("Project", "Status")["filters"][0], field={"Column": {}})]}}),
+         lab, True),
+        # an In nested in another In's Values is not a recognized literal path, so every nested shape is flagged
+        ("label in approved In nested under approved In", mir, page, j(nested(...)), lab, True),
+        ("label in page filter under And", mir, page, j(compound("And")), lab, False),
+        ("label in page filter under And then Or", mir, page, j(compound("And", "Or")), lab, False),
+        ("label in page filter under Or, In alias unresolved", mir, page,
+         j(compound("Or", exprs=[ref(source="zz", prop="Status")])), lab, True),
+        ("label in page filter under Not", mir, page, j(compound("Not")), lab, True),
+        ("label in page filterConfig.metadata filter", mir, page, j({"filterConfig": {"metadata": {"filter": bare}}}),
+         lab, True),
+        ("label in visual filterConfig.metadata filter", mir, vis,
+         j({"filterConfig": {"metadata": {"filter": bare}}}), lab, True),
+        ("label in visual.metadata filter", mir, vis, j({"visual": {"metadata": {"filter": bare}}}), lab, True),
+        ("label in visual objects filter on page", mir, page, j(general("ExceptionType")), lab, True),
+        ("label in approved In nested under invalid In", mir, page, j(nested([ref(source="zz", prop="Status")])),
+         lab, True),
+        ("label in approved In nested under In without Expressions", mir, page, j(nested(None)), lab, True),
+        ("label in non-In condition Values", mir, page,
+         j({"filterConfig": {"filters": [{"filter": {"Where": [{"Condition": {"Not": {"Values": lit}}}]}}]}}),
+         lab, True),
+        ("label in In.metadata.Values", mir, page,
+         j({"filterConfig": {"filters": [{"filter": {"From": [{"Name": "s", "Entity": "Project", "Type": 0}],
+                                                     "Where": [{"Condition": {"In": {
+                                                         "Expressions": [ref(source="s")],
+                                                         "metadata": {"Values": lit}}}}]}}]}}), lab, True),
+        ("label in filter-shaped subtree without filter key", mir, page,
+         j({"filterConfig": fc("Project", "Status", filt="query")}), lab, True),
+        ("label in visual filter-shaped subtree without filter key", mir, vis,
+         j({"visual": {"q": {"Where": where([ref("Project")])}}}), lab, True),
+        ("label in visual filterConfig filter", mir, vis, j({"filterConfig": fc("Project", "Status")}), lab, False),
+        ("label in visual general filter, alias approved", mir, vis, j(general("ExceptionType")), lab, False),
+        ("label in visual general filter, alias sensitive", mir, vis, j(general("Person")), lab, True),
+        ("label in visual non-filter Literal.Value", mir, vis, j({"visual": {"q": {"Literal": {"Value": f"'{lab}'"}}}}),
+         lab, True),
+        ("label in filterConfig lowercase values list", mir, vis, j({"filterConfig": {"f": [{"values": [lab]}]}}),
+         lab, True),
+        ("label in filterConfig lowercase values key", mir, vis,
+         j({"filterConfig": fc("Project", "Status", values_key="values")}), lab, True),
+        ("label in filterConfig Literal outside Where", mir, page, j({"filterConfig": {"Literal": {"Value": lab}}}),
+         lab, True),
+        ("label in visual name", mir, vis, j({"name": lab}), lab, True),
+        ("label in values under visual name", mir, vis, j({"name": {"values": [lab]}}), lab, True),
+        ("label in bookmark values", mir, bm, j({"values": [lab]}), lab, True),
+        ("label in page outside filterConfig", mir, page, j({"visual": fc("Project", "Status")}), lab, True),
+        ("label in report.json", mir, rep, j({"filterConfig": fc("Project", "Status")}), lab, True),
+        ("label in page filter outside a .Report folder", mir, "pbz-workspace/definition/pages/P1/page.json",
+         j({"filterConfig": fc("Project", "Status")}), lab, True),
+        ("label in visual filter outside a .Report folder", mir,
+         "pbz-workspace/definition/pages/P1/visuals/V1/visual.json", j({"filterConfig": fc("Project", "Status")}),
+         lab, True),
+        ("identifier in single-line formula", mir, tm, f"table T\n\tmeasure M = x + {ident}\n\t\tformatString: 0\n",
+         ident, False),
+        ("identifier in annotation after formula", mir, tm, f"\tmeasure M = x\n\t\tannotation A = {ident}\n", ident, True),
+        ("identifier in displayFolder", mir, tm, f"\tmeasure M = x\n\t\tdisplayFolder: {ident}\n", ident, True),
+        ("identifier in table name", mir, tm, f"table {ident}\n", ident, True),
+        ("identifier in measure name", mir, tm, f"\tmeasure {ident} = x\n", ident, True),
+        ("identifier in fenced formula", mir, tm, f"\tmeasure M = ```\n\t\t\tSUM(T[{ident}])\n\t\t\t```\n", ident, False),
+        ("identifier after closing fence", mir, tm, f"\tmeasure M = ```\n\t\t\tx\n\t\t\t``` {ident}\n", ident, True),
+        ("identifier after fence metadata", mir, tm, f"\tmeasure M = ```\n\t\t\tx\n\t\t\t```\n\t\tdisplayFolder: {ident}\n",
+         ident, True),
+        ("identifier in unclosed fence", mir, tm, f"\tmeasure M = ```\n\t\t\t{ident}\n", ident, True),
+        ("identifier in displayFolder of unclosed fence before fenced measure", mir, tm,
+         f"\tmeasure A = ```\n\t\t\tx\n\t\tdisplayFolder: {ident}\n\tmeasure B = ```\n\t\t\ty\n\t\t\t```\n",
+         ident, True),
+        ("identifier as fenced measure name after unclosed fence", mir, tm,
+         f"\tmeasure A = ```\n\t\t\tx\n\tmeasure {ident} = ```\n\t\t\ty\n\t\t\t```\n", ident, True),
+        ("identifier in annotation after same-line fence", mir, tm,
+         f"\tmeasure A = ```x```\n\t\tannotation N = {ident}\n\tmeasure B = ```\n\t\t\ty\n\t\t\t```\n", ident, True),
+        ("identifier as column name after same-line fence", mir, tm,
+         f"\tcolumn A = ```x```\n\tcolumn {ident} = ```\n\t\t\ty\n\t\t\t```\n", ident, True),
+        ("identifier in same-line fenced formula", mir, tm, f"\tmeasure M = ```SUM(T[{ident}])```\n", ident, False),
+        ("identifier in multi-line formula", mir, tm, f"\tmeasure M =\n\t\t\tSUM(T[{ident}])\n\t\tformatString: 0\n",
+         ident, False),
+        ("identifier in multi-line metadata", mir, tm, f"\tmeasure M =\n\t\t\tx\n\t\tformatString: {ident}\n", ident, True),
+        ("identifier in property-level line after multi-line formula", mir, tm,
+         f"\tmeasure M =\n\t\t\tx\n\t\tchangedProperty = {ident}\n", ident, True),
+        ("identifier in TMDL outside the model", mir, "pbz-workspace/T.tmdl", f"\tmeasure M = {ident}\n", ident, True),
+        ("label in TMDL formula", mir, tm, f"\tmeasure M = \"{lab}\"\n", lab, True),
+        ("identifier in quoted measure name with =", mir, tm, f"\tmeasure 'M={ident}' = 0\n", ident, True),
+        ("identifier in quoted column name with =", mir, tm, f"\tcolumn 'C={ident}' = x\n", ident, True),
+        ("identifier after escaped quote in name", mir, tm, f"\tmeasure 'M''=x' = {ident}\n", ident, False),
+        ("identifier in measure without name", mir, tm, f"\tmeasure = {ident}\n", ident, True),
+        ("identifier in column without name", mir, tm, f"\tcolumn = {ident}\n", ident, True),
+        ("identifier in measure with empty quoted name", mir, tm, f"\tmeasure '' = {ident}\n", ident, True),
+        ("identifier in deep column line of partition source", mir, tm,
+         f"\tpartition P = m\n\t\tmode: import\n\t\tsource =\n\t\t\tlet\n\t\t\t\tcolumn x = {ident}\n", ident, True),
+        ("identifier in deep measure line of annotation", mir, tm,
+         f"\tmeasure M = x\n\t\tannotation A =\n\t\t\t\tmeasure Z = {ident}\n", ident, True),
+        ("identifier in measure at column zero", mir, tm, f"measure M = {ident}\n", ident, True),
+        ("label in values list and note", out, sv, j({"values": [lab], "note": lab}), lab, True),
+        ("label in JSON key", out, sv, j({"values": [], lab: 1}), lab, True),
+        ("label in key inside values list", out, sv, j({"values": [{lab: "x"}]}), lab, True),
+        ("label nested in values element", out, sv, j({"values": [{"x": lab}]}), lab, True),
+        ("label in shadowed duplicate key", out, sv, f'{{"note": "{lab}", "note": "x"}}', lab, True),
+        ("number as JSON number", out, sv, j({"values": [int(num)]}), num, True),
+        ("number in values list", out, sv, j({"values": [num]}), num, True),
+        ("secret in values list", out, sv, j({"values": [sec]}), sec, True),
+        ("secret stem in values list", out, sv, j({"values": [sec]}), "SYNTH-SECRET-", True),
+        ("label stem at eligible label", out, sv, j({"values": [lab]}), "SYNTH-LABEL-", False),
+        ("label stem alone in stderr", err, sv, "SYNTH-LABEL-", "SYNTH-LABEL-", True),
+        ("label in .pbz state", "pbz-state", ".pbz/handoff.json", j({"values": [lab]}), lab, True),
+        ("label in synth", "synth", "out/x.json", j({"values": [lab]}), lab, True),
+    )
+    stems = ["SYNTH-SECRET-", "SYNTH-LABEL-"]
+    approved = {"Project[Status]": {lab}, "ExceptionType[Label]": {lab}}
+    for case, kind, label, text, canary, want in cases:
+        leaks, errors = scan_corpus([(kind, label, text)], [lab, ident, sec], [num], stems, approved, {ident})
+        got = canary in {c for c, _ in leaks}
+        expect(got == want and not errors,
+               f"T54-2 witness: {case}: want {'flagged' if want else 'clean'}, got {'flagged' if got else 'clean'}"
+               f", {len(errors)} error(s)")
+    leaks, _ = scan_corpus([(err, "values", lab)], [lab], [], [], approved, set())
+    expect(leaks == [(lab, "output-stderr:values")], f"T54-2 witness: source label, {len(leaks)} leak(s)")
+    for kind, label in ((out, sv), (mir, vis)):
+        leaks, errors = scan_corpus([(kind, label, f'{{"values": ["{lab}"]')], [lab], [], [], approved, set())
+        expect(lab in {c for c, _ in leaks} and len(errors) == 1 and label in errors[0],
+               f"T54-2 witness: malformed {kind} JSON must be raw-scanned and reported, got {len(leaks)} leak(s),"
+               f" {len(errors)} error(s)")
+    long_lab = f"SYNTH-LABEL-{num}"
+    leaks, _ = scan_corpus([(out, sv, j({"values": [long_lab]}))], [long_lab], [num], [],
+                           {"Project[Status]": {long_lab}}, set())
+    got = {c for c, _ in leaks}
+    expect(num in got and long_lab not in got,
+           f"T54-2 witness: number inside an eligible label must leak, {len(got)} canary(ies) flagged")
+    dec = f"{num}.50"  # json re-serializes the number as 123456.5: only the raw text keeps it
+    leaks, errors = scan_corpus([(out, sv, f'{{"values": [{dec}]}}')], [lab], [dec], [], approved, set())
+    expect(dec in {c for c, _ in leaks} and not errors,
+           f"T54-2 witness: JSON number {dec} in eligible stdout must leak via the raw text, {len(leaks)} leak(s)")
+    # exception diagnostics: type name only, never the message
+    summary = safe_exception_summary(RuntimeError(f"boom {lab} SYNTH-LABEL-"))
+    expect(summary == "RuntimeError" and lab not in summary and "SYNTH-LABEL-" not in summary,
+           "T54-2 witness: exception summary must carry the type name only")
+    # diagnostics: counts and source kinds only
+    summary = leak_summary([(lab, f"{err}:{sv}"), ("SYNTH-LABEL-", f"{mir}:{vis}"), (lab, f"{err}:{sv}")])
+    expect(lab not in summary and "SYNTH-LABEL-" not in summary and vis not in summary and "Project" not in summary
+           and "2 canary/source pair(s)" in summary and err in summary and mir in summary,
+           "T54-2 witness: leak summary must carry counts and source kinds only")
+    # allowlist construction: only allowlisted category columns contribute, other category columns are stray
+    allow = ["Project[Status]", "ExceptionType[Label]"]
+    cats = {"Project[Status]": [lab, "Open", 3], "ExceptionType[Label]": [lab], "Other[Kind]": [lab, "x"],
+            "Person[Name]": [lab]}
+    classes = {("Person", "Name"): "sensitive"}
+    by_col, stray = category_exemption(cats, lambda t, c: classes.get((t, c), "category"), [lab, sec], allow)
+    expect(by_col == {"Project[Status]": {lab}, "ExceptionType[Label]": {lab}} and stray == 1,
+           f"T54-2 witness: category exemption, {len(by_col)} column(s), {stray} stray")
+    classes[("ExceptionType", "Label")] = "sensitive"
+    by_col, stray = category_exemption(cats, lambda t, c: classes.get((t, c), "category"), [lab, sec], allow)
+    expect(set(by_col) == {"Project[Status]"} and stray == 1,
+           f"T54-2 witness: sensitive approved column must contribute nothing, {len(by_col)} column(s), {stray} stray")
+    _, stray = category_exemption({"Other[Kind]": [lab.lower()], "Project[Status]": [lab.swapcase()]},
+                                  lambda t, c: "category", [lab, sec], allow)
+    expect(stray >= 1, f"T54-2 witness: case-variant canary in a non-allowlisted category column, {stray} stray")
+    # response diagnostics: shape only, never values or keys
+    res = {"x": lab, lab: 1, "scrubbed_text": f"{lab} SYNTH-LABEL-"}
+    for obj, want in ((res, "dict keys=3"), ([lab, lab], "list len=2"), ((lab,), "tuple len=1"), ({lab}, "set len=1"),
+                      (lab, "str")):
+        summary = f"memscrub: {safe_summary(obj)}"
+        expect(want in summary and lab not in summary and "SYNTH-LABEL-" not in summary,
+               "T54-2 witness: safe summary must carry the shape only")
+    # too deeply nested JSON: reported and raw-scanned, never an exception
+    deep = '{"values":[' + "[" * 3000 + f'"{lab}"' + "]" * 3000 + "]}"
+    try:
+        leaks, errors = scan_corpus([(out, sv, deep)], [lab], [], [], approved, set())
+        expect(lab in {c for c, _ in leaks} and len(errors) == 1,
+               f"T54-2 witness: deep JSON must be raw-scanned and reported, {len(leaks)} leak(s),"
+               f" {len(errors)} error(s)")
+    except Exception as e:
+        expect(False, f"T54-2 witness: deep JSON raised {safe_exception_summary(e)}")
 
 
 class Runner:
@@ -77,22 +684,26 @@ class Runner:
         self.ws = ws
         self.synth_root = os.path.join(os.path.dirname(private_root), "synth")  # keep `pbz synth` inside the temp dir
         self.env = {**os.environ, "PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root, "PYTHONUTF8": "1"}
-        self.outputs: list[str] = []
+        self.records: list[tuple[str, str, str]] = []  # (kind, verb or "verb:target", text)
         self.log: list[str] = []
 
     def pbz(self, *args, timeout=1800) -> dict:
+        # values / describe record their target, so scan_corpus binds a values list to its column
+        verb = f"{args[0]}:{args[1]}" if args[0] in ("values", "describe") and len(args) > 1 else args[0]
         try:
             p = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.ws, env=self.env,
                                capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             out = (e.output or b"").decode("utf-8", errors="replace")
             err = (e.stderr or b"").decode("utf-8", errors="replace")
-            self.outputs += [out, err]  # partial output is agent-visible too; the leak scan must see it
+            # partial output is agent-visible too; the leak scan must see it
+            self.records += [("output-stdout", verb, out), ("output-stderr", verb, err)]
             self.log.append(f"pbz {args[0]} -> TIMEOUT after {timeout}s")
             raise
         out = p.stdout.decode("utf-8", errors="replace")
         err = p.stderr.decode("utf-8", errors="replace")
-        self.outputs += [out, err]  # agent-visible; the request text itself is the agent's own words
+        # agent-visible; the request text itself is the agent's own words
+        self.records += [("output-stdout", verb, out), ("output-stderr", verb, err)]
         self.log.append(f"pbz {args[0]} -> rc {p.returncode}")
         try:
             return json.loads(out)
@@ -121,19 +732,24 @@ def close_desktop(r: Runner) -> None:
         kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
 
 
-def visible_text(r: Runner) -> str:
-    parts = list(r.outputs)
-    for base in (os.path.join(r.ws, "pbz-workspace"), os.path.join(r.ws, ".pbz"), r.synth_root):  # synth is agent-readable
+def corpus_sources(r: Runner) -> list[tuple[str, str, str]]:
+    """Everything an agent can see, as (kind, label, text): pbz output, mirror, .pbz/ and synth."""
+    out = list(r.records)
+    for kind, base, rel_to in (("mirror", os.path.join(r.ws, "pbz-workspace"), r.ws),
+                               ("pbz-state", os.path.join(r.ws, ".pbz"), r.ws),
+                               ("synth", r.synth_root, r.synth_root)):  # synth is agent-readable
         for cur, _d, files in os.walk(base):
             for f in files:
-                with open(os.path.join(cur, f), encoding="utf-8", errors="replace") as fh:
-                    parts.append(fh.read())
-    return "\n".join(parts)
+                path = os.path.join(cur, f)
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    out.append((kind, os.path.relpath(path, rel_to).replace(os.sep, "/"), fh.read()))
+    return out
 
 
 def main() -> int:
     witness_fails: list[str] = []
     blocks_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]
@@ -159,17 +775,17 @@ def main() -> int:
     try:
         expect(r.pbz("init").get("verb") == "init", "init")
         res = r.pbz("desktop", "open", "--wait", "480", timeout=900)
-        expect(res.get("open") and res.get("engine") == "READY", f"desktop open: {res}")
+        expect(res.get("open") and res.get("engine") == "READY", f"desktop open: {safe_summary(res)}")
         res = r.pbz("refresh")
-        expect(res.get("status") in ("PASS", "UNSUPPORTED"), f"refresh: {res}")
+        expect(res.get("status") in ("PASS", "UNSUPPORTED"), f"refresh: {safe_summary(res)}")
         res = r.pbz("index")
-        expect(res.get("verb") == "index", f"index: {res}")
+        expect(res.get("verb") == "index", f"index: {safe_summary(res)}")
         res = r.pbz("pull", "--force")
-        expect(res.get("classification") == "index", f"pull mode: {res}")
-        expect(not res.get("lossy_files"), f"lossy: {res.get('lossy_files')}")
+        expect(res.get("classification") == "index", f"pull mode: {safe_summary(res)}")
+        expect(not res.get("lossy_files"), f"lossy: {safe_summary(res.get('lossy_files'))}")
         ov = r.pbz("describe")
         tables = [t["table"] for t in ov.get("tables", [])]
-        expect({"Person", "Project", "Hours"} <= set(tables), f"overview: {tables}")
+        expect({"Person", "Project", "Hours"} <= set(tables), f"overview: {safe_summary(tables)}")
         for t in tables:
             r.pbz("describe", t)
             if t != "Notes":
@@ -177,11 +793,11 @@ def main() -> int:
         for m in ("[Total Hours]", "[Active Hours]", "[Canary Person Hours]", "[Broken Measure]"):
             r.pbz("describe", m)
         res = r.pbz("values", "'Project'[Status]")
-        expect(set(res.get("values", [])) >= {"Active", "Closed"}, f"category labels: {res}")
+        expect(set(res.get("values", [])) >= {"Active", "Closed"}, f"category labels: {safe_summary(res)}")
         res = r.pbz("values", "'Person'[Name]")
-        expect("values" not in res and res.get("class") == "sensitive", f"sensitive column listed: {res}")
+        expect("values" not in res and res.get("class") == "sensitive", f"sensitive column listed: {safe_summary(res)}")
         res = r.pbz("health")
-        expect(any(e.get("name") == "Broken Measure" for e in res.get("errors", [])), f"health: {res}")
+        expect(any(e.get("name") == "Broken Measure" for e in res.get("errors", [])), f"health: {safe_summary(res)}")
         spec = {"checks": [
             {"id": "nb", "kind": "nonblank", "expr": "[Total Hours]"},
             {"id": "eq", "kind": "equal", "left": "[Total Hours]", "right": "SUM('Hours'[Hours])", "by": ["'Person'[Name]"]},
@@ -197,45 +813,45 @@ def main() -> int:
         ]}
         res = r.pbz("check", json.dumps(spec))
         st = {x.get("id"): x.get("status") for x in res.get("results", [])}
-        expect(st.get("nb") == "PASS", f"nonblank: {st}")
-        expect(st.get("eq") == "PASS", f"equal by person: {st}")
-        expect(st.get("df") == "PASS", f"differs: {st}")
-        expect(st.get("pk") == "PASS", f"unique: {st}")
-        expect(st.get("fk") == "FAIL", f"planted orphans: {st}")
-        expect(st.get("bk") == "FAIL", f"planted blank key: {st}")
-        expect(st.get("fi") == "PASS", f"island table filter: {st}")
-        expect(st.get("cmp") == "ERROR", f"compiles: {st}")
-        expect(st.get("err") == "ERROR" and st.get("conv") == "ERROR", f"forced errors: {st}")
+        expect(st.get("nb") == "PASS", f"nonblank: {safe_summary(st)}")
+        expect(st.get("eq") == "PASS", f"equal by person: {safe_summary(st)}")
+        expect(st.get("df") == "PASS", f"differs: {safe_summary(st)}")
+        expect(st.get("pk") == "PASS", f"unique: {safe_summary(st)}")
+        expect(st.get("fk") == "FAIL", f"planted orphans: {safe_summary(st)}")
+        expect(st.get("bk") == "FAIL", f"planted blank key: {safe_summary(st)}")
+        expect(st.get("fi") == "PASS", f"island table filter: {safe_summary(st)}")
+        expect(st.get("cmp") == "ERROR", f"compiles: {safe_summary(st)}")
+        expect(st.get("err") == "ERROR" and st.get("conv") == "ERROR", f"forced errors: {safe_summary(st)}")
         q = {"queries": [{"id": "by-person", "keys": ["'Person'[Name]"],
                           "dax": "EVALUATE SUMMARIZECOLUMNS('Person'[Name], \"h\", [Total Hours])"}]}
         expect(r.pbz("snapshot", "save", "base", "--spec", json.dumps(q)).get("verb") == "snapshot-save", "snapshot save")
         res = r.pbz("snapshot", "compare", "base")
-        expect([x.get("result") for x in res.get("queries", [])] == ["SAME"], f"snapshot compare: {res}")
+        expect([x.get("result") for x in res.get("queries", [])] == ["SAME"], f"snapshot compare: {safe_summary(res)}")
         res = r.pbz("smoke")
-        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke: {res}")
+        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke: {safe_summary(res)}")
         # parity verbs (metadata only): usage states, engine cross-check, lineage, cleanup, BPA, docs
         res = r.pbz("unused")
-        expect(res.get("verb") == "unused" and res.get("analysis") == "complete", f"unused: {res}")
+        expect(res.get("verb") == "unused" and res.get("analysis") == "complete", f"unused: {safe_summary(res)}")
         res = r.pbz("unused", "--verify-engine")
         expect(res.get("result") in ("MATCH", "DIFF") and res.get("edges", {}).get("engine", 0) > 0
-               and not res.get("engine_only"), f"verify-engine: {res}")
+               and not res.get("engine_only"), f"verify-engine: {safe_summary(res)}")
         for args in (("unused", "--all", "--impact"), ("unused", "--remove", "--dry-run"), ("lineage", "[Total Hours]"),
                      ("lineage", "[Canary Person Hours]", "--up"), ("suggest",), ("m-lineage",), ("bpa",),
                      ("bpa", "model", "--labels", "measure-killer"), ("similar",), ("changes",), ("changes", "--list"),
                      ("docs", "--dax"), ("docs", "--format", "html", "--dax"), ("docs", "--format", "json")):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args)}: {res}")
+            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
         for args in (("status",), ("layout",), ("layout", "--page", "Canary Page"), ("format",), ("repair", "--dry-run"),
                      ("bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run")):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args)}: {res}")
+            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
         # authoring verbs: their output must pass the staged validation (TOM + Microsoft's PBIR validator)
         res = r.pbz("new", "measure-table", "E2E Measures")
-        expect(res.get("verb") == "new", f"new measure-table: {res}")
+        expect(res.get("verb") == "new", f"new measure-table: {safe_summary(res)}")
         res = r.pbz("move", "measure", "Active Hours", "--to", "E2E Measures")
-        expect(res.get("verb") == "move", f"move measure: {res}")
+        expect(res.get("verb") == "move", f"move measure: {safe_summary(res)}")
         res = r.pbz("add", "page", "E2E Page")
-        expect(res.get("verb") == "add", f"add page: {res}")
+        expect(res.get("verb") == "add", f"add page: {safe_summary(res)}")
         made = {}
         for vargs in (("card", "--field", "[Total Hours]", "--title", "Hours"),
                       ("clusteredColumnChart", "--field", "'Project'[Status]", "--field", "[Total Hours]"),
@@ -245,7 +861,8 @@ def main() -> int:
                       ("gauge", "--field", "[Total Hours]"), ("cardVisual", "--field", "[Active Hours]"),
                       ("actionButton",)):
             res = r.pbz("add", "visual", vargs[0], "--page", "E2E Page", *vargs[1:])
-            expect(res.get("verb") == "add" and res.get("placement") == "free_spot", f"add visual {vargs[0]}: {res}")
+            expect(res.get("verb") == "add" and res.get("placement") == "free_spot",
+                   f"add visual {vargs[0]}: {safe_summary(res)}")
             made[vargs[0]] = res.get("id", "?")
         # images: a staged PNG on the canvas, in an image visual and on a button; push installs the file
         from test_images import png
@@ -254,14 +871,14 @@ def main() -> int:
             f.write(png(240, 80))
         res = r.pbz("image", "add", logo)
         img = res.get("item", "?")
-        expect(res.get("result") == "STAGED", f"image add: {res}")
+        expect(res.get("result") == "STAGED", f"image add: {safe_summary(res)}")
         for args in (("style", "E2E Page", "--canvas", "--set", f"background.image={img}", "--set", "background.scaling=fit",
                       "--set", "wallpaper.color=#F3F2F1"),
                      ("add", "visual", "image", "--page", "E2E Page", "--image", img, "--alt", "E2E logo"),
                      ("style", "E2E Page", made["actionButton"], "--state", "default", "--set", f"fill.image={img}"),
                      ("image", "list")):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args)}: {res}")
+            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
         # pages, filters, interactions and links: Microsoft's validator checks them on push, Desktop on reopen
         for args in (("add", "page", "E2E Tip", "--tooltip"),
                      ("add", "page", "E2E Detail", "--drillthrough", "'Project'[Status]"),
@@ -295,7 +912,7 @@ def main() -> int:
                      ("consolidate", "families"),
                      ("consumers", "discover", ws_dir)):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args)}: {res}")
+            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
         for args in (("style", "E2E Page", "--type", "clusteredColumnChart", "--set", "labels.show=true",
                       "--set", "title.text=Hours by status", "--set", "dataPoint.fill=theme:2:-25",
                       "--set", "legend.position=Top"),
@@ -304,7 +921,8 @@ def main() -> int:
                      ("style", "--list", "--type", "kpi")):
             res = r.pbz(*args)
             expect(res.get("verb") == "style" and res.get("ok") is not False
-                   and (res.get("changed") or res.get("action") == "list"), f"{' '.join(args)}: {res}")
+                   and (res.get("changed") or res.get("action") == "list"),
+                   f"{' '.join(args[:2])}: {safe_summary(res)}")
         for args in (("culture", "add", "fr-FR"), ("translate", "fr-FR", "Hours", "--caption", "Heures"),
                      ("translate", "fr-FR", "[Total Hours]", "--caption", "Heures totales"),
                      ("perspective", "add", "E2E View"), ("perspective", "include", "E2E View", "Project", "[Total Hours]"),
@@ -313,28 +931,31 @@ def main() -> int:
                      ("consumers", "add", "--object", "[Active Hours]", "--label", "E2E pack"), ("consumers", "list"),
                      ("visual", "list"), ("visual", "roles", "kpi")):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args)}: {res}")
+            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
         res = r.pbz("unused", "--all")
         ah = next((o for o in res.get("objects", []) if o.get("name") == "Active Hours"), {})
         expect(res.get("scope", {}).get("consumers") and ah.get("state") in ("used", "used_external"),
-               f"unused with a registered consumer: {ah} {res.get('scope')}")
+               f"unused with a registered consumer: {safe_summary(ah)} {safe_summary(res.get('scope'))}")
         res = r.pbz("validate")
-        expect(not [f for f in res.get("findings", []) if f.get("severity") == "error"], f"validate after authoring: {res}")
+        expect(not [f for f in res.get("findings", []) if f.get("severity") == "error"],
+               f"validate after authoring: {safe_summary(res)}")
         tdir = os.path.join(ws_dir, "pbz-workspace", "Canary.SemanticModel", "definition", "tables")
         with open(os.path.join(tdir, "Hours.tmdl"), "a", encoding="utf-8", newline="") as f:
             f.write("\n\tmeasure 'E2E Added' = [Total Hours] * 2\n\t\tformatString: 0\n")
         expect(r.pbz("push").get("result") == "DESKTOP_OPEN", "push with Desktop open not refused")
         close_desktop(r)
         res = r.pbz("push")
-        expect(res.get("result") == "PUSHED", f"push: {res}")
-        expect(img in (res.get("images_installed") or []), f"push did not install the image: {res.get('images_installed')}")
+        expect(res.get("result") == "PUSHED", f"push: {safe_summary(res)}")
+        expect(img in (res.get("images_installed") or []),
+               f"push did not install the image: {safe_summary(res.get('images_installed'))}")
         # Desktop must open the authored report (new page types, filters, links, formatting, images) cleanly
         res = r.pbz("desktop", "open", "--wait", "480", timeout=900)
-        expect(res.get("open") and res.get("engine") == "READY", f"desktop reopen after authoring: {res}")
+        expect(res.get("open") and res.get("engine") == "READY", f"desktop reopen after authoring: {safe_summary(res)}")
         res = r.pbz("health")
-        expect(res.get("verb") == "health" and res.get("ok") is not False, f"health after authoring: {res}")
+        expect(res.get("verb") == "health" and res.get("ok") is not False,
+               f"health after authoring: {safe_summary(res)}")
         res = r.pbz("smoke", "--page", "E2E Page")
-        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke on the authored page: {res}")
+        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke on the authored page: {safe_summary(res)}")
         close_desktop(r)
         expect(r.pbz("handoff").get("verb") == "handoff", "handoff")
         memdir = os.path.join(tmp, "memory")
@@ -348,19 +969,23 @@ def main() -> int:
         with open(os.path.join(memdir, "note.md"), "w", encoding="utf-8") as f:
             f.write(f"Owner {person} logged {hours_value} hours; 42% blank; cost $1,234; contact {email}.\n")
         res = r.pbz("memscrub", "--dir", memdir, "--show", "note.md")
-        expect(res.get("error") == "HUMAN_ONLY" and "scrubbed_text" not in res, f"memscrub: {res}")
-    except Exception:
-        scenario_error = traceback.format_exc()
+        expect(res.get("error") == "HUMAN_ONLY" and "scrubbed_text" not in res, f"memscrub: {safe_summary(res)}")
+    except Exception as e:  # type only: a message or traceback could quote a canary
+        scenario_error = safe_exception_summary(e)
     finally:
         try:
             close_desktop(r)
-        except Exception:
-            fails.append(f"cleanup failed: {traceback.format_exc(limit=3)}")
+        except Exception as e:
+            fails.append(f"cleanup failed: {safe_exception_summary(e)}")
 
     if scenario_error is not None:
-        fails.append("the scenario raised an exception; its traceback is printed below")
-    # exemptions: labels of columns pbz itself treats as categories (readable by design), and
-    # identifiers written into DAX. Personal / ID columns must never be exempt.
+        fails.append("the scenario raised an exception; its type is printed below")
+    # exemptions: labels of the allowlisted category columns (readable by design), and identifiers
+    # written into DAX, each only at its permitted locations (scan_corpus). Personal / ID columns
+    # must never be exempt. Exempt values are never printed.
+    allowlist = b["canary-exempt-columns"]
+    expect(len(allowlist) == 2 and set(allowlist) == {"Project[Status]", "ExceptionType[Label]"},
+           f"canary-exempt-columns must list exactly the 2 approved columns, got {len(allowlist)} line(s)")
     try:
         from pbz import policy as policy_mod, tmdl as tmdl_mod
         from pbz.classify import Classifier
@@ -369,32 +994,26 @@ def main() -> int:
         clf = Classifier(tmdl_mod.load_model(os.path.join(ws_dir, "Canary.SemanticModel", "definition")), ws.private,
                          policy_mod.load(ws))
         raw = dpapi.read_protected(os.path.join(ws.private, "categories.bin"))
-        category_values = set()
-        for lab, vals in (json.loads(raw) if raw else {}).items():
-            t, c = lab[:lab.index("[")], lab[lab.index("[") + 1:-1]
-            if clf.column_class(t, c) == "category":
-                category_values |= {v for v in vals if isinstance(v, str)}
-        exempt = identifier_canaries | {s for s in strings if s in category_values}
+        category_exempt, stray = category_exemption(json.loads(raw) if raw else {}, clf.column_class, strings,
+                                                    allowlist)
+        expect(not stray, f"{stray} canary value(s) in category columns outside canary-exempt-columns")
+        identifier_exempt = identifier_canaries
         sensitive_cols = ["Person[Name]", "Person[Email]", "Project[Title]", "ExceptionType[Code]", "Hours[Person]"]
         expect(all(clf.column_class(*[x.rstrip("]") for x in s.split("[")]) == "sensitive" for s in sensitive_cols),
                "a personal / ID column is not classified sensitive")
-        text = visible_text(r)
-    except Exception:
-        fails.append(f"exemption construction failed: {traceback.format_exc(limit=3)}")
-        exempt = identifier_canaries
-        text = "\n".join(r.outputs)
-    scan = text
-    for e in sorted(exempt, key=len, reverse=True):
-        scan = scan.replace(e, "")
-    leaks = [s for s in strings if s not in exempt and s.lower() in scan.lower()]
-    leaks += [n for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", scan)]
-    leaks += [s for s in stems if s.lower() in scan.lower()]
-    expect(not leaks, f"CANARY LEAK: {sorted(set(leaks))}")
-    print("exempt (by design):", sorted(exempt))
+        corpus = corpus_sources(r)
+    except Exception as e:  # type only: a traceback could quote a canary
+        fails.append(f"exemption construction failed: {safe_exception_summary(e)}")
+        category_exempt, identifier_exempt = {}, identifier_canaries
+        corpus = list(r.records)
+    leaks, errors = scan_corpus(corpus, strings, numbers, stems, category_exempt, identifier_exempt)
+    expect(not errors, f"{len(errors)} eligible JSON source(s) did not parse")
+    expect(not leaks, leak_summary(leaks))
+    print(f"exempt by design: {len(set().union(*category_exempt.values()))} category in {len(category_exempt)} "
+          f"column(s), {len(identifier_exempt)} identifier")
     print("steps:", "; ".join(r.log))
     if scenario_error is not None:
-        print("scenario exception:")
-        print(scenario_error)
+        print("scenario exception:", scenario_error)
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")

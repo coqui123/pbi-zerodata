@@ -8,13 +8,14 @@ FIXTURE = Path(__file__).resolve().parent / 'fixture'
 _REQUIRED_SECTIONS = (
     'canary-strings', 'canary-blob-strings', 'canary-request-strings',
     'canary-stems', 'canary-numbers', 'canary-derived-numbers',
+    'canary-exempt-columns',
 )
 
 
 def load_canaries(text: str | None = None) -> dict[str, list[str]]:
     """Load and validate the canary fixture (R05-3).
 
-    Exactly the six required sections, no duplicates, none empty, no
+    Exactly the seven required sections, no duplicates, none empty, no
     unknown canary-* section, no duplicate lines within a section, and the
     numeric sections in their declared formats. Errors name the section,
     rule and line index only, never a canary value.
@@ -69,6 +70,10 @@ def load_canaries(text: str | None = None) -> dict[str, list[str]]:
             raise ValueError(
                 f'canary fixture: section canary-derived-numbers line '
                 f'{index} is not a derived number')
+    if blocks['canary-exempt-columns'] != ['Project[Status]', 'ExceptionType[Label]']:
+        raise ValueError(
+            'canary fixture: section canary-exempt-columns must list exactly '
+            'the two approved columns')
     return blocks
 
 
