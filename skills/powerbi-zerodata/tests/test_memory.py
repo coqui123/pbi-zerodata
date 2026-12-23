@@ -559,8 +559,33 @@ def test_offline(tmp: Path) -> None:
         expect("mid-run edit: load() reports the saved result stale",
                loaded and loaded.get("stale") is True, loaded)
         write_policy(ws, {"disclosure": "strict"})
-        memory.run(ws, project)
+        strict_out = memory.run(ws, project)
         expect("wrapper: strict policy -> strict request", calls[-1][1].get("disclosure") == "strict", calls[-1][1])
+
+        def without_bands(node):
+            if isinstance(node, dict):
+                return {k: without_bands(v) for k, v in node.items() if k not in ("size_band", "share_band")}
+            if isinstance(node, list):
+                return [without_bands(v) for v in node]
+            return node
+
+        expected_body = without_bands(FAKE_CLOSED)
+        expect("wrapper strict: stripping bands changes the closed body", expected_body != FAKE_CLOSED)
+        expect("wrapper strict: returns the closed body with every band stripped",
+               strict_out == {"verb": "memory", "project": project.name, **expected_body,
+                              "saved": ".pbz/memory.json"}, strict_out)
+        expect("wrapper strict: bad_bands finds no invalid band in the returned result", not bad_bands(strict_out),
+               bad_bands(strict_out))
+        strict_doc = json.loads(saved_path.read_text("utf-8"))
+        expect("saved file strict: records strict disclosure", strict_doc.get("disclosure") == "strict",
+               strict_doc.get("disclosure"))
+        expect("saved file strict: holds the closed body with every band stripped",
+               {k: strict_doc.get(k) for k in expected_body} == expected_body, strict_doc)
+        expect("saved file strict: keys are exactly the band-free body plus saved metadata",
+               set(strict_doc) == set(expected_body) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"},
+               sorted(strict_doc))
+        expect("saved file strict: bad_bands finds no invalid band in the saved file", not bad_bands(strict_doc),
+               bad_bands(strict_doc))
         # Round 17: present unusable policy fails closed at load (REFUSED), not silent strict.
         write_policy(ws, {"disclosure": "loose"})
         n_calls, saved_before, probes_before = len(calls), saved_path.read_bytes(), probes_used(ws)
