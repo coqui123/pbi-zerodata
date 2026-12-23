@@ -26,6 +26,25 @@ def lit(v: str) -> dict:
     return {"expr": {"Literal": {"Value": v}}}
 
 
+_MISSING = object()
+
+
+def dig(obj, *keys):
+    """Walk dict keys and list/tuple int indexes; _MISSING on a missing key, bad index or type mismatch."""
+    for k in keys:
+        if isinstance(obj, dict):
+            try:
+                obj = obj[k]
+            except (KeyError, TypeError):
+                return _MISSING
+        elif (isinstance(obj, (list, tuple)) and isinstance(k, int) and not isinstance(k, bool)
+              and 0 <= k < len(obj)):
+            obj = obj[k]
+        else:
+            return _MISSING
+    return obj
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -60,48 +79,76 @@ def main() -> int:
         "title.text=Sales by segment", "title.fontSize=14", "labels.show=on", "labels.labelDisplayUnits=thousands",
         "labels.labelPrecision=1", "legend.position=top", "dataPoint.fill=theme:2:-25", "container.background.color=#fff",
         "categoryAxis.fontFamily=Segoe UI", "title.alignment=Center"])
-    check(len(r["changed"]) == 1 and len(r["changed"][0]["changes"]) == 10, f"set: {r}")
+    check(isinstance(dig(r, "changed"), list) and len(r["changed"]) == 1
+          and isinstance(dig(r, "changed", 0, "changes"), list) and len(r["changed"][0]["changes"]) == 10, f"set: {r}")
     v = load(ch)
-    check(v["visualContainerObjects"]["title"][0]["properties"]["text"] == lit("'Sales by segment'"), "title text")
-    check(v["visualContainerObjects"]["title"][0]["properties"]["fontSize"] == lit("14D"), "font size")
-    check(v["visualContainerObjects"]["title"][0]["properties"]["alignment"] == lit("'center'"), "alignment")
-    check(v["objects"]["labels"][0]["properties"]["show"] == lit("true"), "bool")
-    check(v["objects"]["labels"][0]["properties"]["labelDisplayUnits"] == lit("1000D"), "display units")
-    check(v["objects"]["labels"][0]["properties"]["labelPrecision"] == lit("1L"), "integer")
-    check(v["objects"]["legend"][0]["properties"]["position"] == lit("'Top'"), "enum member case")
-    check(v["objects"]["dataPoint"][0]["properties"]["fill"] ==
+    check(dig(v, "visualContainerObjects", "title", 0, "properties", "text") == lit("'Sales by segment'"), "title text")
+    check(dig(v, "visualContainerObjects", "title", 0, "properties", "fontSize") == lit("14D"), "font size")
+    check(dig(v, "visualContainerObjects", "title", 0, "properties", "alignment") == lit("'center'"), "alignment")
+    check(dig(v, "objects", "labels", 0, "properties", "show") == lit("true"), "bool")
+    check(dig(v, "objects", "labels", 0, "properties", "labelDisplayUnits") == lit("1000D"), "display units")
+    check(dig(v, "objects", "labels", 0, "properties", "labelPrecision") == lit("1L"), "integer")
+    check(dig(v, "objects", "legend", 0, "properties", "position") == lit("'Top'"), "enum member case")
+    check(dig(v, "objects", "dataPoint", 0, "properties", "fill") ==
           {"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": 2, "Percent": -0.25}}}}}, "theme color shade")
-    check(v["visualContainerObjects"]["background"][0]["properties"]["color"] == {"solid": {"color": lit("'#FFFFFF'")}},
+    check(dig(v, "visualContainerObjects", "background", 0, "properties", "color") == {"solid": {"color": lit("'#FFFFFF'")}},
           "background resolves to the container, hex normalized")
+    check(dig(v, "objects", "categoryAxis", 0, "properties", "fontFamily") == lit("'Segoe UI'"), "category axis font family")
 
     # ---------------------------------------------------------------- selectors
     style.run(ws, project, pg, ch["id"], sets=["dataPoint.fill=#118DFF"], series="[Total Sales]")
-    entries = load(ch)["objects"]["dataPoint"]
-    check(len(entries) == 2 and entries[1]["selector"] == {"metadata": "Sales.Total Sales"}, f"series selector: {entries}")
+    entries = dig(load(ch), "objects", "dataPoint")
+    check(isinstance(entries, list) and len(entries) == 2
+          and dig(entries, 1, "selector") == {"metadata": "Sales.Total Sales"}, f"series selector: {entries}")
     style.run(ws, project, pg, btn["id"], sets=["fill.fillColor=#333333"], state="hover")
-    check(load(btn)["objects"]["fill"][0]["selector"] == {"id": "hover"}, "state selector")
+    check(dig(load(btn), "objects", "fill", 0, "selector") == {"id": "hover"}, "state selector")
     refused(style.run, ws, project, pg, btn["id"], sets=["fill.fillColor=#333333"], state="dancing", code="BAD_REQUEST")
     refused(style.run, ws, project, pg, ch["id"], sets=["dataPoint.fill=#111111"], series="[Ship Sales]", code="NOT_FOUND")
     style.run(ws, project, pg, ch["id"], sets=["dataPoint.fill=measure:[Total Sales]"], series="[Total Sales]")
-    check(load(ch)["objects"]["dataPoint"][1]["properties"]["fill"]["solid"]["color"]["expr"]["Measure"]["Property"] == "Total Sales",
+    entries = dig(load(ch), "objects", "dataPoint")
+    check(isinstance(entries, list) and len(entries) == 2, f"second series write changed the entry count: {entries}")
+    check(dig(entries, 1, "properties", "fill", "solid", "color", "expr", "Measure", "Property") == "Total Sales",
           "field value color")
 
     # ---------------------------------------------------------------- show, unset, bulk
-    rows = style.run(ws, project, pg, ch["id"], show=True)["formatting"][0]["properties"]
+    rows = dig(style.run(ws, project, pg, ch["id"], show=True), "formatting", 0, "properties")
+    if not isinstance(rows, list) or not all(isinstance(row, str) for row in rows):
+        check(False, f"show rows are not a list of strings: {rows}")
+        rows = [row for row in rows if isinstance(row, str)] if isinstance(rows, list) else []
     check({"labels.show = true", "labels.labelDisplayUnits = 1000", "container.title.text = Sales by segment",
            "dataPoint.fill = theme:2:-0.25", "dataPoint.fill [metadata=Sales.Total Sales] = measure:[Total Sales]"} <= set(rows),
           f"show: {rows}")
     r = style.run(ws, project, pg, ch["id"], unsets=["labels.show", "labels.labelDisplayUnits", "labels.labelPrecision",
                                                      "container.background.color"])
+    check(dig(r, "verb") == "style" and isinstance(dig(r, "changed"), list) and len(r["changed"]) == 1
+          and dig(r, "changed", 0, "changes") == ["-labels.show", "-labels.labelDisplayUnits", "-labels.labelPrecision",
+                                                  "-container.background.color"],
+          f"unsets result does not report the four removals on one visual: {r}")
     v = load(ch)
-    check("labels" not in v["objects"] and "background" not in v["visualContainerObjects"], f"unset cleanup: {v.get('objects')}")
+    check(isinstance(dig(v, "objects"), dict) and "labels" not in v["objects"]
+          and isinstance(dig(v, "visualContainerObjects"), dict) and "background" not in v["visualContainerObjects"],
+          f"unset cleanup: {dig(v, 'objects')}")
     r = style.run(ws, project, None, None, sets=["labels.show=true"], vtype="clusteredColumnChart")
-    check(len(r["changed"]) >= 2, f"report-wide by type: {r}")
+    check(isinstance(dig(r, "changed"), list) and len(r["changed"]) >= 2, f"report-wide by type: {r}")
     r = style.run(ws, project, pg, None, sets=["labels.show=true", "container.border.show=true"], all_=True)
-    kinds = {c["type"]: c["changes"] for c in r["changed"]}
+    changed = dig(r, "changed")
+
+    def valid_change(c):
+        return isinstance(c, dict) and isinstance(c.get("type"), str) and isinstance(c.get("changes"), list)
+
+    if not isinstance(changed, list) or not all(valid_change(c) for c in changed):
+        check(False, f"page bulk changed entries are malformed: {changed}")
+        changed = [c for c in changed if valid_change(c)] if isinstance(changed, list) else []
+    kinds = {c["type"]: c["changes"] for c in changed}
     check(kinds.get("actionButton") == ["container.border.show"] and kinds.get("card") == ["container.border.show"]
           and kinds.get("clusteredColumnChart") == ["labels.show", "container.border.show"], f"page bulk: {r}")
-    check({s["type"] for s in r.get("skipped", [])} == {"actionButton", "card"}, f"inapplicable property not reported: {r}")
+    skipped = dig(r, "skipped")
+    if not isinstance(skipped, list) or not all(isinstance(s, dict) and isinstance(s.get("type"), str) for s in skipped):
+        check(False, f"page bulk skipped entries are malformed: {skipped}")
+        skipped = [s for s in skipped if isinstance(s, dict) and isinstance(s.get("type"), str)] \
+            if isinstance(skipped, list) else []
+    check({s["type"] for s in skipped} == {"actionButton", "card"},
+          f"inapplicable property not reported: {r}")
 
     # ---------------------------------------------------------------- refusals
     refused(style.run, ws, project, pg, card["id"], sets=["labels.show=true"], code="BAD_REQUEST")
@@ -117,9 +164,13 @@ def main() -> int:
         style.run(ws, project, pg, ch["id"], sets=["labels.colour=#000000"])
     except PbzError as e:
         check("labels.color" in e.detail, f"no close match offered: {e.detail}")
+    else:
+        check(False, "labels.colour should fail with a close match offered")
     lst = style.list_(ws, project, "KPI", "indicator")
-    check(lst["type"] == "kpi" and lst["visual"]["showIcon"] == "bool", f"list: {lst}")
-    check("title" in style.list_(ws, project, "card")["container_objects"], "container objects not listed")
+    check(dig(lst, "type") == "kpi" and dig(lst, "visual", "showIcon") == "bool", f"list: {lst}")
+    container_objects = dig(style.list_(ws, project, "card"), "container_objects")
+    check(isinstance(container_objects, (list, tuple, dict)) and "title" in container_objects,
+          "container objects not listed")
 
     # ---------------------------------------------------------------- exact numbers (direct encode, no model)
     def integer_refused(raw, detail):
@@ -166,8 +217,16 @@ def main() -> int:
     check({"PBIR_OBJECT_UNKNOWN", "PBIR_PROPERTY_UNKNOWN", "PBIR_PROPERTY_VALUE"} <= codes, f"formatting checks: {codes}")
     open(path(card), "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
-    errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
-    check(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
+    findings = dig(res, "findings")
+    if findings is _MISSING:
+        findings = []
+    if not isinstance(findings, list) or not all(isinstance(f, dict) and isinstance(f.get("severity"), str)
+                                                 for f in findings):
+        check(False, f"push findings are malformed: {findings}")
+        findings = [f for f in findings if isinstance(f, dict) and isinstance(f.get("severity"), str)] \
+            if isinstance(findings, list) else []
+    errs = [f for f in findings if f["severity"] == "error"]
+    check(dig(res, "result") == "PUSHED" and not errs, f"push: {dig(res, 'result')} {errs}")
 
 
     # ---------------------------------------------------------------- PKG-N-16: unmodeled version is readable
