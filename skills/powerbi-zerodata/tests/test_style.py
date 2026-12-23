@@ -7,11 +7,15 @@ Run: python tests/test_style.py
 """
 from __future__ import annotations
 
+import contextlib
 import decimal
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -45,8 +49,141 @@ def dig(obj, *keys):
     return obj
 
 
+_TMPDIRS: list[str] = []
+
+
+def mktmp(prefix):
+    path = tempfile.mkdtemp(prefix=prefix)
+    _TMPDIRS.append(path)
+    return path
+
+
+@contextlib.contextmanager
+def _preserved_bytes(path):
+    with open(path, "rb") as fh:
+        original = fh.read()
+    try:
+        yield original
+    finally:
+        with open(path, "wb") as fh:
+            fh.write(original)
+
+
+def _report_retained():
+    for path in _TMPDIRS:
+        print(f"Retained temporary directory: {path}", file=sys.stderr)
+
+
+def _run_wrapped(fn) -> int:
+    _TMPDIRS.clear()
+    original_report_author = validate.report_author
+    try:
+        try:
+            rc = fn()
+        finally:
+            validate.report_author = original_report_author
+    except BaseException:
+        _report_retained()
+        raise
+
+    if rc != 0:
+        _report_retained()
+        return rc
+
+    errors = []
+
+    def onerror(func, path, exc_info):
+        errors.append(f"{func.__name__} failed for {path}: {exc_info[1]}")
+
+    for path in _TMPDIRS:
+        try:
+            shutil.rmtree(path, onerror=onerror)
+        except OSError as exc:
+            errors.append(f"rmtree failed for {path}: {exc}")
+        if os.path.lexists(path):
+            errors.append(f"Temporary directory still present: {path}")
+
+    for error in errors:
+        print(f"FAIL {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
 def main() -> int:
-    fails: list[str] = []
+    return _run_wrapped(_main)
+
+
+def _witness_lifecycle() -> list[str]:
+    fails = []
+    original_report_author = validate.report_author
+    outer_tmpdirs = _TMPDIRS.copy()
+    injected = RuntimeError("injected witness exception")
+    path = None
+
+    def stub():
+        nonlocal path
+        path = mktmp("pbzstyle-witness-")
+        validate.report_author = lambda *a, **k: []
+        if outcome == "raise":
+            raise injected
+        return int(outcome == "failure")
+
+    try:
+        for outcome in ("raise", "success", "failure", "cleanup failure"):
+            path = None
+            output = io.StringIO()
+            raised = None
+            rc = None
+            cleanup = (
+                patch.object(shutil, "rmtree", side_effect=OSError("injected cleanup failure"))
+                if outcome == "cleanup failure" else contextlib.nullcontext()
+            )
+            try:
+                try:
+                    with contextlib.redirect_stderr(output), cleanup:
+                        rc = _run_wrapped(stub)
+                except RuntimeError as exc:
+                    raised = exc
+                if validate.report_author is not original_report_author:
+                    fails.append(f"lifecycle {outcome}: report_author was not restored")
+                expected_rc = {"raise": None, "success": 0, "failure": 1, "cleanup failure": 1}[outcome]
+                expected_exception = injected if outcome == "raise" else None
+                if rc != expected_rc or raised is not expected_exception:
+                    fails.append(f"lifecycle {outcome}: unexpected result {rc!r}, {raised!r}")
+                if path is None or os.path.lexists(path) != (outcome != "success"):
+                    fails.append(f"lifecycle {outcome}: unexpected temporary directory state")
+                if outcome in ("raise", "failure") and (path is None or path not in output.getvalue()):
+                    fails.append(f"lifecycle {outcome}: retained path was not reported")
+                if outcome == "cleanup failure" and "injected cleanup failure" not in output.getvalue():
+                    fails.append("lifecycle cleanup failure: cleanup error was not reported")
+            finally:
+                validate.report_author = original_report_author
+                if path is not None and os.path.lexists(path):
+                    shutil.rmtree(path)
+    finally:
+        _TMPDIRS[:] = outer_tmpdirs
+
+    card_path = os.path.join(mktmp("pbzstyle-witness-"), "visual.json")
+    original = b'{ "visual": {} }\r\n'
+    with open(card_path, "wb") as fh:
+        fh.write(original)
+    try:
+        with _preserved_bytes(card_path):
+            with open(card_path, "wb") as fh:
+                fh.write(b"corrupted")
+            raise injected
+    except RuntimeError as exc:
+        if exc is not injected:
+            raise
+    else:
+        fails.append("card lifecycle: injected exception did not propagate")
+    with open(card_path, "rb") as fh:
+        if fh.read() != original:
+            fails.append("card lifecycle: original bytes were not restored after the exception")
+    return fails
+
+
+def _main() -> int:
+    fails = _witness_lifecycle()
 
     def check(cond, msg):
         if not cond:
@@ -59,7 +196,7 @@ def main() -> int:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzstyle-")
+    tmp = mktmp("pbzstyle-")
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -72,7 +209,10 @@ def main() -> int:
     card = author.add_visual(ws, project, "card", pg, ["[Total Sales]"])
     btn = author.add_visual(ws, project, "actionButton", pg, [])
     path = lambda v: os.path.join(ws.mirror, v["files"][0])  # noqa: E731
-    load = lambda v: json.load(open(path(v), encoding="utf-8"))["visual"]  # noqa: E731
+
+    def load(v):
+        with open(path(v), encoding="utf-8") as fh:
+            return json.load(fh)["visual"]
 
     # ---------------------------------------------------------------- typed values
     r = style.run(ws, project, pg, ch["id"], sets=[
@@ -208,20 +348,24 @@ def main() -> int:
 
     # ---------------------------------------------------------------- checks and push
     check(not pbircheck.run(project.mirror_report), f"formatted report fails checks: {pbircheck.run(project.mirror_report)}")
-    doc = json.load(open(path(card), encoding="utf-8"))
-    saved = json.dumps(doc, indent=2)
-    doc["visual"].setdefault("objects", {})["wobble"] = [{"properties": {"x": lit("true")}}]
-    doc["visual"]["objects"]["labels"] = [{"properties": {"fontSize": lit("'big'"), "glow": lit("true")}}]
-    open(path(card), "w", encoding="utf-8").write(json.dumps(doc, indent=2))
-    format_findings = pbircheck.run(project.mirror_report)
-    if not isinstance(format_findings, list) or not all(isinstance(f, dict) and isinstance(f.get("code"), str)
-                                                        for f in format_findings):
-        check(False, f"formatting findings are malformed: {format_findings}")
-        format_findings = [f for f in format_findings if isinstance(f, dict) and isinstance(f.get("code"), str)] \
-            if isinstance(format_findings, list) else []
-    codes = {f["code"] for f in format_findings}
-    check({"PBIR_OBJECT_UNKNOWN", "PBIR_PROPERTY_UNKNOWN", "PBIR_PROPERTY_VALUE"} <= codes, f"formatting checks: {codes}")
-    open(path(card), "w", encoding="utf-8").write(saved)
+    card_path = path(card)
+    with _preserved_bytes(card_path) as original:
+        with open(card_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["visual"].setdefault("objects", {})["wobble"] = [{"properties": {"x": lit("true")}}]
+        doc["visual"]["objects"]["labels"] = [{"properties": {"fontSize": lit("'big'"), "glow": lit("true")}}]
+        with open(card_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc, indent=2))
+        format_findings = pbircheck.run(project.mirror_report)
+        if not isinstance(format_findings, list) or not all(isinstance(f, dict) and isinstance(f.get("code"), str)
+                                                            for f in format_findings):
+            check(False, f"formatting findings are malformed: {format_findings}")
+            format_findings = [f for f in format_findings if isinstance(f, dict) and isinstance(f.get("code"), str)] \
+                if isinstance(format_findings, list) else []
+        codes = {f["code"] for f in format_findings}
+        check({"PBIR_OBJECT_UNKNOWN", "PBIR_PROPERTY_UNKNOWN", "PBIR_PROPERTY_VALUE"} <= codes, f"formatting checks: {codes}")
+    with open(card_path, "rb") as fh:
+        check(fh.read() == original, "card visual bytes were not restored before push")
     res = mirror.push(ws, project)
     findings = dig(res, "findings")
     if findings is _MISSING:
@@ -243,7 +387,7 @@ def main() -> int:
     # with no properties (objects is empty), labels.show refuses with BAD_REQUEST "table has no
     # formatting property labels.show", and the container.border.show sweep changes the visual.
     # v_broken, v_missing and zz-absent are controls and stay NOT_FOUND.
-    tmp2 = tempfile.mkdtemp(prefix="pbzstyle-n02-")
+    tmp2 = mktmp("pbzstyle-n02-")
     root2 = os.path.join(tmp2, "ws")
     test_parity.build(root2)
     schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
@@ -294,7 +438,7 @@ def main() -> int:
     # unset, a series selector and the page canvas, and nothing is written. A page sweep skips the
     # ambiguous property and still commits the visual's other changes. A style write keeps the raw
     # spelling of the $schema string the file declares.
-    tmp3 = tempfile.mkdtemp(prefix="pbzstyle-n17-")
+    tmp3 = mktmp("pbzstyle-n17-")
     root3 = os.path.join(tmp3, "ws")
     test_parity.build(root3)
     vdir3 = os.path.join(root3, "Parity.Report", "definition", "pages", "p1", "visuals")
@@ -411,7 +555,7 @@ def main() -> int:
     from pbz import changes as _changes, layout as _layout, pathedit as _pathedit
 
     CANARY = "CANARY-N06-7f3a"
-    tmp4 = tempfile.mkdtemp(prefix="pbzstyle-n06-")
+    tmp4 = mktmp("pbzstyle-n06-")
     root4 = os.path.join(tmp4, "ws")
     test_parity.build(root4)
     vdir4 = os.path.join(root4, "Parity.Report", "definition", "pages", "p1", "visuals")
@@ -1291,7 +1435,7 @@ def main() -> int:
 
     # Isolated sanitized diff: the complete structural change set is the selected
     # fontColor only, and the sanitized report identifies only that visual's format.
-    tmp5 = tempfile.mkdtemp(prefix="pbzstyle-n06-diff-")
+    tmp5 = mktmp("pbzstyle-n06-diff-")
     root5 = os.path.join(tmp5, "ws")
     test_parity.build(root5)
     vdir5 = os.path.join(root5, "Parity.Report", "definition", "pages", "p1", "visuals", "v_isodiff")
