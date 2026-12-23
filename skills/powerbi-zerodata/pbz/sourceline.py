@@ -463,7 +463,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                     while j >= 2 and toks[j - 1] == ".":
                         j -= 2
                     if not (nxt == ")" and stack[-1:] == ["call"] and j >= 2 and toks[j - 1] == "(" and (
-                            toks[j - 2].lower() == "count") and (
+                            toks[j - 2].lower() == "count" and (j < 3 or toks[j - 3] != ".")) and (
                             toks[j].startswith("[") or (
                                 _expr_word(toks[j]) and toks[j].lower() not in _RESERVED))):
                         return False
@@ -500,7 +500,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 preds.pop()
                 want = False
             elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"] and (
-                    toks[i - 2].lower() == "count"):  # COUNT(*); not (*), SUM(*), COALESCE(*)
+                    toks[i - 2].lower() == "count" and (i < 3 or toks[i - 3] != ".")):  # COUNT(*); not (*), SUM(*), dbo.COUNT(*)
                 want = False
             elif name or low == "null" or low in _RESERVED_OPERANDS or tok[0] in "0123456789" or (
                     tok[0] == "." and len(tok) > 1) or (

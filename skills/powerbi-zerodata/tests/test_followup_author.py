@@ -770,6 +770,10 @@ class FollowupAuthorTests(unittest.TestCase):
             ("count(*) AS n", ["n"]),
             ("Count(t.*) AS n", ["n"]),
             ("COUNT(*) + COUNT(t.*) AS n", ["n"]),
+            ("dbo.COUNT(*) AS n", []),
+            ("x.y.COUNT(t.*) AS n", []),
+            ("[dbo].COUNT(*) AS n", []),
+            ("COUNT(*) OVER (PARTITION BY x.COUNT(*)) AS n", []),
             # Window items must be complete.
             ("ROW_NUMBER() OVER (ORDER BY Beta +) AS rn", []),
             ("ROW_NUMBER() OVER (PARTITION BY Beta, ORDER BY a) AS rn", []),
