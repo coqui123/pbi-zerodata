@@ -462,7 +462,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                     j = i - 2  # the parts after each earlier "." were already checked as names
                     while j >= 2 and toks[j - 1] == ".":
                         j -= 2
-                    if not (nxt == ")" and stack[-1:] == ["call"] and j >= 2 and toks[j - 1] == "(" and (
+                    if not (nxt == ")" and stack[-1:] == ["count"] and j >= 2 and toks[j - 1] == "(" and (
                             toks[j - 2].lower() == "count" and (j < 3 or toks[j - 3] != ".")) and (
                             toks[j].startswith("[") or (
                                 _expr_word(toks[j]) and toks[j].lower() not in _RESERVED))):
@@ -471,7 +471,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                     return False
                 want = False
             elif tok in ("+", "-", "~") or low == "not" or (
-                    low in ("distinct", "all") and prev == "(" and stack[-1:] == ["call"]):
+                    low in ("distinct", "all") and prev == "(" and stack[-1:] in (["call"], ["count"])):
                 if low == "not":  # (NOT a) IS NULL: a negation is a predicate
                     if preds[-1] & 3 == 1:  # a BETWEEN 1 AND NOT b: a negation is no high bound
                         return False
@@ -499,7 +499,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 closed = stack.pop()
                 preds.pop()
                 want = False
-            elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"] and (
+            elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["count"] and (
                     toks[i - 2].lower() == "count" and (i < 3 or toks[i - 3] != ".")):  # COUNT(*); not (*), SUM(*), dbo.COUNT(*)
                 want = False
             elif name or low == "null" or low in _RESERVED_OPERANDS or tok[0] in "0123456789" or (
@@ -591,12 +591,12 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
             if not (toks[i - 1].startswith("[") or _EXPR_WORD.fullmatch(toks[i - 1])) or (
                     prev in _RESERVED - _RESERVED_CALLS):
                 return False
-            stack.append("cast" if prev in ("cast", "try_cast") else "call")
+            stack.append("cast" if prev in ("cast", "try_cast") else "count" if prev == "count" and (i < 2 or toks[i - 2] != ".") else "call")
             preds.append(0)
             want = True
         elif tok in (")", ","):
             # CAST takes no comma and closes only after its AS type.
-            if not stack or stack[-1] not in (("call", "group", "list") if tok == ")" else ("call", "list")):
+            if not stack or stack[-1] not in (("call", "count", "group", "list") if tok == ")" else ("call", "list")):
                 return False
             if tok == ")":
                 closed = stack.pop()
@@ -629,7 +629,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
         elif low == "over" or (low == "within" and nxt == "group"):
             # ROW_NUMBER() OVER (...), f(x) WITHIN GROUP (...) OVER (...): only right after a
             # call, one of each; each window item must be complete
-            if prev != ")" or closed not in (("call", "within") if low == "over" else ("call",)):
+            if prev != ")" or closed not in (("call", "count", "within") if low == "over" else ("call", "count")):
                 return False
             closed = low
             i += 1 if low == "over" else 2

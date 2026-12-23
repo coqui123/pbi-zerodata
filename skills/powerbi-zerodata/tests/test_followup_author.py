@@ -774,6 +774,16 @@ class FollowupAuthorTests(unittest.TestCase):
             ("x.y.COUNT(t.*) AS n", []),
             ("[dbo].COUNT(*) AS n", []),
             ("COUNT(*) OVER (PARTITION BY x.COUNT(*)) AS n", []),
+            # COUNT takes exactly one argument.
+            ("COUNT() AS n", []),
+            ("Alpha, COUNT() AS n", []),
+            ("COUNT(a, b) AS n", []),
+            ("Alpha, COUNT(a, b) AS n", []),
+            ("COUNT(COALESCE(a, b)) AS n", ["n"]),
+            ("COUNT(DISTINCT a) AS n", ["n"]),
+            ("COUNT(*) OVER () AS n", ["n"]),
+            ("dbo.COUNT() AS n", ["n"]),
+            ("dbo.COUNT(a, b) AS n", ["n"]),
             # Window items must be complete.
             ("ROW_NUMBER() OVER (ORDER BY Beta +) AS rn", []),
             ("ROW_NUMBER() OVER (PARTITION BY Beta, ORDER BY a) AS rn", []),
