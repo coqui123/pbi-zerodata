@@ -408,10 +408,17 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
             except (AttributeError, ValueError):
                 pass
         argv = list(sys.argv[1:] if argv is None else argv)
-        for i in range(len(argv) - 1):  # `pbz synth test ...` is `pbz synth-test ...`
-            if argv[i] == "synth" and argv[i + 1] == "test" and not any(x.startswith("synth") for x in argv[:i]):
-                argv[i:i + 2] = ["synth-test"]
+        # Rewrite `synth test` only at the subcommand position after global options.
+        i = 0
+        while i < len(argv):
+            if argv[i] in ("--project", "--workspace"):
+                i += 2
+            elif argv[i] == "--unsafe" or argv[i].startswith(("--project=", "--workspace=")):
+                i += 1
+            else:
                 break
+        if argv[i:i + 2] == ["synth", "test"]:
+            argv[i:i + 2] = ["synth-test"]
     ap = argparse.ArgumentParser(prog="pbz", description=__doc__)
     ap.add_argument("--project", help="project name when the workspace holds several .pbip files")
     ap.add_argument("--workspace", help="workspace root (default: discover from the current folder)")
