@@ -332,7 +332,8 @@ def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_ex
     scope (one category column, or the identifier scope), a canary non-exempt in that scope
     properly contains an exempt string, or an exempt string properly contains a string canary
     non-exempt in that scope. Both containment checks use casefolded text; pairs are deduplicated
-    across scopes. A string exempt in one scope is non-exempt in every other scope.
+    across scopes. Exemption membership is evaluated independently per scope; a string exempt in one scope
+    remains non-exempt in any other scope that does not explicitly exempt it.
 
     category_exempt maps a column ("Table[Column]") to its exempt strings: a category occurrence is
     exempt only inside a span bound to that column. An identifier occurrence is exempt only inside an
