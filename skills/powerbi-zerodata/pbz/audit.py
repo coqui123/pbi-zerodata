@@ -551,8 +551,10 @@ class Audit:
                         fix=f"move the bindings to '{rt}'[{rc}], then pbz unused --remove --only columns",
                         identity=ident))
                     continue
-                if not calls and len(refs) == 1 and refs[0][0] == "column" and len(core) <= 2 and refs[0][1] == t.name \
-                        and refs[0][2] != c.name:
+                kinds = [x.kind for x in core]
+                if (not calls and len(refs) == 1 and refs[0][0] == "column"
+                        and (kinds == ["bracket"] or kinds == ["table", "bracket"])
+                        and refs[0][1] == t.name and refs[0][2] != c.name):
                     self.add(Finding(
                         "COPY_COLUMN", label, "column", f"repeats '{t.name}'[{refs[0][2]}]: use that column",
                         severity="low", confidence="high", blockers=self._blockers(k, allow_dax=False),
