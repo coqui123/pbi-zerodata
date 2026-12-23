@@ -581,6 +581,9 @@ def test_offline(tmp: Path) -> None:
                strict_doc.get("disclosure"))
         expect("saved file strict: holds the closed body with every band stripped",
                {k: strict_doc.get(k) for k in expected_body} == expected_body, strict_doc)
+        expect("saved file strict: keys are exactly the band-free body plus saved metadata",
+               set(strict_doc) == set(expected_body) | {"verb", "project", "saved_at", "mirror_rev", "disclosure"},
+               sorted(strict_doc))
         expect("saved file strict: bad_bands finds no invalid band in the saved file", not bad_bands(strict_doc),
                bad_bands(strict_doc))
         # Round 17: present unusable policy fails closed at load (REFUSED), not silent strict.
