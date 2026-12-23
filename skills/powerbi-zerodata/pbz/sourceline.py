@@ -421,7 +421,7 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
 
     Fails closed on a dangling or leading operator (Beta +, * Beta, COALESCE(Beta +,1)),
     an empty argument (COALESCE(Beta,,1)), a dangling dot (Beta.), adjacent operands
-    (Alpha Beta Gamma), an unfinished CASE or BETWEEN, * outside a call ((*)), AS outside
+    (Alpha Beta Gamma), an unfinished CASE or BETWEEN, * outside COUNT ((*), SUM(*)), AS outside
     CAST/TRY_CAST ((a AS x), COALESCE(a AS b, 1)), an incomplete window item and OVER
     not right after a call (Alpha OVER (...), f() OVER () OVER ()). COUNT(*),
     CAST(a AS int), CASE ... END, BETWEEN ... AND and f() [WITHIN GROUP (...)] OVER (...)
@@ -457,11 +457,13 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 return False
             if prev == ".":  # t.Col, t.[Col], COUNT(t.*)
                 if tok == "*":
-                    # The whole argument: ( name[.name...] . * ) only; not (t.*), COUNT(Beta+t.*), COUNT(-t.*)
+                    # COUNT's whole argument: COUNT( name[.name...] . * ) only; not (t.*), SUM(t.*),
+                    # COUNT(Beta+t.*), COUNT(-t.*)
                     j = i - 2  # the parts after each earlier "." were already checked as names
                     while j >= 2 and toks[j - 1] == ".":
                         j -= 2
-                    if not (nxt == ")" and stack[-1:] == ["call"] and j >= 1 and toks[j - 1] == "(" and (
+                    if not (nxt == ")" and stack[-1:] == ["call"] and j >= 2 and toks[j - 1] == "(" and (
+                            toks[j - 2].lower() == "count") and (
                             toks[j].startswith("[") or (
                                 _expr_word(toks[j]) and toks[j].lower() not in _RESERVED))):
                         return False
@@ -497,7 +499,8 @@ def _expr_complete(expr: str, level: int = 0) -> bool:
                 closed = stack.pop()
                 preds.pop()
                 want = False
-            elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"]:  # COUNT(*), not (*)
+            elif tok == "*" and prev == "(" and nxt == ")" and stack[-1:] == ["call"] and (
+                    toks[i - 2].lower() == "count"):  # COUNT(*); not (*), SUM(*), COALESCE(*)
                 want = False
             elif name or low == "null" or low in _RESERVED_OPERANDS or tok[0] in "0123456789" or (
                     tok[0] == "." and len(tok) > 1) or (

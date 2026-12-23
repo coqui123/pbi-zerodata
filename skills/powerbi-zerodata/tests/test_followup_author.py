@@ -760,6 +760,16 @@ class FollowupAuthorTests(unittest.TestCase):
             ("COUNT(a, t.*) AS n", []),
             ("COUNT(DISTINCT t.*) AS n", []),
             ("COUNT(t.* + 1) AS n", []),
+            # Only COUNT takes a wildcard argument.
+            ("SUM(*) AS n", []),
+            ("COALESCE(*) AS n", []),
+            ("SUM(t.*) AS n", []),
+            ("SUM(s.t.*) AS n", []),
+            ("Alpha, SUM(*) AS n", []),
+            ("COUNT(*) AS n, SUM(t.*) AS s", []),
+            ("count(*) AS n", ["n"]),
+            ("Count(t.*) AS n", ["n"]),
+            ("COUNT(*) + COUNT(t.*) AS n", ["n"]),
             # Window items must be complete.
             ("ROW_NUMBER() OVER (ORDER BY Beta +) AS rn", []),
             ("ROW_NUMBER() OVER (PARTITION BY Beta, ORDER BY a) AS rn", []),
