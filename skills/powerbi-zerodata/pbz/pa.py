@@ -64,6 +64,8 @@ def _visuals(project) -> dict[str, str]:
                 doc = json.loads(open_mirror_file_readonly(path, mirror_root=report).decode("utf-8"))
             except (OSError, UnicodeError, ValueError):
                 continue
+            if not isinstance(doc, dict):
+                continue
             ident = str(doc.get("name") or "")
             if ident:
                 found[ident] = os.path.basename(os.path.dirname(dirpath))

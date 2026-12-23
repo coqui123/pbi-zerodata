@@ -789,5 +789,46 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(created))
 
 
+class PaVisualsTypeTests(unittest.TestCase):
+    def _mirror_project(self, cases):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = os.path.join(tmp.name, "report")
+        for dirname, content in cases:
+            visual_dir = os.path.join(report, "pages", "page1", dirname)
+            os.makedirs(visual_dir)
+            with open(os.path.join(visual_dir, "visual.json"), "w", encoding="utf-8") as handle:
+                handle.write(content)
+
+        class ProjectStub:
+            mirror_report = report
+
+        return ProjectStub()
+
+    def test_non_dict_visual_metadata_is_skipped(self):
+        for content in ("[1, 2]", '"text"', "42", "null", "true"):
+            with self.subTest(content=content):
+                project = self._mirror_project([("bad", content)])
+                self.assertEqual(pa._visuals(project), {})
+
+    def test_dict_visual_metadata_still_mapped_and_invalid_skipped(self):
+        cases = [
+            ("good", '{"name": "vgood"}'),
+            ("noname", "{}"),
+            ("broken", "{not json"),
+        ]
+        project = self._mirror_project(cases)
+        self.assertEqual(pa._visuals(project), {"vgood": "page1"})
+
+    def test_non_dict_metadata_does_not_block_valid_visual(self):
+        cases = [
+            ("good", '{"name": "vgood"}'),
+            ("arr", "[1, 2]"),
+            ("nullcase", "null"),
+        ]
+        project = self._mirror_project(cases)
+        self.assertEqual(pa._visuals(project), {"vgood": "page1"})
+
+
 if __name__ == "__main__":
     unittest.main()
