@@ -29619,7 +29619,7 @@ class PkgT207LaneBTests(unittest.TestCase):
                     self.assertIn(named, str(caught.exception))
         # canary load_canaries cells.
         with self.subTest(cell='canary valid control'):
-            self.assertEqual(len(load_canaries(self._canary_text())), 6)
+            self.assertEqual(len(load_canaries(self._canary_text())), 7)
         canary_cases = [
             (lambda s: s + [('canary-strings', ['synthetic-duplicate-zz'])], 'canary-strings'),
             (lambda s: [(n, [] if n == 'canary-stems' else v) for n, v in s], 'canary-stems'),
