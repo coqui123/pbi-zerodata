@@ -11,6 +11,7 @@
     <Compile Include="../RefreshTargets.cs" Link="RefreshTargets.cs" />
     <Compile Include="../MemoryCounting.cs" Link="MemoryCounting.cs" />
     <Compile Include="../ProvenanceVerdict.cs" Link="ProvenanceVerdict.cs" />
+    <Compile Include="../Bounded.cs" Link="Bounded.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="tmdl\**" />
