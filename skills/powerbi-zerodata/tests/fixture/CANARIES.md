@@ -145,6 +145,18 @@ canary.7f3a
 canary.user@
 ```
 
+## Exempt category columns (labels readable by design, in permitted locations only)
+
+`tests/test_e2e.py` exempts a canary that is a category value only if it comes from one of these
+columns, and only where labels are meant to be readable: the `values` lists of `pbz values` /
+`pbz describe` stdout and filter literals in mirror `visual.json` / `page.json`. Anywhere else it
+is a leak. A category column not listed here that holds a canary fails the test.
+
+```canary-exempt-columns
+Project[Status]
+ExceptionType[Label]
+```
+
 Note: the bare number `918273` is also used as synthetic data by `tests/test_mirror.py`; the
 file scan therefore checks it only inside the longer canaries (`918273.64`, `CANARY-PROJ-918273-ALPHA`).
 Engine stdout/stderr and private-store files are still scanned for the bare number.
