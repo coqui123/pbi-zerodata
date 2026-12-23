@@ -213,8 +213,13 @@ def main() -> int:
     doc["visual"].setdefault("objects", {})["wobble"] = [{"properties": {"x": lit("true")}}]
     doc["visual"]["objects"]["labels"] = [{"properties": {"fontSize": lit("'big'"), "glow": lit("true")}}]
     open(path(card), "w", encoding="utf-8").write(json.dumps(doc, indent=2))
-    codes = {f["code"] for f in pbircheck.run(project.mirror_report)
-             if isinstance(f, dict) and isinstance(f.get("code"), str)}
+    format_findings = pbircheck.run(project.mirror_report)
+    if not isinstance(format_findings, list) or not all(isinstance(f, dict) and isinstance(f.get("code"), str)
+                                                        for f in format_findings):
+        check(False, f"formatting findings are malformed: {format_findings}")
+        format_findings = [f for f in format_findings if isinstance(f, dict) and isinstance(f.get("code"), str)] \
+            if isinstance(format_findings, list) else []
+    codes = {f["code"] for f in format_findings}
     check({"PBIR_OBJECT_UNKNOWN", "PBIR_PROPERTY_UNKNOWN", "PBIR_PROPERTY_VALUE"} <= codes, f"formatting checks: {codes}")
     open(path(card), "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
