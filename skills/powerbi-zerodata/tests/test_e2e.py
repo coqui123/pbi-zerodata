@@ -706,9 +706,130 @@ class Runner:
         self.records += [("output-stdout", verb, out), ("output-stderr", verb, err)]
         self.log.append(f"pbz {args[0]} -> rc {p.returncode}")
         try:
-            return json.loads(out)
+            res = json.loads(out)
         except ValueError:
-            return {"_unparsed": True}
+            res = None
+        if not isinstance(res, dict):
+            return {"_unparsed": True, "_rc": p.returncode}
+        res["_rc"] = p.returncode  # harness-only: records keep the raw stdout
+        return res
+
+
+def outcome_pair(res) -> tuple:
+    """(exit code, outcome.status) of a Runner.pbz result."""
+    outcome = res.get("outcome")
+    return (res.get("_rc"), outcome.get("status") if isinstance(outcome, dict) else None)
+
+
+def _parsed_verb(res, verb) -> bool:
+    return isinstance(res, dict) and not res.get("_unparsed") and res.get("verb") == verb
+
+
+def ok_contract(res, verb) -> bool:
+    """Parsed, the exact verb, exit 0, outcome SUCCEEDED, and not ok: false."""
+    return _parsed_verb(res, verb) and outcome_pair(res) == (0, "SUCCEEDED") and res.get("ok") is not False
+
+
+def outcome_contract(res, verb, pairs) -> bool:
+    """Parsed, the exact verb, and (exit code, outcome.status) one of pairs."""
+    return _parsed_verb(res, verb) and outcome_pair(res) in pairs
+
+
+def _pos_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def smoke_summary_ok(res) -> bool:
+    """Smoke on a page with non-data visuals: INCONCLUSIVE_EVIDENCE, only N/A not executed, some executed OK."""
+    summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+    ne = summ.get("not_executed") if isinstance(summ.get("not_executed"), dict) else {}
+    ex = summ.get("executed") if isinstance(summ.get("executed"), dict) else {}
+    outcome = res.get("outcome") if isinstance(res.get("outcome"), dict) else {}
+    return (outcome.get("code") == "INCONCLUSIVE_EVIDENCE" and set(ne) == {"N/A"}
+            and _pos_int(ne.get("N/A")) and _pos_int(ex.get("OK")))
+
+
+def desktop_close_ok(res) -> bool:
+    """desktop close: closed / not_open bind (0, SUCCEEDED); WAITING_ON_DIALOG binds (3, BLOCKED); nothing else."""
+    action = res.get("action")
+    return _parsed_verb(res, "desktop") and (
+        (action in ("closed", "not_open") and outcome_pair(res) == (0, "SUCCEEDED"))
+        or (action == "WAITING_ON_DIALOG" and outcome_pair(res) == (3, "BLOCKED")))
+
+
+ABSENT = object()  # payload_ok: the key must not be in the result
+
+
+def payload_ok(res, checks) -> bool:
+    """Each (key, want): ABSENT = key missing; a type = isinstance (bool is not an int); a callable = want(value);
+    anything else = equality."""
+    for key, want in checks:
+        v = res.get(key)
+        if want is ABSENT:
+            ok = key not in res
+        elif isinstance(want, type):
+            ok = isinstance(v, want) and not (want is int and isinstance(v, bool))
+        elif callable(want):
+            ok = bool(want(v))
+        else:
+            ok = v == want
+        if not ok:
+            return False
+    return True
+
+
+def outcome_witness(expect) -> None:
+    """T54-3 witness: synthetic envelopes the old loop check accepted, which the contract rejects."""
+    def old(res):
+        return bool(res.get("verb") and res.get("ok") is not False)
+    good = {"verb": "describe", "_rc": 0, "outcome": {"status": "SUCCEEDED"}}
+    expect(ok_contract(good, "describe"), "T54-3 witness: a success envelope must pass ok_contract")
+    expect(outcome_contract(good, "describe", {(0, "SUCCEEDED")}),
+           "T54-3 witness: a success envelope must pass outcome_contract")
+    expect(not outcome_contract(good, "describe", {(1, "FAILED")}),
+           "T54-3 witness: an unlisted pair must fail outcome_contract")
+    expect(not outcome_contract(good, "bogus", {(0, "SUCCEEDED")}),
+           "T54-3 witness: another verb must fail outcome_contract")
+    for label, res, old_passes in (
+            ("wrong verb", {"verb": "bogus", "_rc": 0, "outcome": {"status": "SUCCEEDED"}}, True),
+            ("ok false", {"verb": "describe", "ok": False, "_rc": 0, "outcome": {"status": "SUCCEEDED"}}, False),
+            ("nonzero exit", {"verb": "describe", "ok": True, "_rc": 1, "outcome": {"status": "SUCCEEDED"}}, True),
+            ("FAILED outcome", {"verb": "describe", "_rc": 0, "outcome": {"status": "FAILED"}}, True),
+            ("empty", {}, False),
+            ("unparsed", {"_unparsed": True, "verb": "describe", "_rc": 0,
+                          "outcome": {"status": "SUCCEEDED"}}, True)):
+        expect(old(res) == old_passes, f"T54-3 witness: old check on {label}")
+        expect(not ok_contract(res, "describe"), f"T54-3 witness: {label} must fail ok_contract")
+        if label != "ok false":  # outcome_contract binds verb+pair only; ok is ok_contract's clause
+            expect(not outcome_contract(res, "describe", {(0, "SUCCEEDED")}),
+                   f"T54-3 witness: {label} must fail outcome_contract")
+    for label, res in (("empty bare", {}), ("unparsed bare", {"_unparsed": True})):
+        expect(not old(res), f"T54-3 witness: old check rejects {label}")
+        expect(not ok_contract(res, "describe"), f"T54-3 witness: {label} must fail ok_contract")
+    smoke = {"outcome": {"code": "INCONCLUSIVE_EVIDENCE"},
+             "summary": {"not_executed": {"N/A": 2}, "executed": {"OK": 3}}}
+    expect(smoke_summary_ok(smoke), "T54-3 witness: a valid smoke summary must pass")
+    for label, bad in (("True OK count", {"OK": True}), ("zero OK count", {"OK": 0}), ("missing OK", {})):
+        expect(not smoke_summary_ok({**smoke, "summary": {**smoke["summary"], "executed": bad}}),
+               f"T54-3 witness: smoke {label} must fail")
+    expect(not smoke_summary_ok({**smoke, "summary": {**smoke["summary"], "not_executed": {"N/A": True}}}),
+           "T54-3 witness: smoke True N/A count must fail")
+    for action, pair, want in (("closed", (0, "SUCCEEDED"), True), ("not_open", (0, "SUCCEEDED"), True),
+                               ("WAITING_ON_DIALOG", (3, "BLOCKED"), True),
+                               ("closed", (3, "BLOCKED"), False), ("not_open", (3, "BLOCKED"), False),
+                               ("WAITING_ON_DIALOG", (0, "SUCCEEDED"), False),
+                               ("unknown", (3, "BLOCKED"), False), ("unknown", (0, "SUCCEEDED"), False)):
+        res = {"verb": "desktop", "action": action, "_rc": pair[0], "outcome": {"status": pair[1]}}
+        expect(desktop_close_ok(res) == want, f"T54-3 witness: desktop close {action} {pair}")
+    expect(not desktop_close_ok({"verb": "bogus", "action": "closed", "_rc": 0, "outcome": {"status": "SUCCEEDED"}}),
+           "T54-3 witness: desktop close with another verb must fail")
+    res = {"a": 1, "n": True, "l": []}
+    expect(payload_ok(res, (("a", 1), ("b", ABSENT), ("l", list), ("a", int), ("a", lambda v: v > 0))),
+           "T54-3 witness: payload_ok must pass a matching payload")
+    for label, checks in (("value", (("a", 2),)), ("absent", (("a", ABSENT),)), ("type", (("l", dict),)),
+                          ("bool as int", (("n", int),)), ("callable", (("a", lambda v: v > 1),)),
+                          ("missing", (("b", 1),))):
+        expect(not payload_ok(res, checks), f"T54-3 witness: payload_ok {label} mismatch must fail")
 
 
 def ps(cmd: str) -> str:
@@ -726,10 +847,11 @@ def kill_instance(ws: str) -> None:
     time.sleep(3)
 
 
-def close_desktop(r: Runner) -> None:
+def close_desktop(r: Runner) -> dict:
     res = r.pbz("desktop", "close", timeout=300)
     if res.get("open"):
         kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
+    return res
 
 
 def corpus_sources(r: Runner) -> list[tuple[str, str, str]]:
@@ -750,6 +872,7 @@ def main() -> int:
     witness_fails: list[str] = []
     blocks_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    outcome_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]
@@ -772,31 +895,51 @@ def main() -> int:
         if not cond:
             fails.append(msg)
 
+    def expect_ok(res, verb, label):
+        expect(ok_contract(res, verb), f"{label}: {safe_summary(res)}")
+
+    def expect_outcome(res, verb, pairs, label):
+        expect(outcome_contract(res, verb, pairs), f"{label}: {safe_summary(res)}")
+
     try:
-        expect(r.pbz("init").get("verb") == "init", "init")
+        expect_ok(r.pbz("init"), "init", "init")
         res = r.pbz("desktop", "open", "--wait", "480", timeout=900)
+        expect_ok(res, "desktop", "desktop open outcome")
         expect(res.get("open") and res.get("engine") == "READY", f"desktop open: {safe_summary(res)}")
         res = r.pbz("refresh")
+        expect_outcome(res, "refresh", {(0, "SUCCEEDED"), (4, "UNAVAILABLE")}, "refresh outcome")
         expect(res.get("status") in ("PASS", "UNSUPPORTED"), f"refresh: {safe_summary(res)}")
+        expect((res.get("status") == "PASS") == (outcome_pair(res) == (0, "SUCCEEDED"))
+               and (res.get("status") == "UNSUPPORTED") == (outcome_pair(res) == (4, "UNAVAILABLE")),
+               f"refresh status and outcome disagree: {safe_summary(res)}")
         res = r.pbz("index")
-        expect(res.get("verb") == "index", f"index: {safe_summary(res)}")
+        expect_ok(res, "index", "index")
         res = r.pbz("pull", "--force")
+        expect_ok(res, "pull", "pull outcome")
         expect(res.get("classification") == "index", f"pull mode: {safe_summary(res)}")
         expect(not res.get("lossy_files"), f"lossy: {safe_summary(res.get('lossy_files'))}")
         ov = r.pbz("describe")
+        expect_ok(ov, "describe", "describe overview")
         tables = [t["table"] for t in ov.get("tables", [])]
         expect({"Person", "Project", "Hours"} <= set(tables), f"overview: {safe_summary(tables)}")
-        for t in tables:
-            r.pbz("describe", t)
+        for i, t in enumerate(tables):  # labels by position: a table name could be a canary
+            expect_ok(r.pbz("describe", t), "describe", f"describe table #{i}")
             if t != "Notes":
-                r.pbz("probe", t)
+                expect_ok(r.pbz("probe", t), "probe", f"probe table #{i}")
         for m in ("[Total Hours]", "[Active Hours]", "[Canary Person Hours]", "[Broken Measure]"):
-            r.pbz("describe", m)
+            res = r.pbz("describe", m)
+            expect_ok(res, "describe", f"describe {m}")
+            if m == "[Broken Measure]":
+                expect(res.get("measure") == "Broken Measure" and isinstance(res.get("dax"), str) and res.get("dax"),
+                       f"describe {m} name/dax: {safe_summary(res)}")
         res = r.pbz("values", "'Project'[Status]")
+        expect_ok(res, "values", "values Project[Status] outcome")
         expect(set(res.get("values", [])) >= {"Active", "Closed"}, f"category labels: {safe_summary(res)}")
         res = r.pbz("values", "'Person'[Name]")
+        expect_ok(res, "values", "values Person[Name] outcome")
         expect("values" not in res and res.get("class") == "sensitive", f"sensitive column listed: {safe_summary(res)}")
         res = r.pbz("health")
+        expect_outcome(res, "health", {(1, "FAILED")}, "health outcome")
         expect(any(e.get("name") == "Broken Measure" for e in res.get("errors", [])), f"health: {safe_summary(res)}")
         spec = {"checks": [
             {"id": "nb", "kind": "nonblank", "expr": "[Total Hours]"},
@@ -812,7 +955,11 @@ def main() -> int:
             {"id": "conv", "kind": "executes", "expr": f"VALUE(\"{req_conv}\")"},
         ]}
         res = r.pbz("check", json.dumps(spec))
+        expect_outcome(res, "check", {(1, "FAILED")}, "check outcome")
         st = {x.get("id"): x.get("status") for x in res.get("results", [])}
+        sign = {x.get("id"): x.get("sign") for x in res.get("results", [])}
+        expect(st.get("sg") == "PASS" and sign.get("sg") in {"NEG", "ZERO", "POS", "BLANK"},
+               f"sign: {safe_summary(st)}")
         expect(st.get("nb") == "PASS", f"nonblank: {safe_summary(st)}")
         expect(st.get("eq") == "PASS", f"equal by person: {safe_summary(st)}")
         expect(st.get("df") == "PASS", f"differs: {safe_summary(st)}")
@@ -824,34 +971,85 @@ def main() -> int:
         expect(st.get("err") == "ERROR" and st.get("conv") == "ERROR", f"forced errors: {safe_summary(st)}")
         q = {"queries": [{"id": "by-person", "keys": ["'Person'[Name]"],
                           "dax": "EVALUATE SUMMARIZECOLUMNS('Person'[Name], \"h\", [Total Hours])"}]}
-        expect(r.pbz("snapshot", "save", "base", "--spec", json.dumps(q)).get("verb") == "snapshot-save", "snapshot save")
+        expect_ok(r.pbz("snapshot", "save", "base", "--spec", json.dumps(q)), "snapshot-save", "snapshot save")
         res = r.pbz("snapshot", "compare", "base")
+        expect_ok(res, "snapshot-compare", "snapshot compare outcome")
         expect([x.get("result") for x in res.get("queries", [])] == ["SAME"], f"snapshot compare: {safe_summary(res)}")
-        res = r.pbz("smoke")
-        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke: {safe_summary(res)}")
+        res = r.pbz("smoke")  # fixture textbox is non-data: coverage NONE, outcome BLOCKED
+        expect_outcome(res, "smoke", {(3, "BLOCKED")}, "smoke outcome")
+        expect(smoke_summary_ok(res), f"smoke: {safe_summary(res)}")
         # parity verbs (metadata only): usage states, engine cross-check, lineage, cleanup, BPA, docs
         res = r.pbz("unused")
+        expect_ok(res, "unused", "unused outcome")
         expect(res.get("verb") == "unused" and res.get("analysis") == "complete", f"unused: {safe_summary(res)}")
         res = r.pbz("unused", "--verify-engine")
+        bound = {"MATCH": (0, "SUCCEEDED"), "DIFF": (1, "FAILED")}.get(res.get("result"))
+        expect_outcome(res, "unused-verify-engine", {bound} if bound else set(), "verify-engine outcome")
         expect(res.get("result") in ("MATCH", "DIFF") and res.get("edges", {}).get("engine", 0) > 0
                and not res.get("engine_only"), f"verify-engine: {safe_summary(res)}")
-        for args in (("unused", "--all", "--impact"), ("unused", "--remove", "--dry-run"), ("lineage", "[Total Hours]"),
-                     ("lineage", "[Canary Person Hours]", "--up"), ("suggest",), ("m-lineage",), ("bpa",),
-                     ("bpa", "model", "--labels", "measure-killer"), ("similar",), ("changes",), ("changes", "--list"),
-                     ("docs", "--dax"), ("docs", "--format", "html", "--dax"), ("docs", "--format", "json")):
+        # third element: payload_ok checks that tell each variant apart (fields from the pbz/*.py payload builders)
+        for args, verb, checks in (
+                (("unused", "--all", "--impact"), "unused",  # --all keeps used objects, with used_in
+                 (("result", ABSENT), ("scope", dict), ("summary", dict),
+                  ("objects", lambda v: isinstance(v, list)
+                   and any("used_in" in o for o in v if isinstance(o, dict))))),
+                (("unused", "--remove", "--dry-run"), "unused-remove",
+                 (("result", lambda v: v in ("DRY_RUN", "NOTHING_TO_REMOVE")), ("objects", ABSENT))),
+                (("lineage", "[Total Hours]"), "lineage",
+                 (("target", "[Total Hours]"), ("direction", "down"), ("trees", list))),
+                (("lineage", "[Canary Person Hours]", "--up"), "lineage",
+                 (("target", "[Canary Person Hours]"), ("direction", "up"), ("trees", list))),
+                (("suggest",), "suggest", (("counts", dict), ("suggestions", list))),
+                (("m-lineage",), "m-lineage", (("tables", list), ("queries", lambda v: v is not None))),
+                (("bpa",), "bpa", ()),  # findings/scope checked below
+                (("bpa", "model", "--labels", "measure-killer"), "bpa", ()),
+                (("similar",), "similar", (("measures", int), ("identical", list))),
+                (("changes",), "changes", (("to", "mirror"), ("from", str), ("snapshots", ABSENT))),
+                (("changes", "--list"), "changes", (("snapshots", list), ("to", ABSENT))),
+                (("docs", "--dax"), "docs", (("format", "md"), ("dax", True),
+                                             ("file", lambda v: isinstance(v, str) and v.endswith(".md")))),
+                (("docs", "--format", "html", "--dax"), "docs",
+                 (("format", "html"), ("dax", True), ("file", lambda v: isinstance(v, str) and v.endswith(".html")))),
+                (("docs", "--format", "json"), "docs",
+                 (("format", "json"), ("dax", False), ("file", lambda v: isinstance(v, str) and v.endswith(".json"))))):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
-        for args in (("status",), ("layout",), ("layout", "--page", "Canary Page"), ("format",), ("repair", "--dry-run"),
-                     ("bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run")):
+            expect_ok(res, verb, " ".join(args[:2]))
+            expect(payload_ok(res, checks), f"{' '.join(args[:2])} payload: {safe_summary(res)}")
+            if verb == "bpa":
+                expect(isinstance(res.get("findings"), list)
+                       and res.get("scope") == ("model" if "model" in args else "all"),
+                       f"{' '.join(args[:2])} findings/scope: {safe_summary(res)}")
+        for args, verb in ((("status",), "status"), (("layout",), "layout"),
+                           (("layout", "--page", "Canary Page"), "layout"),
+                           (("format",), "format"), (("repair", "--dry-run"), "repair"),
+                           (("bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run"), "bpa-fix")):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
+            expect_ok(res, verb, " ".join(args[:2]))
+            if verb == "status":
+                expect(res.get("mirror") == "present" and isinstance(res.get("index"), bool),
+                       f"status payload: {safe_summary(res)}")
+            if verb == "layout":
+                pages = res.get("pages") or []
+                names = [pg.get("page") for pg in pages if isinstance(pg, dict)]
+                expect(isinstance(pages, list) and len(names) == len(pages)
+                       and (names == ["Canary Page"] if "Canary Page" in args
+                            else len(names) >= 2 and "Canary Page" in names),
+                       f"layout payload: {safe_summary(res)}")
+            if verb == "format":  # bare format defaults to check only
+                expect(res.get("mode") == "check" and isinstance(res.get("formatted"), int)
+                       and not isinstance(res.get("formatted"), bool),
+                       f"format payload: {safe_summary(res)}")
+            if verb == "repair":
+                expect(res.get("result") in ("DRY_RUN", "NOTHING_TO_REPAIR"), f"repair --dry-run: {safe_summary(res)}")
+            if verb == "bpa-fix":
+                expect(res.get("result") == "DRY_RUN", f"bpa --fix --dry-run: {safe_summary(res)}")
         # authoring verbs: their output must pass the staged validation (TOM + Microsoft's PBIR validator)
         res = r.pbz("new", "measure-table", "E2E Measures")
-        expect(res.get("verb") == "new", f"new measure-table: {safe_summary(res)}")
+        expect_ok(res, "new", "new measure-table")
         res = r.pbz("move", "measure", "Active Hours", "--to", "E2E Measures")
-        expect(res.get("verb") == "move", f"move measure: {safe_summary(res)}")
+        expect_ok(res, "move", "move measure")
         res = r.pbz("add", "page", "E2E Page")
-        expect(res.get("verb") == "add", f"add page: {safe_summary(res)}")
+        expect_ok(res, "add", "add page")
         made = {}
         for vargs in (("card", "--field", "[Total Hours]", "--title", "Hours"),
                       ("clusteredColumnChart", "--field", "'Project'[Status]", "--field", "[Total Hours]"),
@@ -861,7 +1059,10 @@ def main() -> int:
                       ("gauge", "--field", "[Total Hours]"), ("cardVisual", "--field", "[Active Hours]"),
                       ("actionButton",)):
             res = r.pbz("add", "visual", vargs[0], "--page", "E2E Page", *vargs[1:])
-            expect(res.get("verb") == "add" and res.get("placement") == "free_spot",
+            expect_ok(res, "add", f"add visual {vargs[0]} outcome")
+            expect(res.get("verb") == "add" and res.get("placement") == "free_spot"
+                   and res.get("kind") == "visual" and res.get("type") == vargs[0]
+                   and isinstance(res.get("id"), str) and res.get("id"),
                    f"add visual {vargs[0]}: {safe_summary(res)}")
             made[vargs[0]] = res.get("id", "?")
         # images: a staged PNG on the canvas, in an image visual and on a button; push installs the file
@@ -871,93 +1072,185 @@ def main() -> int:
             f.write(png(240, 80))
         res = r.pbz("image", "add", logo)
         img = res.get("item", "?")
+        expect_ok(res, "image", "image add outcome")
         expect(res.get("result") == "STAGED", f"image add: {safe_summary(res)}")
-        for args in (("style", "E2E Page", "--canvas", "--set", f"background.image={img}", "--set", "background.scaling=fit",
-                      "--set", "wallpaper.color=#F3F2F1"),
-                     ("add", "visual", "image", "--page", "E2E Page", "--image", img, "--alt", "E2E logo"),
-                     ("style", "E2E Page", made["actionButton"], "--state", "default", "--set", f"fill.image={img}"),
-                     ("image", "list")):
+
+        def styled(vid):  # a visual-target style result: changed rows name this visual
+            return lambda v: isinstance(v, list) and any(isinstance(c, dict) and c.get("visual") == vid for c in v)
+        nonempty = lambda v: isinstance(v, list) and bool(v)  # noqa: E731
+        for args, verb, checks in (
+                (("style", "E2E Page", "--canvas", "--set", f"background.image={img}",
+                  "--set", "background.scaling=fit", "--set", "wallpaper.color=#F3F2F1"), "style",
+                 (("target", "canvas"), ("changed", nonempty))),
+                (("add", "visual", "image", "--page", "E2E Page", "--image", img, "--alt", "E2E logo"), "add",
+                 (("kind", "visual"), ("type", "image"), ("image", img))),
+                (("style", "E2E Page", made["actionButton"], "--state", "default",
+                  "--set", f"fill.image={img}"), "style",
+                 (("target", ABSENT), ("changed", styled(made["actionButton"])))),
+                (("image", "list"), "image", (("action", "list"), ("images", list)))):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
+            expect_ok(res, verb, " ".join(args[:2]))
+            expect(payload_ok(res, checks), f"{' '.join(args[:2])} payload: {safe_summary(res)}")
         # pages, filters, interactions and links: Microsoft's validator checks them on push, Desktop on reopen
-        for args in (("add", "page", "E2E Tip", "--tooltip"),
-                     ("add", "page", "E2E Detail", "--drillthrough", "'Project'[Status]"),
-                     ("filter", "add", "'Project'[Status]", "--page", "E2E Page", "--in", "Active"),
-                     ("filter", "add", "'Hours'[Hours]", "--report", "--where", ">= 0"),
-                     ("filter", "add", "'Person'[Name]", "--page", "E2E Page", "--visual", made["tableEx"],
-                      "--top", "3", "--by", "[Total Hours]"),
-                     ("filter", "add", "[Total Hours]", "--page", "E2E Page", "--visual", made["card"], "--where", "> 0"),
-                     ("filter", "list"),
-                     ("interaction", "E2E Page", made["clusteredColumnChart"], made["tableEx"], "highlight"),
-                     ("link", "E2E Page", made["actionButton"], "--drillthrough", "E2E Detail"),
-                     ("link", "E2E Page", made["clusteredColumnChart"], "--tooltip", "E2E Tip"),
-                     ("bookmark", "add", "E2E Chart Only", "--page", "E2E Page", "--hide", made["tableEx"]),
-                     ("bookmark", "list"),
-                     ("copy", "page", "E2E Page", "--as", "E2E Page Copy"),
-                     ("copy", "visual", "E2E Page", made["card"], "--to-page", "E2E Tip"),
-                     ("style", "E2E Page", made["card"], "--set", "container.general.altText=Total hours card"),
-                     ("a11y", "--page", "E2E Page", "--fix-tab-order"), ("a11y",),
-                     ("mobile", "E2E Page", "all"),
-                     ("set", "[Total Hours]", "displayFolder=E2E", "description=Hours in total"),
-                     ("set", "--table", "Hours", "--kind", "column", "--match", "ID$", "isHidden=true"),
-                     ("hierarchy", "add", "DimDate", "E2E Calendar", "--level", "Year", "--level", "Month Number"),
-                     ("format-expr", "[Total Hours]", "\"#,0.0\"", "--upgrade-compat"),
-                     ("function", "add", "E2ETax", "--params", "(x : NUMERIC)", "--body", "x * 1.1", "--upgrade-compat"),
-                     ("role", "add", "E2E Role"), ("role", "ols", "E2E Role", "'Person'[Email]", "none"),
-                     ("recipe", "run", json.dumps({"recipe": "e2e", "steps": [
-                         {"verb": "set", "args": ["[Active Hours]", "displayFolder=E2E"]},
-                         {"verb": "style", "args": ["E2E Page", "--type", "gauge", "--set", "container.title.show=true"]}]})),
-                     ("review",),
-                     ("audit", "memory"), ("audit", "--coverage", "--save-baseline", "e2e"), ("audit", "--since", "e2e"),
-                     ("consolidate", "families"),
-                     ("consumers", "discover", ws_dir)):
+
+        def has(pred):  # a list with at least one row matching pred
+            return lambda v: isinstance(v, list) and any(pred(x) for x in v)
+        for args, verb, checks in (
+                (("add", "page", "E2E Tip", "--tooltip"), "add",
+                 (("kind", "page"), ("page", "E2E Tip"), ("type", "tooltip"))),
+                (("add", "page", "E2E Detail", "--drillthrough", "'Project'[Status]"), "add",
+                 (("kind", "page"), ("page", "E2E Detail"), ("type", "drillthrough"), ("back_button", str))),
+                (("filter", "add", "'Project'[Status]", "--page", "E2E Page", "--in", "Active"), "filter",
+                 (("action", "add"), ("scope", "page E2E Page"))),
+                (("filter", "add", "'Hours'[Hours]", "--report", "--where", ">= 0"), "filter",
+                 (("action", "add"), ("scope", "report"))),
+                (("filter", "add", "'Person'[Name]", "--page", "E2E Page", "--visual", made["tableEx"],
+                  "--top", "3", "--by", "[Total Hours]"), "filter",
+                 (("action", "add"), ("scope", f"visual {made['tableEx']}"))),
+                (("filter", "add", "[Total Hours]", "--page", "E2E Page", "--visual", made["card"],
+                  "--where", "> 0"), "filter",
+                 (("action", "add"), ("scope", f"visual {made['card']}"))),
+                (("filter", "list"), "filter", (("action", "list"), ("scopes", list))),
+                (("interaction", "E2E Page", made["clusteredColumnChart"], made["tableEx"], "highlight"),
+                 "interaction",
+                 (("mode", "highlight"), ("source", made["clusteredColumnChart"]),
+                  ("targets", lambda v: isinstance(v, list) and made["tableEx"] in v))),
+                (("link", "E2E Page", made["actionButton"], "--drillthrough", "E2E Detail"), "link",
+                 (("visual", made["actionButton"]),
+                  ("set", has(lambda s: isinstance(s, str) and s.startswith("drillthrough "))))),
+                (("link", "E2E Page", made["clusteredColumnChart"], "--tooltip", "E2E Tip"), "link",
+                 (("visual", made["clusteredColumnChart"]),
+                  ("set", has(lambda s: isinstance(s, str) and s.startswith("tooltip page "))))),
+                (("bookmark", "add", "E2E Chart Only", "--page", "E2E Page", "--hide", made["tableEx"]),
+                 "bookmark", (("action", "add"), ("display_name", "E2E Chart Only"), ("hidden", list))),
+                (("bookmark", "list"), "bookmark", (("action", "list"), ("bookmarks", list))),
+                (("copy", "page", "E2E Page", "--as", "E2E Page Copy"), "copy",
+                 (("kind", "page"), ("page", "E2E Page Copy"))),
+                (("copy", "visual", "E2E Page", made["card"], "--to-page", "E2E Tip"), "copy",
+                 (("kind", "visual"), ("page", "E2E Tip"), ("type", "card"))),
+                (("style", "E2E Page", made["card"], "--set", "container.general.altText=Total hours card"),
+                 "style", (("target", ABSENT), ("changed", styled(made["card"])))),
+                (("a11y", "--page", "E2E Page", "--fix-tab-order"), "a11y",
+                 (("action", "fix-tab-order"), ("page", "E2E Page"), ("order", list))),
+                (("a11y",), "a11y", (("action", ABSENT), ("findings", list), ("summary", dict))),
+                (("mobile", "E2E Page", "all"), "mobile", (("page", "E2E Page"), ("placed", nonempty))),
+                (("set", "[Total Hours]", "displayFolder=E2E", "description=Hours in total"), "set",
+                 (("result", "CHANGED"),
+                  ("changed", has(lambda c: isinstance(c, dict) and "displayFolder" in (c.get("changes") or []))))),
+                (("set", "--table", "Hours", "--kind", "column", "--match", "ID$", "isHidden=true"), "set",
+                 (("result", lambda v: v in ("CHANGED", "NOTHING_TO_CHANGE")),
+                  ("changed", lambda v: isinstance(v, list) and all(
+                      isinstance(c, dict) and c.get("kind") == "column" and "isHidden" in (c.get("changes") or [])
+                      for c in v)))),
+                (("hierarchy", "add", "DimDate", "E2E Calendar", "--level", "Year", "--level", "Month Number"),
+                 "hierarchy", (("action", "add"), ("table", "DimDate"), ("hierarchy", "E2E Calendar"),
+                               ("levels", lambda v: isinstance(v, list) and len(v) == 2))),
+                (("format-expr", "[Total Hours]", "\"#,0.0\"", "--upgrade-compat"), "format-expr",
+                 (("measure", "Total Hours"), ("result", "SET"))),
+                (("function", "add", "E2ETax", "--params", "(x : NUMERIC)", "--body", "x * 1.1",
+                  "--upgrade-compat"), "function", (("action", "add"), ("function", "E2ETax"))),
+                (("role", "add", "E2E Role"), "role", (("action", "added"), ("role", "E2E Role"))),
+                (("role", "ols", "E2E Role", "'Person'[Email]", "none"), "role",
+                 (("action", "ols"), ("role", "E2E Role"), ("permission", "none"), ("result", ABSENT))),
+                (("recipe", "run", json.dumps({"recipe": "e2e", "steps": [
+                    {"verb": "set", "args": ["[Active Hours]", "displayFolder=E2E"]},
+                    {"verb": "style", "args": ["E2E Page", "--type", "gauge", "--set",
+                                               "container.title.show=true"]}]})), "recipe",
+                 (("recipe", "e2e"), ("result", ABSENT), ("steps", lambda v: isinstance(v, list) and len(v) == 2))),
+                (("review",), "review",
+                 (("classes", dict), ("changes", list), ("pending_edits", lambda v: v is not None))),
+                (("audit", "memory"), "memory", (("saved", ".pbz/memory.json"),)),
+                (("audit", "--coverage", "--save-baseline", "e2e"), "audit", ()),  # coverage/baseline checked below
+                (("audit", "--since", "e2e"), "audit", ()),
+                (("consolidate", "families"), "consolidate", (("action", "families"), ("families", list))),
+                (("consumers", "discover", ws_dir), "consumers", (("action", "discover"), ("candidates", list)))):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
-        for args in (("style", "E2E Page", "--type", "clusteredColumnChart", "--set", "labels.show=true",
-                      "--set", "title.text=Hours by status", "--set", "dataPoint.fill=theme:2:-25",
-                      "--set", "legend.position=Top"),
-                     ("style", "E2E Page", "--all", "--set", "container.border.show=true"),
-                     ("style", "E2E Page", "--type", "card", "--set", "labels.fontSize=20", "--set", "labels.color=#118DFF"),
-                     ("style", "--list", "--type", "kpi")):
+            expect_ok(res, verb, " ".join(args[:2]))
+            expect(payload_ok(res, checks), f"{' '.join(args[:2])} payload: {safe_summary(res)}")
+            if args[:2] == ("audit", "--coverage"):
+                expect(isinstance(res.get("coverage"), list) and res.get("baseline_saved") == "e2e",
+                       f"audit --coverage: {safe_summary(res)}")
+            if args[:2] == ("audit", "--since"):
+                expect(isinstance(res.get("baseline"), dict), f"audit --since: {safe_summary(res)}")
+
+        def all_type(vt):  # every changed row is a visual of this type
+            return lambda v: nonempty(v) and all(isinstance(c, dict) and c.get("type") == vt for c in v)
+        for args, checks in (
+                (("style", "E2E Page", "--type", "clusteredColumnChart", "--set", "labels.show=true",
+                  "--set", "title.text=Hours by status", "--set", "dataPoint.fill=theme:2:-25",
+                  "--set", "legend.position=Top"), (("target", ABSENT), ("changed", all_type("clusteredColumnChart")))),
+                (("style", "E2E Page", "--all", "--set", "container.border.show=true"),
+                 (("target", ABSENT), ("changed", lambda v: nonempty(v) and len(
+                     {c.get("type") for c in v if isinstance(c, dict)}) > 1))),  # --all spans several visual types
+                (("style", "E2E Page", "--type", "card", "--set", "labels.fontSize=20",
+                  "--set", "labels.color=#118DFF"),
+                 (("target", ABSENT), ("changed", all_type("card")))),
+                (("style", "--list", "--type", "kpi"),
+                 (("action", "list"), ("type", "kpi"), ("visual_objects", list), ("changed", ABSENT)))):
             res = r.pbz(*args)
-            expect(res.get("verb") == "style" and res.get("ok") is not False
-                   and (res.get("changed") or res.get("action") == "list"),
-                   f"{' '.join(args[:2])}: {safe_summary(res)}")
-        for args in (("culture", "add", "fr-FR"), ("translate", "fr-FR", "Hours", "--caption", "Heures"),
-                     ("translate", "fr-FR", "[Total Hours]", "--caption", "Heures totales"),
-                     ("perspective", "add", "E2E View"), ("perspective", "include", "E2E View", "Project", "[Total Hours]"),
-                     ("role", "filter", "E2E Role", "Project", "[Status] = \"Active\""),
-                     ("refresh-policy", "show"), ("synth", "build"),
-                     ("consumers", "add", "--object", "[Active Hours]", "--label", "E2E pack"), ("consumers", "list"),
-                     ("visual", "list"), ("visual", "roles", "kpi")):
+            expect_ok(res, "style", " ".join(args[:2]))
+            expect(res.get("changed") or res.get("action") == "list", f"{' '.join(args[:2])}: {safe_summary(res)}")
+            expect(payload_ok(res, checks), f"{' '.join(args[:2])} payload: {safe_summary(res)}")
+        for args, verb, checks in (
+                (("culture", "add", "fr-FR"), "culture", (("action", "added"), ("culture", "fr-FR"))),
+                (("translate", "fr-FR", "Hours", "--caption", "Heures"), "translate",
+                 (("culture", "fr-FR"), ("kind", "table"), ("object", "Hours"), ("set", ["caption"]))),
+                (("translate", "fr-FR", "[Total Hours]", "--caption", "Heures totales"), "translate",
+                 (("culture", "fr-FR"), ("kind", "measure"), ("object", "[Total Hours]"), ("set", ["caption"]))),
+                (("perspective", "add", "E2E View"), "perspective", (("action", "added"), ("perspective", "E2E View"))),
+                (("perspective", "include", "E2E View", "Project", "[Total Hours]"), "perspective",
+                 (("action", "include"), ("perspective", "E2E View"), ("changes", nonempty))),
+                (("role", "filter", "E2E Role", "Project", "[Status] = \"Active\""), "role",
+                 (("action", "filtered"), ("role", "E2E Role"), ("table", "Project"))),
+                (("refresh-policy", "show"), "refresh-policy",
+                 (("action", "show"), ("policies", list), ("parameters", list))),
+                (("synth", "build"), "synth-build", (("valid", True), ("profile", "standard"))),
+                (("consumers", "add", "--object", "[Active Hours]", "--label", "E2E pack"), "consumers",
+                 (("action", "add"), ("label", "E2E pack"))),
+                (("consumers", "list"), "consumers", (("action", "list"), ("consumers", nonempty))),
+                (("visual", "list"), "visual", (("action", "list"), ("builtin", int), ("custom", list))),
+                (("visual", "roles", "kpi"), "visual", (("action", "roles"), ("visual_type", "kpi"), ("roles", list)))):
             res = r.pbz(*args)
-            expect(res.get("verb") and res.get("ok") is not False, f"{' '.join(args[:2])}: {safe_summary(res)}")
+            expect_ok(res, verb, " ".join(args[:2]))
+            expect(payload_ok(res, checks), f"{' '.join(args[:2])} payload: {safe_summary(res)}")
         res = r.pbz("unused", "--all")
+        expect_ok(res, "unused", "unused --all outcome")
         ah = next((o for o in res.get("objects", []) if o.get("name") == "Active Hours"), {})
         expect(res.get("scope", {}).get("consumers") and ah.get("state") in ("used", "used_external"),
                f"unused with a registered consumer: {safe_summary(ah)} {safe_summary(res.get('scope'))}")
         res = r.pbz("validate")
+        expect_outcome(res, "validate", {(0, "SUCCEEDED")}, "validate outcome")
+        expect(isinstance(res.get("findings"), list), f"validate findings: {safe_summary(res)}")
         expect(not [f for f in res.get("findings", []) if f.get("severity") == "error"],
                f"validate after authoring: {safe_summary(res)}")
         tdir = os.path.join(ws_dir, "pbz-workspace", "Canary.SemanticModel", "definition", "tables")
         with open(os.path.join(tdir, "Hours.tmdl"), "a", encoding="utf-8", newline="") as f:
             f.write("\n\tmeasure 'E2E Added' = [Total Hours] * 2\n\t\tformatString: 0\n")
-        expect(r.pbz("push").get("result") == "DESKTOP_OPEN", "push with Desktop open not refused")
-        close_desktop(r)
         res = r.pbz("push")
+        expect_outcome(res, "push", {(3, "BLOCKED")}, "push with Desktop open outcome")
+        expect(res.get("result") == "DESKTOP_OPEN", "push with Desktop open not refused")
+        cres = close_desktop(r)  # closed, or WAITING_ON_DIALOG then killed: each action binds its own pair
+        expect(desktop_close_ok(cres), f"desktop close outcome: {safe_summary(cres)}")
+        res = r.pbz("push")
+        expect_outcome(res, "push", {(0, "SUCCEEDED")}, "push outcome")
         expect(res.get("result") == "PUSHED", f"push: {safe_summary(res)}")
         expect(img in (res.get("images_installed") or []),
                f"push did not install the image: {safe_summary(res.get('images_installed'))}")
         # Desktop must open the authored report (new page types, filters, links, formatting, images) cleanly
         res = r.pbz("desktop", "open", "--wait", "480", timeout=900)
+        expect_ok(res, "desktop", "desktop reopen outcome")
         expect(res.get("open") and res.get("engine") == "READY", f"desktop reopen after authoring: {safe_summary(res)}")
-        res = r.pbz("health")
-        expect(res.get("verb") == "health" and res.get("ok") is not False,
+        res = r.pbz("health")  # [Broken Measure] is never fixed: health still fails on it
+        expect_outcome(res, "health", {(1, "FAILED")}, "health after authoring outcome")
+        expect(any(e.get("name") == "Broken Measure" for e in res.get("errors", [])),
                f"health after authoring: {safe_summary(res)}")
-        res = r.pbz("smoke", "--page", "E2E Page")
-        expect(res.get("verb") == "smoke" and res.get("summary"), f"smoke on the authored page: {safe_summary(res)}")
-        close_desktop(r)
-        expect(r.pbz("handoff").get("verb") == "handoff", "handoff")
+        res = r.pbz("smoke", "--page", "E2E Page")  # actionButton/image are non-data: BLOCKED as above
+        expect_outcome(res, "smoke", {(3, "BLOCKED")}, "smoke on the authored page outcome")
+        expect(smoke_summary_ok(res), f"smoke on the authored page: {safe_summary(res)}")
+        cres = close_desktop(r)
+        expect(desktop_close_ok(cres), f"desktop close after authoring outcome: {safe_summary(cres)}")
+        res = r.pbz("handoff")
+        expect_ok(res, "handoff", "handoff")
         memdir = os.path.join(tmp, "memory")
         os.makedirs(memdir)
         pol_path = os.path.join(ws_dir, ".pbz", "policy.json")
@@ -969,6 +1262,8 @@ def main() -> int:
         with open(os.path.join(memdir, "note.md"), "w", encoding="utf-8") as f:
             f.write(f"Owner {person} logged {hours_value} hours; 42% blank; cost $1,234; contact {email}.\n")
         res = r.pbz("memscrub", "--dir", memdir, "--show", "note.md")
+        # a refusal raised as PbzError: the CLI error envelope carries no verb, so only the pair binds
+        expect(not res.get("_unparsed") and outcome_pair(res) == (2, "FAILED"), f"memscrub outcome: {safe_summary(res)}")
         expect(res.get("error") == "HUMAN_ONLY" and "scrubbed_text" not in res, f"memscrub: {safe_summary(res)}")
     except Exception as e:  # type only: a message or traceback could quote a canary
         scenario_error = safe_exception_summary(e)
