@@ -304,6 +304,8 @@ class AuditTests(test_parity.CheckCase):
     def test_iterator_without_index_strict_reports_unknown_rows(self):
         self.strict_disclosure()
         no_index_strict = audit.run(self.ws, self.project, rules=["ITERATOR_MEASURE_CALL", "NESTED_ITERATOR"])
+        self.check(rules_of(no_index_strict) == {("ITERATOR_MEASURE_CALL", "[Iter Call]"), ("NESTED_ITERATOR", "[Nested Iter]")},
+                   f"strict no-index iterator identities: {rules_of(no_index_strict)}")
         for finding in no_index_strict["findings"]:
             self.check(finding["evidence"] == ["static (rows unknown: run pbz index)"],
                        f"strict iterator without an index reports unknown rows: {finding}")
@@ -366,8 +368,10 @@ class AuditTests(test_parity.CheckCase):
         check({k: f["severity"] for k, f in shape_findings.items()}
               == {k: f["severity"] for k, f in strict_findings.items()},
               "same populated generation has identical severity under shape and strict")
-        for rule in ("ITERATOR_MEASURE_CALL", "HIGH_CARDINALITY_BIDIRECTIONAL", "UNUSED_HIGH_CARDINALITY"):
+        for rule in ("NESTED_ITERATOR", "ITERATOR_MEASURE_CALL", "HIGH_CARDINALITY_BIDIRECTIONAL", "UNUSED_HIGH_CARDINALITY"):
             check(bool(find(strict, rule)), f"strict retains band-driven rule {rule}")
+        check({("NESTED_ITERATOR", "[Nested Iter]"), ("ITERATOR_MEASURE_CALL", "[Iter Call]")} <= rules_of(strict),
+              f"strict iterator identities: {rules_of(strict)}")
         band_rules = ("NESTED_ITERATOR", "ITERATOR_MEASURE_CALL", "HIGH_CARDINALITY_BIDIRECTIONAL",
                       "UNUSED_HIGH_CARDINALITY")
         for rule in band_rules:
