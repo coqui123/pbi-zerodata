@@ -923,15 +923,20 @@ def main() -> int:
         tables = [t["table"] for t in ov.get("tables", [])]
         expect({"Person", "Project", "Hours"} <= set(tables), f"overview: {safe_summary(tables)}")
         for i, t in enumerate(tables):  # labels by position: a table name could be a canary
-            expect_ok(r.pbz("describe", t), "describe", f"describe table #{i}")
+            res = r.pbz("describe", t)
+            expect_ok(res, "describe", f"describe table #{i}")
+            expect(res.get("table") == t, f"describe table #{i} target: {safe_summary(res)}")
             if t != "Notes":
-                expect_ok(r.pbz("probe", t), "probe", f"probe table #{i}")
+                res = r.pbz("probe", t)
+                expect_ok(res, "probe", f"probe table #{i}")
+                expect(res.get("table") == t, f"probe table #{i} target: {safe_summary(res)}")
         for m in ("[Total Hours]", "[Active Hours]", "[Canary Person Hours]", "[Broken Measure]"):
             res = r.pbz("describe", m)
             expect_ok(res, "describe", f"describe {m}")
+            expect(res.get("measure") == m.strip("[]"), f"describe {m} target: {safe_summary(res)}")
             if m == "[Broken Measure]":
-                expect(res.get("measure") == "Broken Measure" and isinstance(res.get("dax"), str) and res.get("dax"),
-                       f"describe {m} name/dax: {safe_summary(res)}")
+                expect(isinstance(res.get("dax"), str) and res.get("dax"),
+                       f"describe {m} dax: {safe_summary(res)}")
         res = r.pbz("values", "'Project'[Status]")
         expect_ok(res, "values", "values Project[Status] outcome")
         expect(set(res.get("values", [])) >= {"Active", "Closed"}, f"category labels: {safe_summary(res)}")
@@ -1263,7 +1268,8 @@ def main() -> int:
             f.write(f"Owner {person} logged {hours_value} hours; 42% blank; cost $1,234; contact {email}.\n")
         res = r.pbz("memscrub", "--dir", memdir, "--show", "note.md")
         # a refusal raised as PbzError: the CLI error envelope carries no verb, so only the pair binds
-        expect(not res.get("_unparsed") and outcome_pair(res) == (2, "FAILED"), f"memscrub outcome: {safe_summary(res)}")
+        expect(not res.get("_unparsed") and "verb" not in res and outcome_pair(res) == (2, "FAILED"),
+               f"memscrub outcome: {safe_summary(res)}")
         expect(res.get("error") == "HUMAN_ONLY" and "scrubbed_text" not in res, f"memscrub: {safe_summary(res)}")
     except Exception as e:  # type only: a message or traceback could quote a canary
         scenario_error = safe_exception_summary(e)
