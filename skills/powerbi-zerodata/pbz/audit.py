@@ -19,6 +19,7 @@ import datetime as _dt
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 from . import deps, lexers, mlineage, similar, tmdl, usage, policy as policy_mod
@@ -1014,8 +1015,20 @@ def _audit_dir(ws) -> str:
 
 
 def _baseline_parts(name: str) -> tuple[str, str, str]:
-    safe = "".join(ch for ch in name if ch.isalnum() or ch in "-_.") or "baseline"
-    return ("audit", "baselines", safe + ".json")
+    if re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[0-9]", name):
+        component = f"%{ord(name[0]):02X}" + name[1:]
+    elif re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        component = name
+    else:
+        component = "".join(
+            chr(byte) if byte in b"abcdefghijklmnopqrstuvwxyz0123456789"
+            or (index > 0 and byte in b"-_") else f"%{byte:02X}"
+            for index, byte in enumerate(name.encode("utf-8", "surrogatepass"))
+        ) or "%"
+
+    if len(component) > 180:
+        component = "%h" + hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()
+    return ("audit", "baselines", component + ".json")
 
 
 _AUDIT_MALFORMED = "audit state is malformed"
