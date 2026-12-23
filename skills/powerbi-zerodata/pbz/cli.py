@@ -401,16 +401,17 @@ def _call_with_unsafe(fn, *args, unsafe: bool = False, **kwargs):
 
 
 def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
-    for stream in (sys.stdout, sys.stderr):  # tokens and arrows must survive cp1252 consoles
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
-            pass
-    argv = list(sys.argv[1:] if argv is None else argv)
-    for i in range(len(argv) - 1):  # `pbz synth test ...` is `pbz synth-test ...`
-        if argv[i] == "synth" and argv[i + 1] == "test" and not any(x.startswith("synth") for x in argv[:i]):
-            argv[i:i + 2] = ["synth-test"]
-            break
+    if not parser_only:
+        for stream in (sys.stdout, sys.stderr):  # tokens and arrows must survive cp1252 consoles
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
+        argv = list(sys.argv[1:] if argv is None else argv)
+        for i in range(len(argv) - 1):  # `pbz synth test ...` is `pbz synth-test ...`
+            if argv[i] == "synth" and argv[i + 1] == "test" and not any(x.startswith("synth") for x in argv[:i]):
+                argv[i:i + 2] = ["synth-test"]
+                break
     ap = argparse.ArgumentParser(prog="pbz", description=__doc__)
     ap.add_argument("--project", help="project name when the workspace holds several .pbip files")
     ap.add_argument("--workspace", help="workspace root (default: discover from the current folder)")

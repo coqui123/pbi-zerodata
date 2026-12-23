@@ -132,6 +132,16 @@ class _P:
     def __init__(self, toks):
         self.toks = toks
         self.i = 0
+        self.depth = 0
+
+    def _nested(self, parse_child):
+        if self.depth >= 64:
+            raise Refused("SIZE")
+        self.depth += 1
+        try:
+            return parse_child()
+        finally:
+            self.depth -= 1
 
     def peek(self):
         return self.toks[self.i] if self.i < len(self.toks) else None
@@ -173,7 +183,7 @@ class _P:
         if self.peek() == ("op", "!") or (
                 self.peek() and self.peek()[0] == "id" and self.peek()[1].lower() == "not"):
             self.take()
-            return ("not", self._not())
+            return ("not", self._nested(self._not))
         return self._cmp()
 
     def _cmp(self):
@@ -204,7 +214,7 @@ class _P:
             raise Refused("TRUNCATED")
         if tok == ("op", "("):
             self.take()
-            inner = self._or()
+            inner = self._nested(self._or)
             self.take("op", ")")
             return inner
         if tok[0] == "str":
@@ -229,10 +239,10 @@ class _P:
         self.take("op", "(")
         args = []
         if self.peek() != ("op", ")"):
-            args.append(self._or())
+            args.append(self._nested(self._or))
             while self.peek() == ("op", ","):
                 self.take()
-                args.append(self._or())
+                args.append(self._nested(self._or))
         self.take("op", ")")
         return args
 
@@ -245,7 +255,19 @@ def parse(text: str):
             raise Refused(tok[1])
     if _HEAVY.search(text):
         raise Refused("REGEX")
-    return _P(_lex(text)).parse()
+    expr = _P(_lex(text)).parse()
+    # Iterative parsing of boolean and member chains can still build deep trees.
+    pending = [(expr, 1)]
+    while pending:
+        node, depth = pending.pop()
+        if depth > 128:
+            raise Refused("SIZE")
+        for child in node[1:]:
+            if isinstance(child, tuple):
+                pending.append((child, depth + 1))
+            elif isinstance(child, list):
+                pending.extend((arg, depth + 1) for arg in child)
+    return expr
 
 
 def _known(kind: str) -> set[str]:

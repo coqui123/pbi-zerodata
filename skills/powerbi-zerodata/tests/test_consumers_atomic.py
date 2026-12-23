@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -366,6 +367,47 @@ class ConsumersAtomicTests(unittest.TestCase):
         with open(cache, "wb") as f:
             f.write(original)
         self.assertEqual(_bytes(self.ws.private), clean)
+
+    def test_signature_tracks_parser_configuration(self):
+        first, second = (Path(self.tmp.name, name) for name in ("one.json", "two.json"))
+        for path in (first, second):
+            path.write_bytes(b"{}")
+            os.utime(path, (1000000000, 1000000000))
+        entry = {"id": "c1", "kind": "scan", "path": str(first), "model_names": ["Alpha", "Beta"]}
+
+        def signature(project="Sample", **changes):
+            # Observe the persisted signature so project forwarding is covered too.
+            cache = {}
+            consumers.evaluate(self.ws, SimpleNamespace(name=project), dict(entry, **changes),
+                               names=set(), persist=False, cache_out=cache)
+            return json.loads(cache["c1"])["sig"]
+
+        original = signature()
+        for changes in ({"kind": "queries"}, {"model_names": ["Alpha"]},
+                        {"path": str(second)}, {"project": "Other"}):
+            with self.subTest(field=next(iter(changes))):
+                self.assertNotEqual(signature(**changes), original)
+        self.assertEqual(signature(label="Display"), original)
+        self.assertEqual(signature(added="2026-01-01"), original)
+        self.assertEqual(signature(model_names=["BETA", "alpha", "Alpha"]), original)
+        self.assertEqual(signature(project="sample"), original)
+        self.assertEqual(signature(model_names=[]), signature(model_names=["sample"]))
+
+    def test_scan_cache_invalidated_by_model_names(self):
+        path = Path(self.tmp.name, "scan.json")
+        path.write_text(json.dumps({"workspaces": [{
+            "datasets": [{"id": "d1", "name": "Alpha"}],
+            "reports": [{"id": "r1", "name": "Overview", "datasetId": "d1"}],
+        }]}), encoding="utf-8")
+        entry = {"id": "c1", "kind": "scan", "path": str(path), "model_names": ["Beta"]}
+        first = consumers.evaluate(self.ws, self.project, entry, names=set())
+        self.assertEqual(first["status"], "not_bound")
+        self.assertTrue(os.path.isfile(consumers._cache_path(self.ws, "c1")))
+        entry["model_names"] = ["Alpha"]
+        bound = consumers.evaluate(self.ws, self.project, entry, names=set())
+        self.assertEqual(bound["status"], "ok")
+        self.assertEqual(bound["coverage"], "consumers")
+        self.assertEqual(bound["known"], [{"id": "r1", "name": "overview", "kind": "service_report"}])
 
     def test_signature_oserror_is_missing(self):
         path = os.path.join(self.tmp.name, "q.dax")

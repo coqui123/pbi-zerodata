@@ -394,6 +394,52 @@ def audit_witness_problems() -> list[str]:
     return problems
 
 
+def check_archive_budget(ws, project, root, keep, check):
+    report = "Report/definition/report.json"
+    connections = "xl/connections.xml"
+    sheet = "xl/worksheets/sheet1.xml"
+    conn = (f'<connections {MAIN}><connection id="1">'
+            '<dbPr connection="Provider=MSOLAP;Initial Catalog=Parity"/></connection></connections>')
+    worksheet = "<worksheet>" + " " * 2048 + "</worksheet>"
+
+    def evaluate(label, kind, members, expected="unreadable"):
+        path = os.path.join(root, label + "." + kind)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in members.items():
+                archive.writestr(name, data)
+        entry = {"id": label, "kind": kind, "path": path}
+        result = keep(consumers.evaluate(ws, project, entry, names=set(), persist=False))
+        check(result["status"] == expected and (expected == "ok" or
+              (result["coverage"], result.get("error")) == ("none", "ValueError")),
+              "budget " + label)
+        return path
+
+    with patch.object(consumers, "MAX_TEXT", 1024),             patch.object(consumers, "MAX_ARCHIVE_READ", 1024, create=True):
+        evaluate("definition", "pbix", {report: "{}" + " " * 2048})
+        part = "{}" + " " * 700
+        evaluate("aggregate", "pbix", {report: part, "Report/definition/pages/page.json": part})
+        evaluate("unread", "pbix", {report: "{}", "DataModel": b"x" * 4096}, "ok")
+        path = evaluate("connections", "xlsx", {connections: conn + " " * 2048})
+        try:
+            consumers._binding_only(path, "xlsx")
+        except ValueError as exc:
+            check(str(exc) == "too large", "budget discovery error")
+        else:
+            check(False, "budget discovery")
+        evaluate("worksheet", "xlsx", {connections: conn, sheet: worksheet})
+
+        # Keep the declared size small but supply more bytes than the remaining budget.
+        original_open = zipfile.ZipFile.open
+
+        def open_member(archive, name, *args, **kwargs):
+            if archive.mode == "r" and getattr(name, "filename", name) == sheet:
+                return io.BytesIO(worksheet.encode())
+            return original_open(archive, name, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "open", open_member):
+            evaluate("understated", "xlsx", {connections: conn, sheet: "<worksheet/>"})
+
+
 def run(audit, check) -> None:
     tmp = tempfile.mkdtemp(prefix="pbzcons-")
     root = os.path.join(tmp, "ws")
@@ -412,6 +458,7 @@ def run(audit, check) -> None:
     audit.assert_no_canaries("initial pull")
     files = os.path.join(tmp, "consumer-files")
     os.makedirs(files)
+    check_archive_budget(ws, project, files, keep, check)
 
     def state(kind, table, name):
         g = audit.graph(usage.build(ws, project))

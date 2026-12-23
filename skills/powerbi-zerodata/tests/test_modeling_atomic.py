@@ -35,6 +35,27 @@ def _bytes(root: str) -> dict[str, bytes]:
 
 
 class ModelingAtomicTests(unittest.TestCase):
+    def test_blank_params_is_token_aware(self):
+        body = ('rate + "rate" + [rate] + \'rate\'[Amt] + RATE '
+                '/* rate */ // rate\n+ rate2 + x.rate')
+        self.assertEqual(
+            modeling._blank_params("(rate : numeric)", body),
+            'BLANK() + "rate" + [rate] + \'rate\'[Amt] + BLANK() '
+            '/* rate */ // rate\n+ rate2 + x.rate')
+        self.assertEqual(modeling._blank_params("(a, b)", "a + b + [a]"),
+                         "BLANK() + BLANK() + [a]")
+        self.assertEqual(modeling._blank_params("()", '"x"'), '"x"')
+        self.assertEqual(modeling._blank_params("(year)", "YEAR(d) + year + Year"),
+                         "YEAR(d) + BLANK() + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR (d) + year"),
+                         "YEAR (d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR /* note */ (d) + year"),
+                         "YEAR /* note */ (d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR // note\n(d) + year"),
+                         "YEAR // note\n(d) + BLANK()")
+        self.assertEqual(modeling._blank_params("(year)", "YEAR -- note\n(d) + year"),
+                         "YEAR -- note\n(d) + BLANK()")
+
     def _project(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

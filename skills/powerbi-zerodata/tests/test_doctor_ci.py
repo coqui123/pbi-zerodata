@@ -4028,7 +4028,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         (skill / "tests" / "offline_skips.json").write_text(json.dumps(manifest), encoding="utf-8")
         return skill
 
-    def test_serial_artifact_multiset_matches(self):
+    def _serial_skip_fixture(self):
         line = 'PBZ_SKIP {"reason": "because", "test": "case_one"}'
         record = {"test": "case_one", "reason": "because"}
         skill = self._skip_skill({"windows": {"suite_a": [record]}, "posix": {}})
@@ -4042,6 +4042,48 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
                 {"id": "suite_b", "exit_code": 0, "error": None, "skip_reasons": [], "launched": True},
             ],
         }
+        return skill, sha, body, line
+
+    def _write_skip_inventory(self, skill):
+        suites = [{"id": name, "argv": [f"tests/test_{name}.py"], "windows": False, "engine": False}
+                  for name in ("suite_a", "suite_b")]
+        (skill / "tests" / "offline_suites.json").write_text(json.dumps(suites), encoding="utf-8")
+
+    def test_serial_requires_inventory(self):
+        skill, sha, body, _ = self._serial_skip_fixture()
+        folder = self.test_root / "serial-no-inventory"
+        self._write_serial(folder, body, "windows")
+        for present in (False, True):
+            with self.subTest(inventory=present):
+                if present:
+                    self._write_skip_inventory(skill)
+                sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder,
+                                             expected_sha=sha, platform="windows")
+                expected = ("match", None) if present else ("unknown", "MISSING_SUITES")
+                self.assertEqual((sk["status"], sk["reason"]), expected)
+
+    def test_serial_duplicate_ids_without_inventory(self):
+        skill, sha, body, _ = self._serial_skip_fixture()
+        body["executed"][1]["id"] = "suite_a"
+        folder = self.test_root / "serial-duplicate-ids"
+        self._write_serial(folder, body, "windows")
+        sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder,
+                                     expected_sha=sha, platform="windows")
+        self.assertEqual((sk["status"], sk["reason"]), ("unknown", "MISSING_SUITES"))
+
+    def test_serial_duplicate_ids_with_inventory(self):
+        skill, sha, body, _ = self._serial_skip_fixture()
+        self._write_skip_inventory(skill)
+        body["executed"].append(dict(body["executed"][0]))
+        folder = self.test_root / "serial-duplicate-ids-inventory"
+        self._write_serial(folder, body, "windows")
+        sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder,
+                                     expected_sha=sha, platform="windows")
+        self.assertEqual((sk["status"], sk["reason"]), ("unknown", "MISSING_SUITES"))
+
+    def test_serial_artifact_multiset_matches(self):
+        skill, sha, body, line = self._serial_skip_fixture()
+        self._write_skip_inventory(skill)
         folder = self.test_root / "serial-ok"
         self._write_serial(folder, body, "windows")
         sk = doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=folder, expected_sha=sha, platform="windows")
@@ -4082,6 +4124,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         bad_code = self.test_root / "serial-bad-code"
         self._write_serial(bad_code, {"schema": 1, "shard": "serial", "sha": sha, "ok": True, "executed": [{"id": "s", "exit_code": 1, "error": None, "skip_reasons": []}]}, "posix")
         self.assertEqual(doctor.get_skips_status(skill_dir=skill, observed_sidecars_dir=bad_code, expected_sha=sha, platform="posix")["reason"], "SUITE_FAILED")
+        (skill / "tests" / "offline_suites.json").write_text(json.dumps([{"id": "s", "argv": ["tests/test_s.py"], "windows": False, "engine": False}]), encoding="utf-8")
         amb = self.test_root / "serial-amb"
         self._write_serial(amb, {
             "schema": 1, "shard": "serial", "sha": sha, "ok": True,

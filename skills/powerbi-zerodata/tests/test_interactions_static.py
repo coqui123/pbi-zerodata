@@ -18,6 +18,24 @@ from pbz import common, evidence, interactiontest, mirror  # noqa: E402
 CANARY = "PBZ_CANARY_TITLE"
 
 
+def _props(value):
+    return {"type": {"expr": {"Literal": {"Value": value}}}}
+
+
+class LiteralGrammarTests(unittest.TestCase):
+    def test_unterminated_or_lone_quote_literal_is_refused(self):
+        for bad in ("'Backx", "'Back", "'", "'a'b'", "'truex"):
+            with self.subTest(value=bad):
+                with self.assertRaises(TypeError):
+                    interactiontest._literal(_props(bad), "type")
+
+    def test_valid_literals_unchanged(self):
+        self.assertEqual(interactiontest._literal(_props("'Back'"), "type"), "Back")
+        self.assertEqual(interactiontest._literal(_props("''"), "type"), "")
+        self.assertEqual(interactiontest._literal(_props("'a''b'"), "type"), "a'b")
+        self.assertEqual(interactiontest._literal(_props("true"), "type"), "true")
+
+
 class InteractionsStatic(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -50,6 +68,13 @@ class InteractionsStatic(unittest.TestCase):
         self.assertEqual(out["stage"], "STATIC_CONTRACT")
         self.assertNotIn(CANARY, blob)
         self.assertFalse(out["native_executed"])
+
+    def test_unterminated_back_literal_is_refused(self):
+        self._visual({"visual": {"visualType": "actionButton", "visualContainerObjects": {
+            "visualLink": [{"properties": _props("'Backx")}]
+        }}})
+        spec = {"version": 1, "cases": [{"id": "b", "action": "back", "page": "p1", "visual": "v1"}]}
+        self.assertEqual(interactiontest.run(self.ws, self.project, spec)["results"][0]["status"], "REFUSED")
 
     def test_missing_visual(self):
         out = interactiontest.run(self.ws, self.project, {

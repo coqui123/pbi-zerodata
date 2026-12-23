@@ -4,6 +4,7 @@ Run: python tests/test_evidence_honesty.py
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import io
 import json
@@ -172,8 +173,29 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertTrue(all(item["status"] == "NOT_RUN" for item in out["evidence"]))
         self.assertEqual(self.accepts, [])
 
-    def test_round_trip_shapes_are_byte_identical(self):
-        # Distinct stage+scope keys only — colliding shapes are exercised alone below.
+    def _assert_surfaces(self, out, packet, shapes):
+        expected = {(stage, scope): {"scope": scope, "status": "CURRENT", "verb": verb,
+                                     "when": TS, "summary": summary}
+                    for verb, stage, scope, summary in shapes}
+        items = [(entry["stage"], item) for entry in out["evidence"] for item in entry["items"]]
+        self.assertEqual(len(items), len(expected))
+        self.assertEqual({(stage, item["scope"]): item for stage, item in items}, expected)
+
+        stages, section = packet.split("### Evidence by scope", 1)
+        # Unicode line separators can occur inside a scope. Only LF ends a row.
+        rows = [line for line in section.split("## Coverage", 1)[0].split("\n")
+                if line.startswith("| ") and not line.startswith("| Stage | Scope |")]
+        want = {f"| {stage} | {scope} | CURRENT | {summary.get('outcome', 'UNKNOWN')} |"
+                for verb, stage, scope, summary in shapes}
+        self.assertEqual(set(rows), want)
+        self.assertEqual(len(rows), len(want))
+        for verb, stage, scope, summary in shapes:
+            if sum(key[0] == stage for key in expected) == 1:
+                cell = json.dumps(summary, ensure_ascii=False)
+                self.assertIn(f"| {stage} | CURRENT | {verb} | {TS} | {cell} |", stages.split("\n"))
+
+    def test_round_trip_shapes_are_record_exact_per_surface(self):
+        # Distinct stage and scope keys only. Collisions are exercised below.
         shapes = [
             ("validate", "PARSED", "validate", {"errors": 0, "warnings": 1, "outcome": "PASS"}),
             ("push", "BOUND", "push", {"result": "PUSHED", "errors": 0, "tom": True,
@@ -209,10 +231,31 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(human["items"][0]["scope"], "review:--accept")
         self.assertEqual(human["items"][0]["summary"], {"accepted": True})
 
+        shapes.append(("review --accept", "HUMAN_ACCEPTED", "review:--accept", {"accepted": True}))
+        packet = self.packets[-1]
+        self._assert_surfaces(out, packet, shapes)
+
+        # T32-1: all three corruptions escape the combined substring check.
+        swapped = copy.deepcopy(out)
+        items = {i["scope"]: i for e in swapped["evidence"] for i in e["items"]}
+        check, smoke = items["check"], items["smoke"]
+        check["summary"], smoke["summary"] = smoke["summary"], check["summary"]
+        missing = copy.deepcopy(out)
+        parsed = next(e for e in missing["evidence"] if e["stage"] == "PARSED")
+        del parsed["items"][0]["summary"]
+        shortened = packet.replace("| EXECUTED | check | CURRENT | FAIL |", "")
+        for mutant, body in ((swapped, packet), (out, shortened), (missing, packet)):
+            combined = json.dumps(mutant, ensure_ascii=False) + body
+            for _, _, _, summary in shapes:
+                self.assertIn(json.dumps(summary, ensure_ascii=False), combined)
+            with self.assertRaises(AssertionError):
+                self._assert_surfaces(mutant, body, shapes)
+
     def test_blocked_health_shape_round_trips_alone(self):
         summary = {"outcome": "BLOCKED", "status": "BUDGET", "executed": False}
         self._write_log(_line("health", "EXECUTED", "health", summary) + "\n")
         out = self._review()
+        self._assert_surfaces(out, self.packets[-1], [("health", "EXECUTED", "health", summary)])
         self.assertIn(json.dumps(summary, ensure_ascii=False), self._rendered(out))
 
     def test_blocked_snapshot_save_and_null_fallback_scopes(self):
@@ -404,6 +447,7 @@ class EvidenceHonestyTests(unittest.TestCase):
             out = self._review()
             self.assertNotIn("result", out)
             self.assertNotIn("skipped", out)
+            self._assert_surfaces(out, self.packets[-1], [("smoke", "EXECUTED", scope, summary)])
             rendered = self._rendered(out)
             self.assertIn(json.dumps(summary, ensure_ascii=False), rendered)
             smoke = [item for item in out["evidence"] if item["stage"] == "EXECUTED"][0]
@@ -411,15 +455,18 @@ class EvidenceHonestyTests(unittest.TestCase):
             self.assertEqual(smoke["items"][0]["summary"]["page"], page)
 
     def test_same_scope_keeps_latest_outcome_only(self):
-        first = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
-        second = _line("validate", "PARSED", "validate", {"errors": 1, "warnings": 0, "outcome": "FAIL"})
-        for body, keep, drop in (
-            ("\n".join([first, second]) + "\n", '"outcome": "FAIL"', '"outcome": "PASS"'),
-            ("\n".join([second, first]) + "\n", '"outcome": "PASS"', '"outcome": "FAIL"'),
+        passed = {"errors": 0, "warnings": 0, "outcome": "PASS"}
+        failed = {"errors": 1, "warnings": 0, "outcome": "FAIL"}
+        first = _line("validate", "PARSED", "validate", passed)
+        second = _line("validate", "PARSED", "validate", failed)
+        for body, latest, keep, drop in (
+            ("\n".join([first, second]) + "\n", failed, '"outcome": "FAIL"', '"outcome": "PASS"'),
+            ("\n".join([second, first]) + "\n", passed, '"outcome": "PASS"', '"outcome": "FAIL"'),
         ):
             self.packets.clear()
             self._write_log(body)
             out = self._review()
+            self._assert_surfaces(out, self.packets[-1], [("validate", "PARSED", "validate", latest)])
             rendered = self._rendered(out)
             self.assertIn(keep, rendered)
             self.assertNotIn(drop, rendered)

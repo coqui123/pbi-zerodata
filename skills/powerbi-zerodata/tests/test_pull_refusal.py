@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import ast
 import os
 import sys
 import tempfile
@@ -34,6 +35,321 @@ def no_tmp(root):
             if name.endswith(".pbz-tmp"):
                 return False
     return True
+
+
+_TOKENIZE = "tokenize_pbir"
+
+
+def _docstring_nodes(tree):
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                out.add(id(body[0].value))
+    return out
+
+
+def _import_kind(node, alias):
+    """Classify one import alias: "module", "func", "bad" (tokenize_pbir from elsewhere) or "other"."""
+    if isinstance(node, ast.ImportFrom):
+        if alias.name == "tokens" and ((node.level == 1 and node.module is None)
+                                       or (node.level == 0 and node.module == "pbz")):
+            return "module"
+        if alias.name == _TOKENIZE:
+            if ((node.level == 1 and node.module == "tokens")
+                    or (node.level == 0 and node.module == "pbz.tokens")):
+                return "func"
+            return "bad"
+    return "other"
+
+
+def _definition_time(node):
+    """Return the parts of a nested def/class/lambda evaluated in the enclosing scope when defined."""
+    if isinstance(node, ast.ClassDef):
+        return node.decorator_list + node.bases + [kw.value for kw in node.keywords]
+    args = node.args
+    out = args.defaults + [d for d in args.kw_defaults if d is not None]
+    if isinstance(node, ast.Lambda):
+        return out
+    params = args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]
+    out += [p.annotation for p in params if p is not None and p.annotation is not None]
+    return node.decorator_list + out + ([node.returns] if node.returns is not None else [])
+
+
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _own_scope(nodes, definition_time=True):
+    """Yield ``(node, shadow)`` for nodes evaluated in the scope owning ``nodes``.
+
+    Nested def/class/lambda bodies are not entered; their definition-time parts
+    (decorators, defaults, annotations, class bases and keywords) are, unless
+    ``definition_time`` is false. Comprehensions are entered: ``shadow`` is the
+    set of names bound by the targets of the comprehensions enclosing the node,
+    which hide the owning scope's bindings there. A comprehension's first
+    iterable is evaluated in the enclosing scope and keeps the outer ``shadow``.
+    """
+    stack = [(node, frozenset()) for node in nodes]
+    while stack:
+        node, shadow = stack.pop()
+        yield node, shadow
+        if isinstance(node, _COMPREHENSIONS):
+            inner = shadow | {n.id for gen in node.generators for n in ast.walk(gen.target)
+                              if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+            first = node.generators[0]
+            stack.append((first.iter, shadow))
+            for child in ast.iter_child_nodes(node):
+                if child is first:
+                    stack.extend((part, inner) for part in [first.target, *first.ifs])
+                else:
+                    stack.append((child, inner))
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            stack.extend((child, shadow) for child in ast.iter_child_nodes(node))
+        elif definition_time:
+            stack.extend((part, shadow) for part in _definition_time(node))
+
+
+def _scope_bindings(nodes):
+    """Map each name bound in the scope owning ``nodes`` to the list of its binding kinds.
+
+    Comprehension targets bind in the comprehension, not here; a walrus inside
+    a comprehension binds here.
+    """
+    out = {}
+    for node, shadow in _own_scope(nodes):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                out.setdefault(bound, []).append(_import_kind(node, alias))
+            continue
+        names = []
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node.id not in shadow:
+            names = [node.id]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names = node.names
+        elif type(node).__name__ in ("ExceptHandler", "MatchAs", "MatchStar"):
+            names = [node.name] if node.name else []
+        elif type(node).__name__ == "MatchMapping":
+            names = [node.rest] if node.rest else []
+        for bound in names:
+            out.setdefault(bound, []).append("other")
+    return out
+
+
+def _tokenize_boundary_problems(sources):
+    """Return problems for tokenize_pbir uses outside the one call in mirror._tokenize.
+
+    Closed recognized forms: ``tokens.tokenize_pbir(...)`` where ``tokens`` is
+    bound by ``from . import tokens`` or ``from pbz import tokens`` (alias
+    allowed), and a name bound by ``from .tokens import tokenize_pbir`` or
+    ``from pbz.tokens import tokenize_pbir`` (alias allowed). The binding must
+    be the only binding of that name in the scope the call resolves to:
+    _tokenize's own scope (parameters, assignments, imports) if it binds the
+    name there, else module scope. Exactly one binding, so a repeated
+    identical import is rejected too. Bindings made by the definition-time
+    parts of a nested def, class or lambda (decorators, defaults,
+    annotations, class bases and keywords) belong to the enclosing scope.
+    Comprehension targets bind only inside their comprehension: they do not
+    bind the enclosing scope, and a call inside a comprehension whose name is
+    such a target resolves to it and does not count. A walrus inside a
+    comprehension binds the enclosing scope. A ``nonlocal`` declaration of a
+    name in any function nested in _tokenize counts as one more binding of
+    that name in _tokenize. Imports in other functions do not count, and calls inside functions,
+    classes or lambdas nested in _tokenize, including their definition-time
+    parts, do not count. mirror.py must bind _tokenize exactly once, as one top-level def.
+    Any other Name, Attribute or non-docstring string reference is a problem.
+    """
+    problems = []
+    for name in sorted(sources):
+        try:
+            tree = ast.parse(sources[name], filename=name)
+        except SyntaxError as err:
+            problems.append(f"{name}:{err.lineno}: syntax error")
+            continue
+        funcs = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            for alias in node.names:
+                kind = _import_kind(node, alias)
+                if kind == "func":
+                    funcs.add(alias.asname or alias.name)
+                elif kind == "bad":
+                    problems.append(f"{name}:{node.lineno}: unrecognized import of {_TOKENIZE}")
+
+        allowed = set()
+        if name == "mirror.py":
+            module_scope = _scope_bindings(tree.body)
+            rebound = {n for node in ast.walk(tree) if isinstance(node, ast.Global) for n in node.names}
+            wrappers = [top for top in tree.body
+                        if isinstance(top, ast.FunctionDef) and top.name == "_tokenize"]
+            if (len(wrappers) != 1 or len(module_scope["_tokenize"]) != 1
+                    or "_tokenize" in rebound):
+                problems.append(f"{name}: expected exactly one top-level _tokenize binding")
+                wrappers = []
+            for top in wrappers:
+                local = _scope_bindings(top.body)
+                args = top.args
+                for arg in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]:
+                    if arg is not None:
+                        local.setdefault(arg.arg, []).append("other")
+                for node in ast.walk(top):
+                    if isinstance(node, ast.Nonlocal):
+                        for ident in node.names:
+                            if ident in local:
+                                local[ident].append("other")
+
+                def resolve(ident, shadow, local=local):
+                    if ident in shadow:
+                        return None
+                    if ident in local:
+                        kinds = local[ident]
+                    elif ident in rebound or "*" in module_scope:
+                        return None
+                    else:
+                        kinds = module_scope.get(ident, [])
+                    return kinds[0] if len(kinds) == 1 else None
+
+                for node, shadow in _own_scope(top.body, definition_time=False):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    if ((isinstance(func, ast.Attribute) and func.attr == _TOKENIZE
+                         and isinstance(func.value, ast.Name)
+                         and resolve(func.value.id, shadow) == "module")
+                            or (isinstance(func, ast.Name) and resolve(func.id, shadow) == "func")):
+                        allowed.add(id(func))
+            if len(allowed) != 1:
+                problems.append(f"{name}: expected exactly one {_TOKENIZE} call in _tokenize, "
+                                f"found {len(allowed)}")
+                allowed.clear()
+        docstrings = _docstring_nodes(tree)
+        for node in ast.walk(tree):
+            if id(node) in allowed:
+                continue
+            if isinstance(node, ast.Attribute) and node.attr == _TOKENIZE:
+                problems.append(f"{name}:{node.lineno}: {_TOKENIZE} attribute reference")
+            elif isinstance(node, ast.Name) and (node.id in funcs or node.id == _TOKENIZE):
+                problems.append(f"{name}:{node.lineno}: {_TOKENIZE} name reference {node.id}")
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  and _TOKENIZE in node.value and id(node) not in docstrings):
+                problems.append(f"{name}:{node.lineno}: {_TOKENIZE} string constant")
+    return problems
+
+
+# Green2 contract: _tokenize_boundary_problems(sources) takes a mapping of
+# module filenames to Python source and returns a list of problem strings.
+# Only mirror.py may call tokenize_pbir, exactly once inside _tokenize.
+class TokenizeBoundaryTests(unittest.TestCase):
+    def test_recognized_calls_are_confined_to_mirror(self):
+        for binding, call in (("from . import tokens", "tokens.tokenize_pbir"),
+                              ("from pbz import tokens as tok", "tok.tokenize_pbir"),
+                              ("from .tokens import tokenize_pbir as tp", "tp")):
+            with self.subTest(binding=binding):
+                source = f"{binding}\ndef _tokenize(x):\n    return {call}(x)\n"
+                self.assertEqual(_tokenize_boundary_problems({"mirror.py": source}), [])
+                self.assertTrue(_tokenize_boundary_problems(
+                    {"mirror.py": source, "other.py": source}))
+
+    def test_stray_references_and_docstrings(self):
+        mirror = "from . import tokens\ndef _tokenize(x):\n    return tokens.tokenize_pbir(x)\n"
+        for source, flagged in (("from . import tokens\nf = tokens.tokenize_pbir", True),
+                                ("from . import tokens\ngetattr(tokens, 'tokenize_pbir')(x)", True),
+                                ("name = 'tokenize_pbir'", True),
+                                ('"""See tokens.tokenize_pbir."""', False)):
+            with self.subTest(source=source):
+                problems = _tokenize_boundary_problems({"mirror.py": mirror, "other.py": source})
+                self.assertEqual(bool(problems), flagged)
+
+    def test_binding_scope_and_wrapper_are_exact(self):
+        call = "    return tokens.tokenize_pbir(x)\n"
+        imp = "from . import tokens\n"
+        wrapper = "def _tokenize(x):\n" + call
+        accepted = (
+            imp + wrapper,
+            "from pbz import tokens\n" + wrapper,
+            "def _tokenize(x):\n    from . import tokens\n" + call,
+            "def _tokenize(x):\n    from .tokens import tokenize_pbir as tp\n    return tp(x)\n",
+            "from pbz.tokens import tokenize_pbir\ndef _tokenize(x):\n    return tokenize_pbir(x)\n",
+            imp + "names = [tokens for tokens in ()]\n" + wrapper,
+            imp + "def _tokenize(x):\n    names = {tokens: 1 for tokens in ()}\n" + call,
+            imp + "def _tokenize(x):\n    return [tokens.tokenize_pbir(y) for y in (x,)][0]\n",
+            imp + "def _tokenize(x, helper=lambda tokens: tokens):\n" + call,
+            imp + "def _tokenize(x: (lambda tokens: tokens)):\n" + call,
+            imp + "def _tokenize(x=(lambda tokens: tokens)):\n" + call,
+        )
+        rejected = {
+            "no import": wrapper,
+            "parameter shadow": imp + "def _tokenize(tokens):\n" + call.replace("(x)", "(tokens)"),
+            "keyword-only shadow": imp + "def _tokenize(x, *, tokens=None):\n" + call,
+            "local rebinding": imp + "def _tokenize(x):\n    tokens = x\n" + call,
+            "module rebinding": imp + "tokens = None\n" + wrapper,
+            "global rebinding": imp + wrapper + "def reset():\n    global tokens\n    tokens = None\n",
+            "unrelated local import": "def helper():\n    from . import tokens\n" + wrapper,
+            "unrecognized import": "import tokens\n" + wrapper,
+            "nested function": imp + "def _tokenize(x):\n    def inner():\n    "
+                                     + call + "    return inner()\n",
+            "nested lambda": imp + "def _tokenize(x):\n    return (lambda: tokens.tokenize_pbir(x))()\n",
+            "nested class": imp + "def _tokenize(x):\n    class C:\n        y = tokens.tokenize_pbir(x)\n"
+                                  "    return C.y\n",
+            "two calls": imp + "def _tokenize(x):\n    tokens.tokenize_pbir(x)\n" + call,
+            "duplicate wrapper": imp + wrapper + "def _tokenize(x):\n    return x\n",
+            "duplicate wrapper first": imp + "def _tokenize(x):\n    return x\n" + wrapper,
+            "wrapper rebound": imp + wrapper + "_tokenize = None\n",
+            "wrapper not top-level": imp + "if True:\n    def _tokenize(x):\n    " + call,
+            "async wrapper": imp + "async def _tokenize(x):\n" + call,
+            "duplicate module import": imp + imp + wrapper,
+            "duplicate local import": "def _tokenize(x):\n    from . import tokens\n"
+                                      "    from . import tokens\n" + call,
+            "duplicate direct alias": "def _tokenize(x):\n"
+                                      + "    from .tokens import tokenize_pbir as tp\n" * 2
+                                      + "    return tp(x)\n",
+            "nested default rebinding": imp + "def _tokenize(x):\n"
+                                        "    def inner(y=(tokens := None)):\n        return y\n" + call,
+            "nested lambda default rebinding": imp + "def _tokenize(x):\n"
+                                               "    (lambda y=(tokens := None): y)()\n" + call,
+            "nested decorator rebinding": imp + "def _tokenize(x):\n"
+                                          "    @(tokens := staticmethod)\n"
+                                          "    def inner():\n        pass\n" + call,
+            "nested class base rebinding": imp + "def _tokenize(x):\n"
+                                           "    class C((tokens := object)):\n        pass\n" + call,
+            "nested class keyword rebinding": imp + "def _tokenize(x):\n"
+                                              "    class C(metaclass=(tokens := type)):\n"
+                                              "        pass\n" + call,
+            "module default rebinding": imp + "def helper(y=(tokens := None)):\n    return y\n"
+                                        + wrapper,
+            "wrapper default rebinding": imp + "def _tokenize(x, y=(tokens := None)):\n" + call,
+            "module class base rebinding": imp + "class C((tokens := object)):\n    pass\n" + wrapper,
+            "nested default call": imp + "def _tokenize(x):\n"
+                                   "    def inner(y=tokens.tokenize_pbir(x)):\n        return y\n"
+                                   "    return inner()\n",
+            "call resolves comprehension shadow": imp + "def _tokenize(x):\n"
+                                                  "    return [tokens.tokenize_pbir(x)"
+                                                  " for tokens in (tokens,)][0]\n",
+            "call resolves later comprehension shadow": imp + "def _tokenize(x):\n"
+                                                        "    return [tokens.tokenize_pbir(x) for y in (x,)"
+                                                        " for tokens in (y,)][0]\n",
+            "comprehension walrus rebinding": imp + "def _tokenize(x):\n"
+                                              "    [(tokens := y) for y in (x,)]\n" + call,
+            "nested nonlocal rebinding": "def _tokenize(x):\n    from . import tokens\n"
+                                         "    def reset():\n        nonlocal tokens\n"
+                                         "        tokens = None\n" + call,
+            "deep nested nonlocal rebinding": "def _tokenize(x):\n    from . import tokens\n"
+                                              "    def outer():\n        def reset():\n"
+                                              "            nonlocal tokens\n"
+                                              "            tokens = None\n" + call,
+        }
+        for source in accepted:
+            with self.subTest(source=source):
+                self.assertEqual(_tokenize_boundary_problems({"mirror.py": source}), [])
+        for label, source in rejected.items():
+            with self.subTest(label=label):
+                compile(source, "mirror.py", "exec")
+                self.assertTrue(_tokenize_boundary_problems({"mirror.py": source}))
 
 
 class PullRefusalTests(unittest.TestCase):
@@ -497,14 +813,10 @@ class PullRefusalTests(unittest.TestCase):
         from unittest.mock import patch
         from pbz import tokens
         root = pathlib.Path(__file__).resolve().parents[1] / "pbz"
-        hits = []
-        for path in sorted(root.glob("*.py")):
-            if path.name == "tokens.py":
-                continue
-            text = path.read_text(encoding="utf-8")
-            if "tokenize_pbir(" in text:
-                hits.append(path.name)
-        self.assertEqual(hits, ["mirror.py"])
+        sources = {path.name: path.read_text(encoding="utf-8")
+                   for path in sorted(root.glob("*.py")) if path.name != "tokens.py"}
+        self.assertIn("mirror.py", sources)
+        self.assertEqual(_tokenize_boundary_problems(sources), [])
         mirror_text = (root / "mirror.py").read_text(encoding="utf-8")
         self.assertRegex(mirror_text, r"def _tokenize\(")
         self.assertIn("tokens.tokenize_pbir(", mirror_text)

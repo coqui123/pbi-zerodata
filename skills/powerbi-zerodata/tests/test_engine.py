@@ -7541,6 +7541,83 @@ class CanaryScanTests(unittest.TestCase):
                 raise OSError('enumeration failed')
             self.assertFalse(scan([tmp], walk=raised)['completed'])
 
+    def test_filename_less_walk_error_uses_supplied_root(self):
+        def broken(root, onerror):
+            onerror(OSError('injected'))
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = scan([tmp], patterns=[], walk=broken)
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['completed'])
+        self.assertEqual(result['failures'], [
+            {'path': str(Path(tmp).absolute()), 'reason': 'enumeration error'}])
+
+    def test_derived_comma_grouping_and_boundaries(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for digits, grouped in [('1234', '1,234'), ('12345', '12,345'),
+                                ('123456', '123,456'), ('1234567', '1,234,567'),
+                                ('0123456789', '0,123,456,789')]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [digits + '.5']):
+                patterns = scan_patterns(False)
+            for form in ('{}', '({})', '{}.', 'x{}', '{}x', '{}.56', '{},567',
+                         '9{}', '{}9', '.{}', '9,{}'):
+                with self.subTest(length=len(digits), form=form):
+                    matched = any(p.search(form.format(grouped)) for p in patterns)
+                    self.assertEqual(matched, form in ('{}', '({})', '{}.'))
+
+    def test_derived_grouped_decimal_forms(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        with patch.object(canary_scan, 'CAN', empty), patch.object(
+                canary_scan, 'DERIVED', ['1234.56', '1234567.00']):
+            patterns = scan_patterns(False)
+        for text, expected in [('1,234.56', True), ('$1,234.56', True),
+                               ('1,234,567.00', True), ('1,234,5678', False),
+                               ('1,234.567', False), ('x1,234.56', False)]:
+            with self.subTest(text=text):
+                self.assertEqual(any(p.search(text) for p in patterns), expected)
+
+    def test_derived_grouped_decimal_trailing_zeros(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for derived, cases in [
+                ('1234.5', [('1,234.5', True), ('1,234.50', True), ('1,234.500', True),
+                            ('1,234.51', False), ('1,234.05', False), ('1,234.5x', False)]),
+                ('1234.0', [('1,234.0', True), ('1,234.00', True), ('1,234.000', True),
+                            ('1,234.01', False), ('1,234.', True)]),
+                ('1234.50', [('1,234.5', True), ('1,234.50', True), ('1,234.501', False)]),
+                # an integer derived value also matches its grouped form with a zero fraction
+                ('1234', [('1,234', True), ('1,234.0', True), ('1,234.00', True),
+                          ('1,234.56', False), ('1,234.01', False)])]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [derived]):
+                patterns = scan_patterns(False)
+            for text, expected in cases:
+                with self.subTest(derived=derived, text=text):
+                    self.assertEqual(any(p.search(text) for p in patterns), expected)
+
+    def test_derived_grouped_after_comma_delimiter(self):
+        import canary_scan
+
+        empty = {key: [] for key in CAN}
+        for derived, cases in [
+                ('1234.5', [('Revenue,1,234.50', True), (',1,234.5', True), ('a,b,1,234.5,c', True),
+                            ('9,1,234.50', False), ('Revenue,1,234.51', False)]),
+                ('1234', [('Revenue,1,234', True), ('Revenue,1,234,x', True),
+                          ('9,1,234', False), ('Revenue,1,234.5', False)])]:
+            with patch.object(canary_scan, 'CAN', empty), patch.object(
+                    canary_scan, 'DERIVED', [derived]):
+                patterns = scan_patterns(False)
+            for text, expected in cases:
+                with self.subTest(derived=derived, text=text):
+                    self.assertEqual(any(p.search(text) for p in patterns), expected)
+
     def test_excluded_root_is_not_traversed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
