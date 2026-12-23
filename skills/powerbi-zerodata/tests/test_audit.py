@@ -542,5 +542,22 @@ class AuditTests(test_parity.CheckCase):
         self.check(g["gate"] == "PASS", f"no high findings without memory evidence: {g.get('gate_findings')}")
 
 
+class NormStepsTests(unittest.TestCase):
+    def test_case_distinct_steps_keep_distinct_indices(self):
+        # A-audit-3: M identifiers are case-sensitive; Source and source are different steps.
+        out = audit._norm_steps("let Source = 1, source = Source in source")
+        self.assertEqual(out, ["1", "$0"])
+        out = audit._norm_steps("let Source = 1, source = 2, x = Source + source in x")
+        self.assertEqual(out, ["1", "2", "$0 + $1"])
+
+    def test_quoted_and_plain_spellings_share_exact_key(self):
+        out = audit._norm_steps('let #"Source" = 1, x = Source in x')
+        self.assertEqual(out, ["1", "$0"])
+
+    def test_differently_cased_reference_left_literal(self):
+        out = audit._norm_steps("let Source = 1, x = SOURCE in x")
+        self.assertEqual(out, ["1", "SOURCE"])
+
+
 if __name__ == "__main__":
     unittest.main()
