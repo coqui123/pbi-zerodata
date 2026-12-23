@@ -194,6 +194,47 @@ class PlanCliParseTests(unittest.TestCase):
             self.assertIn(flag, flags, name)
 
 
+class SynthTestAliasTests(unittest.TestCase):
+    def assert_parser_argv(self, argv, expected):
+        with patch("argparse.ArgumentParser.parse_args", side_effect=SystemExit(0)) as parse_args:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    cli.main(argv)
+        self.assertEqual(raised.exception.code, 0)
+        self.assertTrue(parse_args.called)
+        self.assertEqual(parse_args.call_args_list[0].args[0], expected)
+
+    def test_synth_test_alias(self):
+        self.assert_parser_argv(["synth", "test", "list"], ["synth-test", "list"])
+
+    def test_alias_after_workspace_option(self):
+        self.assert_parser_argv(
+            ["--workspace", "/tmp/x", "synth", "test", "list"],
+            ["--workspace", "/tmp/x", "synth-test", "list"],
+        )
+
+    def test_alias_after_inline_project_and_unsafe_options(self):
+        self.assert_parser_argv(
+            ["--project=P", "--unsafe", "synth", "test", "run", "n"],
+            ["--project=P", "--unsafe", "synth-test", "run", "n"],
+        )
+
+    def test_rename_positionals_are_preserved(self):
+        self.assert_parser_argv(["rename", "table", "synth", "test"], ["rename", "table", "synth", "test"])
+
+    def test_describe_positionals_are_preserved(self):
+        self.assert_parser_argv(["describe", "synth", "test"], ["describe", "synth", "test"])
+
+    def test_synth_as_project_value_is_preserved(self):
+        self.assert_parser_argv(["--project", "synth", "test", "list"], ["--project", "synth", "test", "list"])
+
+    def test_synth_status_is_preserved(self):
+        self.assert_parser_argv(["synth", "status"], ["synth", "status"])
+
+    def test_canonical_synth_test_is_preserved(self):
+        self.assert_parser_argv(["synth-test", "list"], ["synth-test", "list"])
+
+
 class PlanCliWireTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzplancli-")
