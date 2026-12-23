@@ -824,7 +824,7 @@ class PaVisualsTypeTests(unittest.TestCase):
         cases = [
             ("good", '{"name": "vgood"}'),
             ("arr", "[1, 2]"),
-            ("nul", "null"),
+            ("nullcase", "null"),
         ]
         project = self._mirror_project(cases)
         self.assertEqual(pa._visuals(project), {"vgood": "page1"})
