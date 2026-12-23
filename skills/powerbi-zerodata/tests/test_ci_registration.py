@@ -29175,6 +29175,7 @@ class PkgT207LaneBTests(unittest.TestCase):
             ('canary-stems', ['synthetic-stem-delta']),
             ('canary-numbers', ['111111', '222222', '333333', '-12.5']),
             ('canary-derived-numbers', ['12345.6']),
+            ('canary-exempt-columns', ['Project[Status]', 'ExceptionType[Label]']),
         ]
         if mutate:
             sections = mutate(sections)
@@ -29274,8 +29275,8 @@ class PkgT207LaneBTests(unittest.TestCase):
         from canary_scan import load_canaries
         loaded = load_canaries(self._canary_text())
         self.assertEqual(sorted(loaded), ['canary-blob-strings', 'canary-derived-numbers',
-                                          'canary-numbers', 'canary-request-strings',
-                                          'canary-stems', 'canary-strings'])
+                                          'canary-exempt-columns', 'canary-numbers',
+                                          'canary-request-strings', 'canary-stems', 'canary-strings'])
 
     def test_r05_3_canary_structure_matrix(self):
         from canary_scan import load_canaries
@@ -29288,6 +29289,8 @@ class PkgT207LaneBTests(unittest.TestCase):
              'canary-stems'),
             ('unknown section', lambda s: s + [('canary-mystery', [secret])], 'canary-mystery'),
             ('unknown underscore section', lambda s: s + [('canary-extra_section', [secret])], 'canary-extra_section'),
+            ('wrong exempt columns', lambda s: [(n, ['Person[Name]'] if n == 'canary-exempt-columns' else v)
+                                                for n, v in s], 'canary-exempt-columns'),
             ('duplicate line', lambda s: [(n, v + [v[0]] if n == 'canary-strings' else v)
                                           for n, v in s], 'canary-strings'),
         ]
