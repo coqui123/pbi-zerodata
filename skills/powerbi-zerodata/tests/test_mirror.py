@@ -863,14 +863,9 @@ def generic_binding_labels(check):
         with ledger_workspace({"k_tbl": authored}, sensitive=columns) as (_, ws, project):
             result = mirror.pull(ws, project)
             path = Path(ws.mirror) / scoped_rel()
-            if label == "forbidden label characters":
-                # Twin behavior (verified at 2.10.0): the column name breaks the token label
-                # pattern, so the file does not round-trip and pull withholds it as lossy,
-                # exactly as the identical body at 2.10.0 is withheld today.
-                check(any(scoped_rel().as_posix() in entry for entry in result["lossy_files"]),
-                      f"{label}: file withheld as lossy exactly as at 2.10.0: {result['lossy_files']}")
-                check(not path.is_file(), f"{label}: lossy visual not published to the mirror")
-                continue
+            # Every case, including forbidden label characters, publishes without loss:
+            # tokens._safe_label replaces «, », " and backslash in the column name with _,
+            # so the token label stays inside TOKEN_RE and the file round-trips.
             check(not result["lossy_files"], f"{label}: file publishes without loss")
             if not path.is_file():
                 check(False, f"{label}: visual published to the mirror")

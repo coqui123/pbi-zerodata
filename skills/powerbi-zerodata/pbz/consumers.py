@@ -38,6 +38,7 @@ REG = (".pbz", "consumers.json")
 CACHE = "consumers"
 KINDS = ("pbir", "pbix", "xlsx", "rdl", "model", "queries", "scan", "manual")
 MAX_TEXT = 512 * 2 ** 20
+MAX_ARCHIVE_READ = MAX_TEXT
 NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 IMPLICIT = re.compile(r"^(?:sum|count|average|min|max|distinct count|median) of (.+)$", re.I)
 IMPLICIT_SUFFIX = re.compile(r"^(.+)\.(?:sum|count|average|min|max|distinctcount)$", re.I)
@@ -197,14 +198,20 @@ def remove(ws, cid: str) -> dict:
 
 # ---------------------------------------------------------------- evaluation (cached by signature)
 
-def _signature(entry: dict) -> str:
+def _signature(entry: dict, project_name: str = "") -> str:
     try:
-        if entry["kind"] == "manual":
-            return hashlib.sha256(json.dumps(entry.get("objects", [])).encode("utf-8")).hexdigest()
         p = entry.get("path", "")
+        models = entry.get("model_names") or [project_name]
+        if isinstance(models, list) and all(isinstance(n, str) for n in models):
+            models = sorted({n.lower() for n in models})
+        config = [entry["kind"], os.path.normcase(os.path.abspath(p)) if isinstance(p, str) and p else None,
+                  models, project_name.lower()]
+        prefix = hashlib.sha256(json.dumps(config).encode("utf-8")).hexdigest()[:16] + ":"
+        if entry["kind"] == "manual":
+            return prefix + hashlib.sha256(json.dumps(entry.get("objects", [])).encode("utf-8")).hexdigest()
         if os.path.isfile(p):
             st = os.stat(p)
-            return f"f:{st.st_size}:{st.st_mtime_ns}"
+            return prefix + f"f:{st.st_size}:{st.st_mtime_ns}"
         if os.path.isdir(p):
             h = hashlib.sha256()
             for cur, dirs, files in walk_tree(p):
@@ -213,7 +220,7 @@ def _signature(entry: dict) -> str:
                     if f.lower().endswith((".json", ".pbir", ".tmdl", ".platform")):
                         st = os.stat(os.path.join(cur, f))
                         h.update(f"{os.path.relpath(os.path.join(cur, f), p)}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
-            return "d:" + h.hexdigest()
+            return prefix + "d:" + h.hexdigest()
         return "missing"
     except OSError:
         return "missing"
@@ -298,7 +305,7 @@ def evaluate(ws, project, entry: dict, force: bool = False, names: set[str] | No
              persist: bool = True, cache_out: dict | None = None) -> dict:
     names = names if names is not None else _mirror_names(project)
     nh = hashlib.sha256("\n".join(sorted(names)).encode("utf-8")).hexdigest()[:16]
-    sig = _signature(entry)
+    sig = _signature(entry, project.name)
     cpath = _cache_path(ws, entry["id"])
     if not force and sig != "missing":
         if _reparse_link(cpath):
@@ -522,26 +529,54 @@ def _parse_pbir(entry: dict, project) -> dict:
     return {"refs": refs, "binding": binding, "report_names": names}
 
 
+class _MemberReader:
+    """Charge actual expanded bytes to the budget shared by all members read."""
+
+    def __init__(self, stream, budget: list[int]):
+        self.stream = stream
+        self.budget = budget
+
+    def read(self, size: int = -1) -> bytes:
+        limit = self.budget[0] + 1
+        data = self.stream.read(limit if size < 0 else min(size, limit))
+        if len(data) > self.budget[0]:
+            raise ValueError("too large")
+        self.budget[0] -= len(data)
+        return data
+
+
+def _open_member(z, name, budget):
+    if z.getinfo(name).file_size > budget[0]:
+        raise ValueError("too large")
+    return z.open(name)
+
+
+def _read_member(z, name, budget) -> bytes:
+    with _open_member(z, name, budget) as stream:
+        return _MemberReader(stream, budget).read()
+
+
 def _parse_pbix(entry: dict, project) -> dict:
     refs: list = []
     binding: dict = {}
     with zipfile.ZipFile(entry["path"]) as z:
+        budget = [MAX_ARCHIVE_READ]
         names = z.namelist()
         parts = [n for n in names if n.startswith("Report/definition/") and n.lower().endswith(".json")]
         if parts:
             for n in parts:
-                text = z.read(n).decode("utf-8-sig")
+                text = _read_member(z, n, budget).decode("utf-8-sig")
                 _json_fields(text, "visual" if n.endswith("visual.json") else "report", refs)
                 if n.endswith("/reportExtensions.json"):
                     _extension_measures(text, refs)
         elif "Report/Layout" in names:
-            raw = z.read("Report/Layout")
+            raw = _read_member(z, "Report/Layout", budget)
             text = raw.decode("utf-16-le" if not raw.startswith(b"\xef\xbb\xbf") else "utf-8-sig").lstrip("﻿")
             _json_fields(text, "legacy_layout", refs)
         else:
             return {"status": "partial", "coverage": "none", "refs": [], "gaps": {"no_report_definition": 1}}
         if "Connections" in names:  # never DataModel: that is the cached data
-            conn = json.loads(z.read("Connections").decode("utf-8-sig") or "{}")
+            conn = json.loads(_read_member(z, "Connections", budget).decode("utf-8-sig") or "{}")
             cats = [_kv(c.get("ConnectionString", ""), "Initial Catalog") for c in conn.get("Connections") or []
                     if isinstance(c, dict)]
             binding["match"] = _binding_match(cats, entry, project)
@@ -564,11 +599,12 @@ def _parse_xlsx(entry: dict, project) -> dict:
     refs: list = []
     gaps: dict = {}
     with zipfile.ZipFile(entry["path"]) as z:
+        budget = [MAX_ARCHIVE_READ]
         names = set(z.namelist())
         conns: dict[str, dict] = {}
         by_name: dict[str, dict] = {}
         if "xl/connections.xml" in names:
-            for c in _xml(z.read("xl/connections.xml")).iter(NS + "connection"):
+            for c in _xml(_read_member(z, "xl/connections.xml", budget)).iter(NS + "connection"):
                 db = c.find(NS + "dbPr")
                 cs = db.get("connection", "") if db is not None else ""
                 info = {"olap": "msolap" in cs.lower() or c.find(NS + "olapPr") is not None,
@@ -585,7 +621,7 @@ def _parse_xlsx(entry: dict, project) -> dict:
             m = re.match(r"xl/pivotCache/pivotCacheDefinition\d+\.xml$", n)
             if not m:
                 continue
-            root = _xml(z.read(n))
+            root = _xml(_read_member(z, n, budget))
             src = root.find(NS + "cacheSource")
             conn = conns.get(src.get("connectionId", "") if src is not None else "")
             if conn is None or not conn["olap"] or conn["internal"]:
@@ -609,14 +645,14 @@ def _parse_xlsx(entry: dict, project) -> dict:
             rels = f"xl/pivotTables/_rels/{os.path.basename(n)}.rels"
             target = None
             if rels in names:
-                for r in _xml(z.read(rels)):
+                for r in _xml(_read_member(z, rels, budget)):
                     t = (r.get("Target") or "").replace("\\", "/")
                     if "pivotCacheDefinition" in t:
                         target = "xl/pivotCache/" + os.path.basename(t)
             hiers = caches.get(target or "")
             if hiers is None:
                 continue
-            root = _xml(z.read(n))
+            root = _xml(_read_member(z, n, budget))
             idx = set()
             for tag, attr in (("rowHierarchyUsage", "hierarchyUsage"), ("colHierarchyUsage", "hierarchyUsage"),
                               ("pageField", "hier")):
@@ -631,7 +667,7 @@ def _parse_xlsx(entry: dict, project) -> dict:
             for n in sorted(names):
                 low = n.lower()
                 if low.startswith(("xl/slicercaches/", "xl/timelinecaches/")) and low.endswith(".xml"):
-                    root = _xml(z.read(n))
+                    root = _xml(_read_member(z, n, budget))
                     if root.get("sourceName"):
                         refs += mdx_refs(root.get("sourceName"), "slicer")
                     for e in root.iter():
@@ -639,14 +675,14 @@ def _parse_xlsx(entry: dict, project) -> dict:
                             refs += mdx_refs(e.get("uniqueName"), "slicer")
         formulas = [n for n in sorted(names) if re.match(r"xl/worksheets/sheet\d+\.xml$", n)]
         for n in formulas:  # formula text only: cell values and shared strings are never kept
-            with z.open(n) as f:
-                for _ev, el in ET.iterparse(f, events=("end",)):
+            with _open_member(z, n, budget) as f:
+                for _ev, el in ET.iterparse(_MemberReader(f, budget), events=("end",)):
                     if el.tag == NS + "f" and el.text and "CUBE" in el.text.upper():
                         _cube_formula(el.text, by_name, refs)
                     if el.tag in (NS + "c", NS + "row"):
                         el.clear()
         if "xl/workbook.xml" in names:
-            for dn in _xml(z.read("xl/workbook.xml")).iter(NS + "definedName"):
+            for dn in _xml(_read_member(z, "xl/workbook.xml", budget)).iter(NS + "definedName"):
                 if dn.text and "CUBE" in dn.text.upper():
                     _cube_formula(dn.text, by_name, refs)
     binding = {"match": _binding_match([c["catalog"] for c in external], entry, project) if external else "no external model connection"}
@@ -992,10 +1028,11 @@ def _binding_only(path: str, kind: str) -> tuple[list[str], str]:
     """(catalog names the consumer connects to, note) from connection parts only: never data parts."""
     if kind == "xlsx":
         with zipfile.ZipFile(path) as z:
+            budget = [MAX_ARCHIVE_READ]
             if "xl/connections.xml" not in z.namelist():
                 return [], "no external model connection"
             cats = []
-            for c in _xml(z.read("xl/connections.xml")).iter(NS + "connection"):
+            for c in _xml(_read_member(z, "xl/connections.xml", budget)).iter(NS + "connection"):
                 db = c.find(NS + "dbPr")
                 cs = db.get("connection", "") if db is not None else ""
                 olap = "msolap" in cs.lower() or c.find(NS + "olapPr") is not None
@@ -1004,10 +1041,11 @@ def _binding_only(path: str, kind: str) -> tuple[list[str], str]:
             return cats, "" if cats else "no external model connection"
     if kind == "pbix":
         with zipfile.ZipFile(path) as z:
+            budget = [MAX_ARCHIVE_READ]
             names = z.namelist()
             if "Connections" not in names:
                 return [], "own model" if "DataModel" in names else "no connection"
-            conn = json.loads(z.read("Connections").decode("utf-8-sig") or "{}")
+            conn = json.loads(_read_member(z, "Connections", budget).decode("utf-8-sig") or "{}")
             return [_kv(c.get("ConnectionString", ""), "Initial Catalog") for c in conn.get("Connections") or []
                     if isinstance(c, dict)], ""
     if kind == "rdl":

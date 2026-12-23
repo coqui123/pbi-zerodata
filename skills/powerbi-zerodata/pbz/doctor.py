@@ -1684,7 +1684,7 @@ def _serial_skip_status(serial_doc, candidate_dir: Path, approved_for_plat: dict
             return _res(approved_count, None, "mismatch", "RUN_ATTEMPT_MISMATCH")
         if run["workflow"] != expected_run["workflow"]:
             return _res(approved_count, None, "mismatch", "RUN_WORKFLOW_MISMATCH")
-    if required_ids is not None and (len(seen_ids) != len(set(seen_ids)) or set(seen_ids) != set(required_ids)):
+    if required_ids is None or len(seen_ids) != len(set(seen_ids)) or set(seen_ids) != set(required_ids):
         return _res(approved_count, sum(observed.values()), "unknown", "MISSING_SUITES")
 
     expected: Counter = Counter()
@@ -1888,6 +1888,7 @@ def get_skips_status(
             compare_platform = explicit_lane or serial_lane or prov_lane_serial
         if len(serial_sources) <= 1 and compare_platform is not None and compare_platform not in lanes:
             return _res(_count_for(determined), None, "unknown", "PARSE_ERROR")
+        # Serial coverage refuses a missing inventory after checking run evidence.
         required_ids = None
         suites_path = base_skill / "tests" / "offline_suites.json"
         if suites_path.is_file():

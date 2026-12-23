@@ -255,7 +255,6 @@ def _main(stack: ExitStack) -> int:
     tmp1, ws, project = setup("pbzcons1-", stack)
     mdef = os.path.join(project.mirror_model, "definition")
     rdef = os.path.join(project.mirror_report, "definition")
-    model = lambda: tmdl.load_model(mdef)  # noqa: E731
     # references to the duplicate in every model area
     md.function_add(ws, project, "CopyPlus", "(x : NUMERIC)", "x + [Sales Copy]", upgrade=True)  # level 1702
     sp = os.path.join(mdef, "tables", "Sales.tmdl")
@@ -338,8 +337,16 @@ def _main(stack: ExitStack) -> int:
     want = {"measures": 3, "calculated_columns": 1, "calculation_items": 1, "calculated_tables": 1, "format_strings": 1,
             "detail_rows": 1, "rls_filters": 1, "functions": 1, "visual_projections": 1, "filters": 2, "sorts": 1,
             "conditional_formatting": 1, "bookmarks": 1, "report_measures": 1, "perspectives": 1, "translations": 1}
-    got = {k: r["rewritten"].get(k) for k in want}
-    check(got == want, f"rewritten per area: {got}")
+    def nonzero(counts):
+        return {k: v for k, v in counts.items() if v}
+
+    check(nonzero(r["rewritten"]) == want, f"rewritten per area: {r['rewritten']}")
+    areas = consolidate.MODEL_AREAS + consolidate.REPORT_AREAS + ("perspectives", "translations")
+    check(set(r["rewritten"]) == set(areas), f"rewritten keys: {sorted(r['rewritten'])}")
+    # T41-8: projecting onto expected keys used to hide extra counts.
+    typo = dict(want, sorts_typo=1)
+    check({k: typo.get(k) for k in want} == want and nonzero(typo) != want,
+          "unexpected rewrite area escaped detection")
     check(r["references"] == sum(v for k, v in want.items() if k not in ("perspectives", "translations")),
           f"reference total: {r['references']}")
     mt = mirror.mirror_texts(ws, project)
@@ -362,6 +369,13 @@ def _main(stack: ExitStack) -> int:
     check(persp.count("perspectiveMeasure 'Total Sales'") == 1, "perspective keeps one Total Sales entry")
     check("measure" not in mt["Parity.SemanticModel/definition/cultures/de-DE.tmdl"], "translation not dropped")
     v = json.loads(mt["Parity.Report/definition/pages/p1/visuals/v_copy/visual.json"])
+    check(v["visual"]["query"].get("sortDefinition") == {
+        "sort": [{"field": meas("Sales", "Total Sales"), "direction": "Descending"}],
+        "isDefaultSort": True}, "sortDefinition did not retarget exactly")
+    check(v["visual"]["objects"].get("values") == [{
+        "properties": {"fontColor": {"solid": {"color": {"expr": meas("Sales", "Total Sales")}}}},
+        "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}]}}],
+        "conditional formatting did not retarget exactly")
     pr = v["visual"]["query"]["queryState"]["Values"]["projections"][0]
     check(pr["field"]["Measure"]["Property"] == "Total Sales" and pr["queryRef"] == "Sales.Total Sales"
           and pr["nativeQueryRef"] == "Total Sales", f"projection: {pr}")

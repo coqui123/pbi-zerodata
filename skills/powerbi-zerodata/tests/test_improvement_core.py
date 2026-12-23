@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL))
-from pbz import checks, classify, common, dpapi, images, mirror, tmdl, tokens, validate  # noqa: E402
+from pbz import checks, classify, common, dpapi, images, interactiontest, mirror, modeling, pbir, tmdl, tokens, validate  # noqa: E402
 
 
 def memory_tokens():
@@ -33,6 +33,45 @@ def memory_tokens():
     result.dirty = False
     return result
 
+
+class ParseFormatExactnessTests(unittest.TestCase):
+    """Accepted syntax decodes exactly; emitted text matches its own grammar;
+    round trips are identity. One assertion per surface, fresh values."""
+
+    def test_parse_format_exactness_across_surfaces(self):
+        with self.subTest(surface="literal"):
+            def props(value):
+                return {"navigationSection": {"expr": {"Literal": {"Value": value}}}}
+            self.assertEqual(
+                interactiontest._literal(props("'p7'"), "navigationSection"), "p7")
+            with self.assertRaises(TypeError):
+                interactiontest._literal(props("'p7x"), "navigationSection")
+        with self.subTest(surface="blank_params"):
+            body = ('threshold + "threshold" + [threshold] + \'threshold\'[Cap] '
+                    '+ THRESHOLD /* threshold */')
+            self.assertEqual(
+                modeling._blank_params("(threshold : numeric)", body),
+                'BLANK() + "threshold" + [threshold] + \'threshold\'[Cap] '
+                '+ BLANK() /* threshold */')
+        with self.subTest(surface="token"):
+            tm = memory_tokens()
+            label = "Q" * 320 + '»"\n[Cap]'
+            tok = tm.lit(label, "v", "string", "pbir_full", '"raw"')
+            self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(tok))
+            self.assertIsNotNone(
+                tokens.FULL_JSON_TOKEN_RE.fullmatch(json.dumps(tok, ensure_ascii=False)))
+            self.assertIsNotNone(tokens.ESC_TOKEN_RE.fullmatch(json.dumps(tok)[1:-1]))
+            self.assertEqual(
+                tokens.detokenize_pbir(json.dumps(tok, ensure_ascii=False), tm),
+                ('"raw"', []))
+            tm._validate()
+        with self.subTest(surface="literal_round_trip"):
+            for raw in ("datetimeoffset'2026-01-02T03:04:05.25+05:30'",
+                        "datetime'2026-01-02T03:04:05'", "'it''s'", "42L",
+                        "2.5D", "false", "null"):
+                with self.subTest(raw=raw):
+                    value, vtype = pbir.decode_literal(raw)
+                    self.assertEqual(pbir.encode_literal(value, vtype), raw)
 
 class PrivacyTests(unittest.TestCase):
     def test_embedded_small_numbers_are_data_and_roundtrip(self):

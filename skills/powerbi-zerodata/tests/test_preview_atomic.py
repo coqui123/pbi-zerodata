@@ -49,15 +49,20 @@ class PreviewAtomicTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = self.tmp.name
-        self.ws = common.Workspace(root)
+        self.ws, self.project = self._workspace(root)
+
+    def _workspace(self, root):
+        ws = common.Workspace(root)
         with open(os.path.join(root, "Mini.pbip"), "w", encoding="utf-8") as f:
             f.write("{}")
-        self.project = self.ws.project()
+        project = ws.project()
         for pid in ("p1", "p2"):
-            folder = os.path.join(self.project.mirror_report, "definition", "pages", pid)
+            folder = os.path.join(project.mirror_report, "definition", "pages", pid)
             os.makedirs(folder)
             with open(os.path.join(folder, "page.json"), "w", encoding="utf-8") as f:
                 json.dump(dict(PAGE, name=pid, displayName=pid), f)
+
+        return ws, project
 
     def test_second_page_failure_restores_first(self):
         first = hashlib.sha256(b"p1").hexdigest()[:20]
@@ -116,21 +121,56 @@ class PreviewAtomicTests(unittest.TestCase):
 
     def test_inline_mcp_and_mirror_path_round_trip(self):
         spec = {"version": 1}
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = cli.main(["--workspace", self.ws.root, "--project", "Mini", "preview", "--spec", json.dumps(spec)])
-        self.assertEqual(rc, 0)
-        self.assertIn("GENERATED", buf.getvalue())
-        rel = os.path.join(self.ws.mirror, "spec.json")
-        with open(rel, "w", encoding="utf-8") as f:
-            json.dump(spec, f)
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = cli.main(["--workspace", self.ws.root, "--project", "Mini", "preview", "--spec", "spec.json"])
-        self.assertEqual(rc, 0)
-        mcp_out = mcp.call_tool("preview", {"spec": spec, "workspace": self.ws.root, "project": "Mini"}, self.ws.root, None)
-        self.assertFalse(mcp_out["isError"])
-        self.assertIn("GENERATED", mcp_out["content"][0]["text"])
+        payloads = {}
+        artifacts = {}
+
+        def normalize(record):
+            for field in ("svg", "metadata"):
+                record[field] = os.path.basename(record[field])
+
+        for route in ("inline", "path", "mcp"):
+            root = os.path.join(self.tmp.name, route)
+            os.makedirs(root)
+            ws, _project = self._workspace(root)
+            if route == "mcp":
+                out = mcp.call_tool("preview", {"spec": spec, "workspace": ws.root,
+                                                "project": "Mini"}, ws.root, None)
+                self.assertFalse(out["isError"])
+                payload = json.loads(out["content"][0]["text"])
+            else:
+                arg = json.dumps(spec)
+                if route == "path":
+                    arg = "spec.json"
+                    with open(os.path.join(ws.mirror, arg), "w", encoding="utf-8") as f:
+                        json.dump(spec, f)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["--workspace", ws.root, "--project", "Mini",
+                                   "preview", "--spec", arg])
+                self.assertEqual(rc, 0, route)
+                payload = json.loads(buf.getvalue())
+
+            self.assertEqual(payload["result"], "GENERATED", route)
+            self.assertEqual([page["page"] for page in payload["pages"]], ["p1", "p2"], route)
+            files = _files(os.path.join(ws.mirror, "previews"))
+            self.assertEqual(len(files), 4, route)
+            for page in payload["pages"]:
+                normalize(page)
+                self.assertIn(page["svg"], files, route)
+                self.assertIn(page["metadata"], files, route)
+            self.assertEqual(sorted(Path(name).suffix for name in files),
+                             [".json", ".json", ".svg", ".svg"], route)
+            payloads[route] = payload
+            artifacts[route] = {}
+            for name, data in files.items():
+                if name.endswith(".json"):
+                    data = json.loads(data)
+                    normalize(data)
+                artifacts[route][name] = data
+
+        for route in ("path", "mcp"):
+            self.assertEqual(payloads[route], payloads["inline"], route)
+            self.assertEqual(artifacts[route], artifacts["inline"], route)
 
     def test_outside_mirror_path_is_refused(self):
         outside = os.path.join(self.tmp.name, "outside.json")
