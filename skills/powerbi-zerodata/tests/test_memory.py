@@ -182,11 +182,26 @@ def write_policy(ws: Workspace, pol: dict) -> None:
 
 
 def probes_used(ws: Workspace) -> int:
+    """Probe counter from the private state.json; an absent file defaults to 0.
+
+    Existing state must be a JSON object with a non-bool int "probes", which
+    is returned unchanged; anything else is a ValueError. Any other OSError
+    and malformed JSON (ValueError from json.load) propagate, so a broken
+    state file cannot pass for an uncharged budget.
+    """
     try:
         with open(os.path.join(ws.private, "state.json"), encoding="utf-8") as f:
-            return int(json.load(f).get("probes", 0))
-    except (OSError, ValueError):
+            doc = json.load(f)
+    except FileNotFoundError:
         return 0
+    if not isinstance(doc, dict):
+        raise ValueError("state.json is not a JSON object")
+    if "probes" not in doc:
+        raise ValueError("state.json has no probes counter")
+    probes = doc["probes"]
+    if isinstance(probes, bool) or not isinstance(probes, int):
+        raise ValueError("state.json probes counter is not an integer")
+    return probes
 
 
 def _saved_doc_problems(doc, project_name=None) -> list:
@@ -413,6 +428,38 @@ def test_offline(tmp: Path) -> None:
         got = memory.closed({"coverage": coverage})
         expect(f"closed(): coverage {coverage} is preserved on an otherwise empty response",
                got == {"tables": [], "relationships": [], "coverage": coverage}, got)
+
+    # PKG-T2-23 (T45-4): probes_used defaults to 0 for an absent state file
+    # and returns a valid int counter unchanged; a corrupt, mistyped or
+    # unreadable state file raises instead of passing for an uncharged budget.
+    # Synthetic state on its own fixture copy.
+    pws = fixture_copy(tmp, "probe-state")
+    os.makedirs(pws.private, exist_ok=True)
+    state_path = Path(pws.private) / "state.json"
+
+    def _probes_raise(exc_type) -> bool:
+        try:
+            probes_used(pws)
+        except exc_type:
+            return True
+        return False
+
+    expect("probe-state (T45-4): absent state.json reads as 0 probes", probes_used(pws) == 0)
+    state_path.write_text(json.dumps({"probes": 3}), "utf-8")
+    expect("probe-state (T45-4): an int probes counter is returned as-is", probes_used(pws) == 3)
+    for label, text in (("malformed JSON", "{not json"),
+                        ("a string probes counter", json.dumps({"probes": "x"})),
+                        ("a boolean probes counter", json.dumps({"probes": True})),
+                        ("a non-object document", json.dumps([])),
+                        ("a missing probes counter", json.dumps({}))):
+        state_path.write_text(text, "utf-8")
+        expect(f"probe-state (T45-4): {label} raises ValueError", _probes_raise(ValueError))
+    state_path.unlink()
+    state_path.mkdir()
+    try:
+        expect("probe-state (T45-4): state.json as a directory raises OSError", _probes_raise(OSError))
+    finally:
+        state_path.rmdir()
 
     # wrapper: a fixture copy that no Desktop holds -> ENGINE_UNAVAILABLE, nothing saved, nothing charged
     ws = fixture_copy(tmp, "ws")
