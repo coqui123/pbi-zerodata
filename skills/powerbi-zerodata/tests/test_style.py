@@ -163,7 +163,7 @@ def main() -> int:
     try:
         style.run(ws, project, pg, ch["id"], sets=["labels.colour=#000000"])
     except PbzError as e:
-        check("labels.color" in e.detail, f"no close match offered: {e.detail}")
+        check(isinstance(e.detail, str) and "labels.color" in e.detail, f"no close match offered: {e.detail}")
     else:
         check(False, "labels.colour should fail with a close match offered")
     lst = style.list_(ws, project, "KPI", "indicator")
@@ -213,7 +213,8 @@ def main() -> int:
     doc["visual"].setdefault("objects", {})["wobble"] = [{"properties": {"x": lit("true")}}]
     doc["visual"]["objects"]["labels"] = [{"properties": {"fontSize": lit("'big'"), "glow": lit("true")}}]
     open(path(card), "w", encoding="utf-8").write(json.dumps(doc, indent=2))
-    codes = {f["code"] for f in pbircheck.run(project.mirror_report)}
+    codes = {f["code"] for f in pbircheck.run(project.mirror_report)
+             if isinstance(f, dict) and isinstance(f.get("code"), str)}
     check({"PBIR_OBJECT_UNKNOWN", "PBIR_PROPERTY_UNKNOWN", "PBIR_PROPERTY_VALUE"} <= codes, f"formatting checks: {codes}")
     open(path(card), "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
