@@ -5,6 +5,7 @@ Run: python tests/test_audit.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -557,6 +558,50 @@ class NormStepsTests(unittest.TestCase):
     def test_differently_cased_reference_left_literal(self):
         out = audit._norm_steps("let Source = 1, x = SOURCE in x")
         self.assertEqual(out, ["1", "SOURCE"])
+
+
+class BaselinePartsTests(unittest.TestCase):
+    def test_exact_file_names(self):
+        # A-audit-4: each baseline name gets its own file name, also on case-insensitive and Windows file systems.
+        for name, want in [("abc-1_x", "abc-1_x.json"),  # guard: plain names keep their spelling
+                           ("a/b", "a%2Fb.json"), ("", "%.json"), ("%", "%25.json"),
+                           ("-x", "%2Dx.json"), ("_x", "%5Fx.json"), ("v1.2", "v1%2E2.json"),
+                           ("Sales", "%53ales.json"), ("CON", "%43%4F%4E.json"), ("Con", "%43on.json"),
+                           ("con", "%63on.json"), ("nul", "%6Eul.json"), ("prn", "%70rn.json"),
+                           ("aux", "%61ux.json"), ("com0", "%63om0.json"), ("com1", "%63om1.json"),
+                           ("lpt0", "%6Cpt0.json"), ("lpt9", "%6Cpt9.json"),
+                           # guards: near-miss device names keep their spelling
+                           ("console", "console.json"), ("com10", "com10.json"), ("con-1", "con-1.json"),
+                           ("caf\u00e9", "caf%C3%A9.json"), ("a\\b", "a%5Cb.json"), ("..", "%2E%2E.json"),
+                           ("\ud800", "%ED%A0%80.json")]:
+            with self.subTest(name=name):
+                self.assertEqual(audit._baseline_parts(name), ("audit", "baselines", want))
+
+    def test_distinct_names_get_distinct_files(self):
+        # compared case-folded: Windows and macOS file systems ignore case by default
+        # the caf\u00e9 pair is a guard: base already keeps them distinct, exact row above is the red
+        for a, b in [("a/b", "ab"), ("", "baseline"), ("Sales", "sales"), ("caf\u00e9", "cafe")]:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(audit._baseline_parts(a)[2].casefold(), audit._baseline_parts(b)[2].casefold())
+
+    def test_long_name_is_hashed(self):
+        # exact digest of the UTF-8 surrogatepass bytes, not just the shape
+        for name in ("A" * 300, "\ud800" + "A" * 100):
+            with self.subTest(name=name[:8], length=len(name)):
+                want = "%h" + hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest() + ".json"
+                self.assertEqual(audit._baseline_parts(name), ("audit", "baselines", want))
+        self.assertNotEqual(audit._baseline_parts("A" * 300)[2].casefold(),
+                            audit._baseline_parts("A" * 301)[2].casefold())
+
+    def test_encoded_length_boundary(self):
+        # the limit counts the encoded component, not the input and not ".json"
+        self.assertEqual(audit._baseline_parts("a" * 180)[2], "a" * 180 + ".json")  # guard
+        with self.subTest(length=60):
+            self.assertEqual(audit._baseline_parts("A" * 60)[2], "%41" * 60 + ".json")
+        for name in ("a" * 181, "A" * 61):
+            with self.subTest(length=len(name)):
+                want = "%h" + hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest() + ".json"
+                self.assertEqual(audit._baseline_parts(name)[2], want)
 
 
 if __name__ == "__main__":
