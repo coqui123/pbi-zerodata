@@ -345,6 +345,9 @@ class EvidenceRotationTests(unittest.TestCase):
     def test_cr_is_normalized_before_the_mac(self):
         evidence._append_lines(self.ws, [{"k": "a\r\nb"}])
         body = open(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), "rb").read()
+        records = [json.loads(line) for line in body.splitlines() if line.strip()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["k"], "a\nb")
         self.assertNotIn(b"\r", body)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 

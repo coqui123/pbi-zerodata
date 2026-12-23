@@ -90,7 +90,20 @@ def scan_patterns(for_files: bool) -> list[re.Pattern]:
     for n in DERIVED:
         ip = n.split(".")[0]
         pats.append(re.compile(r"(?<![0-9A-Za-z.])" + re.escape(ip) + r"(?![0-9])"))
-        pats.append(re.compile(re.escape(ip[:-3] + "," + ip[-3:])))
+        sign, digits = ("-", ip[1:]) if ip.startswith("-") else ("", ip)
+        if len(digits) <= 3:
+            continue  # no thousands separator: the bare pattern above already covers it
+        first = len(digits) % 3 or 3
+        grouped = sign + ",".join([digits[:first]] + [digits[i:i + 3] for i in range(first, len(digits), 3)])
+        # grouped form plus its fraction with trailing zeros free; an integer has a zero fraction
+        # (1234.5 -> 1,234.5, 1,234.50; 1234 and 1234.0 -> 1,234.0, 1,234.000; never 1,234.51)
+        frac = n.split(".", 1)[1].rstrip("0") if "." in n else ""
+        forms = [re.escape(grouped),
+                 re.escape(grouped) + (r"\." + re.escape(frac) + "0*" if frac else r"\.0+")]
+        # a comma before the value is a delimiter (CSV) unless a digit precedes it (larger number)
+        for form in forms:
+            pats.append(re.compile(r"(?<![0-9A-Za-z.])(?<![0-9],)" + form
+                                   + r"(?![0-9A-Za-z]|\.[0-9]|,[0-9])"))
     return pats
 
 
@@ -199,7 +212,7 @@ def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
         try:
             for directory, dirs, files in walk(
                     supplied,
-                    onerror=lambda e: fail(e.filename, 'enumeration error')):
+                    onerror=lambda e: fail(e.filename or supplied, 'enumeration error')):
                 base = Path(directory)
                 kept = []
                 for name in dirs:

@@ -1023,6 +1023,42 @@ class TypedSensitivityTests(unittest.TestCase):
                 self.assertNotEqual(sites[2][1], sites[3][1])
                 self._m2_assert_edit_restored(root, ws, project, authored)
 
+    def test_generated_tokens_match_recognition_grammar(self):
+        labels = ["T" * 400 + "[C]", "A»B[C]", "A«B[C]", "A\nB[C]", "A\rB[C]",
+                  'A"B[C]', "A\\B[C]", "A\x01B[C]", "A\x7fB[C]", "Normal[Col]"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tm = tokens.TokenMap(tmp)
+            for i, label in enumerate(labels):
+                with self.subTest(index=i):
+                    tok = tm.lit(label, f"v{i}", "string", "pbir_full", '"raw"')
+                    self.assertEqual(tm.get(tok)["label"], label)
+                    self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(tok))
+                    self.assertIsNotNone(tokens.FULL_JSON_TOKEN_RE.fullmatch(json.dumps(tok, ensure_ascii=False)))
+                    self.assertIsNotNone(tokens.ESC_TOKEN_RE.fullmatch(json.dumps(tok)[1:-1]))
+                    self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in tok))
+                    self.assertEqual(tokens.detokenize_pbir(json.dumps(tok), tm), ('"raw"', []))
+            tm._validate()
+            self.assertEqual(tm.lit("Normal[Col]", "x", "string", "pbir_full", '"r"'), "«Normal[Col]#2»")
+
+    def test_typed_literal_round_trip(self):
+        for raw in ("datetimeoffset'2024-03-05T06:30:00+02:00'", "datetime'2025-01-15T00:00:00'",
+                    "'x'", "5L", "1.5D", "true", "null"):
+            with self.subTest(raw=raw):
+                self.assertEqual(pbir.encode_literal(*pbir.decode_literal(raw)), raw)
+
+    def test_sensitive_offset_token_preserves_type(self):
+        raw = "datetimeoffset'2024-03-05T06:30:00+02:00'"
+        text = json.dumps(self._m2_page([("SecretStamp", raw)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            tm = tokens.TokenMap(tmp)
+            clf = Classifier(None, None, self._m2_policy)
+            out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, clf, tm)
+            self.assertNotIn(raw, out)
+            tok, = tokens.TOKEN_RE.findall(out)
+            self.assertEqual(tm.get(tok)["vtype"], "datetimeoffset")
+            self.assertEqual(tokens.detokenize_pbir(out, tm), (text, []))
+            self.assertEqual(pbir.decode_literal(raw)[1], tm.get(tok)["vtype"])
+
     def test_unit_pins(self):
         stamp = "2024-03-05T06:30:00"
         offset = "datetimeoffset'2024-03-05T06:30:00'"
@@ -1041,7 +1077,7 @@ class TypedSensitivityTests(unittest.TestCase):
                     tok = tm.lit(label, value, vtype, "other_ctx", "ignored")
                     self.assertEqual(tokens.detokenize_pbir(json.dumps(tok), tm), (json.dumps(expected), []))
 
-            self.assertEqual(pbir.decode_literal(offset), (stamp, "datetime"))
+            self.assertEqual(pbir.decode_literal(offset), (stamp, "datetimeoffset"))
             self.assertEqual(pbir.decode_literal("true"), (True, "bool"))
             for policy in ({}, {"literals": "strict"}):
                 with self.subTest(pin="index category", policy=policy):

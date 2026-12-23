@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 
 from . import control
 from .common import PbzError, _reparse_link, anchor_mirror, open_mirror_file_readonly, list_names
@@ -73,7 +74,11 @@ def _literal(properties, key):
         return ""
     if not isinstance(value, str):
         raise TypeError("literal")
-    return value[1:-1].replace("''", "'") if value.startswith("'") else value
+    if value.startswith("'"):
+        if not re.fullmatch(r"'(?:[^']|'')*'", value):
+            raise TypeError("literal")
+        return value[1:-1].replace("''", "'")
+    return value
 
 
 def _enabled(value: str) -> bool:

@@ -18,7 +18,7 @@ class Tok:
     value: str = ""  # decoded value for str/table/bracket/qident
 
 
-_NUM = re.compile(r"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_NUM = re.compile(r"(?:[0-9]+(?:\.(?!\.)[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def _match_num(src: str, i: int):

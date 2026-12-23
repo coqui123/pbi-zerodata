@@ -21,7 +21,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pbz.common import PbzError, Workspace, append_checked, read_checked  # noqa: E402
-from pbz import audit, checks, docs, governance, handoff, memory, mirror, tokens  # noqa: E402
+from pbz import audit, checks, common, docs, governance, handoff, memory, mirror, tokens  # noqa: E402
 
 
 CANARY = b"CANARY-STATE-LINE\n"
@@ -880,10 +880,15 @@ class StateAtomicTests(unittest.TestCase):
         with patch("os.path.lexists", lexists):
             append_checked(path, "payload\n", root=self.tmp.name)
         self.assertEqual(state["fired"], 1, "competing creation must have fired")
-        # Existing-file append byte behavior is preserved from base
-        # (design r17): on Windows the preserved flags translate LF.
-        appended = b"payload\r\n" if os.name == "nt" else b"payload\n"
-        self.assertEqual(Path(path).read_bytes(), sentinel + appended)
+        self.assertEqual(Path(path).read_bytes(), sentinel + b"payload\n")
+
+    def test_append_flags_always_binary(self):
+        sentinel = 1 << 40
+        with patch.object(os, "O_BINARY", sentinel, create=True):
+            for cap in (None, 1024):
+                for create in (False, True):
+                    with self.subTest(cap=cap, create=create):
+                        self.assertEqual(common._append_flags(cap, create=create) & sentinel, sentinel)
 
     def test_uncapped_append_refuses_concurrently_created_symlink(self):
         # A-core-2 control: a concurrently created symlink is refused and
@@ -909,10 +914,6 @@ class StateAtomicTests(unittest.TestCase):
         self.assertTrue(os.path.islink(path))
 
     def test_uncapped_append_absent_and_existing_exact_bytes(self):
-        # A-core-2 controls: absent-create stores the payload bytes exactly
-        # (LF and CRLF payloads); existing-append stores exactly the bytes
-        # base stores on this platform (text-mode translation on Windows,
-        # unchanged by this package).
         for label, payload in (("lf", "a\nb\n"), ("crlf", "a\r\nb\r\n")):
             with self.subTest(case=label, path_kind="absent"):
                 path = os.path.join(self.tmp.name, f"absent-{label}.log")
@@ -924,10 +925,7 @@ class StateAtomicTests(unittest.TestCase):
                 path = os.path.join(self.tmp.name, f"existing-{label}.log")
                 Path(path).write_bytes(b"seed\n")
                 append_checked(path, payload, root=self.tmp.name)
-                appended = payload.encode("utf-8")
-                if os.name == "nt":
-                    appended = appended.replace(b"\n", b"\r\n")
-                self.assertEqual(Path(path).read_bytes(), b"seed\n" + appended)
+                self.assertEqual(Path(path).read_bytes(), b"seed\n" + payload.encode("utf-8"))
 
     def test_uncapped_append_partial_write_failure_leaves_partial_destination(self):
         # A-core-2 approved failure state: the error propagates, the

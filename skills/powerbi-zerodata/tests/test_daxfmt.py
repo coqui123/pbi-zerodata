@@ -109,14 +109,40 @@ class DaxFmtTests(unittest.TestCase):
         original = (
             "table Sales\n\n"
             "\tmeasure Total = SUM ( Sales[Amount] )\n\n"
-            "\tmeasure Noted = SUM(Sales[Amount]) // keep this comment\n\n"
+            "\tmeasure Noted = SUM(Sales[Amount]) // keep this comment\n"
+            "\t\tformatString: #,0\n\n"
+            "\tmeasure Blocked = SUM(Sales[Qty]) /* keep block */\n\n"
             "\tmeasure Refs = COUNT ( Sales[Amount] ) + COUNTROWS ( Sales )\n\n"
             "\tmeasure Tok = CALCULATE ( SUM ( Sales[Amount] ) , Sales[Region] = \"North\" , "
             "Sales[Code] = «lit#1» )\n"
         )
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(original)
+        definition = os.path.join(project.mirror_model, "definition")
+
+        def snapshot():
+            model = tmdl.load_model(definition)
+            measures = model.tables["Sales"].measures
+            doc = model.docs["tables/Sales.tmdl"]
+            # A swap of Total and Refs preserves every file-wide substring.
+            tokens = {name: _sig(m.expression) for name, m in measures.items()}
+            blocks = {}
+            for name in ("Noted", "Blocked"):
+                start, end = tmdl.block_span(doc, measures[name].node)
+                blocks[name] = doc.text[start:end]
+            return tokens, blocks
+
+        tokens, blocks = snapshot()
+        self.assertEqual(set(tokens), {"Total", "Noted", "Blocked", "Refs", "Tok"})
         first = daxfmt.run(ws, project, apply=True)
+        formatted, preserved = snapshot()
+        self.assertEqual(set(formatted), set(tokens))
+        for name in tokens:
+            self.assertEqual(formatted[name], tokens[name], name)
+        for name in blocks:
+            self.assertEqual(preserved[name], blocks[name], name)
+            self.assertIn({"object": f"Sales[{name}]", "reason": "comments or unparsed syntax"},
+                          first["skipped"])
         self.assertEqual(first["verb"], "format")
         self.assertGreaterEqual(first["formatted"], 1)
         with open(path, encoding="utf-8") as f:

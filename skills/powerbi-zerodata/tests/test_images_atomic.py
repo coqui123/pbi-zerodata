@@ -46,6 +46,26 @@ def _write(path: str, data: str | bytes) -> None:
         f.write(data)
 
 
+def _decoded_strings(value, depth=0):
+    """Include strings carried inside JSON text, such as MCP's CLI response."""
+    if isinstance(value, str):
+        yield value
+        if depth >= 4:
+            return
+        try:
+            nested = json.loads(value)
+        except ValueError:
+            return
+        yield from _decoded_strings(nested, depth + 1)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _decoded_strings(item, depth)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _decoded_strings(item, depth)
+
+
 class ImageAtomicTests(unittest.TestCase):
     def _project(self, *, report="{}", visual=None):
         tmp = tempfile.TemporaryDirectory()
@@ -175,6 +195,13 @@ class ImageAtomicTests(unittest.TestCase):
         self.assertEqual(Path(orphan).read_bytes(), b"ORPHAN-BYTES")
         self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
 
+    def test_decoded_strings_find_escaped_path_in_mcp_envelope(self):
+        path = r"C:\synthetic\private\dot.png"
+        envelope = {"content": [{"type": "text", "text": json.dumps({"detail": path})}],
+                    "isError": True}
+        self.assertNotIn(path, json.dumps(envelope))
+        self.assertIn(path, _decoded_strings(envelope))
+
     def test_recovery_output_has_no_paths_bytes_or_exception_text(self):
         for via_mcp in (False, True):
             with self.subTest(via_mcp=via_mcp):
@@ -221,8 +248,11 @@ class ImageAtomicTests(unittest.TestCase):
                 self.assertIn(("write_text", report), calls)
                 self.assertTrue(any(kind == "pending_remove" for kind, _path in calls))
                 self.assertIn("RECOVERY_REQUIRED", text)
+                decoded = list(_decoded_strings(mcp_out if via_mcp else text))
                 for banned in (SECRET, ws.private, ws.root, png, "ORPHAN", PNG.decode("latin1"), "OSError", ".pbz-restore"):
                     self.assertNotIn(banned, text)
+                    for value in decoded:
+                        self.assertNotIn(banned, value)
                 self.assertEqual(list(Path(ws.root).rglob("*.pbz-tmp")), [])
 
 
