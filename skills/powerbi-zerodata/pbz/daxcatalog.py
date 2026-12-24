@@ -132,7 +132,7 @@ def findings(model) -> list[dict]:
     out = []
     seen = set()
     for table in model.tables.values():
-        exprs = [(f"[{m.name}]", m.expression) for m in table.measures.values()]
+        exprs = [(f"'{table.name}'[{m.name}]", m.expression) for m in table.measures.values()]
         for column in table.columns.values():
             if not column.calculated:
                 continue
