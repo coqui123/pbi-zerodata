@@ -1422,7 +1422,16 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                 out = modeling.function_remove(ws, project, a.name, a.force)
         elif a.cmd == "recipe":
             from pbz import recipes
-            params = dict(p.split("=", 1) for p in a.param if "=" in p)
+            params = {}
+            for i, param in enumerate(a.param, 1):
+                name, separator, value = param.partition("=")
+                if not separator:
+                    raise PbzError("BAD_REQUEST", f"recipe --param #{i} must be name=value")
+                if not name.strip():
+                    raise PbzError("BAD_REQUEST", f"recipe --param #{i} has an empty name")
+                if name in params:
+                    raise PbzError("BAD_REQUEST", f"recipe --param #{i} duplicates parameter {name!r}")
+                params[name] = value
             if a.action == "check":
                 r = recipes.load(a.spec, root=ws.root)
                 out = {"verb": "recipe", "action": "check", "recipe": r.get("recipe", "unnamed"),
