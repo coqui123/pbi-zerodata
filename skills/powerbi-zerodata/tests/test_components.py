@@ -399,12 +399,19 @@ def main() -> int:
         check(False, f"Collision Copy raised {type(e).__name__}: {e}")
 
     bad_visual = vpath(dt["id"], "v_bad")
+    nondict_visual = vpath(dt["id"], "v_nondict")
     dir_visual = vpath(dt["id"], "v_dir")
     try:
         os.makedirs(os.path.dirname(bad_visual))
         with open(bad_visual, "w", encoding="utf-8") as f:
             f.write("{not json")
+        os.makedirs(os.path.dirname(nondict_visual))
+        with open(nondict_visual, "w", encoding="utf-8") as f:
+            f.write("[]")
         os.makedirs(dir_visual)
+        collected = components._sync_group_names(pdir)
+        check('period_abcd1234' in collected, f'collector with non-dict visual.json: {sorted(collected)}')
+        shutil.rmtree(os.path.dirname(nondict_visual))
         malformed = copy_with_ids("Malformed Visual Copy", "wxyz9876page0001", "guardvis")
         groups = copied_groups(malformed["id"])
         check(groups == ["period_wxyz9876", "period_wxyz9876", "region_wxyz9876"],
@@ -412,7 +419,7 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         check(False, f"Malformed Visual Copy raised {type(e).__name__}: {e}")
     finally:
-        for path in (bad_visual, dir_visual):
+        for path in (bad_visual, nondict_visual, dir_visual):
             if os.path.isdir(os.path.dirname(path)):
                 shutil.rmtree(os.path.dirname(path))
 
@@ -439,6 +446,66 @@ def main() -> int:
             os.unlink(linked_visual)
         elif os.path.lexists(linked_visual):
             os.rmdir(linked_visual)
+
+    dangling_page = os.path.join(pdir, "p_dangle")
+    dangling_visuals = os.path.join(dangling_page, "visuals")
+    try:
+        os.makedirs(dangling_page)
+        try:
+            os.symlink(os.path.join(tmp, "missing-visuals-target"), dangling_visuals, target_is_directory=True)
+        except OSError:
+            # A junction cannot dangle, so this fallback pins linked-visuals refusal.
+            # The symlink path pins the dangling case.
+            from _junction import make_junction
+
+            if not make_junction(None, dangling_visuals, outside_visual):
+                raise
+        try:
+            components._sync_group_names(pdir)
+            check(False, 'collector should refuse dangling visuals link')
+        except PbzError as e:
+            check(e.code == 'UNSAFE_PATH', f'collector dangling visuals link: {e.code} {e.detail} (want UNSAFE_PATH)')
+        components.copy_page(ws, project, "Overview", "Dangling Guard Copy", independent_slicers=True)
+        check(False, "Dangling Guard Copy should fail with UNSAFE_PATH")
+    except PbzError as e:
+        check(e.code == "UNSAFE_PATH", f"Dangling Guard Copy: {e.code} {e.detail} (want UNSAFE_PATH)")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"Dangling Guard Copy raised {type(e).__name__}: {e}")
+    finally:
+        if os.path.islink(dangling_visuals):
+            os.unlink(dangling_visuals)
+        elif os.path.lexists(dangling_visuals):
+            os.rmdir(dangling_visuals)
+        if os.path.isdir(dangling_page):
+            os.rmdir(dangling_page)
+
+    filelink_page = os.path.join(pdir, "p_filelink")
+    filelink_visuals = os.path.join(filelink_page, "visuals")
+    filelink_target = os.path.join(tmp, "visuals-file-target")
+    try:
+        os.makedirs(filelink_page)
+        with open(filelink_target, "w", encoding="utf-8") as f:
+            f.write("visuals file target")
+        try:
+            os.symlink(filelink_target, filelink_visuals)
+        except OSError:
+            print('SKIP symlink-to-file guard: symlink creation unavailable (junction cannot target a file)')
+        else:
+            try:
+                components._sync_group_names(pdir)
+                check(False, 'collector symlink-to-file visuals link should fail with UNSAFE_PATH')
+            except PbzError as e:
+                check(e.code == 'UNSAFE_PATH',
+                      f'collector symlink-to-file visuals link: {e.code} {e.detail} (want UNSAFE_PATH)')
+            except Exception as e:  # noqa: BLE001
+                check(False, f'collector symlink-to-file visuals link raised {type(e).__name__}: {e}')
+    finally:
+        if os.path.islink(filelink_visuals):
+            os.unlink(filelink_visuals)
+        elif os.path.lexists(filelink_visuals):
+            os.rmdir(filelink_visuals)
+        if os.path.isdir(filelink_page):
+            os.rmdir(filelink_page)
 
     try:
         shared = components.copy_page(ws, project, "Overview", "Shared Slicer Copy", independent_slicers=False)

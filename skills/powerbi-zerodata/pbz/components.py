@@ -91,8 +91,8 @@ def _sync_group_names(pdir: str) -> set:
     names = set()
     for pid in list_names(pdir):
         vdir = os.path.join(pdir, pid, "visuals")
+        refuse_below(vdir, root)
         if os.path.isdir(vdir):
-            refuse_below(vdir, root)
             for vid in list_names(vdir):
                 path = os.path.join(vdir, vid, "visual.json")
                 refuse_below(path, root)
