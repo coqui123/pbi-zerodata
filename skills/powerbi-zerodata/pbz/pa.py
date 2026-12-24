@@ -93,8 +93,8 @@ def load(ws, project, path: str, replay: bool = False, human: bool = False) -> d
     # so the sanitized error must not chain it as cause or context (A-pa-2).
     doc = _UNREAD
     try:
-        raw = open(path, encoding="utf-8").read()
-        doc = json.loads(raw)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
     except (OSError, UnicodeError, ValueError):
         doc = _UNREAD
     if doc is _UNREAD:
