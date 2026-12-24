@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -749,6 +750,46 @@ class DaxCatalogArgcTests(unittest.TestCase):
                     mismatches.append((expr, k, got))
         self.assertEqual(mismatches[:10], [],
                          f"A-daxcatalog-1 sweep: {len(mismatches)} mismatch(es) in total")
+
+
+class DaxCatalogUnknownUdfTests(unittest.TestCase):
+    """A-daxcatalog-2: unavailable UDF signatures leave arity unchecked."""
+
+    def _findings(self, name, expression, docs):
+        node = SimpleNamespace(file="missing.tmdl")
+        measure = SimpleNamespace(name="M", expression=expression)
+        table = SimpleNamespace(name="T", measures={"M": measure}, columns={})
+        model = SimpleNamespace(functions={name: node}, docs=docs, tables={"T": table})
+        return daxcatalog.findings(model)
+
+    def _docs(self, text, kind="dax"):
+        region = SimpleNamespace(kind=kind, start=0, end=len(text))
+        return {"missing.tmdl": SimpleNamespace(text=text, regions_for=lambda node: [region])}
+
+    def test_missing_document(self):
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", {}), [])
+
+    def test_missing_dax_region(self):
+        docs = self._docs("MyFunc() => 1", kind="other")
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", docs), [])
+
+    def test_missing_parameter_list(self):
+        docs = self._docs("MyFunc => 1")
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", docs), [])
+
+    def test_unavailable_udf_shadows_catalog(self):
+        self.assertEqual(self._findings("SUM", "SUM(1, 2)", {}), [])
+
+    def test_known_zero_parameter_list(self):
+        docs = self._docs("Zero() => 1")
+        findings = self._findings("Zero", "Zero(1)", docs)
+        self.assertEqual([finding["code"] for finding in findings], ["DAX_ARITY"])
+
+    def test_known_two_parameter_list(self):
+        docs = self._docs("Pair(x, y) => x")
+        findings = self._findings("Pair", "Pair(1)", docs)
+        self.assertEqual([finding["code"] for finding in findings], ["DAX_ARITY"])
+        self.assertEqual(self._findings("Pair", "Pair(1, 2)", docs), [])
 
 
 class PerfVerdictTests(unittest.TestCase):
