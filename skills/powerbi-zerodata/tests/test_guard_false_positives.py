@@ -77,5 +77,29 @@ class GuardFalsePositives(unittest.TestCase):
                 self.assertIsNone(guard.decide(event))
 
 
+class GuardHostUserinfoTests(unittest.TestCase):
+    def test_host_blocked(self):
+        cases = (
+            ("https://user@app.powerbi.com/", True),
+            ("https://user:pass@app.powerbi.com/", True),
+            ("https://user:pass@app.powerbi.com:443/x", True),
+            ("https://evil.com@app.powerbi.com/", True),
+            (r"https://app.powerbi.com\@evil.com/", True),
+            ("https:app.powerbi.com/", True),
+            ("https:/app.powerbi.com", True),
+            ("https://app.powerbi.com./", True),
+            ("app.powerbi.com:443", True),
+            ("app.powerbi.com.:443", True),
+            ("user:pass@app.powerbi.com?x=1", True),
+            ("https://app.powerbi.com@evil.com/", False),
+            ("https://user@example.com/", False),
+            ("example.com:443", False),
+        )
+        for in_ws in (True, False):
+            for url, blocked in cases:
+                with self.subTest(url=url, in_ws=in_ws):
+                    self.assertIs(guard.host_blocked(url, {}, in_ws), blocked)
+
+
 if __name__ == "__main__":
     unittest.main()
