@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,7 +19,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import cli, common, mcp, mirror, tmdl, validate  # noqa: E402
+from pbz import cli, common, mcp, mirror, recipes, tmdl, validate  # noqa: E402
 
 LEAK_EXPR = "SUM(Sales[Amount])"
 
@@ -270,6 +271,82 @@ class McpStartupBoundaryTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 3)
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue(), "")
+
+
+class RecipeParamValidationTests(unittest.TestCase):
+    def _run_recipe(self, action, *entries):
+        argv = ["recipe", action, "synthetic.json"]
+        for entry in entries:
+            argv.extend(["--param", entry])
+        project = object()
+        ws = SimpleNamespace(root=SKILL, project=lambda name: project)
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"PBZ_UNSAFE": "0"}),
+            patch.object(cli, "find_workspace", return_value=ws),
+            patch.object(recipes, "run", return_value={"verb": "recipe", "result": "OK"}) as run,
+            patch.object(recipes, "load", return_value={
+                "recipe": "synthetic", "steps": [{"verb": "noop"}],
+            }) as load,
+            redirect_stdout(out),
+        ):
+            rc = cli.main(argv)
+        return rc, json.loads(out.getvalue()), run, load
+
+    def _assert_bad_request(self, rc, envelope, position, absent=()):
+        self.assertEqual(rc, 2)
+        self.assertIs(envelope["ok"], False)
+        self.assertEqual(envelope["error"], "BAD_REQUEST")
+        self.assertRegex(envelope["detail"], rf"#{position}(?!\d)")
+        for sentinel in absent:
+            self.assertNotIn(sentinel, envelope["detail"])
+
+    def test_run_rejects_param_without_equals(self):
+        rc, envelope, run, _ = self._run_recipe("run", "foo")
+        self._assert_bad_request(rc, envelope, 1)
+        run.assert_not_called()
+
+    def test_run_rejects_empty_param_name(self):
+        rc, envelope, run, _ = self._run_recipe("run", "=SENTINEL-EMPTY-7f3")
+        self._assert_bad_request(rc, envelope, 1, absent=("SENTINEL-EMPTY-7f3",))
+        run.assert_not_called()
+
+    def test_run_rejects_whitespace_only_param_name(self):
+        rc, envelope, run, _ = self._run_recipe("run", " =SENTINEL-WS-4b2")
+        self._assert_bad_request(rc, envelope, 1, absent=("SENTINEL-WS-4b2",))
+        run.assert_not_called()
+
+    def test_run_rejects_duplicate_param_name(self):
+        rc, envelope, run, _ = self._run_recipe(
+            "run", "a=SENTINEL-FIRST-1c8", "a=SENTINEL-SECOND-9d4",
+        )
+        self._assert_bad_request(
+            rc, envelope, 2, absent=("SENTINEL-FIRST-1c8", "SENTINEL-SECOND-9d4"),
+        )
+        run.assert_not_called()
+
+    def test_run_reports_first_invalid_param_in_order(self):
+        rc, envelope, run, _ = self._run_recipe(
+            "run", "ok=1", "badentry", "=SENTINEL-LATER-3e6",
+        )
+        self._assert_bad_request(rc, envelope, 2, absent=("SENTINEL-LATER-3e6",))
+        run.assert_not_called()
+
+    def test_check_rejects_param_without_equals(self):
+        rc, envelope, _, load = self._run_recipe("check", "foo")
+        self._assert_bad_request(rc, envelope, 1)
+        load.assert_not_called()
+
+    def test_run_preserves_param_names_and_values(self):
+        rc, _, run, _ = self._run_recipe("run", "a=", "b=x=y", "c = spaced")
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[3], {"a": "", "b": "x=y", "c ": " spaced"})
+
+    def test_check_accepts_valid_param(self):
+        rc, _, _, load = self._run_recipe("check", "a=1")
+        self.assertEqual(rc, 0)
+        load.assert_called_once()
 
 
 class SynthTestAliasTests(unittest.TestCase):
