@@ -426,6 +426,43 @@ class SpecInputGateTests(unittest.TestCase):
         self.assertEqual(tracker.count, 0)
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "requirements")))
 
+    def test_a_control_1_loads_spec_after_short_reads(self):
+        path = os.path.join(self.tmp.name, "spec.json")
+        spec = {"checks": []}
+        self._file(path, json.dumps(spec).encode("utf-8"))
+        real_read = os.read
+
+        def short_read(fd, n):
+            return real_read(fd, min(n, 3))
+
+        with patch("pbz.control.os.read", short_read):
+            loaded = control.load_spec(path, root=self.ws.root)
+        self.assertEqual(loaded, spec)
+
+    def test_a_control_1_refuses_spec_over_cap_across_reads(self):
+        path = os.path.join(self.tmp.name, "spec.json")
+        self._file(path, b'{"checks": []}')
+        requested_sizes = []
+
+        def read_chunks(_fd, n):
+            requested_sizes.append(n)
+            if len(requested_sizes) == 1:
+                return b"x" * control.SPEC_CAP
+            return b"yy"[:n]
+
+        with self.assertRaises(PbzError) as caught:
+            with patch("pbz.control.os.read", read_chunks):
+                control._read_spec(path, self.ws.root)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertGreaterEqual(len(requested_sizes), 2)
+        self.assertEqual(requested_sizes[1], 1)
+
+    def test_a_control_1_loads_spec_with_unpatched_read(self):
+        path = os.path.join(self.tmp.name, "spec.json")
+        spec = {"checks": []}
+        self._file(path, json.dumps(spec).encode("utf-8"))
+        self.assertEqual(control.load_spec(path, root=self.ws.root), spec)
+
     def test_malformed_json_is_invalid_not_local_state(self):
         path = os.path.join(self.tmp.name, "bad.json")
         self._file(path, b"{not-json CANARY-SPEC-SECRET")
