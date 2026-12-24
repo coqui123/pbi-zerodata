@@ -755,23 +755,42 @@ def classify_path(path: str) -> str | None:
 
 
 def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: bool = True) -> bool:
-    """True if a denied file under d would be reached (optionally only files matching name_filter)."""
-    count = 0
+    """Check mirror directories and files matching the optional name filter under d."""
+    main_count = 0
+    mirror_count = 0
 
     def _unreadable(_err):
         raise OSError("unreadable")
 
     try:
+        nd = norm(d)
+        if MIRROR_DIR in nd.lower().split("/") and classify_path(nd):
+            return True
         for cur, dirs, files in os.walk(d, onerror=_unreadable):
-            dirs[:] = [x for x in dirs if x.lower() != MIRROR_DIR]
             ncur = norm(cur)
-            for name in files:
-                count += 1
-                if count > MAX_WALK_ENTRIES:
-                    return cap_is_deny
-                if name_filter and not name_filter.search(name.lower()):
+            for name in dirs:
+                path = ncur + "/" + name.lower()
+                if MIRROR_DIR not in path.lower().split("/"):
                     continue
-                if classify_path(ncur + "/" + name.lower()):
+                mirror_count += 1
+                if mirror_count > MAX_WALK_ENTRIES:
+                    return cap_is_deny
+                if classify_path(path):
+                    return True
+            for name in files:
+                lname = name.lower()
+                path = ncur + "/" + lname
+                if MIRROR_DIR in path.lower().split("/"):
+                    mirror_count += 1
+                    if mirror_count > MAX_WALK_ENTRIES:
+                        return cap_is_deny
+                else:
+                    main_count += 1
+                    if main_count > MAX_WALK_ENTRIES:
+                        return cap_is_deny
+                if name_filter and not name_filter.search(lname):
+                    continue
+                if classify_path(path):
                     return True
     except OSError:
         return True
