@@ -87,9 +87,17 @@ class GuardHostUserinfoTests(unittest.TestCase):
             (r"https://app.powerbi.com\@evil.com/", True),
             ("https:app.powerbi.com/", True),
             ("https:/app.powerbi.com", True),
+            ("custom.v1:app.powerbi.com/", True),
+            ("custom.v1:/app.powerbi.com/", True),
             ("https://app.powerbi.com./", True),
             ("app.powerbi.com:443", True),
+            ("app.powerbi.com:443/x", True),
+            ("https://app.powerbi.com:/x", True),
+            ("app.powerbi.com:", True),
             ("app.powerbi.com.:443", True),
+            ("app.powerbi.com:/x", True),
+            ("app.powerbi.com.:/x", True),
+            (r"app.powerbi.com:\x", True),
             ("user:pass@app.powerbi.com?x=1", True),
             (r"https:\\app.powerbi.com\x", True),
             (r"https:/\app.powerbi.com", True),
@@ -101,18 +109,22 @@ class GuardHostUserinfoTests(unittest.TestCase):
             ("https://app.powerbi.com@evil.com/", False),
             ("https://user@example.com/", False),
             ("example.com:443", False),
+            ("example.com:/x", False),
+            ("custom.v1:example.com/", False),
         )
         for in_ws in (True, False):
             for url, blocked in cases:
                 with self.subTest(url=url, in_ws=in_ws):
                     self.assertIs(guard.host_blocked(url, {}, in_ws), blocked)
 
-    def test_host_blocked_custom_sensitive_host_with_port(self):
-        self.assertIs(
-            guard.host_blocked("intranet:443", {"sensitive_hosts": ["intranet"]}, True),
-            True,
-        )
-        self.assertIs(guard.host_blocked("intranet:443", {}, True), False)
+    def test_host_blocked_custom_sensitive_host(self):
+        for url in ("intranet:443", "intranet:/x"):
+            with self.subTest(url=url):
+                self.assertIs(
+                    guard.host_blocked(url, {"sensitive_hosts": ["intranet"]}, True),
+                    True,
+                )
+                self.assertIs(guard.host_blocked(url, {}, True), False)
 
 
 if __name__ == "__main__":

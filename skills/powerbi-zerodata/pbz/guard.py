@@ -1926,7 +1926,7 @@ def host_blocked(url: str, pol: dict, in_ws: bool) -> bool:
     url = url.strip()
     scheme = re.match(
         r"(?i)^(?:[a-z][a-z0-9+.-]*:(?=[/\\]{2})[/\\]*"
-        r"|[a-z][a-z0-9+-]*:(?![/\\]*[0-9]+(?:[/?#\\]|$))[/\\]*)(?=[^/?#\\])",
+        r"|[a-z][a-z0-9+.-]*:(?![/\\]*[0-9]+(?:[/?#\\]|$))[/\\]*)(?=[^/?#\\])",
         url,
     )
     remainder = url[scheme.end():] if scheme else url.lstrip("/\\")
@@ -1934,7 +1934,10 @@ def host_blocked(url: str, pol: dict, in_ws: bool) -> bool:
     hosts = list(GLOBAL_SENSITIVE_HOSTS)
     if in_ws:
         hosts += WS_SENSITIVE_HOSTS + [h.lower() for h in pol.get("sensitive_hosts", [])]
-    for candidate in authority.split("\\", 1):
+    candidates = authority.split("\\", 1)
+    if scheme:
+        candidates.append(url.split(":", 1)[0])
+    for candidate in candidates:
         host = candidate.rsplit("@", 1)[-1]
         if host.startswith("["):
             address, bracket, _ = host.partition("]")
