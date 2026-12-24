@@ -111,7 +111,15 @@ def _read_spec(path: str, root: str | None) -> bytes:
         if info.st_size > SPEC_CAP:
             raise PbzError("BAD_REQUEST", _SPEC_BAD)
         _deny_spec_path(path, root)
-        raw = os.read(fd, SPEC_CAP + 1)
+        chunks = []
+        total = 0
+        while total <= SPEC_CAP:
+            chunk = os.read(fd, SPEC_CAP + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
     finally:
         try:
             os.close(fd)
