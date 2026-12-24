@@ -70,7 +70,7 @@ def calls(expr: str) -> list[tuple[str, int]]:
     return out
 
 
-def _udf_arity(model) -> dict[str, int]:
+def _udf_arity(model) -> dict[str, int | None]:
     out = {}
     for name, node in getattr(model, "functions", {}).items():
         text = ""
@@ -80,7 +80,12 @@ def _udf_arity(model) -> dict[str, int]:
             if reg is not None:
                 text = doc.text[reg.start:reg.end]
         params = text.split("=>", 1)[0]
-        inner = params[params.find("(") + 1:params.rfind(")")] if "(" in params else ""
+        start = params.find("(")
+        end = params.rfind(")")
+        if start == -1 or end <= start:
+            out[name.upper()] = None
+            continue
+        inner = params[start + 1:end]
         count = 0
         depth = 0
         piece = ""
@@ -127,7 +132,7 @@ def findings(model) -> list[dict]:
     out = []
     seen = set()
     for table in model.tables.values():
-        exprs = [(f"[{m.name}]", m.expression) for m in table.measures.values()]
+        exprs = [(f"'{table.name}'[{m.name}]", m.expression) for m in table.measures.values()]
         for column in table.columns.values():
             if not column.calculated:
                 continue
@@ -140,7 +145,8 @@ def findings(model) -> list[dict]:
                 continue
             for name, argc in calls(expr):
                 if name in tables or name in udf:
-                    if name in udf and argc != udf[name]:
+                    arity = udf.get(name)
+                    if arity is not None and argc != arity:
                         key = (label, name, argc)
                         if key not in seen:
                             seen.add(key)

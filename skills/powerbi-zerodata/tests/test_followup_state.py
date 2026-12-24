@@ -353,8 +353,8 @@ class FollowupStateTests(unittest.TestCase):
         self.assertEqual(by_object["'Sales'[Hours]"], ["SUM has the wrong number of arguments"])
         self.assertEqual(by_object["'Sales'[Secret]"], ["SUMX has the wrong number of arguments"])
         self.assertEqual(by_object["'Sales'[Late]"], ["SUM has the wrong number of arguments"])
-        self.assertEqual(by_object["[Total]"], ["RELATED has the wrong number of arguments"])
-        for name in ("'Sales'[Year]", "'Sales'[Amount]", "'Sales'[Ghost]", "'Sales'[Plain]", "[Mystery]", "[Ok]"):
+        self.assertEqual(by_object["'Sales'[Total]"], ["RELATED has the wrong number of arguments"])
+        for name in ("'Sales'[Year]", "'Sales'[Amount]", "'Sales'[Ghost]", "'Sales'[Plain]", "'Sales'[Mystery]", "'Sales'[Ok]"):
             self.assertNotIn(name, by_object)
 
     def test_props_get_refuses_a_missing_mirror_before_load(self):

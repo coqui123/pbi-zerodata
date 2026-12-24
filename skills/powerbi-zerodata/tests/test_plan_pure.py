@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -530,17 +531,17 @@ class PlanPureTests(unittest.TestCase):
 
     def test_dax_arity_names_the_function(self):
         before = daxcatalog.findings(self._model())
-        self.assertFalse(any(item["object"] == "[Total Sales]" for item in before))
+        self.assertFalse(any(item["object"] == "'Sales'[Total Sales]" for item in before))
         self._insert_measure("Bad Related", "RELATED()", "10000000-0000-0000-0000-000000000092")
         self._insert_measure("Mystery", "NopeFunc(Sales[Amount])", "10000000-0000-0000-0000-000000000093")
         found = daxcatalog.findings(self._model())
-        self.assertFalse(any(item["object"] == "[Total Sales]" for item in found))
-        hits = [item for item in found if item.get("object") == "[Bad Related]"]
+        self.assertFalse(any(item["object"] == "'Sales'[Total Sales]" for item in found))
+        hits = [item for item in found if item.get("object") == "'Sales'[Bad Related]"]
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["message"], "RELATED has the wrong number of arguments")
         self.assertNotIn("RELATED()", hits[0]["message"])
         self.assertNotIn("RELATED()", hits[0]["object"])
-        self.assertFalse(any(item["object"] == "[Mystery]" or "NOPEFUNC" in item["message"].upper() for item in found))
+        self.assertFalse(any(item["object"] == "'Sales'[Mystery]" or "NOPEFUNC" in item["message"].upper() for item in found))
 
     def test_dax_arity_empty_table_constructor_argument(self):
         # A-daxcatalog-1: SUM({}) has one (table-constructor) argument, so it
@@ -548,9 +549,9 @@ class PlanPureTests(unittest.TestCase):
         self._insert_measure("Empty Table Sum", "SUM({})", "10000000-0000-0000-0000-000000000098")
         self._insert_measure("Empty All", "ALL()", "10000000-0000-0000-0000-000000000099")
         found = daxcatalog.findings(self._model())
-        self.assertFalse(any(item.get("object") == "[Empty Table Sum]" for item in found),
+        self.assertFalse(any(item.get("object") == "'Sales'[Empty Table Sum]" for item in found),
                          "A-daxcatalog-1: SUM({}) was flagged as an arity error")
-        self.assertFalse(any(item.get("object") == "[Empty All]" for item in found),
+        self.assertFalse(any(item.get("object") == "'Sales'[Empty All]" for item in found),
                          "A-daxcatalog-1: ALL() was flagged as an arity error")
 
     def test_ci_gate_and_annotations_omit_expressions(self):
@@ -749,6 +750,69 @@ class DaxCatalogArgcTests(unittest.TestCase):
                     mismatches.append((expr, k, got))
         self.assertEqual(mismatches[:10], [],
                          f"A-daxcatalog-1 sweep: {len(mismatches)} mismatch(es) in total")
+
+
+class DaxCatalogUnknownUdfTests(unittest.TestCase):
+    """A-daxcatalog-2: unavailable UDF signatures leave arity unchecked."""
+
+    def _findings(self, name, expression, docs):
+        node = SimpleNamespace(file="missing.tmdl")
+        measure = SimpleNamespace(name="M", expression=expression)
+        table = SimpleNamespace(name="T", measures={"M": measure}, columns={})
+        model = SimpleNamespace(functions={name: node}, docs=docs, tables={"T": table})
+        return daxcatalog.findings(model)
+
+    def _docs(self, text, kind="dax"):
+        region = SimpleNamespace(kind=kind, start=0, end=len(text))
+        return {"missing.tmdl": SimpleNamespace(text=text, regions_for=lambda node: [region])}
+
+    def test_missing_document(self):
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", {}), [])
+
+    def test_missing_dax_region(self):
+        docs = self._docs("MyFunc() => 1", kind="other")
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", docs), [])
+
+    def test_missing_parameter_list(self):
+        docs = self._docs("MyFunc => 1")
+        self.assertEqual(self._findings("MyFunc", "MyFunc(1, 2)", docs), [])
+
+    def test_unavailable_udf_shadows_catalog(self):
+        self.assertEqual(self._findings("SUM", "SUM(1, 2)", {}), [])
+
+    def test_known_zero_parameter_list(self):
+        docs = self._docs("Zero() => 1")
+        findings = self._findings("Zero", "Zero(1)", docs)
+        self.assertEqual([finding["code"] for finding in findings], ["DAX_ARITY"])
+
+    def test_known_two_parameter_list(self):
+        docs = self._docs("Pair(x, y) => x")
+        findings = self._findings("Pair", "Pair(1)", docs)
+        self.assertEqual([finding["code"] for finding in findings], ["DAX_ARITY"])
+        self.assertEqual(self._findings("Pair", "Pair(1, 2)", docs), [])
+
+
+class DaxCatalogMeasureLabelTests(unittest.TestCase):
+    """A-daxcatalog-3: measure findings use table-qualified labels."""
+
+    def _objects(self, **expressions):
+        tables = {}
+        for name, expression in expressions.items():
+            measure = SimpleNamespace(name="Total", expression=expression)
+            tables[name] = SimpleNamespace(name=name, measures={"Total": measure}, columns={})
+        model = SimpleNamespace(functions={}, docs={}, tables=tables)
+        return [finding["object"] for finding in daxcatalog.findings(model)]
+
+    def test_same_measure_name_in_different_tables(self):
+        self.assertEqual(self._objects(Sales="RELATED()", Returns="RELATED()"),
+                         ["'Sales'[Total]", "'Returns'[Total]"])
+
+    def test_same_wrong_arity_in_one_measure_is_deduplicated(self):
+        self.assertEqual(self._objects(Sales="RELATED()+RELATED()"), ["'Sales'[Total]"])
+
+    def test_different_wrong_arities_in_one_measure_are_distinct(self):
+        self.assertEqual(self._objects(Sales="RELATED() + RELATED(1,2)"),
+                         ["'Sales'[Total]", "'Sales'[Total]"])
 
 
 class PerfVerdictTests(unittest.TestCase):
