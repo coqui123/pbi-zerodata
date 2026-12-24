@@ -150,8 +150,10 @@ def describe(ws, project, target: str | None, unsafe: bool = False) -> dict:
         m = model.measure(name)
         if not m:
             raise PbzError("NOT_FOUND", target)
+        measure_refs = {f"[{m.name}]", f"{m.table}[{m.name}]"}
         dependents = sorted(f"[{x.name}]" for x in model.all_measures()
-                            if x.name != m.name and f"[{m.name}]" in _deps(x.expression, x.table, model))
+                            if x.name != m.name
+                            and not measure_refs.isdisjoint(_deps(x.expression, x.table, model)))
         dax = m.expression.strip()
         fmt = m.format_string
         folder = m.folder
