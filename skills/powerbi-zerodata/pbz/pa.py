@@ -86,6 +86,8 @@ _UNREAD = object()
 
 
 def load(ws, project, path: str, replay: bool = False, human: bool = False) -> dict:
+    if replay and not human:
+        raise PbzError("HUMAN_ONLY", "replay is the reviewer's: run it yourself in a terminal")
     # The parse failure is raised outside the handler on purpose: a JSONDecodeError
     # carries the source document (and any query text in it) in its `doc` attribute,
     # so the sanitized error must not chain it as cause or context (A-pa-2).
@@ -119,8 +121,6 @@ def load(ws, project, path: str, replay: bool = False, human: bool = False) -> d
            "mapped": sum(1 for v in visuals if v["visual"] != "UNMAPPED"),
            "total": len(visuals), "truncated": len(visuals) > 200}
     if replay:
-        if not human:
-            raise PbzError("HUMAN_ONLY", "replay is the reviewer's: run it yourself in a terminal")
         if not queries:
             out["replay"] = "NO_QUERY"
         else:
