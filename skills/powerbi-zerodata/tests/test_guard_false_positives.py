@@ -91,6 +91,13 @@ class GuardHostUserinfoTests(unittest.TestCase):
             ("app.powerbi.com:443", True),
             ("app.powerbi.com.:443", True),
             ("user:pass@app.powerbi.com?x=1", True),
+            (r"https:\\app.powerbi.com\x", True),
+            (r"https:/\app.powerbi.com", True),
+            (r"https://\app.powerbi.com", True),
+            ("//app.powerbi.com/x", True),
+            (r"\\app.powerbi.com\share", True),
+            (r"https://evil.com\@app.powerbi.com/", True),
+            ("mailto:bob@app.powerbi.com", True),
             ("https://app.powerbi.com@evil.com/", False),
             ("https://user@example.com/", False),
             ("example.com:443", False),
@@ -99,6 +106,13 @@ class GuardHostUserinfoTests(unittest.TestCase):
             for url, blocked in cases:
                 with self.subTest(url=url, in_ws=in_ws):
                     self.assertIs(guard.host_blocked(url, {}, in_ws), blocked)
+
+    def test_host_blocked_custom_sensitive_host_with_port(self):
+        self.assertIs(
+            guard.host_blocked("intranet:443", {"sensitive_hosts": ["intranet"]}, True),
+            True,
+        )
+        self.assertIs(guard.host_blocked("intranet:443", {}, True), False)
 
 
 if __name__ == "__main__":

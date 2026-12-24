@@ -1923,12 +1923,28 @@ def string_values(obj) -> list[str]:
 
 
 def host_blocked(url: str, pol: dict, in_ws: bool) -> bool:
-    m = re.match(r"(?i)^[a-z][a-z0-9+.-]*://([^/:?#]+)", url.strip())
-    host = (m.group(1) if m else url.strip().split("/")[0]).lower()
+    url = url.strip()
+    scheme = re.match(
+        r"(?i)^(?:[a-z][a-z0-9+.-]*:(?=[/\\]{2})[/\\]*"
+        r"|[a-z][a-z0-9+-]*:(?![/\\]*[0-9]+(?:[/?#\\]|$))[/\\]*)(?=[^/?#\\])",
+        url,
+    )
+    remainder = url[scheme.end():] if scheme else url.lstrip("/\\")
+    authority = re.split(r"[/?#]", remainder, maxsplit=1)[0]
     hosts = list(GLOBAL_SENSITIVE_HOSTS)
     if in_ws:
         hosts += WS_SENSITIVE_HOSTS + [h.lower() for h in pol.get("sensitive_hosts", [])]
-    return any(host == h or host.endswith("." + h) for h in hosts)
+    for candidate in authority.split("\\", 1):
+        host = candidate.rsplit("@", 1)[-1]
+        if host.startswith("["):
+            address, bracket, _ = host.partition("]")
+            host = address + bracket
+        else:
+            host = host.split(":", 1)[0]
+        host = host.removesuffix(".").lower()
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return True
+    return False
 
 
 def self_protected(path: str) -> bool:
