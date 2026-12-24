@@ -830,5 +830,65 @@ class PaVisualsTypeTests(unittest.TestCase):
         self.assertEqual(pa._visuals(project), {"vgood": "page1"})
 
 
+class PaReplayAuthorizationTests(unittest.TestCase):
+    REPLAY_DETAIL = "replay is the reviewer's: run it yourself in a terminal"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = tmp.name
+        report = os.path.join(self.directory, "report")
+        os.mkdir(report)
+
+        class ProjectStub:
+            mirror_report = report
+
+        self.project = ProjectStub()
+        self.missing_path = os.path.join(self.directory, "missing.json")
+
+    def _events_file(self, content_dict):
+        path = os.path.join(self.directory, "events.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(content_dict, handle)
+        return path
+
+    def _assert_human_only(self, path):
+        with self.assertRaises(PbzError) as caught:
+            pa.load(None, self.project, path, replay=True, human=False)
+        self.assertEqual(caught.exception.code, "HUMAN_ONLY")
+        self.assertEqual(caught.exception.detail, self.REPLAY_DETAIL)
+
+    def test_nonhuman_replay_refused_before_open_or_visuals(self):
+        with (
+            patch("builtins.open", side_effect=AssertionError("open must not be called")),
+            patch.object(pa, "_visuals", side_effect=AssertionError("visuals must not be called")),
+        ):
+            self._assert_human_only("unused-path.json")
+
+    def test_nonhuman_replay_missing_file_is_human_only(self):
+        self._assert_human_only(self.missing_path)
+
+    def test_nonhuman_replay_valid_file_is_human_only(self):
+        self._assert_human_only(self._events_file({"events": []}))
+
+    def test_human_replay_missing_file_is_bad_request(self):
+        with self.assertRaises(PbzError) as caught:
+            pa.load(None, self.project, self.missing_path, replay=True, human=True)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
+    def test_human_replay_no_query(self):
+        path = self._events_file({"events": [{"visualId": "v1", "metrics": {}}]})
+        out = pa.load(None, self.project, path, replay=True, human=True)
+        self.assertEqual(out["replay"], "NO_QUERY")
+        self.assertEqual(out["total"], 1)
+
+    def test_no_replay_valid_file_loads(self):
+        path = self._events_file({"events": [{"visualId": "v1", "metrics": {}}]})
+        out = pa.load(None, self.project, path, replay=False, human=False)
+        self.assertEqual(out["verb"], "perf")
+        self.assertEqual(out["total"], 1)
+        self.assertNotIn("replay", out)
+
+
 if __name__ == "__main__":
     unittest.main()
