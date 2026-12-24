@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -75,6 +77,158 @@ class GuardFalsePositives(unittest.TestCase):
         for event in variants:
             with self.subTest(tool=event["tool_name"]):
                 self.assertIsNone(guard.decide(event))
+
+
+class GuardMirrorWalkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "ws")
+        self.mirror = self._make_workspace(self.root, "pbz-workspace")
+        self.report = os.path.join(self.mirror, "X.Report")
+
+    def _write(self, directory, name, content="{}"):
+        path = os.path.join(directory, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        return path
+
+    def _make_workspace(self, root, mirror_name):
+        self._write(root, ".pbz/policy.json", json.dumps({"version": 1, "allow": []}))
+        self._write(root, "Demo.pbip")
+        mirror = os.path.join(root, mirror_name)
+        os.makedirs(os.path.join(mirror, "X.Report"))
+        return mirror
+
+    def _symlink_dir(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create directory symlink: {exc}")
+
+    def test_clean_mirror(self):
+        self._write(self.report, "report.json")
+        self.assertFalse(guard.dir_has_denied(self.root))
+
+    def test_abf_in_mirror(self):
+        self._write(self.mirror, "model.abf")
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_pbi_cache_in_mirror(self):
+        self._write(self.mirror, ".pbi/cache")
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_hardlink_in_mirror(self):
+        source = self._write(os.path.dirname(self.root), "source.json")
+        try:
+            os.link(source, os.path.join(self.report, "report.json"))
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create hardlink: {exc}")
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_symlinked_directory_in_mirror(self):
+        self._write(self.report, "report.json")
+        self._symlink_dir(self.report, os.path.join(self.mirror, "linked"))
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_symlinked_mirror_root(self):
+        os.rmdir(self.report)
+        os.rmdir(self.mirror)
+        target = os.path.join(os.path.dirname(self.root), "external")
+        self._write(target, "report.json")
+        self._symlink_dir(target, self.mirror)
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_symlinked_directory_as_start(self):
+        self._write(self.report, "report.json")
+        link = os.path.join(self.mirror, "linked")
+        self._symlink_dir(self.report, link)
+        self.assertTrue(guard.dir_has_denied(link))
+
+    def test_case_variant_mirror(self):
+        root2 = os.path.join(os.path.dirname(self.root), "ws2")
+        mirror = self._make_workspace(root2, "Pbz-Workspace")
+        self._write(mirror, "model.abf")
+        self.assertTrue(guard.dir_has_denied(root2))
+
+    def test_name_filter_excludes_abf(self):
+        self._write(self.mirror, "model.abf")
+        self.assertFalse(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def test_name_filter_does_not_exclude_denied_mirror_directory(self):
+        self._write(self.report, "report.json")
+        self._symlink_dir(self.report, os.path.join(self.mirror, "linked"))
+        self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def test_name_filter_does_not_exclude_symlinked_mirror_root(self):
+        os.rmdir(self.report)
+        os.rmdir(self.mirror)
+        target = os.path.join(os.path.dirname(self.root), "external")
+        self._write(target, "report.json")
+        self._symlink_dir(target, self.mirror)
+        self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def _check_budget(self, cap, *, extra_main_file=False, mirror_files=0, exceeded=False):
+        # The policy and project files count toward the main budget.
+        # The mirror itself counts toward the mirror budget alongside its files.
+        os.rmdir(self.report)
+        if extra_main_file:
+            self._write(self.root, "notes.txt")
+        for index in range(mirror_files):
+            self._write(self.mirror, f"safe{index}.json")
+        self._assert_budget(self.root, cap, exceeded=exceeded)
+
+    def _assert_budget(self, directory, cap, *, exceeded=False):
+        with mock.patch.object(guard, "MAX_WALK_ENTRIES", cap):
+            if exceeded:
+                for cap_is_deny in (True, False):
+                    with self.subTest(cap=cap, cap_is_deny=cap_is_deny):
+                        self.assertIs(
+                            guard.dir_has_denied(directory, cap_is_deny=cap_is_deny),
+                            cap_is_deny,
+                        )
+            else:
+                for cap_is_deny in (True, False):
+                    with self.subTest(cap=cap, cap_is_deny=cap_is_deny):
+                        self.assertIs(
+                            guard.dir_has_denied(directory, cap_is_deny=cap_is_deny),
+                            False,
+                        )
+
+    def test_main_budget_exceeded(self):
+        self._check_budget(2, extra_main_file=True, exceeded=True)
+
+    def test_mirror_budget_exceeded(self):
+        self._check_budget(2, mirror_files=2, exceeded=True)
+
+    def test_main_budget_exact_boundary(self):
+        self._check_budget(3, extra_main_file=True)
+
+    def test_mirror_budget_exact_boundary(self):
+        self._check_budget(3, mirror_files=2)
+
+    def test_mirror_entries_do_not_consume_main_budget(self):
+        self._check_budget(2, mirror_files=1)
+
+    def test_nested_mirror_directories_count_toward_mirror_budget(self):
+        os.rmdir(self.report)
+        os.makedirs(os.path.join(self.mirror, "a", "b"))
+        self._assert_budget(self.root, 3)
+        self._assert_budget(self.root, 2, exceeded=True)
+
+    def test_starting_mirror_directory_does_not_count_toward_budget(self):
+        os.rmdir(self.report)
+        self._write(self.mirror, "first.json")
+        self._write(self.mirror, "second.json")
+        self._assert_budget(self.mirror, 2)
+        self._assert_budget(self.mirror, 1, exceeded=True)
+
+    def test_nested_case_variant_mirror_counts_toward_mirror_budget(self):
+        self._write(self.root, "nested/Pbz-Workspace/safe.json")
+        # The two mirror directories, X.Report, and safe.json share a budget.
+        self._assert_budget(self.root, 4)
+        self._assert_budget(self.root, 3, exceeded=True)
 
 
 class GuardHostUserinfoTests(unittest.TestCase):
