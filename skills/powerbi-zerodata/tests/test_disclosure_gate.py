@@ -3378,6 +3378,50 @@ class UnsafeGateFixRegressionTests(unittest.TestCase):
             self.assertEqual(sorted(part4["new_literals"]), ['""Beta""', '""Delta""'])
 
 
+class DescribeDepsTests(unittest.TestCase):
+    def _used_by_measures(self, target):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "model" / "definition").mkdir(parents=True)
+            project = SimpleNamespace(
+                mirror_model=root / "model", mirror_report=root / "report", name="p"
+            )
+            ws = SimpleNamespace(private=root)
+            model = tmdl.Model(tables={
+                "Sales": tmdl.Table(name="Sales", measures={
+                    name: tmdl.Measure(table="Sales", name=name, expression=expr)
+                    for name, expr in {
+                        "Total": "[Total]",
+                        "QQuoted": "'Sales'[Total]",
+                        "QPlain": "Sales[Total]",
+                        "Unqualified": "[Total]",
+                        "Other": "Other[Total]",
+                    }.items()
+                }),
+                "Sales Data": tmdl.Table(name="Sales Data", measures={
+                    name: tmdl.Measure(table="Sales Data", name=name, expression=expr)
+                    for name, expr in {"Grand": "1", "Dep": "'Sales Data'[Grand]"}.items()
+                }),
+            })
+            with (
+                patch("pbz.describe.tmdl.load_model", return_value=model),
+                patch("pbz.describe.index_store.load", return_value={}),
+                patch("pbz.describe.Classifier", return_value=object()),
+                patch("pbz.describe._index_summary", return_value={}),
+                patch("pbz.describe.policy_mod.load", return_value={}),
+                patch("pbz.describe.field_usage", return_value={}),
+            ):
+                return describe.describe(ws, project, target)["used_by_measures"]
+
+    def test_qualified_and_unqualified_dependents(self):
+        self.assertEqual(
+            self._used_by_measures("[Total]"), ["[QPlain]", "[QQuoted]", "[Unqualified]"]
+        )
+
+    def test_quoted_table_with_space_dependent(self):
+        self.assertEqual(self._used_by_measures("[Grand]"), ["[Dep]"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
