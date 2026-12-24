@@ -890,5 +890,65 @@ class PaReplayAuthorizationTests(unittest.TestCase):
         self.assertNotIn("replay", out)
 
 
+class PaLoadHandleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = os.path.join(tmp.name, "report")
+        os.mkdir(report)
+
+        class ProjectStub:
+            mirror_report = report
+
+        self.project = ProjectStub()
+        self.path = os.path.join(tmp.name, "events.json")
+        self.opened = []
+
+    def _fake_open(self, content):
+        class TrackingHandle:
+            closed = False
+
+            def read(self):
+                return content
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.close()
+                return False
+
+        handle = TrackingHandle()
+
+        def fake(path, *, encoding=None):
+            self.opened.append(path)
+            self.assertEqual(encoding, "utf-8")
+            return handle
+
+        return fake, handle
+
+    def test_load_closes_handle_for_valid_json(self):
+        content = json.dumps({"events": [{"visualId": "v1", "metrics": {}}]})
+        fake, handle = self._fake_open(content)
+        with patch("builtins.open", fake):
+            out = pa.load(None, self.project, self.path)
+        self.assertEqual(out["verb"], "perf")
+        self.assertEqual(out["total"], 1)
+        self.assertEqual(self.opened, [self.path])
+        self.assertIs(handle.closed, True)
+
+    def test_load_closes_handle_for_invalid_json(self):
+        fake, handle = self._fake_open("{not json")
+        with patch("builtins.open", fake):
+            with self.assertRaises(PbzError) as caught:
+                pa.load(None, self.project, self.path)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertEqual(self.opened, [self.path])
+        self.assertIs(handle.closed, True)
+
+
 if __name__ == "__main__":
     unittest.main()
