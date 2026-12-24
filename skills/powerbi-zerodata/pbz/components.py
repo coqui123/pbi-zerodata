@@ -85,6 +85,41 @@ def _visual_names(pdir: str) -> set:
     return names
 
 
+def _sync_group_names(pdir: str) -> set:
+    root = os.path.dirname(os.path.dirname(pdir))
+    refuse_below(pdir, root)
+    names = set()
+    for pid in list_names(pdir):
+        vdir = os.path.join(pdir, pid, "visuals")
+        if os.path.isdir(vdir):
+            refuse_below(vdir, root)
+            for vid in list_names(vdir):
+                path = os.path.join(vdir, vid, "visual.json")
+                refuse_below(path, root)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    doc = json.loads(read_definition_text(path)[0])
+                except (OSError, ValueError, UnicodeDecodeError):
+                    continue
+                body = doc.get("visual") if isinstance(doc, dict) else None
+                sg = body.get("syncGroup") if isinstance(body, dict) else None
+                if isinstance(sg, dict) and isinstance(sg.get("groupName"), str):
+                    names.add(sg["groupName"])
+    return names
+
+
+def _independent_group_name(group: str, new_pid: str, taken: set) -> str:
+    base = f"{group}_{new_pid[:8]}"
+    candidate = base
+    n = 2
+    while candidate in taken:
+        candidate = f"{base}_{n}"
+        n += 1
+    taken.add(candidate)
+    return candidate
+
+
 def _fresh(taken: set) -> str:
     new = author._id()
     while new in taken:
@@ -224,6 +259,8 @@ def copy_page(ws, project, page: str, new_name: str, after: str | None = None,
             src_f = os.path.join(cur, f)
             text, bom = _read_blob(ws, src_f)
             plan(os.path.join(dst_dir, rel, f), text, bom)
+    if independent_slicers:
+        taken_groups = _sync_group_names(pdir)
     sync, retargeted, vfilters, kept_sync = {}, 0, 0, False
     refs = {src, src_display}
     for vid, path in vis:
@@ -246,7 +283,8 @@ def copy_page(ws, project, page: str, new_name: str, after: str | None = None,
                     if isinstance(sg, dict) and isinstance(sg.get("groupName"), str):
                         kept_sync = True
                         if independent_slicers:
-                            sync.setdefault(sg["groupName"], f"{sg['groupName']}_{new_pid[:8]}")
+                            if sg["groupName"] not in sync:
+                                sync[sg["groupName"]] = _independent_group_name(sg["groupName"], new_pid, taken_groups)
                             sg["groupName"] = sync[sg["groupName"]]
                     retargeted += _retarget(body, refs, new_pid)
                     plan(d_f, _json_text(v), bom)
