@@ -953,6 +953,12 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
         emit(env_out)
         return rc
 
+    def _emit_envelope_stderr(payload: dict) -> int:
+        from pbz.outcomes import envelope
+        env_out, rc = envelope(payload)
+        sys.stderr.write(json.dumps(env_out, indent=1, ensure_ascii=False) + "\n")
+        return rc
+
     if _unsafe_cap is not None:
         if not _valid_unsafe_cap(_unsafe_cap):
             return _emit_envelope({"ok": False, "error": "BAD_REQUEST", "detail": "invalid unsafe capability"})
@@ -994,8 +1000,15 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                     "unsafe": False,
                     "unsafe_source": source,
                 })
-            from pbz import mcp
-            return mcp.serve(a.workspace, a.project)
+            try:
+                from pbz import mcp
+                return mcp.serve(a.workspace, a.project)
+            except PbzError as e:
+                return _emit_envelope_stderr({"ok": False, "error": e.code, "detail": e.detail})
+            except (OSError, ValueError, UnicodeError):
+                return _emit_envelope_stderr({"ok": False, "error": "LOCAL_STATE_UNAVAILABLE"})
+            except Exception:
+                return _emit_envelope_stderr({"ok": False, "error": "INTERNAL_ERROR"})
         if unsafe_requested:
             if not _is_human():
                 return _emit_envelope({

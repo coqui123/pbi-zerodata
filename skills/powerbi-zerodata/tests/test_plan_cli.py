@@ -194,6 +194,84 @@ class PlanCliParseTests(unittest.TestCase):
             self.assertIn(flag, flags, name)
 
 
+class McpStartupBoundaryTests(unittest.TestCase):
+    def _run_mcp(self, *, side_effect=None, return_value=None):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"PBZ_UNSAFE": "0"}):
+            with patch.object(mcp, "serve", side_effect=side_effect, return_value=return_value) as serve:
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cli.main(["mcp"])
+        return rc, out.getvalue(), err.getvalue(), serve
+
+    def _assert_error(self, exception, code, expected_rc, *, canary=None):
+        rc, out, err, _ = self._run_mcp(side_effect=exception)
+        self.assertEqual(rc, expected_rc)
+        self.assertEqual(out, "")
+        if canary is not None:
+            self.assertNotIn(canary, out)
+            self.assertNotIn(canary, err)
+        envelope = json.loads(err)
+        self.assertIs(envelope["ok"], False)
+        self.assertEqual(envelope["error"], code)
+        return envelope
+
+    def test_pbz_error_preserves_detail(self):
+        envelope = self._assert_error(common.PbzError("BAD_REQUEST", "synthetic detail"), "BAD_REQUEST", 2)
+        self.assertEqual(envelope["detail"], "synthetic detail")
+
+    def test_os_error_is_sanitized(self):
+        canary = "CANARY-OSERROR-7f3"
+        self._assert_error(OSError(canary), "LOCAL_STATE_UNAVAILABLE", 3, canary=canary)
+
+    def test_value_error_is_sanitized(self):
+        canary = "CANARY-VALUEERROR-4b2"
+        self._assert_error(ValueError(canary), "LOCAL_STATE_UNAVAILABLE", 3, canary=canary)
+
+    def test_unicode_error_is_sanitized(self):
+        canary = "CANARY-UNICODE-5c8"
+        self._assert_error(UnicodeError(canary), "LOCAL_STATE_UNAVAILABLE", 3, canary=canary)
+
+    def test_runtime_error_is_sanitized(self):
+        canary = "CANARY-GENERIC-9a1"
+        self._assert_error(RuntimeError(canary), "INTERNAL_ERROR", 1, canary=canary)
+
+    def test_import_error_is_sanitized(self):
+        import builtins
+
+        canary = "CANARY-IMPORT-2d6"
+        real_import = builtins.__import__
+
+        def import_with_mcp_failure(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "pbz.mcp" or (name == "pbz" and fromlist and "mcp" in fromlist):
+                raise RuntimeError(canary)
+            return real_import(name, globals, locals, fromlist, level)
+
+        with patch.dict(sys.modules, {"pbz.mcp": None}):
+            with patch.object(builtins, "__import__", import_with_mcp_failure):
+                self._assert_error(None, "INTERNAL_ERROR", 1, canary=canary)
+
+    def test_serve_return_code_is_preserved(self):
+        rc, out, err, serve = self._run_mcp(return_value=7)
+        self.assertEqual(rc, 7)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
+        serve.assert_called_once_with(None, None)
+
+    def test_keyboard_interrupt_propagates(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_mcp(side_effect=KeyboardInterrupt)
+
+    def test_system_exit_propagates(self):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"PBZ_UNSAFE": "0"}):
+            with patch.object(mcp, "serve", side_effect=SystemExit(3)):
+                with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    cli.main(["mcp"])
+        self.assertEqual(raised.exception.code, 3)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")
+
+
 class SynthTestAliasTests(unittest.TestCase):
     def assert_parser_argv(self, argv, expected):
         with patch("argparse.ArgumentParser.parse_args", side_effect=SystemExit(0)) as parse_args:
