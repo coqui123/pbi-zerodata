@@ -345,6 +345,108 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001 - the base raises AttributeError/OSError after committing
         check(False, f"copy_page raised on malformed bookmarks after committing: {type(e).__name__} {e}")
 
+    # ---------------------------------------------------------------- PKG-T2-31 A-components-3: independent slicer groups
+    independent_group_name = getattr(components, "_independent_group_name", None)
+    check(callable(independent_group_name), "components._independent_group_name is missing or not callable")
+    if callable(independent_group_name):
+        base_group = "period_abcd1234"
+        for existing, expected in ((set(), base_group), ({base_group}, base_group + "_2"),
+                                   ({base_group, base_group + "_2"}, base_group + "_3")):
+            taken = existing.copy()
+            try:
+                result = independent_group_name("period", "abcd1234page0001", taken)
+                check(result == expected, f"independent group name: got {result!r}, want {expected!r}")
+                check(taken == existing | {expected}, f"independent group name did not reserve {expected!r}: {taken}")
+            except Exception as e:  # noqa: BLE001
+                check(False, f"independent group name raised {type(e).__name__}: {e}")
+
+    def save_slicer(pid, vid, group_name):
+        doc = load(vpath("p1", "v_slicer"))
+        doc["name"] = vid
+        doc["visual"]["syncGroup"]["groupName"] = group_name
+        os.makedirs(os.path.dirname(vpath(pid, vid)), exist_ok=True)
+        save(vpath(pid, vid), doc)
+
+    def group_name(pid, vid):
+        return load(vpath(pid, vid)).get("visual", {}).get("syncGroup", {}).get("groupName")
+
+    def copied_groups(pid):
+        return sorted(name for vid in os.listdir(os.path.join(pdir, pid, "visuals"))
+                      if (name := group_name(pid, vid)) is not None)
+
+    def copy_with_ids(name, pid, visual_prefix):
+        def ids():
+            yield pid
+            for index in range(1, 100):
+                yield f"{visual_prefix}{index:05d}x"
+
+        with patch.object(components.author, "_id", side_effect=ids()):
+            return components.copy_page(ws, project, "Overview", name, independent_slicers=True)
+
+    try:
+        save_slicer("p1", "v_slicer2", "period")
+        save_slicer("p1", "v_slicer3", "region")
+        save_slicer(dt["id"], "v_collision", "period_abcd1234")
+        collision = copy_with_ids("Collision Copy", "abcd1234page0001", "vis")
+        groups = copied_groups(collision["id"])
+        check(groups == ["period_abcd1234_2", "period_abcd1234_2", "region_abcd1234"],
+              f"Collision Copy sync groups: got {groups}, want two period_abcd1234_2 and one region_abcd1234")
+        check([group_name("p1", vid) for vid in ("v_slicer", "v_slicer2", "v_slicer3")]
+              == ["period", "period", "region"], "Collision Copy changed source sync groups")
+        check(group_name(dt["id"], "v_collision") == "period_abcd1234",
+              "Collision Copy changed the Detail sync group")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"Collision Copy raised {type(e).__name__}: {e}")
+
+    bad_visual = vpath(dt["id"], "v_bad")
+    dir_visual = vpath(dt["id"], "v_dir")
+    try:
+        os.makedirs(os.path.dirname(bad_visual))
+        with open(bad_visual, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        os.makedirs(dir_visual)
+        malformed = copy_with_ids("Malformed Visual Copy", "wxyz9876page0001", "guardvis")
+        groups = copied_groups(malformed["id"])
+        check(groups == ["period_wxyz9876", "period_wxyz9876", "region_wxyz9876"],
+              f"Malformed Visual Copy sync groups: {groups}")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"Malformed Visual Copy raised {type(e).__name__}: {e}")
+    finally:
+        for path in (bad_visual, dir_visual):
+            if os.path.isdir(os.path.dirname(path)):
+                shutil.rmtree(os.path.dirname(path))
+
+    linked_visual = os.path.dirname(vpath(dt["id"], "v_link"))
+    try:
+        outside_visual = os.path.join(tmp, "outside-visual")
+        os.makedirs(outside_visual)
+        save(os.path.join(outside_visual, "visual.json"), load(vpath("p1", "v_slicer")))
+        try:
+            os.symlink(outside_visual, linked_visual, target_is_directory=True)
+        except OSError:
+            from _junction import make_junction
+
+            if not make_junction(None, linked_visual, outside_visual):
+                raise
+        components.copy_page(ws, project, "Overview", "Symlink Guard Copy", independent_slicers=True)
+        check(False, "Symlink Guard Copy should fail with UNSAFE_PATH")
+    except PbzError as e:
+        check(e.code == "UNSAFE_PATH", f"Symlink Guard Copy: {e.code} {e.detail} (want UNSAFE_PATH)")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"Symlink Guard Copy raised {type(e).__name__}: {e}")
+    finally:
+        if os.path.islink(linked_visual):
+            os.unlink(linked_visual)
+        elif os.path.lexists(linked_visual):
+            os.rmdir(linked_visual)
+
+    try:
+        shared = components.copy_page(ws, project, "Overview", "Shared Slicer Copy", independent_slicers=False)
+        groups = copied_groups(shared["id"])
+        check(groups == ["period", "period", "region"], f"Shared Slicer Copy sync groups: {groups}")
+    except Exception as e:  # noqa: BLE001
+        check(False, f"Shared Slicer Copy raised {type(e).__name__}: {e}")
+
     comparison_checks(check)
 
     if fails:
