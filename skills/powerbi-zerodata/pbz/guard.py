@@ -26,6 +26,7 @@ POLICY_REL = os.path.join(".pbz", "policy.json")
 MIRROR_DIR = "pbz-workspace"
 MAX_WALK_ENTRIES = 6000
 MAX_SCRIPT_BYTES = 2_000_000
+MAX_INLINE_DEPTH = 3
 
 
 def _long_existing(path: str) -> str:
@@ -1895,10 +1896,12 @@ def check_shell(cmd: str, cwd: str, session_root: str | None = None, _depth: int
             for code in inline:
                 if (root or not synthetic(cur)) and script_bad(code, pol) and (root or hits(code, ENGINE_PATTERNS)):
                     return "script"
-                if _depth == 0:
-                    why = check_shell(code, cur, session_root, 1)
+                if _depth < MAX_INLINE_DEPTH:
+                    why = check_shell(code, cur, session_root, _depth + 1)
                     if why:
                         return why
+                else:
+                    return "script"
             for f in files:
                 p = norm(f, cur)
                 why = classify_path(p)

@@ -382,5 +382,54 @@ class GuardHostUserinfoTests(unittest.TestCase):
                 self.assertIs(guard.host_blocked(url, {}, True), False)
 
 
+class GuardInlineDepthTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(os.path.join(self.root, ".pbz"))
+        os.makedirs(os.path.join(self.root, "pbz-workspace"))
+        with open(os.path.join(self.root, ".pbz", "policy.json"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"version": 1, "allow": []}))
+        with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        with open(os.path.join(self.root, "data.xlsx"), "w", encoding="utf-8") as handle:
+            handle.write("x")
+
+    def _nest(self, kind, n):
+        return f"python -c nest{n}-{kind}"
+
+    def _fake_targets(self, toks):
+        for tok in toks:
+            if tok.startswith("nest") and "-" in tok:
+                depth, kind = tok[4:].split("-", 1)
+                depth = int(depth)
+                if depth > 1:
+                    return [], [f"python -c nest{depth - 1}-{kind}"]
+                inner = "rg -n foo" if kind == "search" else "echo hello"
+                return [], [inner]
+        return [], []
+
+    def _check(self, kind, n):
+        with mock.patch.object(guard, "interpreter_targets", side_effect=self._fake_targets):
+            return guard.check_shell(self._nest(kind, n), self.root)
+
+    def test_double_and_triple_nested_search_denied(self):
+        for n in (2, 3):
+            with self.subTest(n=n):
+                self.assertEqual(self._check("search", n), "search")
+
+    def test_benign_double_and_triple_nested_allowed(self):
+        for n in (2, 3):
+            with self.subTest(n=n):
+                self.assertIsNone(self._check("benign", n))
+
+    def test_quadruple_nested_inline_denied(self):
+        self.assertEqual(self._check("benign", 4), "script")
+
+    def test_max_inline_depth_constant(self):
+        self.assertEqual(getattr(guard, "MAX_INLINE_DEPTH", None), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
