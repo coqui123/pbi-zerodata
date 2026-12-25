@@ -26,6 +26,8 @@ POLICY_REL = os.path.join(".pbz", "policy.json")
 MIRROR_DIR = "pbz-workspace"
 MAX_WALK_ENTRIES = 6000
 MAX_SCRIPT_BYTES = 2_000_000
+MAX_POLICY_BYTES = 1_000_000
+MAX_STDIN_BYTES = 32_000_000
 MAX_INLINE_DEPTH = 3
 
 
@@ -377,7 +379,9 @@ def read_policy_file(d: str) -> dict | None:
                     or os.path.islink(pbz) or getattr(again, "st_reparse_tag", None) in _LINK_TAGS
                     or not stat.S_ISDIR(again.st_mode)):
                 return _lockdown()
-            raw = handle.read()
+            raw = handle.read(MAX_POLICY_BYTES + 1)
+            if len(raw) > MAX_POLICY_BYTES:
+                return _lockdown()
         if raw.startswith(b"\xef\xbb\xbf"):
             raw = raw[3:]
         data = json.loads(raw.decode("utf-8"))
@@ -1912,8 +1916,11 @@ def check_shell(cmd: str, cwd: str, session_root: str | None = None, _depth: int
                     try:
                         if os.path.getsize(p) > MAX_SCRIPT_BYTES:
                             return "error"
-                        with open(p, encoding="utf-8", errors="replace") as fh:
-                            text = fh.read()
+                        with open(p, "rb") as fh:
+                            data = fh.read(MAX_SCRIPT_BYTES + 1)
+                        if len(data) > MAX_SCRIPT_BYTES:
+                            return "error"
+                        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                     except OSError:
                         return "error"
                     if _POLICY_TEXT.search(text):
@@ -2256,9 +2263,19 @@ def _stdin_text() -> str:
     """Hook JSON from stdin. A text stream (tests) has no binary buffer."""
     buffer = getattr(sys.stdin, "buffer", None)
     if buffer is not None:
-        return buffer.read().decode("utf-8", errors="replace")
-    data = sys.stdin.read()
-    return data if isinstance(data, str) else bytes(data).decode("utf-8", errors="replace")
+        data = buffer.read(MAX_STDIN_BYTES + 1)
+        if len(data) > MAX_STDIN_BYTES:
+            raise ValueError
+        return data.decode("utf-8", errors="replace")
+    data = sys.stdin.read(MAX_STDIN_BYTES + 1)
+    if isinstance(data, str):
+        if len(data) > MAX_STDIN_BYTES or len(data.encode("utf-8")) > MAX_STDIN_BYTES:
+            raise ValueError
+        return data
+    data = bytes(data)
+    if len(data) > MAX_STDIN_BYTES:
+        raise ValueError
+    return data.decode("utf-8", errors="replace")
 
 
 def _fail_closed() -> int:
