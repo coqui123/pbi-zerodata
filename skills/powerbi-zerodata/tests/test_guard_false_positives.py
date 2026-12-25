@@ -6,8 +6,10 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -547,6 +549,137 @@ class GuardByteCapTests(unittest.TestCase):
 
     def test_max_stdin_bytes_constant(self):
         self.assertEqual(getattr(guard, "MAX_STDIN_BYTES", None), 32_000_000)
+
+
+class GuardLogEscapeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.log_dir = os.path.join(self.root, ".pbz", "logs")
+        self.log_path = os.path.join(self.log_dir, "guard.log")
+        os.makedirs(self.log_dir)
+
+    def _read(self, path):
+        with open(path, encoding="utf-8", newline="") as handle:
+            return handle.read()
+
+    def test_log_escapes_fields(self):
+        guard.log(
+            self.root, "ag\rent", "tab\tnewline\nseparator\u2028literal\\t",
+            "deny\x01\x7f\x85\u2029",
+        )
+
+        lines = self._read(self.log_path).splitlines()
+        self.assertEqual(len(lines), 1)
+        fields = lines[0].split("\t")
+        self.assertEqual(len(fields), 4)
+        self.assertEqual(fields[1], r"ag\rent")
+        self.assertEqual(fields[2], r"tab\tnewline\nseparator\u2028literal\\t")
+        self.assertRegex(
+            fields[3],
+            r"\Adeny\\(?:x01|u0001)\\(?:x7[fF]|u007[fF])\\(?:x85|u0085)\\u2029\Z",
+        )
+
+    def test_log_refuses_hardlink(self):
+        with open(self.log_path, "w", encoding="utf-8", newline="") as handle:
+            handle.write("original\n")
+        linked_path = os.path.join(self.root, "linked.log")
+        try:
+            os.link(self.log_path, linked_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"hardlink unavailable: {exc}")
+
+        guard.log(self.root, "agent", "tool", "deny")
+
+        self.assertEqual(self._read(self.log_path), "original\n")
+        self.assertEqual(self._read(linked_path), "original\n")
+
+    def test_log_returns_without_opening_fifo(self):
+        if os.name != "posix" or not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation unavailable")
+        try:
+            os.mkfifo(self.log_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"FIFO creation failed: {exc}")
+
+        errors = []
+        fd = os.open(self.log_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+
+        def run_log():
+            try:
+                guard.log(self.root, "agent", "tool", "deny")
+            except BaseException as exc:  # propagated to the test below
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_log, daemon=True)
+        thread.start()
+        thread.join(5)
+
+        self.assertFalse(thread.is_alive(), "guard.log blocked on a FIFO")
+        self.assertEqual(errors, [])
+        self.assertTrue(stat.S_ISFIFO(os.lstat(self.log_path).st_mode))
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            data = b""
+        self.assertEqual(data, b"")
+
+    def test_log_returns_on_fifo_without_reader(self):
+        if os.name != "posix" or not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation unavailable")
+        try:
+            os.mkfifo(self.log_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"FIFO creation failed: {exc}")
+
+        errors = []
+
+        def run_log():
+            try:
+                guard.log(self.root, "agent", "tool", "deny")
+            except BaseException as exc:  # propagated to the test below
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_log, daemon=True)
+        thread.start()
+        thread.join(5)
+
+        self.assertFalse(thread.is_alive(), "guard.log blocked on a FIFO")
+        self.assertEqual(errors, [])
+        self.assertTrue(stat.S_ISFIFO(os.lstat(self.log_path).st_mode))
+
+    def test_log_appends_normal_records(self):
+        guard.log(self.root, "agent", "tool", "allow")
+
+        lines = self._read(self.log_path).splitlines()
+        self.assertEqual(len(lines), 1)
+        timestamp, *fields = lines[0].split("\t")
+        self.assertRegex(timestamp, r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\Z")
+        self.assertEqual(fields, ["agent", "tool", "allow"])
+
+        guard.log(self.root, "other agent", "other tool", "deny")
+
+        appended = self._read(self.log_path).splitlines()
+        self.assertEqual(len(appended), 2)
+        self.assertEqual(appended[0], lines[0])
+        timestamp, *fields = appended[1].split("\t")
+        self.assertRegex(timestamp, r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\Z")
+        self.assertEqual(fields, ["other agent", "other tool", "deny"])
+
+    def test_log_refuses_symlink(self):
+        target = os.path.join(self.root, "target.log")
+        with open(target, "w", encoding="utf-8", newline="") as handle:
+            handle.write("original\n")
+        try:
+            os.symlink(target, self.log_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+
+        guard.log(self.root, "agent", "tool", "deny")
+
+        self.assertEqual(self._read(target), "original\n")
 
 
 if __name__ == "__main__":
