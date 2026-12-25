@@ -213,6 +213,16 @@
     "test": "__main__.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable",
     "reason": "needs a non-root POSIX process so journal read permission is enforced"
    }
+  ],
+  "guard_false_positives": [
+   {
+    "test": "__main__.GuardLogEscapeTests.test_log_returns_on_fifo_without_reader",
+    "reason": "FIFO creation unavailable"
+   },
+   {
+    "test": "__main__.GuardLogEscapeTests.test_log_returns_without_opening_fifo",
+    "reason": "FIFO creation unavailable"
+   }
   ]
  },
  "posix": {}
