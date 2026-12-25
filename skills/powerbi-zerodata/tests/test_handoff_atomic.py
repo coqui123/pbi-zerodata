@@ -329,6 +329,73 @@ class HandoffAtomicTests(unittest.TestCase):
                 self.assertEqual(Path(alias).read_bytes(), content.encode("utf-8"))
                 self.assertEqual(_files(self.ws.mirror), before)
 
+    def test_legacy_archive_conflict_refused(self):
+        old = "handwritten notes\n"
+        alias = Path(self.ws.mirror, "HANDOFF.md")
+        alias.write_text(old, encoding="utf-8", newline="\n")
+        digest = hashlib.sha256(old.encode("utf-8")).hexdigest()[:20]
+        archive = os.path.join(self.ws.mirror, "handoffs", f"legacy-{digest}.md")
+        os.makedirs(os.path.dirname(archive), exist_ok=True)
+        archived = "someone elses archive\n"
+        Path(archive).write_text(archived, encoding="utf-8", newline="\n")
+        before = _files(self.ws.mirror)
+
+        real_write_text = common.write_text
+        real_commit_bytes = handoff.commit_bytes
+        write_text_calls = 0
+        commit_bytes_calls = 0
+
+        def count_write_text(*args, **kwargs):
+            nonlocal write_text_calls
+            write_text_calls += 1
+            return real_write_text(*args, **kwargs)
+
+        def count_commit_bytes(*args, **kwargs):
+            nonlocal commit_bytes_calls
+            commit_bytes_calls += 1
+            return real_commit_bytes(*args, **kwargs)
+
+        raised = None
+        with patch("pbz.common.write_text", side_effect=count_write_text), \
+                patch("pbz.handoff.commit_bytes", side_effect=count_commit_bytes):
+            try:
+                handoff.write_packet(self.ws, "HANDOFF.md", "generated\n", "handoffs")
+            except PbzError as exc:
+                raised = exc
+        self.assertEqual((write_text_calls, commit_bytes_calls), (0, 0))
+        self.assertIsNotNone(raised)
+        self.assertEqual(raised.code, "PACKET_CONFLICT")
+        self.assertEqual(alias.read_bytes(), old.encode("utf-8"))
+        self.assertEqual(Path(archive).read_bytes(), archived.encode("utf-8"))
+        self.assertEqual(_files(self.ws.mirror), before)
+
+    def test_legacy_archive_equal_no_write_op(self):
+        old = "handwritten notes\n"
+        alias = Path(self.ws.mirror, "HANDOFF.md")
+        alias.write_text(old, encoding="utf-8", newline="\n")
+        digest = hashlib.sha256(old.encode("utf-8")).hexdigest()[:20]
+        archive = Path(self.ws.mirror, "handoffs", f"legacy-{digest}.md")
+        os.makedirs(archive.parent, exist_ok=True)
+        archive.write_text(old, encoding="utf-8", newline="\n")
+
+        _, ops = handoff._packet_plan(self.ws, "HANDOFF.md", "generated\n", "handoffs")
+        self.assertTrue(ops)
+        self.assertTrue(all(op[1] != str(archive) for op in ops))
+
+    def test_legacy_archive_missing_created(self):
+        old = "handwritten notes\n"
+        alias = Path(self.ws.mirror, "HANDOFF.md")
+        alias.write_text(old, encoding="utf-8", newline="\n")
+        digest = hashlib.sha256(old.encode("utf-8")).hexdigest()[:20]
+        archive = Path(self.ws.mirror, "handoffs", f"legacy-{digest}.md")
+
+        _, ops = handoff._packet_plan(self.ws, "HANDOFF.md", "generated\n", "handoffs")
+        self.assertTrue(any(op[1] == str(archive) for op in ops))
+
+        handoff.write_packet(self.ws, "HANDOFF.md", "generated\n", "handoffs")
+        self.assertTrue(archive.is_file())
+        self.assertEqual(archive.read_bytes(), old.encode("utf-8"))
+
     def test_handoff_problems_flags_missing_handoff(self):
         with tempfile.TemporaryDirectory() as root:
             self.assertTrue(handoff_problems(root))
