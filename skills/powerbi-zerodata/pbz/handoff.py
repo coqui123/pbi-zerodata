@@ -89,7 +89,10 @@ def _packet_plan(ws, alias: str, text: str, folder: str) -> tuple[str, list]:
         # First migration cannot reliably separate handwritten notes from generated text.
         legacy = hashlib.sha256(old.encode("utf-8")).hexdigest()[:20]
         archive = os.path.join(ws.mirror, folder, "legacy-" + legacy + ".md")
-        if _checked_text(archive, ws.mirror, sig=False) is None:
+        archived = _checked_text(archive, ws.mirror, sig=False)
+        if archived is not None and archived != old:
+            raise PbzError("PACKET_CONFLICT", "legacy archive contents differ")
+        if archived is None:
             ops.append(("write", archive, old, b""))
         new = managed + "\n\n## Preserved previous checklist and notes\n\n" + old
     else:
