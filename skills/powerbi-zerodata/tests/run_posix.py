@@ -76,6 +76,8 @@ REQUIRED_IDS = (
     'test_snapshot_store.SnapshotPairPublicationTests.test_journal_without_read_permission_is_unreadable',
     'test_doctor_ci.DoctorCiTests.test_doctor_ci_skip_unreadable_evidence_dir_is_not_a_match',
     'test_bookmarks_atomic.BookmarkResolutionTests.test_find_case_variant_ids',
+    'test_guard_false_positives.GuardLogEscapeTests.test_log_returns_on_fifo_without_reader',
+    'test_guard_false_positives.GuardLogEscapeTests.test_log_returns_without_opening_fifo',
 )
 
 

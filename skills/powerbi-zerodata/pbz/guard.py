@@ -2226,17 +2226,46 @@ def decide(event: dict) -> str | None:
 
 # ---------------------------------------------------------------- io
 
+def _log_field(value: str) -> str:
+    value = value.replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+    return re.sub(
+        r"[\x00-\x1f\x7f\x85\u2028\u2029]",
+        lambda match: f"\\x{ord(match[0]):02x}" if ord(match[0]) <= 0xFF else f"\\u{ord(match[0]):04x}",
+        value,
+    )
+
+
 def log(root: str | None, agent: str, tool: str, verdict: str) -> None:
     try:
         d = os.path.join(root, ".pbz", "logs") if root else os.path.join(PRIVATE_ROOT, "guard-log")
+        path = os.path.join(d, "guard.log")
         # The private store itself may be redirected; only this directory and the file are refused.
         if _is_link(d):
             return
         os.makedirs(d, exist_ok=True)
-        if _is_link(d) or _is_link(os.path.join(d, "guard.log")):
+        if _is_link(d) or _is_link(path):
             return
-        with open(os.path.join(d, "guard.log"), "a", encoding="utf-8") as f:
-            f.write(f"{_dt.datetime.now().isoformat(timespec='seconds')}\t{agent}\t{tool}\t{verdict}\n")
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+                return
+            current = os.lstat(path)
+            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                return
+            timestamp = _dt.datetime.now().isoformat(timespec="seconds")
+            fields = "\t".join(map(_log_field, (agent, tool, verdict)))
+            with os.fdopen(fd, "a", encoding="utf-8", newline="", closefd=False) as f:
+                f.write(f"{timestamp}\t{fields}\n")
+        finally:
+            os.close(fd)
     except OSError:
         pass
 
