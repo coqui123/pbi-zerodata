@@ -64,7 +64,8 @@ def field_usage(project, model) -> dict:
         pname = (proot.get("displayName").value
                  if isinstance(proot, pbir.JObj) and isinstance(proot.get("displayName"), pbir.JStr) else pid)
         for ref in pbir.walk_fields(proot, model):
-            use.setdefault((ref.kind, ref.table, ref.name), set()).add(f"{pname} | (page filter)")
+            kind = "column" if ref.kind in ("aggregation", "hierarchy") else ref.kind
+            use.setdefault((kind, ref.table, ref.name), set()).add(f"{pname} | (page filter)")
         vdir = os.path.join(pages_dir, pid, "visuals")
         for vid in sorted(list_names(vdir)) if os.path.isdir(vdir) else []:
             vjson = os.path.join(vdir, vid, "visual.json")

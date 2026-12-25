@@ -3422,6 +3422,40 @@ class DescribeDepsTests(unittest.TestCase):
         self.assertEqual(self._used_by_measures("[Grand]"), ["[Dep]"])
 
 
+class DescribeFieldUsageTests(unittest.TestCase):
+    def test_page_filter_field_kinds(self):
+        source = {"SourceRef": {"Entity": "Sales"}}
+        amount = {"Column": {"Expression": source, "Property": "Amount"}}
+        hierarchy = {"Hierarchy": {"Expression": source, "Hierarchy": "H"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mirror_report = root / "report"
+            page = mirror_report / "definition" / "pages" / "p1" / "page.json"
+            page.parent.mkdir(parents=True)
+            page.write_text(json.dumps({
+                "name": "p1",
+                "displayName": "Page1",
+                "filterConfig": {"filters": [
+                    {"field": {"Aggregation": {"Expression": amount, "Function": 0}}},
+                    {"field": {"HierarchyLevel": {"Expression": hierarchy, "Level": "L"}}},
+                    {"field": {"Column": {"Expression": source, "Property": "City"}}},
+                    {"field": {"Measure": {"Expression": source, "Property": "Total"}}},
+                ]},
+            }), encoding="utf-8")
+            model = tmdl.Model(tables={
+                "Sales": tmdl.Table(name="Sales", hierarchies={"H": {"L": "Region"}}),
+            })
+            project = SimpleNamespace(mirror_report=mirror_report)
+            usage = describe.field_usage(project, model)
+
+        self.assertEqual(usage, {
+            ("column", "Sales", "Amount"): ["Page1 | (page filter)"],
+            ("column", "Sales", "Region"): ["Page1 | (page filter)"],
+            ("column", "Sales", "City"): ["Page1 | (page filter)"],
+            ("measure", "Sales", "Total"): ["Page1 | (page filter)"],
+        })
+
+
 if __name__ == "__main__":
     unittest.main()
 
