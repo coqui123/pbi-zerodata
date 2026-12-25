@@ -230,6 +230,46 @@ class GuardMirrorWalkTests(unittest.TestCase):
             self.skipTest("hardlink creation unavailable")
         self.assertTrue(guard.dir_has_denied(root2, name_filter=re.compile(r"\.txt$")))
 
+    def test_mixed_case_policy_globs(self):
+        root2 = os.path.join(os.path.dirname(self.root), "ws4")
+        self._write(root2, ".pbz/policy.json",
+                    json.dumps({"version": 1, "allow": ["Allowed/*"], "deny": ["Secret/*"]}))
+        self._write(root2, "Demo.pbip")
+        self._write(root2, "AlLoWeD/Data.CSV")
+        self.assertFalse(guard.dir_has_denied(root2))
+        self._write(root2, "Other/Notes.TXT")
+        self.assertFalse(guard.dir_has_denied(root2))
+        self._write(root2, "SeCrEt/Notes.TXT")
+        self.assertTrue(guard.dir_has_denied(root2))
+        root3 = os.path.join(os.path.dirname(self.root), "ws5")
+        self._write(root3, ".pbz/policy.json",
+                    json.dumps({"version": 1, "allow": ["allowed/*"], "deny": ["secret/*"]}))
+        self._write(root3, "Demo.pbip")
+        self._write(root3, "AlLoWeD/Data.CSV")
+        self.assertFalse(guard.dir_has_denied(root3))
+        self._write(root3, "Other/Notes.TXT")
+        self.assertFalse(guard.dir_has_denied(root3))
+        self._write(root3, "SeCrEt/Notes.TXT")
+        self.assertTrue(guard.dir_has_denied(root3))
+
+    def test_nested_mirror_classification(self):
+        # Nested mirror segments count toward the mirror budget and are
+        # scanned, but mirror-specific link classification applies only to
+        # the workspace-root mirror: a hardlinked leaf nested is not denied,
+        # while denied content nested is still reported.
+        self._write(self.root, "sub/pbz-workspace/notes.txt")
+        self.assertFalse(guard.dir_has_denied(self.root))
+        self._write(self.root, "sub/pbz-workspace/model.abf")
+        self.assertTrue(guard.dir_has_denied(self.root))
+        os.remove(os.path.join(self.root, "sub/pbz-workspace/model.abf"))
+        outside = os.path.join(os.path.dirname(self.root), "source3.txt")
+        self._write(os.path.dirname(self.root), "source3.txt")
+        try:
+            os.link(outside, os.path.join(self.root, "sub/pbz-workspace/leaf.txt"))
+        except OSError:
+            self.skipTest("hardlink creation unavailable")
+        self.assertFalse(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
     def _check_budget(self, cap, *, extra_main_file=False, mirror_files=0, exceeded=False):
         # The policy and project files count toward the main budget.
         # The mirror itself counts toward the mirror budget alongside its files.
