@@ -657,7 +657,7 @@ def _global_hit(path: str) -> bool:
             return True
     if _PRIVATE.get("unresolved"):
         return True
-    return any(re.search(p, path) for p in GLOBAL_DENY_PATTERNS)
+    return any(re.search(p, path) or re.search(p, path.lower()) for p in GLOBAL_DENY_PATTERNS)
 
 
 def global_denied(path: str) -> bool:
@@ -670,9 +670,15 @@ def global_denied(path: str) -> bool:
 
 def _mirror_blocked(path: str, root: str) -> bool:
     """Reparse component from the mirror root through the leaf, or a hardlinked file leaf."""
-    mirror = root.rstrip("/") + "/" + MIRROR_DIR
-    if path != mirror and not path.startswith(mirror + "/"):
+    root = root.rstrip("/")
+    if path != root and not path.startswith(root + "/"):
         return False
+    if path == root:
+        return False
+    mirror_name = path[len(root) + 1:].split("/")[0]
+    if mirror_name.lower() != MIRROR_DIR:
+        return False
+    mirror = root + "/" + mirror_name
     if _is_link(mirror):
         return True
     if path == mirror:
@@ -726,7 +732,7 @@ def _classify_normed(path: str) -> str | None:
     pol = load_policy(root)
     if pol.get("_pbz_lockdown"):
         return "error"
-    r = rel(path, root)
+    r = rel(path, root).lower()
     parts = r.split("/")
     if parts[0] == MIRROR_DIR:
         if _mirror_blocked(path, root):
@@ -762,6 +768,7 @@ def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: b
     def _unreadable(_err):
         raise OSError("unreadable")
 
+
     try:
         nd = norm(d)
         if MIRROR_DIR in nd.lower().split("/") and classify_path(nd):
@@ -769,7 +776,7 @@ def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: b
         for cur, dirs, files in os.walk(d, onerror=_unreadable):
             ncur = norm(cur)
             for name in dirs:
-                path = ncur + "/" + name.lower()
+                path = ncur + "/" + name
                 if MIRROR_DIR not in path.lower().split("/"):
                     continue
                 mirror_count += 1
@@ -779,7 +786,7 @@ def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: b
                     return True
             for name in files:
                 lname = name.lower()
-                path = ncur + "/" + lname
+                path = ncur + "/" + name
                 if MIRROR_DIR in path.lower().split("/"):
                     mirror_count += 1
                     if mirror_count > MAX_WALK_ENTRIES:

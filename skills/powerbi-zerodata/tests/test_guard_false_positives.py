@@ -169,6 +169,67 @@ class GuardMirrorWalkTests(unittest.TestCase):
         self._symlink_dir(target, self.mirror)
         self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
 
+    def test_mixed_case_symlinked_directory_in_mirror(self):
+        self._write(self.report, "report.json")
+        self._symlink_dir(self.report, os.path.join(self.mirror, "LinkedDir"))
+        self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def test_mixed_case_symlinked_mirror_root(self):
+        root2 = os.path.join(os.path.dirname(self.root), "ws2")
+        self._write(root2, ".pbz/policy.json", json.dumps({"version": 1, "allow": []}))
+        self._write(root2, "Demo.pbip")
+        target = os.path.join(os.path.dirname(self.root), "external2")
+        self._write(target, "report.json")
+        self._symlink_dir(target, os.path.join(root2, "Pbz-Workspace"))
+        self.assertTrue(guard.dir_has_denied(root2, name_filter=re.compile(r"\.txt$")))
+
+    def test_mixed_case_denied_file_outside_mirror(self):
+        self._write(self.root, "Data.CSV")
+        self.assertTrue(guard.dir_has_denied(self.root))
+
+    def test_mixed_case_hardlinked_file_in_mirror(self):
+        outside = os.path.join(os.path.dirname(self.root), "source.txt")
+        self._write(os.path.dirname(self.root), "source.txt")
+        self.assertFalse(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+        try:
+            os.link(outside, os.path.join(self.mirror, "Leaf.TXT"))
+        except OSError:
+            self.skipTest("hardlink creation unavailable")
+        self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def test_mixed_case_symlinked_file_in_mirror(self):
+        self._write(self.report, "report.json")
+        self.assertFalse(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+        try:
+            os.symlink(os.path.join(self.report, "report.json"),
+                       os.path.join(self.mirror, "Link.TXT"))
+        except OSError:
+            self.skipTest("symlink creation unavailable")
+        self.assertTrue(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
+
+    def test_mixed_case_workspace_root_policy(self):
+        root2 = os.path.join(os.path.dirname(self.root), "WsMixed")
+        self._write(root2, ".pbz/policy.json", json.dumps({"version": 1, "allow": []}))
+        self._write(root2, "Demo.pbip")
+        self._write(root2, "Demo.Report/Definition.PBIR")
+        self.assertFalse(guard.dir_has_denied(root2))
+        self._write(root2, "Data.CSV")
+        self.assertTrue(guard.dir_has_denied(root2))
+
+    def test_mixed_case_mirror_hardlinked_file(self):
+        root2 = os.path.join(os.path.dirname(self.root), "ws3")
+        self._write(root2, ".pbz/policy.json", json.dumps({"version": 1, "allow": []}))
+        self._write(root2, "Demo.pbip")
+        os.makedirs(os.path.join(root2, "Pbz-Workspace"))
+        outside = os.path.join(os.path.dirname(self.root), "source2.txt")
+        self._write(os.path.dirname(self.root), "source2.txt")
+        self.assertFalse(guard.dir_has_denied(root2, name_filter=re.compile(r"\.txt$")))
+        try:
+            os.link(outside, os.path.join(root2, "Pbz-Workspace", "Leaf.TXT"))
+        except OSError:
+            self.skipTest("hardlink creation unavailable")
+        self.assertTrue(guard.dir_has_denied(root2, name_filter=re.compile(r"\.txt$")))
+
     def _check_budget(self, cap, *, extra_main_file=False, mirror_files=0, exceeded=False):
         # The policy and project files count toward the main budget.
         # The mirror itself counts toward the mirror budget alongside its files.
