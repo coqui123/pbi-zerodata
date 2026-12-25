@@ -88,6 +88,69 @@ class InteractionsStatic(unittest.TestCase):
         self.assertFalse(out["executed"])
         self.assertTrue(all(r["status"] == "UNSUPPORTED" for r in out["results"]))
 
+    def test_navigate_without_target_is_bad_request(self):
+        spec = {"version": 1, "cases": [{"id": "n", "action": "navigate", "page": "p1", "visual": "v1"}]}
+        with self.assertRaises(common.PbzError) as ctx:
+            interactiontest.run(self.ws, self.project, spec)
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertEqual(ctx.exception.detail, "target is required for navigate and drillthrough cases")
+
+    def test_drillthrough_without_target_is_bad_request(self):
+        spec = {"version": 1, "cases": [{"id": "n", "action": "drillthrough", "page": "p1", "visual": "v1"}]}
+        with self.assertRaises(common.PbzError) as ctx:
+            interactiontest.run(self.ws, self.project, spec)
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertEqual(ctx.exception.detail, "target is required for navigate and drillthrough cases")
+
+    def test_navigate_without_target_native_is_bad_request(self):
+        spec = {"version": 1, "cases": [{"id": "n", "action": "navigate", "page": "p1", "visual": "v1"}]}
+        with self.assertRaises(common.PbzError) as ctx:
+            interactiontest.run(self.ws, self.project, spec, "native")
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertEqual(ctx.exception.detail, "target is required for navigate and drillthrough cases")
+
+    def test_drillthrough_without_target_native_is_bad_request(self):
+        spec = {"version": 1, "cases": [{"id": "n", "action": "drillthrough", "page": "p1", "visual": "v1"}]}
+        with self.assertRaises(common.PbzError) as ctx:
+            interactiontest.run(self.ws, self.project, spec, "native")
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertEqual(ctx.exception.detail, "target is required for navigate and drillthrough cases")
+
+    def test_missing_target_in_mixed_spec_is_bad_request(self):
+        spec = {"version": 1, "cases": [
+            {"id": "b", "action": "back", "page": "p1", "visual": "v1"},
+            {"id": "n", "action": "navigate", "page": "p1", "visual": "v1"},
+        ]}
+        with self.assertRaises(common.PbzError) as ctx:
+            interactiontest.run(self.ws, self.project, spec)
+        self.assertEqual(ctx.exception.code, "BAD_REQUEST")
+        self.assertEqual(ctx.exception.detail, "target is required for navigate and drillthrough cases")
+
+    def test_navigate_with_target_still_evaluates(self):
+        out = interactiontest.run(self.ws, self.project, {
+            "version": 1, "cases": [{"id": "n", "action": "navigate", "page": "p1", "visual": "v1", "target": "p1"}]})
+        self.assertIsInstance(out, dict)
+        self.assertIn(out["results"][0]["status"], interactiontest.RESULTS)
+
+    def test_drillthrough_with_target_still_evaluates(self):
+        out = interactiontest.run(self.ws, self.project, {
+            "version": 1, "cases": [{"id": "d", "action": "drillthrough", "page": "p1", "visual": "v1", "target": "p1"}]})
+        self.assertIn(out["results"][0]["status"], interactiontest.RESULTS)
+
+    def test_back_and_hover_without_target_still_evaluate(self):
+        out = interactiontest.run(self.ws, self.project, {"version": 1, "cases": [
+            {"id": "b", "action": "back", "page": "p1", "visual": "v1"},
+            {"id": "h", "action": "hover", "page": "p1", "visual": "v1"},
+        ]})
+        self.assertEqual(out["results"][0]["status"], "MATCH")
+        self.assertIn(out["results"][1]["status"], interactiontest.RESULTS)
+
+    def test_slicer_without_target_still_evaluates(self):
+        self._visual({"visual": {"visualType": "slicer"}})
+        out = interactiontest.run(self.ws, self.project, {
+            "version": 1, "cases": [{"id": "s", "action": "slicer", "page": "p1", "visual": "v1"}]})
+        self.assertEqual(out["results"][0]["status"], "MATCH")
+
     def test_static_evidence_is_not_human_accepted(self):
         out = interactiontest.run(self.ws, self.project, {
             "version": 1, "cases": [{"id": "b", "action": "back", "page": "p1", "visual": "v1"}]})
