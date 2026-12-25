@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -429,6 +430,123 @@ class GuardInlineDepthTests(unittest.TestCase):
 
     def test_max_inline_depth_constant(self):
         self.assertEqual(getattr(guard, "MAX_INLINE_DEPTH", None), 3)
+
+
+class GuardByteCapTests(unittest.TestCase):
+    cap = 64
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, "ws")
+        os.makedirs(os.path.join(self.root, ".pbz"))
+        self.policy_path = os.path.join(self.root, ".pbz", "policy.json")
+        self.policy = json.dumps({"version": 1, "allow": []}).encode("utf-8")
+        self._write(self.policy_path, self.policy)
+        self._write(os.path.join(self.root, "Demo.pbip"), b"{}")
+
+    def _write(self, path, data):
+        with open(path, "wb") as handle:
+            handle.write(data)
+
+    def _check_script(self, data):
+        self._write(os.path.join(self.root, "script.py"), data)
+        with mock.patch.object(guard, "MAX_SCRIPT_BYTES", self.cap, create=True):
+            return guard.check_shell("python script.py", self.root)
+
+    def _read_policy(self, data):
+        self._write(self.policy_path, data)
+        with mock.patch.object(guard, "MAX_POLICY_BYTES", self.cap, create=True):
+            return guard.read_policy_file(self.root)
+
+    def _read_stdin(self, stdin):
+        with mock.patch.object(guard, "MAX_STDIN_BYTES", self.cap, create=True):
+            with mock.patch.object(sys, "stdin", stdin):
+                return guard._stdin_text()
+
+    def _binary_stdin(self, data):
+        return mock.Mock(buffer=io.BytesIO(data))
+
+    def _text_stdin(self, data):
+        stdin = mock.Mock(spec=["read"])
+        stdin.read.side_effect = lambda n=-1: data if n == -1 else data[:n]
+        return stdin
+
+    def test_script_exact_cap_accepted(self):
+        self.assertIsNone(self._check_script(b"print(1)\n".ljust(self.cap)))
+
+    def test_script_one_byte_over_after_getsize_refused(self):
+        with mock.patch.object(guard.os.path, "getsize", return_value=1):
+            self.assertEqual(self._check_script(b"print(1)\n".ljust(self.cap + 1)), "error")
+
+    def test_script_multibyte_over_after_getsize_refused(self):
+        script = "# " + "é" * (self.cap // 2) + "\n"
+        with mock.patch.object(guard.os.path, "getsize", return_value=1):
+            self.assertEqual(self._check_script(script.encode("utf-8")), "error")
+
+    def test_policy_exact_cap_accepted(self):
+        policy = self._read_policy(self.policy.ljust(self.cap))
+        self.assertEqual(policy["version"], 1)
+        self.assertNotIn("_pbz_lockdown", policy)
+
+    def test_policy_one_byte_over_locks_down(self):
+        policy = self._read_policy(self.policy.ljust(self.cap + 1))
+        self.assertIs(policy.get("_pbz_lockdown"), True)
+
+    def test_policy_multibyte_over_locks_down(self):
+        policy = json.dumps({"version": 1, "allow": [], "é" * 20: ""}, ensure_ascii=False)
+        self.assertIs(self._read_policy(policy.encode("utf-8")).get("_pbz_lockdown"), True)
+
+    def test_binary_stdin_exact_cap_parses(self):
+        raw = self._read_stdin(self._binary_stdin(b"{}".ljust(self.cap)))
+        self.assertEqual(json.loads(raw), {})
+
+    def test_binary_stdin_one_byte_over_raises(self):
+        with self.assertRaises(ValueError):
+            self._read_stdin(self._binary_stdin(b"{}".ljust(self.cap + 1)))
+
+    def test_binary_stdin_under_cap_parses(self):
+        self.assertEqual(json.loads(self._read_stdin(self._binary_stdin(b"{}"))), {})
+
+    def test_text_stdin_exact_cap_accepted(self):
+        data = "{}".ljust(self.cap)
+        self.assertEqual(self._read_stdin(self._text_stdin(data)), data)
+
+    def test_text_stdin_one_character_over_raises(self):
+        with self.assertRaises(ValueError):
+            self._read_stdin(self._text_stdin("{}".ljust(self.cap + 1)))
+
+    def test_text_stdin_multibyte_over_raises(self):
+        data = json.dumps("é" * (self.cap // 2), ensure_ascii=False)
+        with self.assertRaises(ValueError):
+            self._read_stdin(self._text_stdin(data))
+
+    def test_main_denies_oversized_binary_stdin(self):
+        event = json.dumps({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.root,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+        }).encode("utf-8")
+        cap = len(event) + self.cap
+        stdin = self._binary_stdin(event.ljust(cap + 1))
+        with (
+            mock.patch.object(guard, "MAX_STDIN_BYTES", cap, create=True),
+            mock.patch.object(sys, "stdin", stdin),
+            mock.patch.object(sys, "argv", ["guard.py"]),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+        ):
+            self.assertEqual(guard.main(), 1)
+            self.assertIn("deny", stdout.getvalue())
+
+    def test_max_script_bytes_constant(self):
+        self.assertEqual(getattr(guard, "MAX_SCRIPT_BYTES", None), 2_000_000)
+
+    def test_max_policy_bytes_constant(self):
+        self.assertEqual(getattr(guard, "MAX_POLICY_BYTES", None), 1_000_000)
+
+    def test_max_stdin_bytes_constant(self):
+        self.assertEqual(getattr(guard, "MAX_STDIN_BYTES", None), 32_000_000)
 
 
 if __name__ == "__main__":
