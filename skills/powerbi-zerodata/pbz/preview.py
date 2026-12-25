@@ -460,8 +460,9 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
                 left,top,right,bottom=max(x,rx),max(y,ry),min(x+w,rx+rw),min(y+h,ry+rh)
                 if right>left and bottom>top:
                     rects.append((left,top,right-left,bottom-top))
-            fill[name] = round(_union_area(rects) / (region[2]*region[3]), 4)
-            if fill[name] < minimum:
+            ratio = _union_area(rects) / (region[2]*region[3])
+            fill[name] = round(ratio, 4)
+            if ratio < minimum:
                 finding('REGION_UNDERUSED', region=name)
         def rendering(kind):
             return 'geometry_only' if kind in KNOWN_TYPES else 'unsupported'

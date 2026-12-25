@@ -854,5 +854,43 @@ class UnsafePreviewTests(unittest.TestCase):
             self.assertEqual(data['pages'][0]['background_sha256'], approved['sha256'])
 
 
+class PreviewRegionFillTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='pbz-preview-fake-')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / 'workspace'
+        mirror = root / 'pbz-workspace'
+        report = mirror / 'Synthetic.Report'
+        self.page = report / 'definition/pages/p1'
+        save(self.page / 'page.json', {'name': 'p1', 'displayName': 'Synthetic page', 'width': 400, 'height': 240})
+        self.ws = SimpleNamespace(root=str(root), mirror=str(mirror))
+        self.project = SimpleNamespace(name='Synthetic', mirror_report=str(report))
+
+    def run_preview(self, width):
+        save(self.page / 'visuals/card1/visual.json', {
+            'name': 'card1',
+            'position': {'x': 0, 'y': 0, 'width': width, 'height': 100},
+            'visual': {'visualType': 'card'},
+        })
+        spec = {'regions': {'body': [0, 0, 250, 100]}, 'min_region_fill': {'body': 0.5}}
+        result = preview.run(self.ws, self.project, spec=spec)
+        return {finding['code'] for finding in result['findings']}, result['pages'][0]['region_fill']['body']
+
+    def test_fill_just_below_minimum(self):
+        codes, fill = self.run_preview(124.99)
+        self.assertEqual(fill, 0.5)
+        self.assertIn('REGION_UNDERUSED', codes)
+
+    def test_fill_at_minimum(self):
+        codes, fill = self.run_preview(125)
+        self.assertEqual(fill, 0.5)
+        self.assertNotIn('REGION_UNDERUSED', codes)
+
+    def test_fill_above_minimum(self):
+        codes, fill = self.run_preview(126)
+        self.assertEqual(fill, 0.504)
+        self.assertNotIn('REGION_UNDERUSED', codes)
+
+
 if __name__ == '__main__':
     unittest.main()
