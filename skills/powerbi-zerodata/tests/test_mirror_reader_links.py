@@ -1228,6 +1228,7 @@ READER_EXEMPTIONS = {
     ('guard.py', 'check_shell', 'open', 'p'): (1, 'interpreter script named in shell command, classify checked'),
     ('guard.py', 'edited_text', 'open', 'path'): (1, 'workspace policy file, checked load first'),
     ('guard.py', 'read_policy_file', 'open', 'path'): (1, 'workspace policy file, link single-link identity verified'),
+    ('guard.py', 'log', 'os.open', 'path'): (1, 'guard log append, link refused, regular single-link identity verified'),
     ('identity.py', '_durable_replace', 'os.open', 'parent'): (1, 'parent directory fd for fsync after contained replace'),
     ('mcp.py', '_bounded_output.read.account', 'decoded_total', '<bare-reference>'): (1, 'local output counters, not a file read'),
     ('mcp.py', '_bounded_output.read.account', 'pending', '<bare-reference>'): (1, 'local output counters, not a file read'),
