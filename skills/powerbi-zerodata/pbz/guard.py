@@ -657,7 +657,7 @@ def _global_hit(path: str) -> bool:
             return True
     if _PRIVATE.get("unresolved"):
         return True
-    return any(re.search(p, path) for p in GLOBAL_DENY_PATTERNS)
+    return any(re.search(p, path) or re.search(p, path.lower()) for p in GLOBAL_DENY_PATTERNS)
 
 
 def global_denied(path: str) -> bool:
@@ -670,9 +670,15 @@ def global_denied(path: str) -> bool:
 
 def _mirror_blocked(path: str, root: str) -> bool:
     """Reparse component from the mirror root through the leaf, or a hardlinked file leaf."""
-    mirror = root.rstrip("/") + "/" + MIRROR_DIR
-    if path != mirror and not path.startswith(mirror + "/"):
+    root = root.rstrip("/")
+    if path != root and not path.startswith(root + "/"):
         return False
+    if path == root:
+        return False
+    mirror_name = path[len(root) + 1:].split("/")[0]
+    if mirror_name.lower() != MIRROR_DIR:
+        return False
+    mirror = root + "/" + mirror_name
     if _is_link(mirror):
         return True
     if path == mirror:
@@ -726,7 +732,7 @@ def _classify_normed(path: str) -> str | None:
     pol = load_policy(root)
     if pol.get("_pbz_lockdown"):
         return "error"
-    r = rel(path, root)
+    r = rel(path, root).lower()
     parts = r.split("/")
     if parts[0] == MIRROR_DIR:
         if _mirror_blocked(path, root):
@@ -755,23 +761,43 @@ def classify_path(path: str) -> str | None:
 
 
 def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: bool = True) -> bool:
-    """True if a denied file under d would be reached (optionally only files matching name_filter)."""
-    count = 0
+    """Check mirror directories and files matching the optional name filter under d."""
+    main_count = 0
+    mirror_count = 0
 
     def _unreadable(_err):
         raise OSError("unreadable")
 
+
     try:
+        nd = norm(d)
+        if MIRROR_DIR in nd.lower().split("/") and classify_path(nd):
+            return True
         for cur, dirs, files in os.walk(d, onerror=_unreadable):
-            dirs[:] = [x for x in dirs if x.lower() != MIRROR_DIR]
             ncur = norm(cur)
-            for name in files:
-                count += 1
-                if count > MAX_WALK_ENTRIES:
-                    return cap_is_deny
-                if name_filter and not name_filter.search(name.lower()):
+            for name in dirs:
+                path = ncur + "/" + name
+                if MIRROR_DIR not in path.lower().split("/"):
                     continue
-                if classify_path(ncur + "/" + name.lower()):
+                mirror_count += 1
+                if mirror_count > MAX_WALK_ENTRIES:
+                    return cap_is_deny
+                if classify_path(path):
+                    return True
+            for name in files:
+                lname = name.lower()
+                path = ncur + "/" + name
+                if MIRROR_DIR in path.lower().split("/"):
+                    mirror_count += 1
+                    if mirror_count > MAX_WALK_ENTRIES:
+                        return cap_is_deny
+                else:
+                    main_count += 1
+                    if main_count > MAX_WALK_ENTRIES:
+                        return cap_is_deny
+                if name_filter and not name_filter.search(lname):
+                    continue
+                if classify_path(path):
                     return True
     except OSError:
         return True
