@@ -158,6 +158,15 @@ APPROVED_WINDOWS = {
              'filesystem cannot represent case-variant bookmark files'),
         ]
     ],
+    'guard_false_positives': [
+        'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
+        for test, reason in [
+            ('__main__.GuardLogEscapeTests.test_log_returns_on_fifo_without_reader',
+             'FIFO creation unavailable'),
+            ('__main__.GuardLogEscapeTests.test_log_returns_without_opening_fifo',
+             'FIFO creation unavailable'),
+        ]
+    ],
 }
 
 
