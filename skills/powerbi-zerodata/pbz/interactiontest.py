@@ -26,6 +26,7 @@ def capabilities():
 
 _KNOWN = {
     "VISUAL_MISSING", "SLICER_CONTRACT", "SYNC_FIELD_MISMATCH", "BACK_ACTION_CONTRACT",
+    "SYNC_FIELD_UNRESOLVED",
     "NAVIGATION_TARGET_CONTRACT", "DRILLTHROUGH_CONTEXT_CONTRACT", "TOOLTIP_CONTRACT",
     "DEFAULT_UNRESOLVED", "UNKNOWN_TYPE", "UNSUPPORTED_FORMAT", "UNSUPPORTED_RUNTIME",
     "NATIVE_ACTION_BACKEND_UNAVAILABLE", "REFUSED",
@@ -40,7 +41,7 @@ def _token(internal: str, *, ok: bool) -> str:
         return "MISSING_ID"
     if internal == "SYNC_FIELD_MISMATCH":
         return "MISMATCH"
-    if internal == "DEFAULT_UNRESOLVED":
+    if internal in {"DEFAULT_UNRESOLVED", "SYNC_FIELD_UNRESOLVED"}:
         return "DEFAULT_UNRESOLVED"
     if internal == "UNKNOWN_TYPE":
         return "UNKNOWN_TYPE"
@@ -241,6 +242,7 @@ def _one_case(case, pages) -> str:
             group = visual.get("syncGroup", {}).get("groupName") if isinstance(visual.get("syncGroup"), dict) else None
             fields = _fields(visual.get("query", {}))
             if group:
+                peer_fields = []
                 for _, peers in pages.values():
                     for peer in peers.values():
                         if not isinstance(peer, dict):
@@ -250,9 +252,15 @@ def _one_case(case, pages) -> str:
                             raise TypeError("peer")
                         sync = pv.get("syncGroup")
                         peer_group = sync.get("groupName") if isinstance(sync, dict) else None
-                        if peer_group == group and _fields(pv.get("query", {})) != fields:
-                            ok = False
-                            internal = "SYNC_FIELD_MISMATCH"
+                        if peer_group == group:
+                            peer_fields.append(_fields(pv.get("query", {})))
+                if ok:
+                    if not fields or any(not field_set for field_set in peer_fields):
+                        ok = False
+                        internal = "SYNC_FIELD_UNRESOLVED"
+                    elif any(field_set != fields for field_set in peer_fields):
+                        ok = False
+                        internal = "SYNC_FIELD_MISMATCH"
         elif action == "back":
             ok = _literal(link, "type") == "Back"
             internal = "BACK_ACTION_CONTRACT"
