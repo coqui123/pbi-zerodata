@@ -153,11 +153,16 @@ def _literal(obj):
     return obj if isinstance(obj, (str, int, float, bool)) else None
 
 
-def _font(value, default=9.0):
+def _explicit_font(value):
     value = _literal(value)
     if isinstance(value, str):
         value = re.sub(r"(?:pt|px)$", "", value)
-    return _number(value, default)
+    return _number(value, None)
+
+
+def _font(value, default=9.0):
+    explicit = _explicit_font(value)
+    return default if explicit is None else explicit
 
 
 def _formatting(obj, name):
@@ -178,14 +183,21 @@ def _formatting(obj, name):
 
 def _font_and_length(obj, kind):
     """Use text lengths to flag fit risks, but never emit source text into artifacts."""
-    font = 18.0 if kind == "textbox" else 10.0
+    default_font = 18.0 if kind == "textbox" else 10.0
+    font = carry = default_font
     lengths = []
+    contributions = []
     title = _formatting(obj, "title")
     if _literal(title.get("show")) is not False:
         raw = _literal(title.get("text"))
         if isinstance(raw, str):
             lengths.append(len(raw))
             font = _font(title.get("fontSize"), font)
+            if raw:
+                explicit = _explicit_font(title.get("fontSize"))
+                if explicit is not None:
+                    carry = explicit
+                contributions.append(carry)
     if kind == "textbox":
         visual = _obj(obj, "visual")
         objects = _obj(visual, "objects")
@@ -200,13 +212,24 @@ def _font_and_length(obj, kind):
                     lengths[-1] += len(str(run.get("value", "")))
                     style = _obj(run, "textStyle")
                     font = max(1.0, _font(style.get("fontSize"), font))
+                    value = run.get("value")
+                    if isinstance(value, str) and value:
+                        explicit = _explicit_font(style.get("fontSize"))
+                        if explicit is not None:
+                            carry = max(1.0, explicit)
+                        contributions.append(carry)
     elif kind in CONTROL_TYPES:
         text = _formatting(obj, "text")
         font = _font(text.get("fontSize"), font)
         label = _literal(text.get("text"))
         if isinstance(label, str):
             lengths.append(len(label))
-    return font, max(lengths, default=0)
+            if label:
+                explicit = _explicit_font(text.get("fontSize"))
+                if explicit is not None:
+                    carry = explicit
+                contributions.append(carry)
+    return font, max(lengths, default=0), min(contributions, default=None)
 
 
 def _hex_color(value, default):
@@ -373,9 +396,10 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
             kind = visual_obj.get('visualType', 'group' if 'visualGroup' in visual else 'unknown')
             if 'visualType' in visual_obj and not isinstance(kind, str):
                 raise PbzError("BAD_JSON", "preview requires visualType to be a string")
-            font, length = _font_and_length(visual, kind)
+            font, length, min_font = _font_and_length(visual, kind)
             visuals.append({'id': file.parent.name, 'kind': kind, 'box': tuple(_number(pos.get(k)) for k in ('x','y','width','height')),
-                            'z': _number(pos.get('z')), 'font': font, 'length': length, 'hidden': visual.get('isHidden') is True,
+                            'z': _number(pos.get('z')), 'font': font, 'min_font': min_font,
+                            'length': length, 'hidden': visual.get('isHidden') is True,
                             'style': _style(visual, kind), 'group': visual.get('parentGroupName')})
         visuals.sort(key=lambda v: v['z'])
         current = []
@@ -411,7 +435,7 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
                     finding('OUTLINE_NEAR_REGION_EDGE', visual=vid, region=region)
             if v['group']:
                 finding('GROUPED_LAYOUT_APPROXIMATED', visual=vid)
-            if v['font'] < contract['min_font_pt']:
+            if v['min_font'] is not None and v['min_font'] < contract['min_font_pt']:
                 finding('FONT_BELOW_MINIMUM', visual=vid)
             if v['length'] and box[2] > 0:
                 estimated_line = v['length'] * v['font'] * 4 / 3 * .54
