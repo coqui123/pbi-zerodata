@@ -415,6 +415,222 @@ def main() -> int:
     r = md.hierarchy_remove(ws, project, "Customer", "Geo")
     check("Geo" not in model().tables["Customer"].hierarchies, f"remove: {r}")
 
+    # PKG-T2-36 A-modeling-5: surviving levels retain their original metadata.
+    import re
+
+    initial_columns = ["Segment", "Name"]
+    initial_names = ["Segment", "Customer"]
+    order_columns = ["Segment", "SortOrder"]
+    order_names = ["Segment", "Order"]
+    md.hierarchy_add(ws, project, "Customer", "Geo", initial_columns, names=initial_names)
+
+    def cust_text():
+        t = model().tables["Customer"]
+        path = os.path.join(mdef, *t.file.split("/"))
+        text, bom = common.read_text(path)
+        return path, text, bom
+
+    def write_cust(text):
+        path, _, bom = cust_text()
+        common.write_text(path, text, bom)
+
+    def geo_levels():
+        hierarchy = next(n for n in model().tables["Customer"].node.children
+                         if n.kind == "hierarchy" and n.name == "Geo")
+        return [level for level in hierarchy.children if level.kind == "level"]
+
+    def level_prop(name, prop):
+        return next((level.props.get(prop) for level in geo_levels() if level.name == name), None)
+
+    def verify(case, cond, msg):
+        check(cond, f"A-modeling-5 ({case}) {msg}")
+
+    def replace_cust(case, old, new):
+        before = cust_text()[1]
+        after = before.replace(old, new, 1)
+        verify(case, after != before, f"fixture replacement matched {old!r}")
+        write_cust(after)
+
+    def edit_levels(case, columns, names):
+        try:
+            return md.hierarchy_levels(ws, project, "Customer", "Geo", columns, names=names)
+        except PbzError as exc:
+            verify(case, False, f"unexpected {exc.code}: {exc.detail}")
+            return {}
+
+    def has_line(line):
+        return line in cust_text()[1].splitlines()
+
+    _, clean_geo, _ = cust_text()
+    eol = "\r\n" if "\r\n" in clean_geo else "\n"
+    segment = "\t\tlevel Segment"
+    customer = "\t\tlevel Customer"
+    order = "\t\tlevel Order"
+    region = "\t\tlevel Region"
+    hierarchy = "\thierarchy Geo"
+    partition = "\tpartition Customer"
+    segment_column = "\t\t\tcolumn: Segment"
+    description = "\t\t/// Segment desc"
+    folder = "\t\t\tdisplayFolder: Keep"
+    comment = "\t\t\t// inner comment"
+    annotation = '\t\t\tannotation PBZKeep = "yes"'
+    cust_folder = "\t\t\tdisplayFolder: CustKeep"
+    tag_prefix = "\t\t\tlineageTag:"
+    tag_pattern = tag_prefix + r" [0-9a-f-]{36}"
+
+    def level_lines(declaration):
+        text = cust_text()[1]
+        _, found, tail = text.partition(declaration + eol)
+        if not found:
+            return []
+        body = re.split(r"\r?\n\t\tlevel |\r?\n(?:\r?\n)*\tpartition ", tail, maxsplit=1)[0]
+        return [declaration, *body.splitlines()]
+
+    replace_cust("a", segment + eol, eol.join([description, segment, folder, comment, ""]))
+    segment_fixture = cust_text()[1]
+    segment_tag = level_prop("Segment", "lineageTag")
+    result = edit_levels("a", initial_columns, initial_names)
+    verify("a", has_line(description), "Segment description survives verbatim")
+    verify("a", has_line(folder), "Segment displayFolder survives verbatim")
+    verify("a", has_line(comment), "Segment internal comment survives verbatim")
+    verify("a", bool(segment_tag) and level_prop("Segment", "lineageTag") == segment_tag,
+           "Segment lineageTag is unchanged")
+    verify("a", result.get("kept_identity") == 2, "both levels keep identity")
+
+    write_cust(segment_fixture)
+    replace_cust("b", segment_column + eol, eol.join([segment_column, annotation, ""]))
+    annotated_fixture = cust_text()[1]
+    edit_levels("b", ["SortOrder", "Name"], initial_names)
+    after = cust_text()[1]
+    verify("b", after == annotated_fixture.replace(segment_column, "\t\t\tcolumn: SortOrder", 1),
+           "rebinding changes only the Segment column line")
+    verify("b", has_line(annotation), "Segment annotation survives rebinding verbatim")
+    verify("b", has_line(folder), "Segment displayFolder survives rebinding verbatim")
+    verify("b", level_prop("Segment", "column") == "SortOrder", "Segment binds to SortOrder")
+    before_prefix, before_hierarchy, _ = annotated_fixture.partition(hierarchy)
+    after_prefix, after_hierarchy, _ = after.partition(hierarchy)
+    _, before_partition, before_suffix = annotated_fixture.partition(partition)
+    _, after_partition, after_suffix = after.partition(partition)
+    verify("b", before_hierarchy and after_hierarchy and before_prefix == after_prefix,
+           "text before Geo is unchanged")
+    verify("b", before_partition and after_partition and before_suffix == after_suffix,
+           "text from the Customer partition onward is unchanged")
+
+    write_cust(annotated_fixture)
+    replace_cust("c", segment_column + eol, "")
+    edit_levels("c", initial_columns, initial_names)
+    verify("c", level_prop("Segment", "column") == "Segment", "missing Segment column is inserted")
+    verify("c", has_line(folder), "Segment displayFolder survives column insertion")
+    verify("c", has_line(annotation), "Segment annotation survives column insertion")
+
+    write_cust(annotated_fixture)
+    replace_cust("d", customer + eol, eol.join([customer, cust_folder, ""]))
+    reorder_fixture = cust_text()[1]
+    reorder_tags = {level.name: level.props.get("lineageTag") for level in geo_levels()}
+    edit_levels("d", ["Name", "Segment"], ["Customer", "Segment"])
+    verify("d", [level.name for level in geo_levels()] == ["Customer", "Segment"], "level order is updated")
+    for name, declaration, metadata in [("Customer", customer, cust_folder), ("Segment", segment, folder)]:
+        verify("d", metadata in level_lines(declaration), f"{name} keeps its own displayFolder")
+        verify("d", bool(reorder_tags.get(name)) and level_prop(name, "lineageTag") == reorder_tags[name],
+               f"{name} keeps its own lineageTag")
+
+    write_cust(reorder_fixture)
+    pre_edit_tags = set(reorder_tags.values())
+    edit_levels("e", order_columns, order_names)
+    after = cust_text()[1]
+    verify("e", "CustKeep" not in after, "removed Customer displayFolder is absent")
+    customer_tag = reorder_tags.get("Customer")
+    verify("e", bool(customer_tag) and customer_tag not in after, "removed Customer lineageTag is absent")
+    verify("e", bool(level_prop("Order", "lineageTag")), "new Order level has a lineageTag")
+    verify("e", level_prop("Order", "column") == "SortOrder", "new Order level binds to SortOrder")
+    order_tag = level_prop("Order", "lineageTag")
+    verify("e", bool(order_tag) and order_tag not in pre_edit_tags, "new Order lineageTag is fresh")
+    order_tag_line = f"{tag_prefix} {order_tag}"
+    verify("e", re.fullmatch(tag_pattern, order_tag_line)
+           and [line for line in level_lines(order) if line.strip()]
+           == [order, order_tag_line, "\t\t\tcolumn: SortOrder"],
+           "new Order block contains only its declaration, lineageTag and column")
+
+    write_cust(clean_geo)
+    edit_levels("f", order_columns, order_names)
+    replace_cust("f", segment + eol, eol.join([segment, folder, ""]))
+    order_fixture = cust_text()[1]
+    original_tag_line = f"{tag_prefix} {level_prop('Segment', 'lineageTag')}"
+    for tag_state, replacement in [("missing", ""), ("empty", tag_prefix + eol)]:
+        write_cust(order_fixture)
+        replace_cust("f", original_tag_line + eol, replacement)
+        edit_levels("f", order_columns, order_names)
+        lines = level_lines(segment)
+        tag_lines = [line for line in lines if line.startswith(tag_prefix)]
+        verify("f", len(tag_lines) == 1 and re.fullmatch(tag_pattern, tag_lines[0])
+               and tag_lines[0] != original_tag_line,
+               f"Segment lineageTag ({tag_state}) is replaced by a fresh UUID")
+        verify("f", folder in lines, f"Segment displayFolder survives lineageTag repair ({tag_state})")
+
+    write_cust(order_fixture)
+    replace_cust("g", original_tag_line + eol, "")
+    replace_cust("g", segment_column + eol, "")
+    edit_levels("g", order_columns, order_names)
+    lines = level_lines(segment)
+    verify("g", len(lines) >= 3 and lines[0] == segment and re.fullmatch(tag_pattern, lines[1])
+           and lines[2] == segment_column, "Segment declaration, new lineageTag and column are consecutive")
+    verify("g", folder in lines, "Segment displayFolder survives insertion of both properties")
+
+    write_cust(order_fixture)
+    edit_levels("h", order_columns, ["Region", "Order"])
+    region_folder = "\t\t\tdisplayFolder: KeepRegion"
+    replace_cust("h", region + eol, eol.join([region, region_folder, ""]))
+    region_tag = level_prop("Region", "lineageTag")
+    result = edit_levels("h", order_columns, ["REGION", "Order"])
+    verify("h", has_line("\t\tlevel REGION") and not has_line(region), "level declaration uses REGION")
+    verify("h", region_folder in level_lines("\t\tlevel REGION"), "REGION keeps its displayFolder")
+    verify("h", bool(region_tag) and level_prop("REGION", "lineageTag") == region_tag,
+           "REGION keeps its lineageTag")
+    verify("h", result.get("levels") == ["REGION (Segment)", "Order (SortOrder)"], "returned levels use REGION")
+
+    before_tail = cust_text()[1]
+    prefix, hierarchy_marker, tail = before_tail.partition(hierarchy)
+    geo_body, partition_marker, suffix = tail.partition(partition)
+    through_order, order_marker, _ = geo_body.partition(order + eol)
+    verify("i", hierarchy_marker and partition_marker and order_marker
+           and [level.name for level in geo_levels()] == ["REGION", "Order"],
+           "fixture has Geo before the Customer partition with Order last")
+    if hierarchy_marker and partition_marker and order_marker:
+        remainder = prefix + partition_marker + suffix
+        if not remainder.endswith(eol):
+            remainder += eol
+        unterminated = remainder + hierarchy_marker + through_order + order
+        verify("i", unterminated != before_tail and unterminated.endswith(order), "fixture ends at Order declaration")
+        write_cust(unterminated)
+        try:
+            edit_levels("i", order_columns, ["REGION", "Order"])
+            expected_tail = eol.join([re.escape(order), tag_pattern, "\t\t\tcolumn: SortOrder"])
+            verify("i", re.search(r"(?m)^" + expected_tail + f"(?:{eol})?" + r"\Z", cust_text()[1]),
+                   "final Order declaration, new lineageTag and column are consecutive")
+        finally:
+            write_cust(before_tail)
+
+    def refuse_level_edit(case):
+        _, before, before_bom = cust_text()
+        first_failure = len(fails)
+        refused(md.hierarchy_levels, ws, project, "Customer", "Geo", initial_columns,
+                names=initial_names, code="UNSUPPORTED")
+        fails[first_failure:] = [f"A-modeling-5 ({case}) {failure}" for failure in fails[first_failure:]]
+        _, after, after_bom = cust_text()
+        verify(case, (after, after_bom) == (before, before_bom), "refused edit leaves Customer.tmdl byte-identical")
+
+    write_cust(clean_geo)
+    replace_cust("j", customer + eol, eol.join(["\t\t\t/// deep desc", customer, ""]))
+    refuse_level_edit("j")
+
+    write_cust(clean_geo)
+    replace_cust("k", customer + eol, eol.join(['\t\tannotation HierKeep = "x"', "", customer, ""]))
+    refuse_level_edit("k")
+
+    write_cust(clean_geo)
+    if "Geo" in model().tables["Customer"].hierarchies:
+        md.hierarchy_remove(ws, project, "Customer", "Geo", force=True)
+
     # ---------------------------------------------------------------- dynamic format strings
     refused(md.format_expression, ws, project, "[Total Sales]", '"#,0"', code="COMPAT_LEVEL")
     r = md.format_expression(ws, project, "[Total Sales]", 'IF([Total Sales] >= 1000, "#,0,K", "#,0")', upgrade=True)
