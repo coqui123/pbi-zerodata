@@ -321,6 +321,155 @@ class PreviewTests(unittest.TestCase):
         self.assertNotIn('interaction_certified', blob)
 
 
+class PreviewMinFontTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='pbz-preview-fake-')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / 'workspace'
+        mirror = root / 'pbz-workspace'
+        report = mirror / 'Synthetic.Report'
+        self.page = report / 'definition/pages/p1'
+        save(self.page / 'page.json', {'name': 'p1', 'displayName': 'Synthetic page', 'width': 400, 'height': 240})
+        self.ws = SimpleNamespace(root=str(root), mirror=str(mirror))
+        self.project = SimpleNamespace(name='Synthetic', mirror_report=str(report))
+
+    @staticmethod
+    def codes_for(result, vid):
+        return {f['code'] for f in result['findings'] if f.get('visual') == vid}
+
+    @staticmethod
+    def run_text(text, font=None):
+        run = {'value': text}
+        if font is not None:
+            run['textStyle'] = {'fontSize': literal(font)}
+        return run
+
+    @staticmethod
+    def text_properties(text, font=None):
+        properties = {'text': literal("'" + text + "'")}
+        if font is not None:
+            properties['fontSize'] = literal(font)
+        return properties
+
+    def visual_codes(self, vid, kind, objects, containers, box, min_font_pt):
+        save(self.page / 'visuals' / vid / 'visual.json', {
+            'name': vid,
+            'position': dict(zip(('x', 'y', 'width', 'height'), box)),
+            'visual': {'visualType': kind, 'objects': objects, 'visualContainerObjects': containers},
+        })
+        spec = {'regions': {'body': [0, 0, 400, 240]}, 'min_font_pt': min_font_pt}
+        return self.codes_for(preview.run(self.ws, self.project, spec=spec), vid)
+
+    def textbox(self, *runs, title=None, min_font_pt=9, box=(10, 10, 200, 60)):
+        objects = {'general': [{'properties': {'paragraphs': [{'textRuns': list(runs)}]}}]} if runs else {}
+        containers = {'title': [{'properties': title}]} if title is not None else {}
+        return self.visual_codes(self._testMethodName, 'textbox', objects, containers, box, min_font_pt)
+
+    def control(self, font=None, text='Go', min_font_pt=9):
+        containers = {'text': [{'properties': self.text_properties(text, font)}]}
+        return self.visual_codes(self._testMethodName, 'actionButton', {}, containers, (10, 10, 200, 60), min_font_pt)
+
+    def test_small_last_run(self):
+        codes = self.textbox(self.run_text('First', '14D'), self.run_text('Last', '8D'))
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_small_first_run(self):
+        codes = self.textbox(self.run_text('First', '8D'), self.run_text('Last', '14D'))
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_runs_above_minimum(self):
+        codes = self.textbox(self.run_text('First', '14D'), self.run_text('Last', '12D'))
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_small_shown_title_with_sized_runs(self):
+        codes = self.textbox(self.run_text('First', '14D'), self.run_text('Last', '14D'),
+                             title=self.text_properties('Title', '8D'))
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_hidden_title(self):
+        title = self.text_properties('Title', '6D')
+        title['show'] = literal('false')
+        codes = self.textbox(self.run_text('Body', '14D'), title=title)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_empty_run_does_not_update_inheritance(self):
+        codes = self.textbox(self.run_text('', '6D'), self.run_text('Body'))
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_empty_title_does_not_update_inheritance(self):
+        codes = self.textbox(self.run_text('Body'), title=self.text_properties('', '6D'))
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_run_after_small_run(self):
+        codes = self.textbox(self.run_text('First', '8D'), self.run_text('Body'), self.run_text('Last', '14D'))
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_runs_after_small_title(self):
+        codes = self.textbox(self.run_text('First'), self.run_text('Last'),
+                             title=self.text_properties('Title', '8D'))
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_first_run_uses_textbox_default(self):
+        codes = self.textbox(self.run_text('First'), self.run_text('Last', '14D'), min_font_pt=12)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_first_run_default_is_18(self):
+        codes = self.textbox(self.run_text('First'), self.run_text('Last', '22D'), min_font_pt=20)
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_invalid_first_run_default_is_18(self):
+        codes = self.textbox(self.run_text('First', "'abc'"), self.run_text('Last', '22D'), min_font_pt=20)
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_run_inherits_explicit_size(self):
+        codes = self.textbox(self.run_text('First', '24D'), self.run_text('Last'), min_font_pt=20)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_unsized_runs_inherit_title_size(self):
+        codes = self.textbox(self.run_text('First'), self.run_text('Last'),
+                             title=self.text_properties('Title', '24D'), min_font_pt=20)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_invalid_run_inherits_explicit_size(self):
+        codes = self.textbox(self.run_text('First', '24D'), self.run_text('Last', "'abc'"), min_font_pt=20)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_small_control_label(self):
+        self.assertIn('FONT_BELOW_MINIMUM', self.control('8D'))
+
+    def test_control_label_above_minimum(self):
+        self.assertNotIn('FONT_BELOW_MINIMUM', self.control('14D'))
+
+    def test_unsized_control_label(self):
+        self.assertNotIn('FONT_BELOW_MINIMUM', self.control())
+
+    def test_empty_control_label(self):
+        self.assertNotIn('FONT_BELOW_MINIMUM', self.control('6D', text=''))
+
+    def test_unsized_control_label_default_boundary(self):
+        self.assertIn('FONT_BELOW_MINIMUM', self.control(min_font_pt=11))
+        self.assertNotIn('FONT_BELOW_MINIMUM', self.control(min_font_pt=10))
+
+    def test_textbox_without_text(self):
+        self.assertNotIn('FONT_BELOW_MINIMUM', self.textbox(min_font_pt=20))
+
+    def test_invalid_run_font_uses_inherited_size(self):
+        codes = self.textbox(self.run_text('First', "'abc'"), self.run_text('Last', '14D'), min_font_pt=12)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_clipping_uses_last_run_font(self):
+        codes = self.textbox(self.run_text('x' * 30, '8D'), self.run_text('y', '22D'),
+                             box=(10, 10, 200, 40))
+        self.assertIn('TEXT_CLIPPING_RISK', codes)
+        self.assertIn('FONT_BELOW_MINIMUM', codes)
+
+    def test_empty_run_updates_legacy_clipping_only(self):
+        codes = self.textbox(self.run_text('x' * 30), self.run_text('', '22D'),
+                             box=(10, 10, 200, 110))
+        self.assertIn('TEXT_CLIPPING_RISK', codes)
+        self.assertNotIn('FONT_BELOW_MINIMUM', codes)
+
+
 class ChangesPreviewTests(unittest.TestCase):
     def test_calculation_item_diff_reports_measure_before_home_column(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
