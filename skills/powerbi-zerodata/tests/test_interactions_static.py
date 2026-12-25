@@ -303,5 +303,78 @@ class HoverTargetTests(unittest.TestCase):
             interactiontest._one_case(self._case("p2"), self._pages(self.LINK_TOOLTIP)), "MISMATCH")
 
 
+class SlicerSyncUnresolvedTests(unittest.TestCase):
+    """A-interaction-2: slicer sync requires resolved fields across the group."""
+
+    @staticmethod
+    def _visual(prop=None, *, visual_type="slicer", group="sync"):
+        visual = {"visualType": visual_type, "query": {}}
+        if group is not None:
+            visual["syncGroup"] = {"groupName": group}
+        if prop is not None:
+            visual["query"]["field"] = {"Column": {
+                "Expression": {"SourceRef": {"Entity": "Items"}}, "Property": prop,
+            }}
+        return {"visual": visual}
+
+    def _status(self, own, peer=None, *, same_page_peer=None):
+        case = {"id": "s", "action": "slicer", "page": "p1", "visual": "v1"}
+        pages = {"p1": ({}, {"v1": own}), "p2": ({}, {})}
+        if peer is not None:
+            pages["p2"][1]["v2"] = peer
+        if same_page_peer is not None:
+            pages["p1"][1]["v3"] = same_page_peer
+        return interactiontest._one_case(case, pages)
+
+    def test_both_fields_empty(self):
+        self.assertEqual(self._status(self._visual(), self._visual()), "DEFAULT_UNRESOLVED")
+
+    def test_solo_grouped_empty_fields(self):
+        self.assertEqual(self._status(self._visual()), "DEFAULT_UNRESOLVED")
+
+    def test_sync_field_unresolved_reason_known_and_mapped(self):
+        from unittest import mock
+
+        self.assertIn("SYNC_FIELD_UNRESOLVED", interactiontest._KNOWN)
+        self.assertEqual(
+            interactiontest._token("SYNC_FIELD_UNRESOLVED", ok=False), "DEFAULT_UNRESOLVED")
+        with mock.patch.object(interactiontest, "_token", wraps=interactiontest._token) as token:
+            self.assertEqual(self._status(self._visual(), self._visual()), "DEFAULT_UNRESOLVED")
+        token.assert_any_call("SYNC_FIELD_UNRESOLVED", ok=False)
+
+    def test_peer_fields_empty(self):
+        self.assertEqual(self._status(self._visual("Name"), self._visual()), "DEFAULT_UNRESOLVED")
+
+    def test_own_fields_empty(self):
+        self.assertEqual(self._status(self._visual(), self._visual("Name")), "DEFAULT_UNRESOLVED")
+
+    def test_equal_resolved_fields(self):
+        self.assertEqual(self._status(self._visual("Name"), self._visual("Name")), "MATCH")
+
+    def test_different_resolved_fields(self):
+        self.assertEqual(self._status(self._visual("Name"), self._visual("Category")), "MISMATCH")
+
+    def test_ungrouped_empty_fields(self):
+        self.assertEqual(self._status(self._visual(group=None)), "MATCH")
+
+    def test_grouped_card_equal_resolved_fields(self):
+        self.assertEqual(
+            self._status(self._visual("Name", visual_type="card"), self._visual("Name")), "MISMATCH")
+
+    def test_grouped_card_empty_fields(self):
+        self.assertEqual(
+            self._status(self._visual(visual_type="card"), self._visual()), "MISMATCH")
+
+    def test_empty_peer_takes_precedence_over_different_peer(self):
+        self.assertEqual(
+            self._status(self._visual("Name"), self._visual(),
+                         same_page_peer=self._visual("Category")), "DEFAULT_UNRESOLVED")
+
+    def test_empty_same_page_peer_takes_precedence_over_different_peer(self):
+        self.assertEqual(
+            self._status(self._visual("Name"), self._visual("Category"),
+                         same_page_peer=self._visual()), "DEFAULT_UNRESOLVED")
+
+
 if __name__ == "__main__":
     unittest.main()
