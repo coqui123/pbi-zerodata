@@ -413,37 +413,9 @@ class _ConjunctParser:
     def additive(self):
         return self.chain(self.primary, "op", "+", "-", "*", "/", "&")
 
-    def record_type(self):
-        if self.take("op", "]"):
-            return True
-        names = set()
-        while self.take("ident") or self.take("qident"):
-            field = self.toks[self.i - 1]
-            name = field.text if field.kind == "ident" else field.value
-            if name in names or not self.take("op", "=") or not self.type_expression():
-                return False
-            names.add(name)
-            if self.take("op", "]"):
-                return True
-            if not self.take("op", ","):
-                break
-        return False
-
     def type_expression(self):
         self.take("ident", "nullable")
-        if self.take("op", "{"):
-            return self.type_expression() and self.take("op", "}")
-        if self.take("op", "("):
-            return self.type_expression() and self.take("op", ")")
-        if self.take("op", "["):
-            return self.record_type()
-        if not self.take("ident", *self.primitive_types):
-            return False
-        if self.tokens[self.i - 1][1] == "table" and self.take("op", "["):
-            return self.record_type()
-        if self.tokens[self.i:self.i + 2] != [("op", "?"), ("op", "?")]:
-            self.take("op", "?")
-        return True
+        return self.take("ident", *self.primitive_types)
 
     def comparison(self):
         if not self.additive():
@@ -458,7 +430,9 @@ class _ConjunctParser:
         if not self.chain(self.comparison, "ident", "and"):
             return False
         while self.take("op", "?"):
-            if not self.take("op", "?") or not self.chain(self.comparison, "ident", "and"):
+            if not self.take("op", "?") or self.toks[self.i - 2].end != self.toks[self.i - 1].start:
+                return False
+            if not self.chain(self.comparison, "ident", "and"):
                 return False
         return True
 
