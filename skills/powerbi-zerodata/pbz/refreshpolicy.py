@@ -189,7 +189,7 @@ def _metadata_value_end(toks, i: int) -> int | None:
     arity = None
     if (kind, text) == ("op", "#"):
         i += 1
-        if i >= len(toks) or toks[i].kind != "ident":
+        if i >= len(toks) or toks[i].kind != "ident" or toks[i - 1].end != toks[i].start:
             return None
         kind, text = toks[i].kind, toks[i].text
         if text in _VALUE_INTRINSICS:
@@ -283,7 +283,11 @@ def _compatible_datetime_param(text: str) -> bool:
         if name in fields:
             return False
         value = field[2:]
-        if _metadata_value_end(value, 0) != len(value):
+        try:
+            end = _metadata_value_end(value, 0)
+        except RecursionError:
+            return False
+        if end != len(value):
             return False
         fields[name] = [(t.kind, t.value if t.kind == "str" else t.text) for t in value]
     return (fields.get("IsParameterQuery") == [("ident", "true")]
@@ -382,6 +386,8 @@ class _ConjunctParser:
         if self.take("op", "{"):
             return self.arguments("}")
         if self.take("op", "#"):
+            if self.i >= len(self.toks) or self.toks[self.i - 1].end != self.toks[self.i].start:
+                return False
             if self.take("ident", *_VALUE_INTRINSICS):
                 return self.tokens[self.i:self.i + 1] != [("op", "(")]
             if not self.take("ident", *_INTRINSIC_ARITIES):
@@ -486,6 +492,8 @@ def _has_range_filter(steps, result, column) -> bool:
         return False
     args = list(_split_top(toks[2:-1], "op", ","))
     if len(args) != 2 or not all(args) or (args[1][0].kind, args[1][0].text) != ("ident", "each"):
+        return False
+    if not _valid_conjunct(args[0]):
         return False
     predicate = _unwrap(args[1][1:])
     # These operators can make a top-level comparison conditional.
