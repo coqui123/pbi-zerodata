@@ -308,5 +308,72 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
         self._assert_existing(ws, project)
 
 
+class RefreshPolicyParameterTests(_RefreshPolicyFixture):
+    _source = 'let\n    Source = #table({"When"}, {})\nin\n    Source\n'
+    _metadata = '[IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]'
+
+    @staticmethod
+    def _param(name, value='#datetime(2024, 1, 1, 0, 0, 0)', meta=_metadata):
+        suffix = f" meta {meta}" if meta is not None else ""
+        return f"expression {name} = {value}{suffix}\n"
+
+    def _refused(self, exprs):
+        ws, project, _ = self._project(self._source, exprs)
+        before = _bytes(ws.mirror)
+        with self.assertRaises(PbzError) as caught:
+            self._set(ws, project)
+        self.assertEqual(caught.exception.code, "UNSUPPORTED")
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_text_range_start_refused(self):
+        start = self._param("RangeStart", '"not a date"', meta=None)
+        self._refused(start + self._param("RangeEnd"))
+
+    def test_datetime_without_meta_refused(self):
+        start = self._param("RangeStart", meta=None)
+        self._refused(start + self._param("RangeEnd"))
+
+    def test_wrong_type_refused(self):
+        meta = self._metadata.replace('Type="DateTime"', 'Type="Date"')
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_not_required_refused(self):
+        meta = self._metadata.replace("IsParameterQueryRequired=true", "IsParameterQueryRequired=false")
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_case_variant_refused(self):
+        self._refused(self._param("rangestart") + self._param("RangeEnd"))
+
+    def test_proper_parameters_reused(self):
+        ws, project, _ = self._project(self._source, PROPER_PARAMS)
+        result = self._set(ws, project)
+        self.assertEqual(result["parameters_created"], [])
+        self.assertEqual(result["filter_step"], "ADDED")
+
+    def test_missing_parameter_created(self):
+        ws, project, _ = self._project(self._source, self._param("RangeStart"))
+        self.assertEqual(self._set(ws, project)["parameters_created"], ["RangeEnd"])
+
+    def test_invalid_datetime_literal_refused(self):
+        start = self._param("RangeStart", "#datetime(2024, 13, 1, 0, 0, 0)")
+        self._refused(start + self._param("RangeEnd"))
+
+    def test_nested_metadata_refused(self):
+        start = self._param("RangeStart", "#datetime(2024,1,1,0,0,0)", meta=f"[Other={self._metadata}]")
+        self._refused(start + self._param("RangeEnd"))
+
+    def test_trailing_operation_refused(self):
+        start = self._param("RangeStart").removesuffix("\n") + " + #duration(1, 0, 0, 0)\n"
+        self._refused(start + self._param("RangeEnd"))
+
+    def test_not_parameter_query_refused(self):
+        meta = self._metadata.replace("IsParameterQuery=true", "IsParameterQuery=false")
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_duplicate_meta_field_refused(self):
+        meta = self._metadata.removesuffix("]") + ', Type="DateTime"]'
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+
 if __name__ == "__main__":
     unittest.main()
