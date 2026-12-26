@@ -217,6 +217,52 @@ def _local_visibility(sig: list, header: str = "") -> list[set[str]]:
     return visible
 
 
+def _extension_names(sig: list) -> set[str]:
+    """Extension column names from column-defining string positions only.
+
+    ADDCOLUMNS/SELECTCOLUMNS name arguments are the odd-indexed ones, ROW and
+    DATATABLE name arguments the even-indexed ones, and SUMMARIZE, GROUPBY, and
+    SUMMARIZECOLUMNS take name/expression pairs starting at their first
+    string-leading argument. Strings anywhere else, including nested calls and
+    DATATABLE data rows inside braces, define nothing.
+    """
+    names = set()
+    stack: list[dict] = []
+    depth = 0
+    for i, t in enumerate(sig):
+        if t.kind == "op" and t.text in ("(", "{"):
+            depth += 1
+            if t.text == "(":
+                prev = sig[i - 1] if i else None
+                fn = prev.text.upper() if prev is not None and prev.kind == "ident" else ""
+                stack.append({"fn": fn, "arg": 0, "depth": depth, "pair_start": None})
+        elif t.kind == "op" and t.text in (")", "}"):
+            depth -= 1
+            while stack and stack[-1]["depth"] > depth:
+                stack.pop()
+        elif t.kind == "op" and t.text == ",":
+            if stack and stack[-1]["depth"] == depth:
+                stack[-1]["arg"] += 1
+        elif t.kind == "str" and stack and stack[-1]["depth"] == depth:
+            prev = sig[i - 1] if i else None
+            if prev is None or prev.kind != "op" or prev.text not in ("(", ","):
+                continue
+            frame = stack[-1]
+            fn, arg = frame["fn"], frame["arg"]
+            if fn in ("ADDCOLUMNS", "SELECTCOLUMNS"):
+                if arg % 2 == 1:
+                    names.add(t.value.lower())
+            elif fn in ("ROW", "DATATABLE"):
+                if arg % 2 == 0:
+                    names.add(t.value.lower())
+            elif fn in ("SUMMARIZE", "GROUPBY", "SUMMARIZECOLUMNS"):
+                if frame["pair_start"] is None and arg >= (0 if fn == "SUMMARIZECOLUMNS" else 1):
+                    frame["pair_start"] = arg
+                if frame["pair_start"] is not None and (arg - frame["pair_start"]) % 2 == 0:
+                    names.add(t.value.lower())
+    return names
+
+
 def _function_header(text: str) -> tuple[str, str]:
     """Split a UDF definition `(a, b: x) => body` into (parameter list, body)."""
     m = re.match(r"\s*\((?P<params>[^()]*)\)\s*=>", text)
@@ -238,7 +284,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
         header, expr = _function_header(expr)
     sig = lexers.significant(lexers.lex_dax(expr, base + original_length - len(expr)))
     local = _local_visibility(sig, header)
-    extension = {t.value.lower() for t in sig if t.kind == "str"}
+    extension = _extension_names(sig)
     out = DaxDeps()
     stack: list[dict] = []   # {"fn", "arg", "row_table"}
     rel_calls: list[dict] = []
