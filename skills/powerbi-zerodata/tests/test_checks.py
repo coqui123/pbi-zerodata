@@ -204,7 +204,9 @@ class NoBlankKeysKeepfiltersTests(unittest.TestCase):
         def fake_query(ws, project, dax, max_rows):
             calls.append(dax)
             return {"columns": ["n", "o"], "rows": [[100, 0]], "truncated": False}
-        with patch.object(synthtest.synth, "build_info", return_value={"profile": "standard"}), \
+        with patch.object(synthtest.synth, "build_info",
+                             return_value={"profile": "standard", "built": dt.datetime.now().isoformat()}), \
+                patch.object(synthtest, "_stale", return_value=False), \
                 patch.object(synthtest.synth, "synth_project", return_value=SimpleNamespace(model_dir="dummy")), \
                 patch.object(synthtest.synth, "fake_dax_tokens", side_effect=lambda m, expr: expr), \
                 patch.object(synthtest.tmdl, "load_model", return_value=model), \
@@ -227,7 +229,9 @@ class NoBlankKeysKeepfiltersTests(unittest.TestCase):
             if "ROW(" in dax:
                 return {"columns": ["n", "o"], "rows": [[100, 5]], "truncated": False}
             return {"columns": ["Region"], "rows": [[""]], "truncated": False}
-        with patch.object(synthtest.synth, "build_info", return_value={"profile": "standard"}), \
+        with patch.object(synthtest.synth, "build_info",
+                             return_value={"profile": "standard", "built": dt.datetime.now().isoformat()}), \
+                patch.object(synthtest, "_stale", return_value=False), \
                 patch.object(synthtest.synth, "synth_project", return_value=SimpleNamespace(model_dir="dummy")), \
                 patch.object(synthtest.synth, "fake_dax_tokens", side_effect=lambda m, expr: expr), \
                 patch.object(synthtest.tmdl, "load_model", return_value=model), \
