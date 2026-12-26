@@ -1733,6 +1733,22 @@ class EngdepsCompletenessTests(unittest.TestCase):
         self.assertEqual(out, self._expected("MATCH", 1, 1, [], [], self.NOTE, exclusions={
             "engine_rows_skipped": 1, "engine_rows_rejected": 2, "engine_edges_filtered": 2, "total": 5}))
 
+    def test_parser_self_edge_is_excluded_like_engine_self_edge(self):
+        # A-engdeps-3: the self-edge exclusion applies to both sides, so a
+        # parser self-edge cannot by itself turn MATCH into DIFF.
+        src = usage.key("measure", "Sales", "Total")
+        dst = usage.key("column", "Sales", "Amount")
+        edges = [SimpleNamespace(src=src, dst=dst, via="dax"),
+                 SimpleNamespace(src=src, dst=src, via="dax")]
+        graph = SimpleNamespace(edges=edges, label=lambda k: k[2])
+        res = {"ok": True, "verb": "deps", "edges": [self.E1], "truncated": False}
+        with patch.object(engdeps.desktop, "require_port", return_value=5555), \
+                patch.object(engdeps, "engine_call", return_value=res), \
+                patch.object(engdeps.usage, "build", return_value=graph):
+            out = engdeps.verify(SimpleNamespace(private="unused"),
+                                 SimpleNamespace(name="Synthetic"))
+        self.assertEqual(out, self._expected("MATCH", 1, 1, [], [], self.NOTE))
+
     def _verify_wide(self, n):
         """n engine-only and n pbz-only edges; counts label() calls per key."""
         amount = usage.key("column", "Sales", "Amount")
