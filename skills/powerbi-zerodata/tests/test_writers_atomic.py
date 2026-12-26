@@ -253,6 +253,12 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_trailing_is_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] is")
 
+    def test_is_numeric_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] is 1")
+
+    def test_as_numeric_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] as 1")
+
     def test_double_equals_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] = = true")
 
