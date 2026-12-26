@@ -541,7 +541,8 @@ TOOLS = [
                "many_to_many": _f("--many-to-many"), "force": ("--force", D(B, "add: allow mismatched types"), "flag"),
                "dry_run": _f("--dry-run")},
          read_only=False),
-    Tool("relationship_paths", "Active filter paths from the filter source to the filtered endpoint. "
+    Tool("relationship_paths", "Active filter paths. 'from' is the filter source table or column reference. "
+                               "'to' is the filtered table or column reference. "
                                "Each active relationship goes from the toColumn table to the fromColumn table. "
                                "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled. "
                                "ONE names the relationships. AMBIGUOUS and NONE return an empty list.",

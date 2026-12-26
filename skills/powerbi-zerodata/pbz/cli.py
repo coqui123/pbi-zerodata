@@ -818,9 +818,11 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                    help="paths follows active relationships from the toColumn table to the fromColumn table. "
                         "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled.")
     p.add_argument("from_col", nargs="?",
-                   help="add/remove/set: many side, 'Table'[Column]; paths: filter source table or column")
+                   help="add: many side in the default many-one case, 'Table'[Column]; "
+                        "remove/set: endpoint column; paths: from is the filter source table or column reference")
     p.add_argument("to_col", nargs="?",
-                   help="add/remove/set: one side, 'Table'[Column]; paths: filtered table or column")
+                   help="add: one side in the default many-one case, 'Table'[Column]; "
+                        "remove/set: endpoint column; paths: to is the filtered table or column reference")
     active = p.add_mutually_exclusive_group()
     active.add_argument("--inactive", action="store_true")
     active.add_argument("--active", action="store_true", help="set: make it active")

@@ -275,7 +275,8 @@ def _active_paths(model, left: str, right: str) -> list[list[str]]:
 def paths(ws, project, left: str, right: str) -> dict:
     """Find active filter paths from the filter source to the filtered endpoint.
 
-    Both endpoints accept a table or column reference. Active relationships
+    `from` is the filter source table or column reference.
+    `to` is the filtered table or column reference. Active relationships
     traverse from the toColumn table to the fromColumn table, with a reverse
     edge for bothDirections. Cardinality-specific semantics are not modeled.
     ONE lists relationship names. AMBIGUOUS and NONE return an empty list.

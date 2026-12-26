@@ -607,6 +607,11 @@ class MoveRelateResidualTests(unittest.TestCase):
             {"verb": "relationship", "action": "paths",
              "from": "Customer", "to": "Sales", "status": "NONE", "relationships": []},
         )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
 
     def test_paths_many_many_single_direction_stays_directed(self):
         self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
@@ -626,19 +631,23 @@ class MoveRelateResidualTests(unittest.TestCase):
     def test_constant_measure_move_is_verified_in_destination(self):
         before = _bytes(self.ws.mirror)
         real_load_model = tmdl.load_model
+        intercepted = False
 
         class ModelWithoutMeasure:
             def measure(self, name):
                 return None
 
         def fake(mdef, texts=None, root=None):
-            if texts is not None and mdef:
+            nonlocal intercepted
+            if texts is not None and mdef == self.mdef:
+                intercepted = True
                 return ModelWithoutMeasure()
-            return real_load_model(mdef, root=root)
+            return real_load_model(mdef, texts=texts, root=root)
 
         with patch.object(move.tmdl, "load_model", side_effect=fake):
             with self.assertRaises(PbzError) as caught:
                 move.move_measure(self.ws, self.project, "Amount", "Destination")
+        self.assertTrue(intercepted)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(_bytes(self.ws.mirror), before)
 
@@ -654,9 +663,17 @@ class MoveRelateResidualTests(unittest.TestCase):
         self._rels("relationship r1\n    isActive: false\n\tisActiveNote: keep\n"
                    "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
                    + neighbor)
-        r1 = next(r for r in tmdl.load_model(self.mdef).relationships if r.name == "r1")
+        model = tmdl.load_model(self.mdef)
+        r1 = next(r for r in model.relationships if r.name == "r1")
+        self.assertEqual((r1.from_table, r1.from_column), ("Sales", "CustomerKey"))
+        self.assertEqual((r1.to_table, r1.to_column), ("Customer", "CustomerKey"))
         self.assertIs(r1.active, True)
-        self.assertIn("\n    isActive: false\n", self._rel_text())
+        node = r1.node
+        doc = model.docs[node.file]
+        start, end = tmdl.block_span(doc, node)
+        line = "    isActive: false\n"
+        line_start = doc.text.index("\n" + line) + 1
+        self.assertTrue(line_start + len(line) <= start or line_start >= end)
 
         out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
                           active=True)
