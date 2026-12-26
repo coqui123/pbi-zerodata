@@ -360,6 +360,15 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
         )
         self._assert_existing(ws, project)
 
+    def test_bogus_hash_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and #bogus()")
+
+    def test_intrinsic_hash_conjunct_existing(self):
+        ws, project, _ = self._filtered_project(
+            f"{self._range_predicate} and [Flag] = #date(2024, 1, 1)", exprs=PROPER_PARAMS
+        )
+        self._assert_existing(ws, project)
+
     def test_downstream_transform_adds_filter(self):
         ws, project, _ = self._filtered_project(
             extra_step='Picked = Table.SelectColumns(Filtered, {"When"})', result="Picked"
@@ -503,6 +512,16 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
     def test_two_literal_metadata_refused(self):
         meta = self._metadata.removesuffix("]") + ", Other=1 2]"
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_bogus_hash_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=#bogus()]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_intrinsic_hash_metadata_accepted(self):
+        meta = self._metadata.removesuffix("]") + ", Other=#date(2024, 1, 1)]"
+        exprs = self._param("RangeStart", meta=meta) + self._param("RangeEnd")
+        ws, project, _ = self._project(self._source, exprs)
+        self.assertEqual(self._set(ws, project)["parameters_created"], [])
 
 
 class RefreshPolicyStepNameTests(_RefreshPolicyFixture):
