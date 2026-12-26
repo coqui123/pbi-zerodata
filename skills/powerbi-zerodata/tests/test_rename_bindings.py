@@ -3366,6 +3366,67 @@ class RenameResidualContainerTests(unittest.TestCase):
     _project = fixtures.ModelingAtomicTests._project
     _column_project = fixtures.ModelingAtomicTests._column_project
 
+    def _column_rename_ops(self, mdef, other_transform=None):
+        sales_path = Path(mdef, 'tables', 'Sales.tmdl')
+        other_path = Path(mdef, 'tables', 'Other.tmdl')
+        reader_path = Path(mdef, 'roles', 'Reader.tmdl')
+        sales = sales_path.read_text().replace('column Amount', 'column Value')
+        sales = sales.replace('SUM(Sales[Amount])', 'SUM(Sales[Value])')
+        other = other_path.read_text().replace('baseColumn: Sales.Amount', 'baseColumn: Sales.Value')
+        if other_transform is not None:
+            other = other_transform(other)
+        reader = reader_path.read_text().replace('columnPermission Amount', 'columnPermission Value', 1)
+        return [
+            ('write', str(sales_path), sales, b''),
+            ('write', str(other_path), other, b''),
+            ('write', str(reader_path), reader, b''),
+        ]
+
+    def test_verify_plan_legitimate_column_ops_pass(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(mdef)
+        rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                            'column', 'Sales', 'Amount', 'Value')
+
+    def test_verify_plan_non_target_binding_corruption_refused(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(
+            mdef, lambda text: text.replace('SUM(Other[Amount])', 'SUM(Other[Value])'),
+        )
+        with self.assertRaises(PbzError) as caught:
+            rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                                'column', 'Sales', 'Amount', 'Value')
+        self.assertEqual(caught.exception.code, 'REFUSED')
+
+    def test_verify_plan_non_target_binding_removal_refused(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(
+            mdef, lambda text: text.replace('SUM(Other[Amount])', '1'),
+        )
+        with self.assertRaises(PbzError) as caught:
+            rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                                'column', 'Sales', 'Amount', 'Value')
+        self.assertEqual(caught.exception.code, 'REFUSED')
+
+    def test_table_rename_parent_identity_retained(self):
+        ws, project, mdef = self._column_project()
+        rename.rename(ws, project, 'table', 'Sales', 'Revenue')
+        revenue = Path(mdef, 'tables', 'Revenue.tmdl').read_text()
+        other = Path(mdef, 'tables', 'Other.tmdl').read_text()
+        self.assertIn('column Amount', revenue)
+        self.assertIn('SUM(Revenue[Amount])', revenue)
+        self.assertIn('baseColumn: Revenue.Amount', other)
+        self.assertIn('SUM(Other[Amount])', other)
+
+    def test_measure_rename_foreign_qualifier_retained(self):
+        ws, project, mdef = self._column_project()
+        other_path = Path(mdef, 'tables', 'Other.tmdl')
+        with other_path.open('a') as other_file:
+            other_file.write('\n\tmeasure Foreign = Other[Keep]\n')
+        rename.rename(ws, project, 'measure', 'Keep', 'Held', table='Sales')
+        self.assertIn('measure Held', Path(mdef, 'tables', 'Sales.tmdl').read_text())
+        self.assertIn('Other[Keep]', other_path.read_text())
+
     def test_query_order_non_string_entries_preserved(self):
         ws, project, mdef = self._project()
         model_path = Path(mdef, 'model.tmdl')
