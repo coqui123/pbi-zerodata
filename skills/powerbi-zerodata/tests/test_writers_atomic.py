@@ -238,6 +238,27 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
             "[When] >= RangeStart and [When] < RangeEnd and [Flag] ="
         )
 
+    def test_parenthesized_incomplete_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and ([Flag] =)")
+
+    def test_empty_parenthesized_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and ()")
+
+    def test_nested_parenthesized_incomplete_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and (([Flag] =))")
+
+    def test_trailing_not_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and not")
+
+    def test_trailing_is_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] is")
+
+    def test_double_equals_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] = = true")
+
+    def test_juxtaposed_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] true")
+
     def test_filter_not_on_result_path_adds_filter(self):
         ws, project, _ = self._filtered_project(result="Source")
         self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
@@ -429,6 +450,14 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
 
     def test_duplicate_meta_field_refused(self):
         meta = self._metadata.removesuffix("]") + ', Type="DateTime"]'
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_nested_duplicate_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=[X=1, X=2]]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_nested_quoted_duplicate_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ', Other=[X=1, #"X"=2]]'
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
     def test_incomplete_extra_metadata_refused(self):
