@@ -16,7 +16,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import cli, common, filters, move, props, rename, tmdl, unused  # noqa: E402
+from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 SALES = "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n\tmeasure Amount = 1\n\n"
@@ -472,6 +472,61 @@ class EditRefusalTests(unittest.TestCase):
         args = parser.parse_args(["relationship", "set", "'A'[A]", "'B'[B]", "--active", "--single"])
         self.assertTrue(args.active)
         self.assertTrue(args.single)
+
+
+class MoveRelateResidualTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=SKILL)
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        self.ws = common.Workspace(root)
+        self.ws.private = os.path.join(root, "private")
+        os.makedirs(self.ws.private)
+        _write(os.path.join(root, "Mini.pbip"), "{}")
+        self.project = common.Project(self.ws, "Mini")
+        self.mdef = os.path.join(self.project.mirror_model, "definition")
+        tables = os.path.join(self.mdef, "tables")
+        _write(os.path.join(tables, "Sales.tmdl"),
+               "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n"
+               "\tcolumn CustomerKey\n\t\tdataType: int64\n\n\tmeasure Amount = 1\n\n")
+        _write(os.path.join(tables, "Customer.tmdl"),
+               "table Customer\n\n\tcolumn CustomerKey\n\t\tdataType: int64\n")
+        _write(os.path.join(tables, "Destination.tmdl"),
+               "table Destination\n\n\tcolumn Note\n\t\tdataType: string\n")
+        _write(os.path.join(self.mdef, "model.tmdl"), MODEL + "ref table Customer\nref table Destination\n")
+        _write(os.path.join(self.mdef, "database.tmdl"), DATABASE)
+        _write(os.path.join(self.project.mirror_report, "definition", "report.json"), "{}\n")
+
+    def _rels(self, text):
+        _write(os.path.join(self.mdef, "relationships.tmdl"), text)
+
+    def _rel_text(self):
+        return common.read_checked(os.path.join(self.mdef, "relationships.tmdl"),
+                                   root=self.ws.mirror).decode("utf-8")
+
+    def test_constant_measure_move_is_verified_in_destination(self):
+        before = _bytes(self.ws.mirror)
+        real_load_model = tmdl.load_model
+
+        class ModelWithoutMeasure:
+            def measure(self, name):
+                return None
+
+        def fake(mdef, texts=None, root=None):
+            if texts is not None and mdef:
+                return ModelWithoutMeasure()
+            return real_load_model(mdef, root=root)
+
+        with patch.object(move.tmdl, "load_model", side_effect=fake):
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(self.ws, self.project, "Amount", "Destination")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_constant_measure_move_still_works(self):
+        out = move.move_measure(self.ws, self.project, "Amount", "Destination")
+        self.assertEqual(out["to"], "Destination")
+        self.assertEqual(tmdl.load_model(self.mdef).measure("Amount").table, "Destination")
 
 
 if __name__ == "__main__":
