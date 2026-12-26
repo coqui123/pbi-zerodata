@@ -395,6 +395,13 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
         start = self._param("RangeStart", "#datetime(2024,1,1,0,0,0)", meta=f"[Other={self._metadata}]")
         self._refused(start + self._param("RangeEnd"))
 
+    def test_let_scoped_metadata_refused(self):
+        meta = (
+            '[Other = let x = 1, IsParameterQuery = true, Type = "DateTime", '
+            'IsParameterQueryRequired = true, z = 1 in z]'
+        )
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
     def test_trailing_operation_refused(self):
         start = self._param("RangeStart").removesuffix("\n") + " + #duration(1, 0, 0, 0)\n"
         self._refused(start + self._param("RangeEnd"))
