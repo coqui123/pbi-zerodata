@@ -400,7 +400,9 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
                     base = [v for v in pool if isinstance(v, int)]
                     vals = (base + [i for i in range(1, 10 * n) if i not in base])[:n]
                 elif dtp.startswith("date"):
-                    vals = [(lo + dt.timedelta(days=i % (span + 1))).isoformat() for i in range(n)]
+                    # Unique keys win over the calendar span: past span + 1 rows the
+                    # dates extend beyond hi instead of repeating.
+                    vals = [(lo + dt.timedelta(days=i)).isoformat() for i in range(n)]
                 else:
                     vals = [f"{c.name} {i}" for i in range(1, n + 1)]
                 vals += [vals[i % len(vals)] for i in range(n - len(vals))]
