@@ -505,6 +505,46 @@ class MoveRelateResidualTests(unittest.TestCase):
         return common.read_checked(os.path.join(self.mdef, "relationships.tmdl"),
                                    root=self.ws.mirror).decode("utf-8")
 
+    def _duplicate_endpoint_relationships(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\n"
+                   "relationship r2\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\tisActive: false\n")
+
+    def test_remove_duplicate_relationships_is_ambiguous(self):
+        self._duplicate_endpoint_relationships()
+        before = _bytes(self.ws.mirror)
+
+        with self.assertRaises(PbzError) as caught:
+            relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+
+        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_set_duplicate_relationships_is_ambiguous(self):
+        self._duplicate_endpoint_relationships()
+        before = _bytes(self.ws.mirror)
+
+        with self.assertRaises(PbzError) as caught:
+            relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                        active=False)
+
+        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_single_relationship_remove_and_set_still_work(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n")
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          active=False)
+        self.assertEqual(out["action"], "updated")
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].active, False)
+
+        out = relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        self.assertEqual(out["action"], "removed")
+        self.assertNotIn("relationship r1", self._rel_text())
+
     def test_paths_single_direction_is_directed(self):
         self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
                    "\ttoColumn: Customer.CustomerKey\n")
