@@ -170,6 +170,57 @@ def _split_top(toks, kind, text):
     yield toks[start:]
 
 
+def _metadata_value_end(toks, i: int) -> int | None:
+    """Return the index after one metadata primary, or None on invalid syntax."""
+    if i >= len(toks):
+        return None
+    kind, text = toks[i].kind, toks[i].text
+    if kind in {"num", "str"} or (kind == "ident" and text in {"true", "false", "null"}):
+        return i + 1
+    if kind == "bracket" and not toks[i].value:
+        return i + 1  # The lexer can fold a whitespace-only empty record.
+    if kind == "op" and text in {"+", "-"}:
+        return i + 2 if i + 1 < len(toks) and toks[i + 1].kind == "num" else None
+    if (kind, text) == ("op", "#"):
+        i += 1
+        if i >= len(toks) or toks[i].kind != "ident":
+            return None
+        kind, text = toks[i].kind, toks[i].text
+    if kind == "ident":
+        if text in {"and", "as", "each", "else", "error", "false", "if", "in", "is", "let",
+                    "meta", "not", "null", "or", "otherwise", "section", "shared", "then", "true",
+                    "try", "type"}:
+            return None
+        i += 1
+        if i >= len(toks) or (toks[i].kind, toks[i].text) != ("op", "("):
+            return None
+        opener = "call"
+    elif kind == "op" and text in {"{", "[", "("}:
+        opener = text
+    else:
+        return None
+
+    closer = {"{": "}", "[": "]", "(": ")", "call": ")"}[opener]
+    i += 1
+    if opener != "(" and i < len(toks) and (toks[i].kind, toks[i].text) == ("op", closer):
+        return i + 1
+    while i < len(toks):
+        if opener == "[":
+            if (i + 1 >= len(toks) or toks[i].kind not in {"ident", "qident"}
+                    or (toks[i + 1].kind, toks[i + 1].text) != ("op", "=")):
+                return None
+            i += 2
+        end = _metadata_value_end(toks, i)
+        if end is None or end >= len(toks) or toks[end].kind != "op":
+            return None
+        if toks[end].text == closer:
+            return end + 1
+        if opener == "(" or toks[end].text != ",":
+            return None
+        i = end + 1
+    return None
+
+
 def _compatible_datetime_param(text: str) -> bool:
     toks = lexers.significant(lexers.lex_m(text))
     shape = [(t.kind, t.text) for t in toks]
@@ -212,13 +263,7 @@ def _compatible_datetime_param(text: str) -> bool:
         if name in fields:
             return False
         value = field[2:]
-        if ((value[0].kind == "op" and value[0].text not in {"[", "{", "(", "#"})
-                or (value[-1].kind == "op" and value[-1].text not in {"]", "}", ")"})):
-            return False
-        if any(depth == 0 and (
-                (t.kind == "op" and t.text in {"+", "-", "*", "/", "&", "=", "<>", "<", ">", "<=", ">="})
-                or (t.kind == "ident" and t.text in {"and", "or", "as", "is", "meta"}))
-                for t, depth in zip(value, _depths(value))):
+        if _metadata_value_end(value, 0) != len(value):
             return False
         fields[name] = [(t.kind, t.value if t.kind == "str" else t.text) for t in value]
     return (fields.get("IsParameterQuery") == [("ident", "true")]
@@ -269,7 +314,13 @@ def _has_range_filter(steps, result, column) -> bool:
             (t.kind == "ident" and t.text in {"or", "if", "then", "else", "try", "otherwise", "let", "in", "each", "error"})
             or (t.kind == "op" and t.text in {"=>", "?"})) for t, depth in zip(predicate, _depths(predicate))):
         return False
-    bounds = {_range_bound(_unwrap(part), column) for part in _split_top(predicate, "ident", "and")}
+    bounds = set()
+    for part in _split_top(predicate, "ident", "and"):
+        if (not part
+                or (part[0].kind == "op" and part[0].text not in {"(", "[", "{"})
+                or (part[-1].kind == "op" and part[-1].text not in {")", "]", "}"})):
+            return False
+        bounds.add(_range_bound(_unwrap(part), column))
     return {"RangeStart", "RangeEnd"} <= bounds
 
 
