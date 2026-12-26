@@ -363,6 +363,14 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_bogus_hash_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and #bogus()")
 
+    def test_missing_intrinsic_args_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] = #date()")
+
+    def test_excess_intrinsic_args_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and [Flag] = #date(2024, 1, 1, 1)"
+        )
+
     def test_intrinsic_hash_conjunct_existing(self):
         ws, project, _ = self._filtered_project(
             f"{self._range_predicate} and [Flag] = #date(2024, 1, 1)", exprs=PROPER_PARAMS
@@ -515,6 +523,14 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
 
     def test_bogus_hash_metadata_refused(self):
         meta = self._metadata.removesuffix("]") + ", Other=#bogus()]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_missing_intrinsic_args_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=#date()]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_excess_intrinsic_args_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=#date(2024, 1, 1, 1)]"
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
     def test_intrinsic_hash_metadata_accepted(self):
