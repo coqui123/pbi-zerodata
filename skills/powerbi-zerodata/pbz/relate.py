@@ -127,6 +127,25 @@ def add(ws, project, from_ref: str, to_ref: str, inactive: bool = False, both: b
     return _apply(path, bom, new, dry_run, out, _mirror_rel(ws, path))
 
 
+def _edit_region(model, rel, text: str) -> tuple[int, int]:
+    node = rel.node
+    start, end = tmdl.block_span(model.docs[node.file], node)
+    limit = min((r.node.block_start for r in model.relationships
+                 if r is not rel and r.node is not None and r.node.file == node.file
+                 and r.node.block_start > start), default=len(text))
+    end = min(end, limit)
+    offset = end
+    for line in text[end:limit].splitlines(keepends=True):
+        offset += len(line)
+        if not line.strip():
+            continue
+        if not re.match(r"^[ \t]+\S", line):
+            break
+        end = offset
+    trailing = re.search(r"(?m)^(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*\Z", text[start:end])
+    return start, start + trailing.start() if trailing else end
+
+
 def remove(ws, project, from_ref: str, to_ref: str, dry_run: bool = False) -> dict:
     mdef, model = _model(project)
     a, b = _col(model, from_ref), _col(model, to_ref)
@@ -135,7 +154,11 @@ def remove(ws, project, from_ref: str, to_ref: str, dry_run: bool = False) -> di
         raise PbzError("NOT_FOUND", "no relationship between these columns")
     r = hits[0]
     doc = model.docs[r.node.file]
-    s, e = tmdl.block_span(doc, r.node)
+    s, e = _edit_region(model, r, doc.text)
+    # Remove separator lines that the parser included in the original span.
+    if e < r.node.block_end:
+        blanks = re.match(r"(?:[^\S\r\n]*\r?\n)*(?:[^\S\r\n]+\Z)?", doc.text[e:r.node.block_end])
+        e += blanks.end()
     path = os.path.join(mdef, *r.node.file.split("/"))
     _t, bom = mirror.read_mirror_text(path, root=ws.mirror)
     out = {"verb": "relationship", "action": "removed", "relationship": f"{a.table}[{a.name}] -> {b.table}[{b.name}]",
@@ -154,24 +177,32 @@ def set_(ws, project, from_ref: str, to_ref: str, active: bool | None = None, bo
     if active and not r.active and _active_path(model, r.from_table, r.to_table, skip=r):
         raise PbzError("AMBIGUOUS_PATH", "activating it would create a second active path between the tables")
     doc = model.docs[r.node.file]
-    s, e = tmdl.block_span(doc, r.node)
+    s, e = _edit_region(model, r, doc.text)
     block = doc.text[s:e]
 
-    def drop(prop, blk):
-        return re.sub(rf"(?m)^\t{prop}\s*:.*\r?\n", "", blk)
-
     edits_block = block
-    if active is True:
-        edits_block = drop("isActive", edits_block)
-    if both is False:
-        edits_block = drop("crossFilteringBehavior", edits_block)
+    insertions = []
+    for prop, option, enabled, disabled, insert_when in (
+        ("isActive", active, "true", "false", False),
+        ("crossFilteringBehavior", both, "bothDirections", "singleDirection", True),
+    ):
+        if option is None:
+            continue
+        value = enabled if option else disabled
+        direct = re.compile(rf"(?m)^(?:\t| +){prop}[ \t]*:.*(?:\r?\n|$)")
+        matches = direct.findall(edits_block)
+        if (len(matches) == 1 and matches[0].startswith("\t")
+                and matches[0].partition(":")[2].strip() == value):
+            continue
+        edits_block = direct.sub("", edits_block)
+        if option is insert_when:
+            insertions.append((prop, value))
     sub = tmdl.parse(doc.path, edits_block)
     node = next((n for n in sub.nodes if n.kind == "relationship"), None)
     eds = []
-    if active is False and node is not None:
-        eds += tmdl.prop_edit(sub, node, "isActive", "false")
-    if both is True and node is not None:
-        eds += tmdl.prop_edit(sub, node, "crossFilteringBehavior", "bothDirections")
+    if node is not None:
+        for prop, value in insertions:
+            eds += tmdl.prop_edit(sub, node, prop, value)
     edits_block = apply_edits(edits_block, sorted(eds)) if eds else edits_block
     if edits_block == block:
         return {"verb": "relationship", "action": "unchanged",
