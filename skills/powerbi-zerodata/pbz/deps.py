@@ -136,6 +136,87 @@ def _vars_and_params(sig: list, header: str = "") -> set[str]:
     return names
 
 
+def _local_visibility(sig: list, header: str = "") -> list[set[str]]:
+    """Per-token VAR names in scope, plus UDF header parameters for the whole body.
+
+    A VAR name is visible in later initializers of its block and in the block's
+    RETURN expression, never in its own initializer, before the block, or after
+    the block closes at a same-depth comma, a closing delimiter, or an outer
+    VAR/RETURN following an unparenthesized nested block. A block whose
+    initializer ends without a same-block VAR or RETURN never makes its pending
+    name visible, so references are retained rather than suppressed.
+    """
+    params = {m.group(1).lower()
+              for m in re.finditer(r"([A-Za-z_][\w.]*)\s*(?::[^,()]*)?(?=[,)])", header)}
+    intervals: list[tuple[str, int, int]] = []
+    frames: list[dict] = []
+
+    def close_frame(end: int) -> None:
+        frame = frames.pop()
+        for name, visible_from in frame["names"]:
+            intervals.append((name, visible_from, end))
+
+    depth = 0
+    i, n = 0, len(sig)
+    while i < n:
+        t = sig[i]
+        if t.kind == "op" and t.text in ("(", "{"):
+            depth += 1
+        elif t.kind == "op" and t.text in (")", "}"):
+            depth -= 1
+            while frames and frames[-1]["depth"] > depth:
+                close_frame(i)
+        elif t.kind == "op" and t.text == ",":
+            while frames and frames[-1]["depth"] >= depth:
+                close_frame(i)
+        elif (t.kind == "ident" and t.text.upper() == "VAR" and i + 2 < n
+              and sig[i + 1].kind == "ident" and sig[i + 2].kind == "op" and sig[i + 2].text == "="):
+            name = sig[i + 1].text.lower()
+            intervals.append((name, i + 1, i + 2))  # the declaration name itself
+            while True:
+                if not frames or depth > frames[-1]["depth"]:
+                    frames.append({"depth": depth, "phase": "init", "pending": name,
+                                   "init_start": i + 3, "return_start": -1, "names": []})
+                    break
+                top = frames[-1]
+                if depth < top["depth"]:
+                    close_frame(i)
+                    continue
+                if top["phase"] == "init" and i == top["init_start"]:
+                    frames.append({"depth": depth, "phase": "init", "pending": name,
+                                   "init_start": i + 3, "return_start": -1, "names": []})
+                    break
+                if top["phase"] == "init":
+                    top["names"].append((top["pending"], i))
+                    top["pending"] = name
+                    top["init_start"] = i + 3
+                    break
+                if i == top["return_start"] + 1:
+                    frames.append({"depth": depth, "phase": "init", "pending": name,
+                                   "init_start": i + 3, "return_start": -1, "names": []})
+                    break
+                close_frame(i)
+            i += 2
+        elif (t.kind == "ident" and t.text.upper() == "RETURN"
+              and not (i + 1 < n and sig[i + 1].kind == "bracket" and sig[i + 1].start == t.end)):
+            while frames and frames[-1]["depth"] == depth and frames[-1]["phase"] == "return":
+                close_frame(i)
+            if frames and frames[-1]["depth"] == depth and frames[-1]["phase"] == "init":
+                top = frames[-1]
+                top["names"].append((top["pending"], i))
+                top["pending"] = None
+                top["phase"] = "return"
+                top["return_start"] = i
+        i += 1
+    while frames:
+        close_frame(n)
+    visible = [set(params) for _ in sig]
+    for name, start, end in intervals:
+        for j in range(start, end):
+            visible[j].add(name)
+    return visible
+
+
 def _function_header(text: str) -> tuple[str, str]:
     """Split a UDF definition `(a, b: x) => body` into (parameter list, body)."""
     m = re.match(r"\s*\((?P<params>[^()]*)\)\s*=>", text)
@@ -156,7 +237,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
     if function:
         header, expr = _function_header(expr)
     sig = lexers.significant(lexers.lex_dax(expr, base + original_length - len(expr)))
-    local = _vars_and_params(sig, header)
+    local = _local_visibility(sig, header)
     extension = {t.value.lower() for t in sig if t.kind == "str"}
     out = DaxDeps()
     stack: list[dict] = []   # {"fn", "arg", "row_table"}
@@ -320,9 +401,9 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
         elif t.kind == "op" and t.text == "," and stack:
             stack[-1]["arg"] += 1
         elif t.kind in ("table", "ident") and nxt is not None and nxt.kind == "bracket" and (
-                t.kind == "table" or t.text.lower() in local or res.table(t.text)):
+                t.kind == "table" or t.text.lower() in local[i] or res.table(t.text)):
             qual = t.value if t.kind == "table" else t.text
-            if t.kind == "ident" and qual.lower() in local:
+            if t.kind == "ident" and qual.lower() in local[i]:
                 add(Ref("extension", qual, nxt.value), i)   # VAR table column: t[Hours]
             else:
                 tab = res.table(qual)
@@ -475,7 +556,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                     add(Ref("function", "", res.functions[low]), i)
             elif low == "dt" and nxt is not None and nxt.kind == "str" and nxt.start == t.end:
                 pass  # dt"2026-01-31" date literal
-            elif low not in local and res.table(t.text):
+            elif low not in local[i] and res.table(t.text):
                 tab = res.table(t.text)
                 add(Ref("table", tab, tab), i)
         i += 1
