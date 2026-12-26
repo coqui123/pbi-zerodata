@@ -144,6 +144,8 @@ def run(ws, project, spec, mode="static"):
             control.identifier(case[name])
         if "target" in case:
             control.identifier(case["target"])
+        elif case["action"] in {"navigate", "drillthrough"}:
+            raise PbzError("BAD_REQUEST", "target is required for navigate and drillthrough cases")
     digest = _spec_digest(data)
     if mode == "native":
         return {"verb": "interactions", "contract": 2, "status": "UNSUPPORTED", "coverage": "NONE",
