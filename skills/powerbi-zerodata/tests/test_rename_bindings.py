@@ -3449,6 +3449,25 @@ class RenameResidualContainerTests(unittest.TestCase):
                 rename._refuse_file_collision(mdef, 'tables/Sales.tmdl', 'Revenue')
             self.assertEqual(caught.exception.code, 'NAME_TAKEN')
 
+    def test_file_collision_case_only_destination_sibling_refused(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mdef = Path(temp_dir)
+            tables = mdef / 'tables'
+            tables.mkdir()
+            (tables / 'Sales.tmdl').touch()
+            self.assertIsNone(rename._refuse_file_collision(mdef, 'tables/Sales.tmdl', 'SALES'))
+
+            try:
+                (tables / 'SALES.tmdl').touch(exist_ok=False)
+            except FileExistsError:
+                self.skipTest('Filesystem does not support case-distinct siblings')
+
+            for new in ('SALES', 'sales'):
+                with self.subTest(new=new):
+                    with self.assertRaises(PbzError) as caught:
+                        rename._refuse_file_collision(mdef, 'tables/Sales.tmdl', new)
+                    self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
     def test_file_collision_guards(self):
         cases = (
             ('no sibling', 'Sales.tmdl', 'Revenue', None),

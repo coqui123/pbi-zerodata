@@ -2158,15 +2158,13 @@ def _safe_file(name: str) -> str:
 
 
 def _refuse_file_collision(mdef: str, table_file: str, new: str) -> None:
-    """Refuse an occupied destination using Windows path identity on every host."""
-    src = os.path.join(mdef, *table_file.split("/"))
+    """Refuse collisions by comparing file names case-insensitively via ntpath.normcase on every host."""
+    src_name = os.path.basename(table_file)
     dest = os.path.join(mdef, *table_file.split("/")[:-1], _safe_file(new) + ".tmdl")
-    if ntpath.normcase(os.path.abspath(dest)) == ntpath.normcase(os.path.abspath(src)):
-        return
     try:
         entries = os.listdir(os.path.dirname(dest))
     except FileNotFoundError:
         entries = []
     dest_name = ntpath.normcase(os.path.basename(dest))
-    if any(ntpath.normcase(entry) == dest_name for entry in entries):
+    if any(ntpath.normcase(entry) == dest_name and entry != src_name for entry in entries):
         raise PbzError("NAME_TAKEN", new)
