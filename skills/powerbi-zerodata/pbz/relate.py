@@ -116,7 +116,10 @@ def plan_add(model, text: str, from_ref: str, to_ref: str, inactive: bool = Fals
                  "checks": {"types_match": a.data_type.lower() == b.data_type.lower(), "active": not inactive,
                             "cross_filter": "both" if both else "single",
                             "cardinality": "many-many" if many_to_many else "many-one"},
-                 "verify": f"pbz check: unique on {b.table}[{b.name}], no_orphans from {a.table}[{a.name}] (Desktop open)"}
+                 "verify": (
+                     f"pbz check: no_orphans from {a.table}[{a.name}]; destination uniqueness not required for many-many (Desktop open)"
+                     if many_to_many else
+                     f"pbz check: unique on {b.table}[{b.name}], no_orphans from {a.table}[{a.name}] (Desktop open)")}
 
 
 def _mirror_rel(ws, path: str) -> str:
