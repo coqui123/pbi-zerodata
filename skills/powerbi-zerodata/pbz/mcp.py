@@ -543,8 +543,9 @@ TOOLS = [
          read_only=False),
     Tool("relationship_paths", "Active filter paths. 'from' is the filter source table or column reference. "
                                "'to' is the filtered table or column reference. "
-                               "Each active relationship goes from the toColumn table to the fromColumn table. "
-                               "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled. "
+                               "For paths, active relationships traverse from the toColumn table to the fromColumn table, "
+                               "with the reverse edge added when bothDirections is represented. "
+                               "In this traversal, cardinality-specific semantics are not modeled. "
                                "ONE names the relationships. AMBIGUOUS and NONE return an empty list.",
          ["relationship", "paths"],
          pos=[("left", D(S, "filter source table or column ref"), True),

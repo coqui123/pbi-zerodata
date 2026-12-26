@@ -511,6 +511,17 @@ class MoveRelateResidualTests(unittest.TestCase):
                    "relationship r2\n\tfromColumn: Sales.CustomerKey\n"
                    "\ttoColumn: Customer.CustomerKey\n\tisActive: false\n")
 
+    def test_remove_canonical_block_exact_remaining_bytes(self):
+        r1 = ("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+              "\ttoColumn: Customer.CustomerKey\n")
+        r2 = ("relationship r2\n\tfromColumn: Sales.Region\n"
+              "\ttoColumn: Destination.Note\n")
+        self._rels(r1 + "\n" + r2)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+
+        self.assertEqual(self._rel_text(), r2)
+
     def test_remove_duplicate_relationships_is_ambiguous(self):
         self._duplicate_endpoint_relationships()
         before = _bytes(self.ws.mirror)

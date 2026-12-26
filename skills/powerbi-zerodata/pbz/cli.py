@@ -815,8 +815,11 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                    help="add: the model's name in the service, if it differs from the project name")
     p = sub.add_parser("relationship", help="add, remove or change a relationship, or list active filter paths")
     p.add_argument("action", choices=["add", "remove", "set", "paths"],
-                   help="paths follows active relationships from the toColumn table to the fromColumn table. "
-                        "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled.")
+                   help="For paths, active relationships traverse from the toColumn table to the fromColumn table, "
+                        "with the reverse edge added when bothDirections is represented. "
+                        "In this traversal, cardinality-specific semantics are not modeled. "
+                        "'from' is the filter source table or column reference. "
+                        "'to' is the filtered table or column reference.")
     p.add_argument("from_col", nargs="?",
                    help="add: many side in the default many-one case, 'Table'[Column]; "
                         "remove/set: endpoint column; paths: from is the filter source table or column reference")
