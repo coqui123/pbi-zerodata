@@ -42,6 +42,18 @@ def _find(model, a, b):
             if {(r.from_table.lower(), r.from_column.lower()), (r.to_table.lower(), r.to_column.lower())} == ends]
 
 
+def _one(model, a, b):
+    hits = _find(model, a, b)
+    if not hits:
+        raise PbzError("NOT_FOUND", "no relationship between these columns")
+    if len(hits) > 1:
+        files = ", ".join(sorted({r.node.file for r in hits}))
+        pair = f"{a.table}[{a.name}] -> {b.table}[{b.name}]"
+        raise PbzError("AMBIGUOUS", f"found {len(hits)} relationships for {pair} in {files}. "
+                       f"Remove the duplicate relationship block(s) by hand from {files}, then retry.")
+    return hits[0]
+
+
 def _active_path(model, t1: str, t2: str, skip=None) -> bool:
     """Check active relationship connectivity for the ambiguity guard.
 
@@ -152,10 +164,7 @@ def _edit_region(model, rel, text: str) -> tuple[int, int]:
 def remove(ws, project, from_ref: str, to_ref: str, dry_run: bool = False) -> dict:
     mdef, model = _model(project)
     a, b = _col(model, from_ref), _col(model, to_ref)
-    hits = _find(model, a, b)
-    if not hits:
-        raise PbzError("NOT_FOUND", "no relationship between these columns")
-    r = hits[0]
+    r = _one(model, a, b)
     doc = model.docs[r.node.file]
     s, e = _edit_region(model, r, doc.text)
     # Remove separator lines that the parser included in the original span.
@@ -173,10 +182,7 @@ def set_(ws, project, from_ref: str, to_ref: str, active: bool | None = None, bo
          dry_run: bool = False) -> dict:
     mdef, model = _model(project)
     a, b = _col(model, from_ref), _col(model, to_ref)
-    hits = _find(model, a, b)
-    if not hits:
-        raise PbzError("NOT_FOUND", "no relationship between these columns")
-    r = hits[0]
+    r = _one(model, a, b)
     if active and not r.active and _active_path(model, r.from_table, r.to_table, skip=r):
         raise PbzError("AMBIGUOUS_PATH", "activating it would create a second active path between the tables")
     doc = model.docs[r.node.file]
