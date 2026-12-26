@@ -252,7 +252,7 @@ def _has_range_filter(steps, result, column) -> bool:
     # These operators can make a top-level comparison conditional.
     if any(depth == 0 and (
             (t.kind == "ident" and t.text in {"or", "if", "then", "else", "try", "otherwise", "let", "in"})
-            or (t.kind, t.text) == ("op", "=>")) for t, depth in zip(predicate, _depths(predicate))):
+            or (t.kind == "op" and t.text in {"=>", "?"})) for t, depth in zip(predicate, _depths(predicate))):
         return False
     bounds = {_range_bound(_unwrap(part), column) for part in _split_top(predicate, "ident", "and")}
     return {"RangeStart", "RangeEnd"} <= bounds
@@ -285,6 +285,8 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
     for name, _ in steps:
         if name in ("RangeStart", "RangeEnd"):
             raise PbzError("UNSUPPORTED", f"{name} is a local query binding that shadows the refresh parameter")
+        if name == "Table.SelectRows" or (dcol is not None and name == "List.Max"):
+            raise PbzError("UNSUPPORTED", f"{name} is a local query binding that shadows the built-in function")
     made, expr = _params(mdef, model)
     taken = {name for name, _ in steps}
     # 1) filter step in the partition query
