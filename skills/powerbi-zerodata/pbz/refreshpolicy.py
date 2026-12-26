@@ -297,7 +297,7 @@ def _range_bound(toks, column):
 
 class _ConjunctParser:
     keywords = {"let", "in", "if", "then", "else", "try", "otherwise", "each",
-                "error", "meta", "and", "or", "not", "is", "as"}
+                "error", "meta", "and", "or", "not", "is", "as", "section", "shared", "type"}
     primitive_types = {"logical", "number", "text", "date", "datetime", "datetimezone",
                        "time", "duration", "binary", "table", "record", "list",
                        "function", "any", "none"}
@@ -402,8 +402,7 @@ class _ConjunctParser:
         return False
 
     def type_expression(self):
-        if self.take("ident", "nullable"):
-            return self.type_expression()
+        self.take("ident", "nullable")
         if self.take("op", "{"):
             return self.type_expression() and self.take("op", "}")
         if self.take("op", "("):
