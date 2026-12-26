@@ -158,5 +158,155 @@ class WritersAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
 
+PROPER_PARAMS = (
+    'expression RangeStart = #datetime(2024, 1, 1, 0, 0, 0) '
+    'meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]\n\n'
+    'expression RangeEnd = #datetime(2024, 2, 1, 0, 0, 0) '
+    'meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]\n'
+)
+
+
+class _RefreshPolicyFixture(unittest.TestCase):
+    def _project(self, src, exprs=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = common.Workspace(tmp.name)
+        _write(os.path.join(tmp.name, "Mini.pbip"), "{}")
+        project = common.Project(ws, "Mini")
+        mdef = Path(project.mirror_model) / "definition"
+        _write(mdef / "model.tmdl", "model Model\n\tculture: en-US\n\nref table Sales\n")
+        _write(mdef / "database.tmdl", "database\n\tcompatibilityLevel: 1400\n")
+        _write(mdef / "tables" / "Sales.tmdl",
+               "table Sales\n"
+               "\tcolumn When\n\t\tdataType: dateTime\n\t\tsourceColumn: When\n"
+               "\tpartition Sales = m\n\t\tmode: import\n\t\tsource =\n"
+               + "".join(f"\t\t\t\t{line}\n" for line in src.splitlines()))
+        if exprs is not None:
+            _write(mdef / "expressions.tmdl", exprs)
+        return ws, project, mdef
+
+    def _sales_text(self, mdef):
+        return (mdef / "tables" / "Sales.tmdl").read_text(encoding="utf-8")
+
+    def _set(self, ws, project, **kw):
+        return refreshpolicy.set_policy(ws, project, "Sales", "When", 1, "year", 1, "month", **kw)
+
+
+class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
+    _source = 'let\n    Source = #table({"When"}, {}),\n'
+    _range_predicate = "[When] >= RangeStart and [When] < RangeEnd"
+
+    def _filtered_project(self, predicate=_range_predicate, *, extra_step=None,
+                          result="Filtered", exprs=None):
+        src = self._source + f"    Filtered = Table.SelectRows(Source, each {predicate})"
+        if extra_step is not None:
+            src += f",\n    {extra_step}"
+        return self._project(src + f"\nin\n    {result}\n", exprs)
+
+    def _assert_predicate_adds_filter(self, predicate):
+        ws, project, _ = self._filtered_project(predicate)
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+
+    def _assert_existing(self, ws, project):
+        result = self._set(ws, project)
+        self.assertEqual(result["filter_step"], "EXISTING")
+        self.assertEqual(result["parameters_created"], [])
+
+    def test_names_present_without_filter_adds_filter(self):
+        ws, project, mdef = self._project(
+            self._source + "    Note = RangeStart,\n    Other = RangeEnd\nin\n    Source\n"
+        )
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+        self.assertIn(self._range_predicate, self._sales_text(mdef))
+
+    def test_proper_existing_filter_is_existing(self):
+        ws, project, mdef = self._filtered_project(exprs=PROPER_PARAMS)
+        self._assert_existing(ws, project)
+        self.assertEqual(self._sales_text(mdef).count("Table.SelectRows"), 2)
+
+    def test_filter_on_other_column_adds_filter(self):
+        self._assert_predicate_adds_filter("[Other] >= RangeStart and [Other] < RangeEnd")
+
+    def test_filter_not_on_result_path_adds_filter(self):
+        ws, project, _ = self._filtered_project(result="Source")
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+
+    def test_local_range_binding_refused(self):
+        ws, project, _ = self._project(
+            self._source
+            + "    RangeStart = #datetime(2024,1,1,0,0,0),\n"
+            "    RangeEnd = #datetime(2024,2,1,0,0,0)\nin\n    Source\n"
+        )
+        before = _bytes(ws.mirror)
+        with self.assertRaises(PbzError) as caught:
+            self._set(ws, project)
+        self.assertEqual(caught.exception.code, "UNSUPPORTED")
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_reversed_conjuncts_and_orientation_existing(self):
+        ws, project, _ = self._filtered_project(
+            "RangeEnd > [When] and RangeStart <= [When]", exprs=PROPER_PARAMS
+        )
+        self._assert_existing(ws, project)
+
+    def test_disjunctive_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter("[When] >= RangeStart or [When] < RangeEnd")
+
+    def test_or_bypass_adds_filter(self):
+        self._assert_predicate_adds_filter(f"({self._range_predicate}) or [Override] = true")
+
+    def test_negated_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(f"not ({self._range_predicate})")
+
+    def test_recombined_result_adds_filter(self):
+        ws, project, _ = self._filtered_project(
+            extra_step="Combined = Table.Combine({Filtered, Source})", result="Combined"
+        )
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+
+    def test_alias_chain_existing(self):
+        ws, project, _ = self._filtered_project(
+            extra_step="Result = Filtered", result="Result", exprs=PROPER_PARAMS
+        )
+        self._assert_existing(ws, project)
+
+    def test_extra_conjunct_existing(self):
+        ws, project, _ = self._filtered_project(
+            f"{self._range_predicate} and [Flag] = true", exprs=PROPER_PARAMS
+        )
+        self._assert_existing(ws, project)
+
+    def test_downstream_transform_adds_filter(self):
+        ws, project, _ = self._filtered_project(
+            extra_step='Picked = Table.SelectColumns(Filtered, {"When"})', result="Picked"
+        )
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+
+    def test_mixed_precedence_or_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            "[When] >= RangeStart and [Flag] = true or [Override] = true and [When] < RangeEnd"
+        )
+
+    def test_trailing_or_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and [Active] = true or [Override] = true"
+        )
+
+    def test_conditional_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"if [Active] = true and {self._range_predicate} then true else false"
+        )
+
+    def test_fallback_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(f"try {self._range_predicate} otherwise true")
+
+    def test_parenthesized_disjunction_conjunct_existing(self):
+        ws, project, _ = self._filtered_project(
+            f"{self._range_predicate} and ([Flag] = true or [Override] = true)",
+            exprs=PROPER_PARAMS,
+        )
+        self._assert_existing(ws, project)
+
+
 if __name__ == "__main__":
     unittest.main()
