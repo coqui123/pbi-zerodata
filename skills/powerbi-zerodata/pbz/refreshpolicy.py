@@ -17,6 +17,15 @@ UNITS = ("day", "month", "quarter", "year")
 FILTER_STEP = "pbz Incremental Filter"
 
 
+def _unique_step_name(base: str, taken: set[str]) -> str:
+    name = base
+    suffix = 2
+    while name in taken:
+        name = f"{base} {suffix}"
+        suffix += 1
+    return name
+
+
 def _outer_in(toks) -> int:
     """Index of the outer `in` token: the same let/in pairing walk split_steps
     performs (bracket depth plus nested-let depth), so an `in` that shares a line
@@ -43,7 +52,7 @@ def _line_indent(src: str, pos: int) -> str:
     return re.match(r"[ \t]*", src[start:]).group(0).strip("\t")
 
 
-def _polling_lines(new_src: str, dcol) -> list[str]:
+def _polling_lines(new_src: str, dcol, name: str = "pbz Change Detection") -> list[str]:
     """The polling expression built from the parsed let/in structure only: the
     source head through the last step token, a comma, the original trivia (so a
     trailing comment can never swallow the comma), the change-detection step,
@@ -65,9 +74,9 @@ def _polling_lines(new_src: str, dcol) -> list[str]:
     in_indent = _line_indent(new_src, toks[0].start)
     trivia = new_src[last_tok.end:in_tok.start]
     text = (new_src[:last_tok.end] + "," + trivia + ("" if trivia.endswith("\n") else "\n")
-            + step_indent + f'#"pbz Change Detection" = List.Max({result_ref}{_field(dcol.source_column)})'
+            + step_indent + f'#"{name}" = List.Max({result_ref}{_field(dcol.source_column)})'
             + "\n" + in_indent + "in"
-            + "\n" + step_indent + '#"pbz Change Detection"')
+            + "\n" + step_indent + f'#"{name}"')
     return [ln.strip("\t") for ln in text.splitlines() if ln.strip()]
 
 
@@ -277,6 +286,7 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
         if name in ("RangeStart", "RangeEnd"):
             raise PbzError("UNSUPPORTED", f"{name} is a local query binding that shadows the refresh parameter")
     made, expr = _params(mdef, model)
+    taken = {name for name, _ in steps}
     # 1) filter step in the partition query
     if _has_range_filter(steps, result, c.source_column):
         new_src, filtered = src, "EXISTING"
@@ -287,10 +297,12 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
         line_start = src.rfind("\n", 0, toks[1].start) + 1
         indent = re.match(r"[ \t]*", src[line_start:]).group(0)
         f = _field(c.source_column)
-        step = (f",\n{indent}#\"{FILTER_STEP}\" = Table.SelectRows({last.text}, each {f} >= RangeStart and "
+        name = _unique_step_name(FILTER_STEP, taken)
+        taken.add(name)
+        step = (f",\n{indent}#\"{name}\" = Table.SelectRows({last.text}, each {f} >= RangeStart and "
                 f"{f} < RangeEnd)")
         prev_end = toks[in_tok - 1].end
-        new_src = src[:prev_end] + step + src[prev_end:last.start] + f'#"{FILTER_STEP}"' + src[last.end:]
+        new_src = src[:prev_end] + step + src[prev_end:last.start] + f'#"{name}"' + src[last.end:]
         filtered = "ADDED"
     # 2) the refreshPolicy block (source expression = the filtered query)
     eol = "\r\n" if "\r\n" in doc.text else "\n"
@@ -306,8 +318,9 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
     lines.append("\t\tsourceExpression =")
     lines += [base + ln for ln in expr_lines]
     if dcol is not None:
+        detect_name = _unique_step_name("pbz Change Detection", taken)
         lines.append("\t\tpollingExpression =")
-        lines += [base + ln for ln in _polling_lines(new_src, dcol)]
+        lines += [base + ln for ln in _polling_lines(new_src, dcol, detect_name)]
     block = eol.join(lines) + eol + eol
     kids = [ch for ch in t.node.children if ch.kind not in ("annotation", "changedProperty")]
     at = tmdl.block_span(doc, kids[0])[0] if kids else tmdl.block_span(doc, t.node)[1]
