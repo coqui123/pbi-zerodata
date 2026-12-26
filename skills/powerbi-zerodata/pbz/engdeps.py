@@ -38,8 +38,8 @@ def verify(ws, project, extra_reports=()) -> dict:
             engine_edges.add((src, dst))
         else:
             filtered += 1
-    ours = {(e.src, e.dst) for e in g.edges if e.via == "dax" and e.src[0] in ("measure", "column")
-            and e.dst[0] in ("measure", "column")}
+    ours = {(e.src, e.dst) for e in g.edges if e.via == "dax" and e.src != e.dst
+            and e.src[0] in ("measure", "column") and e.dst[0] in ("measure", "column")}
     engine_only = sorted(engine_edges - ours)
     pbz_only = sorted(ours - engine_edges)
 
