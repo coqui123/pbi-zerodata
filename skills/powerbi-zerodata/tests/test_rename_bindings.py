@@ -3362,5 +3362,128 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual([b.ref for b in bound], [deps.Ref('column', 'Sales', 'Qty')])
 
 
+class RenameResidualContainerTests(unittest.TestCase):
+    _project = fixtures.ModelingAtomicTests._project
+    _column_project = fixtures.ModelingAtomicTests._column_project
+
+    def _column_rename_ops(self, mdef, other_transform=None):
+        sales_path = Path(mdef, 'tables', 'Sales.tmdl')
+        other_path = Path(mdef, 'tables', 'Other.tmdl')
+        reader_path = Path(mdef, 'roles', 'Reader.tmdl')
+        sales = sales_path.read_text().replace('column Amount', 'column Value')
+        sales = sales.replace('SUM(Sales[Amount])', 'SUM(Sales[Value])')
+        other = other_path.read_text().replace('baseColumn: Sales.Amount', 'baseColumn: Sales.Value')
+        if other_transform is not None:
+            other = other_transform(other)
+        reader = reader_path.read_text().replace('columnPermission Amount', 'columnPermission Value', 1)
+        return [
+            ('write', str(sales_path), sales, b''),
+            ('write', str(other_path), other, b''),
+            ('write', str(reader_path), reader, b''),
+        ]
+
+    def test_verify_plan_legitimate_column_ops_pass(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(mdef)
+        rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                            'column', 'Sales', 'Amount', 'Value')
+
+    def test_verify_plan_non_target_binding_corruption_refused(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(
+            mdef, lambda text: text.replace('SUM(Other[Amount])', 'SUM(Other[Value])'),
+        )
+        with self.assertRaises(PbzError) as caught:
+            rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                                'column', 'Sales', 'Amount', 'Value')
+        self.assertEqual(caught.exception.code, 'REFUSED')
+
+    def test_verify_plan_non_target_binding_removal_refused(self):
+        ws, project, mdef = self._column_project()
+        ops = self._column_rename_ops(
+            mdef, lambda text: text.replace('SUM(Other[Amount])', '1'),
+        )
+        with self.assertRaises(PbzError) as caught:
+            rename._verify_plan(ws, project, tmdl.load_model(mdef), mdef, ops,
+                                'column', 'Sales', 'Amount', 'Value')
+        self.assertEqual(caught.exception.code, 'REFUSED')
+
+    def test_table_rename_parent_identity_retained(self):
+        ws, project, mdef = self._column_project()
+        rename.rename(ws, project, 'table', 'Sales', 'Revenue')
+        revenue = Path(mdef, 'tables', 'Revenue.tmdl').read_text()
+        other = Path(mdef, 'tables', 'Other.tmdl').read_text()
+        self.assertIn('column Amount', revenue)
+        self.assertIn('SUM(Revenue[Amount])', revenue)
+        self.assertIn('baseColumn: Revenue.Amount', other)
+        self.assertIn('SUM(Other[Amount])', other)
+
+    def test_measure_rename_foreign_qualifier_retained(self):
+        ws, project, mdef = self._column_project()
+        other_path = Path(mdef, 'tables', 'Other.tmdl')
+        with other_path.open('a') as other_file:
+            other_file.write('\n\tmeasure Foreign = Other[Keep]\n')
+        rename.rename(ws, project, 'measure', 'Keep', 'Held', table='Sales')
+        self.assertIn('measure Held', Path(mdef, 'tables', 'Sales.tmdl').read_text())
+        self.assertIn('Other[Keep]', other_path.read_text())
+
+    def test_query_order_non_string_entries_preserved(self):
+        ws, project, mdef = self._project()
+        model_path = Path(mdef, 'model.tmdl')
+        model_path.write_text(model_path.read_text() +
+                              '\nannotation PBI_QueryOrder = [123, "Sales", null, true]\n')
+        rename.rename(ws, project, 'table', 'Sales', 'Revenue')
+        query_order = model_path.read_text().split('PBI_QueryOrder = ', 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(query_order), [123, 'Revenue', None, True])
+        self.assertTrue(Path(mdef, 'tables', 'Revenue.tmdl').exists())
+
+    def test_file_collision_case_differing_sibling_refused(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mdef = Path(temp_dir) / 'mdef'
+            tables = mdef / 'tables'
+            tables.mkdir(parents=True)
+            (tables / 'Sales.tmdl').touch()
+            (tables / 'REVENUE.tmdl').touch()
+
+            with self.assertRaises(PbzError) as caught:
+                rename._refuse_file_collision(mdef, 'tables/Sales.tmdl', 'Revenue')
+            self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+    def test_file_collision_case_only_destination_sibling_refused(self):
+        with patch('pbz.rename.os.listdir', return_value=['Sales.tmdl']):
+            self.assertIsNone(rename._refuse_file_collision('mdef', 'tables/Sales.tmdl', 'SALES'))
+
+        with patch('pbz.rename.os.listdir', return_value=['Sales.tmdl', 'SALES.tmdl']):
+            for new in ('SALES', 'sales'):
+                with self.subTest(new=new):
+                    with self.assertRaises(PbzError) as caught:
+                        rename._refuse_file_collision('mdef', 'tables/Sales.tmdl', new)
+                    self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+    def test_file_collision_guards(self):
+        cases = (
+            ('no sibling', 'Sales.tmdl', 'Revenue', None),
+            ('exact destination sibling', 'Sales.tmdl', 'Revenue', 'Revenue.tmdl'),
+            ('destination identical to source', 'Sales.tmdl', 'Sales', None),
+            ('sanitized destination sibling', 'Sales.tmdl', 'A/B', 'A_B.tmdl'),
+            ('sanitized destination identical to source', 'A_B.tmdl', 'A:B', None),
+        )
+        for label, source, new, sibling in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp_dir:
+                mdef = Path(temp_dir) / 'mdef'
+                tables = mdef / 'tables'
+                tables.mkdir(parents=True)
+                (tables / source).touch()
+                table_file = f'tables/{source}'
+
+                if sibling is None:
+                    self.assertIsNone(rename._refuse_file_collision(mdef, table_file, new))
+                else:
+                    (tables / sibling).touch()
+                    with self.assertRaises(PbzError) as caught:
+                        rename._refuse_file_collision(mdef, table_file, new)
+                    self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+
 if __name__ == '__main__':
     unittest.main()
