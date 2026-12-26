@@ -93,6 +93,27 @@ def test_region_index(check):
     fenced = t.measures["Fenced"].node
     check(apply_edits(text, tmdl.prop_edit(doc, fenced, "formatString", "0.00")) ==
           text.replace("formatString: 0", "formatString: 0.00"), "property replacement span")
+    # A-tmdl-2: property-like lines inside a fenced expression body are not
+    # properties; edits land on the real property or insert a new one.
+    fenced_text = ("table T\n\tmeasure M = ```\n\t\tformatString: 9.99\n\t\t```\n"
+                   "\t\tformatString: 0\n")
+    fenced_doc = tmdl.parse("fenced.tmdl", fenced_text)
+    fenced_node = next(n for n in fenced_doc.nodes if n.kind == "measure")
+    check(apply_edits(fenced_text, tmdl.prop_edit(fenced_doc, fenced_node, "formatString", "0.00")) ==
+          fenced_text.replace("\t\tformatString: 0\n", "\t\tformatString: 0.00\n"),
+          "prop_edit replaces the real property, not the fenced line")
+    folder_text = "table T\n\tmeasure M = ```\n\t\tdisplayFolder: Inside\n\t\t```\n"
+    folder_doc = tmdl.parse("folder.tmdl", folder_text)
+    folder_node = next(n for n in folder_doc.nodes if n.kind == "measure")
+    check(apply_edits(folder_text, tmdl.prop_edit(folder_doc, folder_node, "displayFolder", "KPIs")) ==
+          folder_text + "\t\tdisplayFolder: KPIs\n",
+          "prop_edit inserts when the property exists only inside the fence")
+    flag_text = "table T\n\tmeasure M = ```\n\t\tisHidden\n\t\t```\n"
+    flag_doc = tmdl.parse("flag.tmdl", flag_text)
+    flag_node = next(n for n in flag_doc.nodes if n.kind == "measure")
+    check(apply_edits(flag_text, tmdl.prop_edit(flag_doc, flag_node, "isHidden", None)) ==
+          flag_text + "\t\tisHidden\n",
+          "fenced bare flag line is not a present property")
     a, b = consolidate._expr_span(doc, m)
     check(text[a:b] == " 7", "inline consolidation span")
     a, b = consolidate._expr_span(doc, fenced)
