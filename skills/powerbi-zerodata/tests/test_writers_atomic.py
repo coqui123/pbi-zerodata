@@ -375,5 +375,65 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
 
+class RefreshPolicyStepNameTests(_RefreshPolicyFixture):
+    _source = 'let\n    Source = #table({"When"}, {})'
+
+    def test_filter_name_collision_uses_suffix(self):
+        ws, project, mdef = self._project(
+            self._source
+            + ',\n    #"pbz Incremental Filter" = Source\nin\n    #"pbz Incremental Filter"\n',
+            PROPER_PARAMS,
+        )
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+        sales = self._sales_text(mdef)
+        self.assertIn('#"pbz Incremental Filter 2" = Table.SelectRows', sales)
+        self.assertRegex(sales, r'(?m)^\s*in\n[ \t]+#"pbz Incremental Filter 2"$')
+        self.assertGreaterEqual(sales.count('#"pbz Incremental Filter 2"'), 2)
+        self.assertIn('#"pbz Incremental Filter" = Source', sales)
+        self.assertEqual(sales.count('#"pbz Incremental Filter" = Table.SelectRows'), 0)
+
+    def test_change_detection_name_collision_uses_suffix(self):
+        ws, project, mdef = self._project(
+            self._source + ',\n    #"pbz Change Detection" = Source\nin\n    Source\n',
+            PROPER_PARAMS,
+        )
+        self._set(ws, project, detect="When")
+        sales = self._sales_text(mdef)
+        self.assertIn('#"pbz Change Detection 2" = List.Max', sales)
+        polling = sales.split("pollingExpression =", 1)[1]
+        self.assertRegex(polling, r'(?m)^\s*in\n[ \t]+#"pbz Change Detection 2"$')
+        self.assertEqual(sales.count('#"pbz Change Detection" = List.Max'), 0)
+
+    def test_filter_name_suffix_skips_taken(self):
+        ws, project, mdef = self._project(
+            self._source
+            + ',\n    #"pbz Incremental Filter" = Source,\n'
+            '    #"pbz Incremental Filter 2" = Source\nin\n    Source\n',
+            PROPER_PARAMS,
+        )
+        self._set(ws, project)
+        self.assertIn('#"pbz Incremental Filter 3" = Table.SelectRows', self._sales_text(mdef))
+
+    def test_no_collision_names_unchanged(self):
+        ws, project, mdef = self._project(self._source + "\nin\n    Source\n", PROPER_PARAMS)
+        self._set(ws, project, detect="When")
+        sales = self._sales_text(mdef)
+        self.assertIn('#"pbz Incremental Filter" = Table.SelectRows', sales)
+        self.assertIn('#"pbz Change Detection" = List.Max', sales)
+        self.assertNotIn("pbz Incremental Filter 2", sales)
+
+    def test_both_names_collide(self):
+        ws, project, mdef = self._project(
+            self._source
+            + ',\n    #"pbz Incremental Filter" = Source,\n'
+            '    #"pbz Change Detection" = Source\nin\n    Source\n',
+            PROPER_PARAMS,
+        )
+        self._set(ws, project, detect="When")
+        sales = self._sales_text(mdef)
+        self.assertIn('#"pbz Incremental Filter 2" = Table.SelectRows', sales)
+        self.assertIn('#"pbz Change Detection 2" = List.Max', sales)
+
+
 if __name__ == "__main__":
     unittest.main()
