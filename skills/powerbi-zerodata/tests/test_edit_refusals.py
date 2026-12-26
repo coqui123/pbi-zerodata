@@ -545,6 +545,30 @@ class MoveRelateResidualTests(unittest.TestCase):
         self.assertEqual(out["action"], "removed")
         self.assertNotIn("relationship r1", self._rel_text())
 
+    def test_plan_add_many_many_verify(self):
+        model = tmdl.load_model(self.mdef)
+        planned, info = relate.plan_add(
+            model, "", "'Sales'[CustomerKey]", "'Customer'[CustomerKey]", many_to_many=True,
+        )
+        self.assertEqual(info["checks"]["cardinality"], "many-many")
+        self.assertIn("toCardinality: many", planned)
+        self.assertEqual(
+            info["verify"],
+            "pbz check: no_orphans from Sales[CustomerKey]; "
+            "destination uniqueness not required for many-many (Desktop open)",
+        )
+
+    def test_plan_add_many_one_verify(self):
+        model = tmdl.load_model(self.mdef)
+        _, info = relate.plan_add(
+            model, "", "'Sales'[CustomerKey]", "'Customer'[CustomerKey]", many_to_many=False,
+        )
+        self.assertEqual(info["checks"]["cardinality"], "many-one")
+        self.assertEqual(
+            info["verify"],
+            "pbz check: unique on Customer[CustomerKey], no_orphans from Sales[CustomerKey] (Desktop open)",
+        )
+
     def test_paths_single_direction_is_directed(self):
         self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
                    "\ttoColumn: Customer.CustomerKey\n")
