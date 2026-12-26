@@ -43,7 +43,10 @@ def _find(model, a, b):
 
 
 def _active_path(model, t1: str, t2: str, skip=None) -> bool:
-    """Is t2 reachable from t1 over active relationships (either direction)?"""
+    """Check active relationship connectivity for the ambiguity guard.
+
+    This check is undirected by design.
+    """
     adj: dict[str, set] = {}
     for r in model.relationships:
         if r.active and r is not skip:
@@ -237,8 +240,9 @@ def _active_paths(model, left: str, right: str) -> list[list[str]]:
     for rel in model.relationships:
         if not rel.active:
             continue
-        adj.setdefault(rel.from_table.lower(), []).append((rel.to_table.lower(), rel.name))
         adj.setdefault(rel.to_table.lower(), []).append((rel.from_table.lower(), rel.name))
+        if rel.both:
+            adj.setdefault(rel.from_table.lower(), []).append((rel.to_table.lower(), rel.name))
     start, goal = left.lower(), right.lower()
     if start == goal:
         return []
@@ -260,7 +264,13 @@ def _active_paths(model, left: str, right: str) -> list[list[str]]:
 
 
 def paths(ws, project, left: str, right: str) -> dict:
-    """Active filter paths between two tables. ONE lists relationship names; AMBIGUOUS and NONE do not."""
+    """Find active filter paths from the filter source to the filtered endpoint.
+
+    Both endpoints accept a table or column reference. Active relationships
+    traverse from the toColumn table to the fromColumn table, with a reverse
+    edge for bothDirections. Cardinality-specific semantics are not modeled.
+    ONE lists relationship names. AMBIGUOUS and NONE return an empty list.
+    """
     _mdef, model = _model(project)
     a, b = _table_arg(model, left), _table_arg(model, right)
     found = _active_paths(model, a, b)

@@ -541,11 +541,13 @@ TOOLS = [
                "many_to_many": _f("--many-to-many"), "force": ("--force", D(B, "add: allow mismatched types"), "flag"),
                "dry_run": _f("--dry-run")},
          read_only=False),
-    Tool("relationship_paths", "Active filter paths between two tables or column refs. ONE names the relationships; "
-                               "AMBIGUOUS and NONE do not.",
+    Tool("relationship_paths", "Active filter paths from the filter source to the filtered endpoint. "
+                               "Each active relationship goes from the toColumn table to the fromColumn table. "
+                               "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled. "
+                               "ONE names the relationships. AMBIGUOUS and NONE return an empty list.",
          ["relationship", "paths"],
-         pos=[("left", D(S, "table name or column ref"), True),
-              ("right", D(S, "table name or column ref"), True)]),
+         pos=[("left", D(S, "filter source table or column ref"), True),
+              ("right", D(S, "filtered table or column ref"), True)]),
     Tool("add_page", "Create a report page in the mirror: plain, a report-page tooltip, or a drillthrough target "
                      "(with a Back button).", ["add", "page"],
          pos=[("name", D(S, "page display name"), True)],

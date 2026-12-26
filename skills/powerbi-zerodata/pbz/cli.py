@@ -814,9 +814,13 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     p.add_argument("--model-name", action="append", default=[],
                    help="add: the model's name in the service, if it differs from the project name")
     p = sub.add_parser("relationship", help="add, remove or change a relationship, or list active filter paths")
-    p.add_argument("action", choices=["add", "remove", "set", "paths"])
-    p.add_argument("from_col", nargs="?", help="add/remove/set: many side, 'Table'[Column]; paths: left table or column")
-    p.add_argument("to_col", nargs="?", help="add/remove/set: one side, 'Table'[Column]; paths: right table or column")
+    p.add_argument("action", choices=["add", "remove", "set", "paths"],
+                   help="paths follows active relationships from the toColumn table to the fromColumn table. "
+                        "bothDirections adds the reverse edge. Cardinality-specific semantics are not modeled.")
+    p.add_argument("from_col", nargs="?",
+                   help="add/remove/set: many side, 'Table'[Column]; paths: filter source table or column")
+    p.add_argument("to_col", nargs="?",
+                   help="add/remove/set: one side, 'Table'[Column]; paths: filtered table or column")
     active = p.add_mutually_exclusive_group()
     active.add_argument("--inactive", action="store_true")
     active.add_argument("--active", action="store_true", help="set: make it active")
