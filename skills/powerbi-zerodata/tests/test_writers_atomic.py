@@ -227,6 +227,17 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_filter_on_other_column_adds_filter(self):
         self._assert_predicate_adds_filter("[Other] >= RangeStart and [Other] < RangeEnd")
 
+    def test_trailing_and_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter("[When] >= RangeStart and [When] < RangeEnd and")
+
+    def test_double_and_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter("[When] >= RangeStart and and [When] < RangeEnd")
+
+    def test_incomplete_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            "[When] >= RangeStart and [When] < RangeEnd and [Flag] ="
+        )
+
     def test_filter_not_on_result_path_adds_filter(self):
         ws, project, _ = self._filtered_project(result="Source")
         self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
@@ -422,6 +433,18 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
 
     def test_incomplete_extra_metadata_refused(self):
         meta = self._metadata.removesuffix("]") + ", Other=1 +]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_parenthesized_incomplete_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=(1 +)]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_nested_parenthesized_incomplete_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=((1 +))]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_two_literal_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=1 2]"
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
 
