@@ -204,11 +204,16 @@ def _metadata_value_end(toks, i: int) -> int | None:
     i += 1
     if opener != "(" and i < len(toks) and (toks[i].kind, toks[i].text) == ("op", closer):
         return i + 1
+    names = set()
     while i < len(toks):
         if opener == "[":
             if (i + 1 >= len(toks) or toks[i].kind not in {"ident", "qident"}
                     or (toks[i + 1].kind, toks[i + 1].text) != ("op", "=")):
                 return None
+            name = toks[i].text if toks[i].kind == "ident" else toks[i].value
+            if name in names:
+                return None
+            names.add(name)
             i += 2
         end = _metadata_value_end(toks, i)
         if end is None or end >= len(toks) or toks[end].kind != "op":
@@ -290,6 +295,118 @@ def _range_bound(toks, column):
     return None
 
 
+def _valid_conjunct(toks) -> bool:
+    """Parse the entire conjunct using the supported predicate grammar."""
+    tokens = [(t.kind, t.text) for t in toks]
+    i = 0
+    keywords = {"let", "in", "if", "then", "else", "try", "otherwise", "each",
+                "error", "meta", "and", "or", "not", "is", "as"}
+
+    def take(kind, *texts):
+        nonlocal i
+        if i < len(tokens) and tokens[i][0] == kind and (not texts or tokens[i][1] in texts):
+            i += 1
+            return True
+        return False
+
+    def arguments(closer):
+        if take("op", closer):
+            return True
+        while expr():
+            if take("op", closer):
+                return True
+            if not take("op", ","):
+                break
+        return False
+
+    def identifier():
+        return i < len(tokens) and tokens[i][1] not in keywords and take("ident")
+
+    def field_or_record(allow_record):
+        if take("bracket"):
+            name = toks[i - 1].value
+            if allow_record and not name:
+                return True
+            field = lexers.significant(lexers.lex_m(name))
+            return len(field) == 1 and field[0].kind == "ident"
+        if not take("op", "["):
+            return False
+        if allow_record and take("op", "]"):
+            return True
+        names = set()
+        while take("ident") or take("qident") or take("str"):
+            name = toks[i - 1].value
+            if allow_record and not names and take("op", "]"):
+                return True
+            if not allow_record:
+                return take("op", "]")
+            if name in names or not take("op", "=") or not expr():
+                return False
+            names.add(name)
+            if take("op", "]"):
+                return True
+            if not take("op", ","):
+                break
+        return False
+
+    def primary():
+        if take("num") or take("str") or take("ident", "true", "false", "null"):
+            return True
+        if take("ident", "not"):
+            return primary()
+        if take("op", "+", "-"):
+            return take("num")
+        if take("op", "("):
+            return expr() and take("op", ")")
+        if take("op", "{"):
+            return arguments("}")
+        if take("op", "#"):
+            return identifier() and take("op", "(") and arguments(")")
+        if identifier():
+            if take("op", "("):
+                return arguments(")")
+            if i < len(tokens) and (tokens[i][0] == "bracket" or tokens[i] == ("op", "[")):
+                return field_or_record(False)
+            return True
+        return field_or_record(True)
+
+    def chain(operand, kind, *operators):
+        if not operand():
+            return False
+        while take(kind, *operators):
+            if not operand():
+                return False
+        return True
+
+    def additive():
+        return chain(primary, "op", "+", "-", "*", "/", "&")
+
+    def comparison():
+        if not additive():
+            return False
+        if take("op", "=", "<>", "<", ">", "<=", ">="):
+            return additive()
+        if take("ident", "is", "as"):
+            return primary()
+        return True
+
+    def coalesce():
+        if not chain(comparison, "ident", "and"):
+            return False
+        while take("op", "?"):
+            if not take("op", "?") or not chain(comparison, "ident", "and"):
+                return False
+        return True
+
+    def expr():
+        return chain(coalesce, "ident", "or")
+
+    try:
+        return expr() and i == len(tokens)
+    except RecursionError:
+        return False
+
+
 def _has_range_filter(steps, result, column) -> bool:
     """Require both range bounds in the filter that produces the query result."""
     by_name = dict(steps)
@@ -316,9 +433,7 @@ def _has_range_filter(steps, result, column) -> bool:
         return False
     bounds = set()
     for part in _split_top(predicate, "ident", "and"):
-        if (not part
-                or (part[0].kind == "op" and part[0].text not in {"(", "[", "{"})
-                or (part[-1].kind == "op" and part[-1].text not in {")", "]", "}"})):
+        if not _valid_conjunct(part):
             return False
         bounds.add(_range_bound(_unwrap(part), column))
     return {"RangeStart", "RangeEnd"} <= bounds
