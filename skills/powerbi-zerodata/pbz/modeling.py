@@ -130,7 +130,7 @@ def hierarchy_add(ws, project, table: str, name: str, columns: list[str], names:
 
 
 def hierarchy_levels(ws, project, table: str, name: str, columns: list[str], names: list[str] | None = None) -> dict:
-    """Replace the levels; a level whose name survives keeps its lineage tag."""
+    """Replace the levels while preserving metadata for surviving names."""
     mdef, model = _model(project)
     t = model.table(table)
     if t is None:
@@ -141,15 +141,64 @@ def hierarchy_levels(ws, project, table: str, name: str, columns: list[str], nam
     levels = _levels(model, t, columns, names)
     doc = model.docs[t.file]
     eol = _eol(doc.text)
-    old_tags = {lv.name.lower(): lv.props.get("lineageTag", "").strip() for lv in h.children if lv.kind == "level"}
-    spans = [tmdl.block_span(doc, lv) for lv in h.children if lv.kind == "level"]
+    old_levels = [lv for lv in h.children if lv.kind == "level"]
+    spans = [tmdl.block_span(doc, lv) for lv in old_levels]
     if not spans:
         raise PbzError("UNSUPPORTED", "hierarchy without levels: edit it in Desktop")
+    for (_, prev_end), (next_start, _) in zip(spans, spans[1:]):
+        if next_start < prev_end:
+            raise PbzError("UNSUPPORTED", "overlapping level blocks: edit it in Desktop")
+    for (_, prev_end), (next_start, _) in zip(spans, spans[1:]):
+        if doc.text[prev_end:next_start].strip():
+            raise PbzError("UNSUPPORTED", "content between hierarchy levels: edit it in Desktop")
+
+    old_by_name = {lv.name.lower(): (lv, span) for lv, span in zip(old_levels, spans)}
+    blocks = []
+    for col, lvl in levels:
+        survivor = old_by_name.get(lvl.lower())
+        if survivor is None:
+            blocks.append(_level_block(col, lvl, _tag(), eol))
+            continue
+
+        node, (s, e) = survivor
+        props = []
+        if not node.props.get("lineageTag", "").strip():
+            props.append(("lineageTag", _tag()))
+        props.append(("column", _q(col)))
+        edits = []
+        for prop, value in props:
+            if prop in node.props and not node.props[prop].strip():
+                for line_index in range(node.line + 1, len(doc.lines)):
+                    offset, line = doc.lines[line_index]
+                    if offset >= e:
+                        break
+                    match = tmdl.PROP_RE.match(line)
+                    if match and match.group("prop") == prop and len(match.group("ind")) == node.indent + 1:
+                        if line[match.start("val") - 1] == ":":
+                            value = " " + value
+                        break
+            for edit_start, edit_end, replacement in tmdl.prop_edit(doc, node, prop, value):
+                if (edit_start == edit_end == len(doc.text) and edits
+                        and edits[-1][:2] == (edit_start - s, edit_end - s)
+                        and edits[-1][2].startswith(eol) and replacement.startswith(eol)):
+                    replacement = replacement[len(eol):]
+                edits.append((edit_start - s, edit_end - s, replacement))
+
+        if node.name != lvl:
+            offset, declaration = doc.lines[node.line]
+            match = tmdl.DECL_RE.match(declaration)
+            name_start, name_end = match.span("name")
+            edits.append((offset + name_start - s, offset + name_end - s, _q(lvl)))
+
+        block = apply_edits(doc.text[s:e], edits)
+        block = re.sub(r"(\r\n|\n)+$", eol, block)
+        blocks.append(block if block.endswith("\n") else block + eol)
+
     start, end = spans[0][0], spans[-1][1]
-    new = eol.join(_level_block(c, l, old_tags.get(l.lower()) or _tag(), eol) for c, l in levels)
+    new = eol.join(blocks)
     text = apply_edits(doc.text, [(start, end, new + (eol if doc.text[end:end + 1] not in ("", "\r", "\n") else ""))])
     _write(mdef, t.file, text)
-    kept = sum(1 for _c, l in levels if l.lower() in old_tags)
+    kept = sum(1 for _c, l in levels if l.lower() in old_by_name)
     return {"verb": "hierarchy", "action": "levels", "table": t.name, "hierarchy": h.name,
             "levels": [f"{l} ({c})" for c, l in levels], "kept_identity": kept, "files": [_rel(project, t.file)],
             "next": "pbz diff, pbz push (visuals bound to removed levels lose them: pbz validate)"}
