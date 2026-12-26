@@ -198,6 +198,12 @@ def _compatible_datetime_param(text: str) -> bool:
     if stack:
         return False
 
+    # Commas in unparenthesized expressions can look like metadata field separators.
+    if any(depth == 0 and (
+            (t.kind == "ident" and t.text in {"let", "in", "if", "then", "else", "try", "otherwise"})
+            or (t.kind == "op" and t.text in {"=>", "?"})) for t, depth in zip(body, _depths(body))):
+        return False
+
     fields = {}
     for field in _split_top(body, "op", ","):
         if len(field) < 3 or field[0].kind != "ident" or (field[1].kind, field[1].text) != ("op", "="):
