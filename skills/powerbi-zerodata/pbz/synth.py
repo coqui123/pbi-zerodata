@@ -348,6 +348,75 @@ def _components(nodes: list[Hashable], edges: Iterable[tuple[Hashable, Hashable]
     return ordered
 
 
+def _repair_sort_by(t, cols, data, one_side, many_side) -> None:
+    """Make eligible sort-by mappings functional without changing protected columns."""
+    by_name = {c.name.lower(): i for i, c in enumerate(cols)}
+    table = t.name.lower()
+    targets = {}
+    for source, c in enumerate(cols):
+        if not c.sort_by:
+            continue
+        target = by_name.get(c.sort_by.lower())
+        if target is None or target == source:
+            continue
+        s = cols[target]
+        key = (table, s.name.lower())
+        if key in one_side or key in many_side or (s.node is not None and s.node.flag("isKey")):
+            continue
+        targets[source] = target
+    if not targets:
+        return
+
+    incoming = {target: [] for target in targets.values()}
+    for source, target in targets.items():
+        incoming[target].append(source)
+
+    rows = range(len(data[0]))
+    priority = {i: i for i in range(len(cols))}
+    for component in _components(list(priority), targets.items(), priority):
+        if component[0] not in incoming:
+            continue
+        parent = list(rows)
+
+        def root(row):
+            while parent[row] != row:
+                parent[row] = parent[parent[row]]
+                row = parent[row]
+            return row
+
+        def merge_equal(values, indices):
+            first = {}
+            changed = False
+            for row in indices:
+                left = root(row)
+                right = root(first.setdefault(values[row], row))
+                if left != right:
+                    # The root is also the earliest row, which supplies the assigned value.
+                    parent[max(left, right)] = min(left, right)
+                    changed = True
+            return changed
+
+        # Incoming columns outside the component already have their final values.
+        sources = {source for target in component for source in incoming[target]}
+        for source in sources:
+            merge_equal(data[source], rows)
+
+        if len(component) > 1:
+            # Each cycle column is an internal source. Close over equal assignments
+            # before writing any of them back, using the original values at the roots.
+            while True:
+                roots = [row for row in rows if parent[row] == row]
+                changed = False
+                for target in component:
+                    changed |= merge_equal(data[target], roots)
+                if not changed:
+                    break
+
+        representatives = [root(row) for row in rows]
+        for target in component:
+            data[target][:] = [data[target][row] for row in representatives]
+
+
 def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
     """{table: (columns [(name, dtype)], rows [[python values]])} with relationship-consistent keys."""
     rng = random.Random(seed)
@@ -445,6 +514,7 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
                         vals.append("")
                 vals = [_coerce(v, dtp) for v in vals]
             data.append(vals)
+        _repair_sort_by(t, cols, data, one_side, many_side)
         out[t.name] = ([(c.name, (c.data_type or "string").lower()) for c in cols], [list(r) for r in zip(*data)])
     return out
 
