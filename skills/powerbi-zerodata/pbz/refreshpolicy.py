@@ -170,7 +170,8 @@ def _split_top(toks, kind, text):
     yield toks[start:]
 
 
-_CALLABLE_INTRINSICS = ("binary", "date", "datetime", "datetimezone", "duration", "table", "time")
+_INTRINSIC_ARITIES = {"binary": 1, "date": 3, "datetime": 6, "datetimezone": 8,
+                     "duration": 4, "table": 2, "time": 3}
 _VALUE_INTRINSICS = ("infinity", "nan", "sections", "shared")
 
 
@@ -185,6 +186,7 @@ def _metadata_value_end(toks, i: int) -> int | None:
         return i + 1  # The lexer can fold a whitespace-only empty record.
     if kind == "op" and text in {"+", "-"}:
         return i + 2 if i + 1 < len(toks) and toks[i + 1].kind == "num" else None
+    arity = None
     if (kind, text) == ("op", "#"):
         i += 1
         if i >= len(toks) or toks[i].kind != "ident":
@@ -194,7 +196,8 @@ def _metadata_value_end(toks, i: int) -> int | None:
             if i + 1 < len(toks) and (toks[i + 1].kind, toks[i + 1].text) == ("op", "("):
                 return None
             return i + 1
-        if text not in _CALLABLE_INTRINSICS:
+        arity = _INTRINSIC_ARITIES.get(text)
+        if arity is None:
             return None
     if kind == "ident":
         if text in {"and", "as", "each", "else", "error", "false", "if", "in", "is", "let",
@@ -213,8 +216,9 @@ def _metadata_value_end(toks, i: int) -> int | None:
     closer = {"{": "}", "[": "]", "(": ")", "call": ")"}[opener]
     i += 1
     if opener != "(" and i < len(toks) and (toks[i].kind, toks[i].text) == ("op", closer):
-        return i + 1
+        return i + 1 if arity is None else None
     names = set()
+    count = 0
     while i < len(toks):
         if opener == "[":
             if (i + 1 >= len(toks) or toks[i].kind not in {"ident", "qident"}
@@ -228,8 +232,9 @@ def _metadata_value_end(toks, i: int) -> int | None:
         end = _metadata_value_end(toks, i)
         if end is None or end >= len(toks) or toks[end].kind != "op":
             return None
+        count += 1
         if toks[end].text == closer:
-            return end + 1
+            return end + 1 if arity is None or count == arity else None
         if opener == "(" or toks[end].text != ",":
             return None
         i = end + 1
@@ -323,12 +328,14 @@ class _ConjunctParser:
             return True
         return False
 
-    def arguments(self, closer):
+    def arguments(self, closer, arity=None):
         if self.take("op", closer):
-            return True
+            return arity is None
+        count = 0
         while self.expr():
+            count += 1
             if self.take("op", closer):
-                return True
+                return arity is None or count == arity
             if not self.take("op", ","):
                 break
         return False
@@ -377,7 +384,10 @@ class _ConjunctParser:
         if self.take("op", "#"):
             if self.take("ident", *_VALUE_INTRINSICS):
                 return self.tokens[self.i:self.i + 1] != [("op", "(")]
-            return self.take("ident", *_CALLABLE_INTRINSICS) and self.take("op", "(") and self.arguments(")")
+            if not self.take("ident", *_INTRINSIC_ARITIES):
+                return False
+            arity = _INTRINSIC_ARITIES[self.tokens[self.i - 1][1]]
+            return self.take("op", "(") and self.arguments(")", arity)
         if self.identifier():
             if self.take("op", "("):
                 return self.arguments(")")
