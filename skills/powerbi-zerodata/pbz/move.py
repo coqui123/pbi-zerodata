@@ -276,16 +276,15 @@ def move_measure(ws, project, name: str, target: str) -> dict:
     from .governance import culture_move_texts, perspective_move_texts
     cultures = culture_move_texts(mdef, src.name, dst.name, m.name)
     perspectives = perspective_move_texts(mdef, src.name, dst.name, m.name, planned)
-    if pre:
-        effective = {rel: perspectives.get(rel, planned[rel]) for rel in planned}
-        check = tmdl.load_model(mdef, texts=effective, root=os.path.dirname(project.mirror_model))
-        m2 = check.measure(m.name)
-        if m2 is None or m2.node is None or m2.table != dst.name:
-            raise PbzError("REFUSED", "the moved measure cannot be verified in its new table")
-        cdoc = check.docs[m2.node.file]
-        got = _binding_tuples(cdoc, _block_dax_regions(cdoc, m2.node), deps.Resolver(check))
-        if [_binding_key(t, m.name) for t in got] != [_binding_key(t, m.name) for t in pre]:
-            raise PbzError("REFUSED", "moving this measure would change what its references bind to")
+    effective = {rel: perspectives.get(rel, planned[rel]) for rel in planned}
+    check = tmdl.load_model(mdef, texts=effective, root=os.path.dirname(project.mirror_model))
+    m2 = check.measure(m.name)
+    if m2 is None or m2.node is None or m2.table != dst.name:
+        raise PbzError("REFUSED", "the moved measure cannot be verified in its new table")
+    cdoc = check.docs[m2.node.file]
+    got = _binding_tuples(cdoc, _block_dax_regions(cdoc, m2.node), deps.Resolver(check))
+    if [_binding_key(t, m.name) for t in got] != [_binding_key(t, m.name) for t in pre]:
+        raise PbzError("REFUSED", "moving this measure would change what its references bind to")
     ops = []
     for rel, text in planned.items():
         final = perspectives.get(rel, text)
