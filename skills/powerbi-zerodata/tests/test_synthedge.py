@@ -69,10 +69,83 @@ def _col(gen, table, column):
     return [r[i] for r in rows]
 
 
+def _fake_table(name, cols):
+    t = tmdl.Table(name=name)
+    t.columns = {c.name: c for c in cols}
+    return t
+
+
+def _fake_col(table, name, dtype="string", sort_by=""):
+    return tmdl.Column(table=table, name=name, data_type=dtype, sort_by=sort_by)
+
+
+def _fake_gen(tables, rels, plan, rows=40, seed=7, pool_values=None,
+              lo=dt.date(2024, 1, 1), hi=dt.date(2024, 1, 10)):
+    model = tmdl.Model(tables={t.name: t for t in tables},
+                       relationships=[tmdl.Relationship(f"r{i}", *r) for i, r in enumerate(rels)])
+    pools = synth._Pools(model, lo, hi)
+    for key, values in (pool_values or {}).items():
+        pools.values[key] = list(values)
+    return synth._generate(model, pools, rows, seed, plan)
+
+
+def _generate_units(check) -> None:
+    # A-synth-2: dimension-to-dimension chains generate in dependency order.
+    country = _fake_table("Country", [_fake_col("Country", "CountryKey", "int64"),
+                                      _fake_col("Country", "Name")])
+    city = _fake_table("City", [_fake_col("City", "CityKey", "int64"),
+                                _fake_col("City", "CountryKey", "int64")])
+    fact = _fake_table("Fact", [_fake_col("Fact", "CityKey", "int64"),
+                                _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([city, country, fact],
+                    [("City", "CountryKey", "Country", "CountryKey"),
+                     ("Fact", "CityKey", "City", "CityKey")],
+                    [city, country, fact])
+    country_keys = set(_col(gen, "Country", "CountryKey"))
+    city_fk = _col(gen, "City", "CountryKey")
+    check(all(v in country_keys for v in city_fk),
+          f"chain foreign keys are not parent keys: {city_fk} vs {sorted(country_keys)}")
+    check(len(set(_col(gen, "City", "CityKey"))) == len(_col(gen, "City", "CityKey")),
+          "chain dimension keys are not unique")
+    # A-synth-2: a shared-key dimension takes its parent keys.
+    dim = _fake_table("Dim", [_fake_col("Dim", "Key"), _fake_col("Dim", "Label")])
+    sub = _fake_table("Sub", [_fake_col("Sub", "Key"), _fake_col("Sub", "Note")])
+    fact2 = _fake_table("Fact", [_fake_col("Fact", "SubKey"), _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([sub, dim, fact2],
+                    [("Sub", "Key", "Dim", "Key"), ("Fact", "SubKey", "Sub", "Key")],
+                    [sub, dim, fact2], pool_values={("Dim", "Key"): ["Alpha", "Beta", "Gamma"]})
+    check(_col(gen, "Sub", "Key") == _col(gen, "Dim", "Key"),
+          f"shared keys differ: {_col(gen, 'Sub', 'Key')} vs {_col(gen, 'Dim', 'Key')}")
+    # A-synth-2 guard: a plain fact-to-dimension model is deterministic.
+    gen_a = _fake_gen([dim, fact2], [("Fact", "SubKey", "Dim", "Key")], [dim, fact2])
+    gen_b = _fake_gen([dim, fact2], [("Fact", "SubKey", "Dim", "Key")], [dim, fact2])
+    check(gen_a == gen_b, "plain dimension generation is not deterministic")
+    # A-synth-2: an acyclic dependent of a cyclic component generates after the component.
+    # Z is itself a dimension (W references it), so dimensions-first priority alone
+    # would place Z before X and Y.
+    x = _fake_table("X", [_fake_col("X", "Key", "int64"), _fake_col("X", "YKey", "int64")])
+    y = _fake_table("Y", [_fake_col("Y", "Key", "int64"), _fake_col("Y", "XKey", "int64")])
+    z = _fake_table("Z", [_fake_col("Z", "Key", "int64"), _fake_col("Z", "XKey", "int64")])
+    w = _fake_table("W", [_fake_col("W", "ZKey", "int64"), _fake_col("W", "Amount", "double")])
+    gen = _fake_gen([z, x, y, w],
+                    [("X", "YKey", "Y", "Key"), ("Y", "XKey", "X", "Key"),
+                     ("Z", "XKey", "X", "Key"), ("W", "ZKey", "Z", "Key")],
+                    [z, x, y, w])
+    check(set(gen) == {"X", "Y", "Z", "W"}, f"cyclic model tables: {sorted(gen)}")
+    x_keys = set(_col(gen, "X", "Key"))
+    check(all(v in x_keys for v in _col(gen, "Z", "XKey")),
+          f"dependent of a cycle generated before its parent: {_col(gen, 'Z', 'XKey')} vs {sorted(x_keys)}")
+    z_keys = set(_col(gen, "Z", "Key"))
+    check(all(v in z_keys for v in _col(gen, "W", "ZKey")[:-2]),
+          f"fact foreign keys are not dimension keys: {_col(gen, 'W', 'ZKey')}")
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    _generate_units(check)
 
     def refused(fn, *args, code, **kw):
         try:
