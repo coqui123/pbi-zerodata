@@ -505,6 +505,60 @@ class MoveRelateResidualTests(unittest.TestCase):
         return common.read_checked(os.path.join(self.mdef, "relationships.tmdl"),
                                    root=self.ws.mirror).decode("utf-8")
 
+    def test_paths_single_direction_is_directed(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
+
+    def test_paths_both_directions_traverses_reverse(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\tcrossFilteringBehavior: bothDirections\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "ONE", "relationships": ["r1"]},
+        )
+
+    def test_paths_inactive_is_none(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\tisActive: false\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "NONE", "relationships": []},
+        )
+
+    def test_paths_many_many_single_direction_stays_directed(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\ttoCardinality: many\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
+
     def test_constant_measure_move_is_verified_in_destination(self):
         before = _bytes(self.ws.mirror)
         real_load_model = tmdl.load_model
