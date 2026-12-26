@@ -233,6 +233,39 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertNotIn("CANARY-OUTSIDE", str(caught.exception))
 
+    def test_human_show_non_markdown_is_bad_request(self):
+        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("spent 1000 hours\n")
+        with self.assertRaises(PbzError) as caught:
+            memscrub.run(self.ws, None, self.notes, show="notes.txt", human=True)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertEqual(caught.exception.detail,
+                         "show names a Markdown (.md) file in the memory folder")
+
+    def test_human_show_markdown_returns_scrubbed_text(self):
+        out = memscrub.run(self.ws, None, self.notes, show="a.md", human=True)
+        self.assertEqual(out["scrubbed_text"], "spent [count] hours\n")
+
+    def test_human_show_missing_non_markdown_is_unsafe_path(self):
+        with self.assertRaises(PbzError) as caught:
+            memscrub.run(self.ws, None, self.notes, show="notes.txt", human=True)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def test_nonhuman_show_non_markdown_is_bad_request(self):
+        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("spent 1000 hours\n")
+        with self.assertRaises(PbzError) as caught:
+            memscrub.run(self.ws, None, self.notes, show="notes.txt", human=False)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertEqual(caught.exception.detail,
+                         "show names a Markdown (.md) file in the memory folder")
+
+    def test_human_show_uppercase_markdown_returns_scrubbed_text(self):
+        with open(os.path.join(self.notes, "upper.MD"), "w", encoding="utf-8") as f:
+            f.write("spent 1000 hours\n")
+        out = memscrub.run(self.ws, None, self.notes, show="upper.MD", human=True)
+        self.assertEqual(out["scrubbed_text"], "spent [count] hours\n")
+
     def test_hardlinked_private_note_is_unsafe_path(self):
         other = os.path.join(self.tmp.name, "other.md")
         with open(other, "w", encoding="utf-8") as f:
