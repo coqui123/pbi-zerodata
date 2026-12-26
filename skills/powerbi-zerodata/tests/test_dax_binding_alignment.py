@@ -669,6 +669,39 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(refs("(Sales) => SUM(Sales[Qty])", function=True),
                          [("extension", "Sales", "Qty")])
 
+    def test_extension_columns_come_from_name_positions_only(self):
+        # A-deps-2: only a string in a column-name argument of a
+        # column-defining function creates an extension column; unrelated
+        # and value-position strings leave the bare name unresolved.
+        def refs(expr):
+            return [(b.ref.kind, b.ref.table, b.ref.name)
+                    for b in deps.dax_bindings(expr, "Sales", self.res).bindings]
+
+        unresolved = ("unresolved", "", "Nope")
+        self.assertEqual(refs('"Nope" & [Nope]'), [unresolved])
+        self.assertEqual(refs('SUMX(ADDCOLUMNS(Sales, "Amt", "Nope"), [Nope])'),
+                         [("table", "Sales", "Sales"), unresolved])
+        self.assertEqual(refs('SUMX(SUMMARIZE(Sales, Sales[Qty], "Amt", "Nope" & "x"), [Nope])'),
+                         [("table", "Sales", "Sales"), ("column", "Sales", "Qty"), unresolved])
+        self.assertEqual(refs('SUMX(DATATABLE("Amt", STRING, {{"Nope"}}), [Nope])'), [unresolved])
+        extension = ("extension", "", "Amt")
+        for expr, expected in (
+            ('SUMX(SELECTCOLUMNS(Sales, "Amt", Sales[Qty]), [Amt])',
+             [("table", "Sales", "Sales"), ("column", "Sales", "Qty"), extension]),
+            ('SUMX(SUMMARIZE(Sales, Sales[Qty], "Amt", SUM(Sales[Qty])), [Amt])',
+             [("table", "Sales", "Sales"), ("column", "Sales", "Qty"),
+              ("column", "Sales", "Qty"), extension]),
+            ('SUMX(SUMMARIZECOLUMNS(Sales[Qty], "Amt", SUM(Sales[Qty])), [Amt])',
+             [("column", "Sales", "Qty"), ("column", "Sales", "Qty"), extension]),
+            ('SUMX(GROUPBY(Sales, Sales[Qty], "Amt", SUMX(CURRENTGROUP(), Sales[Qty])), [Amt])',
+             [("table", "Sales", "Sales"), ("column", "Sales", "Qty"),
+              ("column", "Sales", "Qty"), extension]),
+            ('SUMX(ROW("Amt", 1), [Amt])', [extension]),
+            ('SUMX(DATATABLE("Amt", STRING, {{1}}), [Amt])', [extension]),
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(refs(expr), expected)
+
     def test_index_omitted_relation_is_conservative(self):
         # Whether an omitted INDEX relation is defined by its ORDERBY
         # columns is engine semantics pbz does not prove; fail closed.
