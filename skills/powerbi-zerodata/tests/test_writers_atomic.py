@@ -249,6 +249,30 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
         )
         self._assert_existing(ws, project)
 
+    def test_shadowed_select_rows_refused(self):
+        ws, project, _ = self._project(
+            self._source
+            + "    Table.SelectRows = (tbl, predicate) => tbl,\n"
+            f"    Filtered = Table.SelectRows(Source, each {self._range_predicate})\n"
+            "in\n    Filtered\n",
+            PROPER_PARAMS,
+        )
+        before = _bytes(ws.mirror)
+        with self.assertRaises(PbzError) as caught:
+            self._set(ws, project)
+        self.assertEqual(caught.exception.code, "UNSUPPORTED")
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_shadowed_list_max_refused(self):
+        ws, project, _ = self._project(
+            self._source + "    List.Max = (values) => 0\nin\n    Source\n"
+        )
+        before = _bytes(ws.mirror)
+        with self.assertRaises(PbzError) as caught:
+            self._set(ws, project, detect="When")
+        self.assertEqual(caught.exception.code, "UNSUPPORTED")
+        self.assertEqual(_bytes(ws.mirror), before)
+
     def test_disjunctive_predicate_adds_filter(self):
         self._assert_predicate_adds_filter("[When] >= RangeStart or [When] < RangeEnd")
 
@@ -304,6 +328,15 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
         ws, project, _ = self._filtered_project(
             f"{self._range_predicate} and ([Flag] = true or [Override] = true)",
             exprs=PROPER_PARAMS,
+        )
+        self._assert_existing(ws, project)
+
+    def test_null_coalescing_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(f"true ?? [Flag] = true and {self._range_predicate}")
+
+    def test_parenthesized_null_coalescing_conjunct_existing(self):
+        ws, project, _ = self._filtered_project(
+            f"([Flag] = true ?? false) and {self._range_predicate}", exprs=PROPER_PARAMS
         )
         self._assert_existing(ws, project)
 
