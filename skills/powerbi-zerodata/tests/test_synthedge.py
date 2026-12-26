@@ -138,6 +138,20 @@ def _generate_units(check) -> None:
     z_keys = set(_col(gen, "Z", "Key"))
     check(all(v in z_keys for v in _col(gen, "W", "ZKey")[:-2]),
           f"fact foreign keys are not dimension keys: {_col(gen, 'W', 'ZKey')}")
+    # A-synth-3: one-side date keys stay unique past the calendar span.
+    cal = _fake_table("Cal", [_fake_col("Cal", "Date", "dateTime"), _fake_col("Cal", "Label")])
+    fact3 = _fake_table("Fact", [_fake_col("Fact", "Date", "dateTime"),
+                                 _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([cal, fact3], [("Fact", "Date", "Cal", "Date")], [cal, fact3], rows=80)
+    dates = _col(gen, "Cal", "Date")
+    check(len(dates) == 20 and len(set(dates)) == 20, f"date keys repeat: {dates}")
+    check(dates[0] == "2024-01-01" and dates[9] == "2024-01-10" and dates[19] == "2024-01-20",
+          f"date keys are not consecutive from the range start: {dates}")
+    # A-synth-3 guard: within the span, date keys stay inside it.
+    gen = _fake_gen([cal, fact3], [("Fact", "Date", "Cal", "Date")], [cal, fact3], rows=40)
+    dates = _col(gen, "Cal", "Date")
+    check(len(set(dates)) == len(dates) and dates[-1] <= "2024-01-10",
+          f"in-span date keys changed: {dates}")
 
 
 def offline(fails: list) -> None:
