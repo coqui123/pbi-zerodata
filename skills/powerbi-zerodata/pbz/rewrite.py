@@ -191,8 +191,8 @@ def _qualify(expr: str, measure, model) -> str:
             name = expr[b.qualifier[0]:b.qualifier[1]]
             if name.startswith("'"):
                 name = name[1:-1].replace("''", "'")
-                if name.lower() == b.ref.table.lower():
-                    edits.append((b.qualifier[0], b.qualifier[1], ""))
+            if name.lower() == b.ref.table.lower():
+                edits.append((b.qualifier[0], b.qualifier[1], ""))
     if not edits:
         return expr
     out = expr
