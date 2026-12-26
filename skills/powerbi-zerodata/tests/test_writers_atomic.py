@@ -309,6 +309,15 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
         )
         self._assert_existing(ws, project)
 
+    def test_incomplete_source_argument_adds_filter(self):
+        ws, project, _ = self._project(
+            self._source
+            + f"    Filtered = Table.SelectRows(Source +, each {self._range_predicate})\n"
+            "in\n    Filtered\n",
+            PROPER_PARAMS,
+        )
+        self.assertEqual(self._set(ws, project)["filter_step"], "ADDED")
+
     def test_shadowed_select_rows_refused(self):
         ws, project, _ = self._project(
             self._source
@@ -369,6 +378,11 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_excess_intrinsic_args_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(
             f"{self._range_predicate} and [Flag] = #date(2024, 1, 1, 1)"
+        )
+
+    def test_separated_hash_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and [Flag] = # date(2024, 1, 1)"
         )
 
     def test_intrinsic_hash_conjunct_existing(self):
@@ -531,6 +545,15 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
 
     def test_excess_intrinsic_args_metadata_refused(self):
         meta = self._metadata.removesuffix("]") + ", Other=#date(2024, 1, 1, 1)]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_separated_hash_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=# date(2024, 1, 1)]"
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_deeply_nested_metadata_refused(self):
+        nested = "(" * 2000 + "1" + ")" * 2000
+        meta = self._metadata.removesuffix("]") + f", Other={nested}]"
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
     def test_intrinsic_hash_metadata_accepted(self):
