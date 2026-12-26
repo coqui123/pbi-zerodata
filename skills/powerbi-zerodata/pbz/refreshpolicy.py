@@ -119,6 +119,88 @@ def _params(mdef: str, model) -> tuple[list[str], str | None]:
     return made, (text if made else None)
 
 
+def _depths(toks):
+    """Yield the depth before each token, treating lexed field accesses as leaves."""
+    depth = 0
+    for t in toks:
+        yield depth
+        if t.kind == "op" and t.text in "([{":
+            depth += 1
+        elif t.kind == "op" and t.text in ")]}":
+            depth -= 1
+
+
+def _parenthesized(toks) -> bool:
+    """Check that the opening parenthesis closes at the end of the expression."""
+    if len(toks) < 2 or (toks[0].kind, toks[0].text) != ("op", "(") or (toks[-1].kind, toks[-1].text) != ("op", ")"):
+        return False
+    depths = list(_depths(toks))
+    return depths[-1] == 1 and all(depth > 0 for depth in depths[1:])
+
+
+def _unwrap(toks):
+    while _parenthesized(toks):
+        toks = toks[1:-1]
+    return toks
+
+
+def _split_top(toks, kind, text):
+    """Split only at separators outside nested expressions."""
+    start = 0
+    for i, (t, depth) in enumerate(zip(toks, _depths(toks))):
+        if depth == 0 and (t.kind, t.text) == (kind, text):
+            yield toks[start:i]
+            start = i + 1
+    yield toks[start:]
+
+
+def _range_bound(toks, column):
+    """Normalize a direct comparison with the row field on either side."""
+    tokens = [(t.kind, t.value if t.kind in ("bracket", "qident") else t.text) for t in toks]
+    if len(tokens) < 3:
+        return None
+    if tokens[0] in (("ident", "RangeStart"), ("ident", "RangeEnd")):
+        param, op, *field = tokens
+        op = {("op", "<="): ("op", ">="), ("op", ">"): ("op", "<")}.get(op)
+    else:
+        *field, op, param = tokens
+    if field[:1] == [("ident", "_")]:
+        field = field[1:]
+    if field not in ([("bracket", column)], [("op", "["), ("qident", column), ("op", "]")]):
+        return None
+    if (param, op) in ((("ident", "RangeStart"), ("op", ">=")), (("ident", "RangeEnd"), ("op", "<"))):
+        return param[1]
+    return None
+
+
+def _has_range_filter(steps, result, column) -> bool:
+    """Require both range bounds in the filter that produces the query result."""
+    by_name = dict(steps)
+    seen = set()
+    while result in by_name and result not in seen:
+        seen.add(result)
+        toks = by_name[result]
+        if len(toks) == 1 and toks[0].kind in ("ident", "qident"):
+            result = toks[0].value or toks[0].text
+        else:
+            break
+    else:
+        return False
+    if not toks or (toks[0].kind, toks[0].text) != ("ident", "Table.SelectRows") or not _parenthesized(toks[1:]):
+        return False
+    args = list(_split_top(toks[2:-1], "op", ","))
+    if len(args) != 2 or not all(args) or (args[1][0].kind, args[1][0].text) != ("ident", "each"):
+        return False
+    predicate = _unwrap(args[1][1:])
+    # These operators can make a top-level comparison conditional.
+    if any(depth == 0 and (
+            (t.kind == "ident" and t.text in {"or", "if", "then", "else", "try", "otherwise", "let", "in"})
+            or (t.kind, t.text) == ("op", "=>")) for t, depth in zip(predicate, _depths(predicate))):
+        return False
+    bounds = {_range_bound(_unwrap(part), column) for part in _split_top(predicate, "ident", "and")}
+    return {"RangeStart", "RangeEnd"} <= bounds
+
+
 def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: str, refresh: int, refresh_unit: str,
                detect: str | None = None, complete: bool = False, hybrid: bool = False) -> dict:
     if store_unit not in UNITS or refresh_unit not in UNITS or store < 1 or refresh < 1:
@@ -143,10 +225,12 @@ def set_policy(ws, project, table: str, date_col: str, store: int, store_unit: s
     steps, result = mlineage.split_steps(src)
     if steps is None or result is None:
         raise PbzError("UNSUPPORTED", "the query is not a simple `let ... in <step>`")
+    for name, _ in steps:
+        if name in ("RangeStart", "RangeEnd"):
+            raise PbzError("UNSUPPORTED", f"{name} is a local query binding that shadows the refresh parameter")
     made, expr = _params(mdef, model)
-    # 1) filter step in the partition query (skip when the query already filters on RangeStart)
-    names = {(t.value or t.text) for t in lexers.significant(lexers.lex_m(src)) if t.kind in ("ident", "qident")}
-    if "RangeStart" in names and "RangeEnd" in names:
+    # 1) filter step in the partition query
+    if _has_range_filter(steps, result, c.source_column):
         new_src, filtered = src, "EXISTING"
     else:
         toks = lexers.significant(lexers.lex_m(src))
