@@ -69,10 +69,158 @@ def _col(gen, table, column):
     return [r[i] for r in rows]
 
 
+def _fake_table(name, cols):
+    t = tmdl.Table(name=name)
+    t.columns = {c.name: c for c in cols}
+    return t
+
+
+def _fake_col(table, name, dtype="string", sort_by=""):
+    return tmdl.Column(table=table, name=name, data_type=dtype, sort_by=sort_by)
+
+
+def _fake_gen(tables, rels, plan, rows=40, seed=7, pool_values=None,
+              lo=dt.date(2024, 1, 1), hi=dt.date(2024, 1, 10)):
+    model = tmdl.Model(tables={t.name: t for t in tables},
+                       relationships=[tmdl.Relationship(f"r{i}", *r) for i, r in enumerate(rels)])
+    pools = synth._Pools(model, lo, hi)
+    for key, values in (pool_values or {}).items():
+        pools.values[key] = list(values)
+    return synth._generate(model, pools, rows, seed, plan)
+
+
+def _generate_units(check) -> None:
+    def functional(gen, table, sorted_col, sort_col):
+        mapping = {}
+        for a, b in zip(_col(gen, table, sorted_col), _col(gen, table, sort_col)):
+            if mapping.setdefault(a, b) != b:
+                return False
+        return True
+
+    # A-synth-2: dimension-to-dimension chains generate in dependency order.
+    country = _fake_table("Country", [_fake_col("Country", "CountryKey", "int64"),
+                                      _fake_col("Country", "Name")])
+    city = _fake_table("City", [_fake_col("City", "CityKey", "int64"),
+                                _fake_col("City", "CountryKey", "int64")])
+    fact = _fake_table("Fact", [_fake_col("Fact", "CityKey", "int64"),
+                                _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([city, country, fact],
+                    [("City", "CountryKey", "Country", "CountryKey"),
+                     ("Fact", "CityKey", "City", "CityKey")],
+                    [city, country, fact])
+    country_keys = set(_col(gen, "Country", "CountryKey"))
+    city_fk = _col(gen, "City", "CountryKey")
+    check(all(v in country_keys for v in city_fk),
+          f"chain foreign keys are not parent keys: {city_fk} vs {sorted(country_keys)}")
+    check(len(set(_col(gen, "City", "CityKey"))) == len(_col(gen, "City", "CityKey")),
+          "chain dimension keys are not unique")
+    # A-synth-2: a shared-key dimension takes its parent keys.
+    dim = _fake_table("Dim", [_fake_col("Dim", "Key"), _fake_col("Dim", "Label")])
+    sub = _fake_table("Sub", [_fake_col("Sub", "Key"), _fake_col("Sub", "Note")])
+    fact2 = _fake_table("Fact", [_fake_col("Fact", "SubKey"), _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([sub, dim, fact2],
+                    [("Sub", "Key", "Dim", "Key"), ("Fact", "SubKey", "Sub", "Key")],
+                    [sub, dim, fact2], pool_values={("Dim", "Key"): ["Alpha", "Beta", "Gamma"]})
+    check(_col(gen, "Sub", "Key") == _col(gen, "Dim", "Key"),
+          f"shared keys differ: {_col(gen, 'Sub', 'Key')} vs {_col(gen, 'Dim', 'Key')}")
+    # A-synth-2 guard: a plain fact-to-dimension model is deterministic.
+    gen_a = _fake_gen([dim, fact2], [("Fact", "SubKey", "Dim", "Key")], [dim, fact2])
+    gen_b = _fake_gen([dim, fact2], [("Fact", "SubKey", "Dim", "Key")], [dim, fact2])
+    check(gen_a == gen_b, "plain dimension generation is not deterministic")
+    # A-synth-2: an acyclic dependent of a cyclic component generates after the component.
+    # Z is itself a dimension (W references it), so dimensions-first priority alone
+    # would place Z before X and Y.
+    x = _fake_table("X", [_fake_col("X", "Key", "int64"), _fake_col("X", "YKey", "int64")])
+    y = _fake_table("Y", [_fake_col("Y", "Key", "int64"), _fake_col("Y", "XKey", "int64")])
+    z = _fake_table("Z", [_fake_col("Z", "Key", "int64"), _fake_col("Z", "XKey", "int64")])
+    w = _fake_table("W", [_fake_col("W", "ZKey", "int64"), _fake_col("W", "Amount", "double")])
+    gen = _fake_gen([z, x, y, w],
+                    [("X", "YKey", "Y", "Key"), ("Y", "XKey", "X", "Key"),
+                     ("Z", "XKey", "X", "Key"), ("W", "ZKey", "Z", "Key")],
+                    [z, x, y, w])
+    check(set(gen) == {"X", "Y", "Z", "W"}, f"cyclic model tables: {sorted(gen)}")
+    x_keys = set(_col(gen, "X", "Key"))
+    check(all(v in x_keys for v in _col(gen, "Z", "XKey")),
+          f"dependent of a cycle generated before its parent: {_col(gen, 'Z', 'XKey')} vs {sorted(x_keys)}")
+    z_keys = set(_col(gen, "Z", "Key"))
+    check(all(v in z_keys for v in _col(gen, "W", "ZKey")[:-2]),
+          f"fact foreign keys are not dimension keys: {_col(gen, 'W', 'ZKey')}")
+    # A-synth-3: one-side date keys stay unique past the calendar span.
+    cal = _fake_table("Cal", [_fake_col("Cal", "Date", "dateTime"), _fake_col("Cal", "Label")])
+    fact3 = _fake_table("Fact", [_fake_col("Fact", "Date", "dateTime"),
+                                 _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([cal, fact3], [("Fact", "Date", "Cal", "Date")], [cal, fact3], rows=80)
+    dates = _col(gen, "Cal", "Date")
+    check(len(dates) == 20 and len(set(dates)) == 20, f"date keys repeat: {dates}")
+    check(dates[0] == "2024-01-01" and dates[9] == "2024-01-10" and dates[19] == "2024-01-20",
+          f"date keys are not consecutive from the range start: {dates}")
+    # A-synth-3 guard: within the span, date keys stay inside it.
+    gen = _fake_gen([cal, fact3], [("Fact", "Date", "Cal", "Date")], [cal, fact3], rows=40)
+    dates = _col(gen, "Cal", "Date")
+    check(len(set(dates)) == len(dates) and dates[-1] <= "2024-01-10",
+          f"in-span date keys changed: {dates}")
+    # A-synth-5: a sort-by mapping is functional, first-seen sort values preserved.
+    months = _fake_table("Dim", [_fake_col("Dim", "Month", sort_by="MonthNumber"),
+                                 _fake_col("Dim", "MonthNumber", "int64"),
+                                 _fake_col("Dim", "Key", "int64")])
+    fact4 = _fake_table("Fact", [_fake_col("Fact", "DimKey", "int64"),
+                                 _fake_col("Fact", "Amount", "double")])
+    gen = _fake_gen([months, fact4], [("Fact", "DimKey", "Dim", "Key")], [months, fact4],
+                    pool_values={("Dim", "Month"): ["Jan", "Feb", "Mar"],
+                                 ("Dim", "MonthNumber"): [1, 2, 3]})
+    check(functional(gen, "Dim", "Month", "MonthNumber"),
+          f"sort-by mapping is ambiguous: {list(zip(_col(gen, 'Dim', 'Month'), _col(gen, 'Dim', 'MonthNumber')))}")
+    mapping = dict(zip(_col(gen, "Dim", "Month"), _col(gen, "Dim", "MonthNumber")))
+    check(mapping.get("Jan") == 1 and mapping.get("Feb") == 2 and mapping.get("Mar") == 3,
+          f"first-seen sort values not preserved: {mapping}")
+    # A-synth-5: two columns sorted by one shared target both hold simultaneously.
+    shared = _fake_table("Dim", [_fake_col("Dim", "A", sort_by="S"),
+                                 _fake_col("Dim", "B", sort_by="S"),
+                                 _fake_col("Dim", "S", "int64"),
+                                 _fake_col("Dim", "Key", "int64")])
+    gen = _fake_gen([shared, fact4], [("Fact", "DimKey", "Dim", "Key")], [shared, fact4],
+                    pool_values={("Dim", "A"): ["a", "a", "b", "b", "c", "c", "d", "d"],
+                                 ("Dim", "B"): ["p", "q", "q", "r", "r", "s", "s", "t"],
+                                 ("Dim", "S"): [0, 1, 2, 3, 4, 5, 6, 7]})
+    check(functional(gen, "Dim", "A", "S") and functional(gen, "Dim", "B", "S"),
+          f"shared sort target mappings do not both hold: "
+          f"{list(zip(_col(gen, 'Dim', 'A'), _col(gen, 'Dim', 'B'), _col(gen, 'Dim', 'S')))}")
+    # A-synth-5: a sort-by chain settles with both mappings functional.
+    chain = _fake_table("Dim", [_fake_col("Dim", "A", sort_by="B"),
+                                _fake_col("Dim", "B", sort_by="C"),
+                                _fake_col("Dim", "C", "int64"),
+                                _fake_col("Dim", "Key", "int64")])
+    gen = _fake_gen([chain, fact4], [("Fact", "DimKey", "Dim", "Key")], [chain, fact4],
+                    pool_values={("Dim", "A"): ["a", "a", "b", "b"],
+                                 ("Dim", "B"): ["p", "q", "r", "s"],
+                                 ("Dim", "C"): [10, 20, 30, 40]})
+    check(functional(gen, "Dim", "A", "B") and functional(gen, "Dim", "B", "C"),
+          f"sort-by chain mappings do not both hold: "
+          f"{list(zip(_col(gen, 'Dim', 'A'), _col(gen, 'Dim', 'B'), _col(gen, 'Dim', 'C')))}")
+    # A-synth-5: a sort-by cycle settles with both mappings functional.
+    cycle = _fake_table("Dim", [_fake_col("Dim", "A", sort_by="B"),
+                                _fake_col("Dim", "B", sort_by="A"),
+                                _fake_col("Dim", "Key", "int64")])
+    gen = _fake_gen([cycle, fact4], [("Fact", "DimKey", "Dim", "Key")], [cycle, fact4],
+                    pool_values={("Dim", "A"): ["a", "a", "b"], ("Dim", "B"): ["p", "q", "p"]})
+    check(functional(gen, "Dim", "A", "B") and functional(gen, "Dim", "B", "A"),
+          f"sort-by cycle mappings do not both hold: "
+          f"{list(zip(_col(gen, 'Dim', 'A'), _col(gen, 'Dim', 'B')))}")
+    # A-synth-5 guard: a key sort target is never rewritten.
+    keyed = _fake_table("Dim", [_fake_col("Dim", "Label", sort_by="Key"),
+                                _fake_col("Dim", "Key", "int64")])
+    gen = _fake_gen([keyed, fact4], [("Fact", "DimKey", "Dim", "Key")], [keyed, fact4],
+                    pool_values={("Dim", "Label"): ["x", "x", "y"]})
+    check(_col(gen, "Dim", "Key") == list(range(1, 11)),
+          f"key sort target was rewritten: {_col(gen, 'Dim', 'Key')}")
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    _generate_units(check)
 
     def refused(fn, *args, code, **kw):
         try:

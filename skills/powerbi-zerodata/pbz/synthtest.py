@@ -657,6 +657,16 @@ def check(ws, project, spec) -> dict:
     failing groups, both sides of a comparison, duplicate and orphan values are shown."""
     checks = _spec_checks(spec, ws.root)
     info = synth.build_info(ws, project)  # UNSAFE unless the synthetic copy exists; no query before this
+    # Freshness gate before any check executes, as in save() and run(): stale
+    # evidence still runs the old DAX, so its verdicts would not be comparable.
+    if not _built_stamp_ok(info) or _stale(project, info):
+        drift = ({"built": "the synthetic build timestamp is not comparable"}
+                 if not _built_stamp_ok(info) else
+                 {"synth_stale": "the synthetic copy is older than the mirror model and still runs the old DAX: "
+                                 "rebuild and reopen it (`pbz synth build`, `pbz synth open`)"})
+        return {"verb": "synth-check", "project": project.name, "data": "synthetic",
+                "profile": info.get("profile", "standard"), "result": "NOT_COMPARABLE",
+                "summary": {}, "results": [], "drift": drift}
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
     results = []
     for i, c in enumerate(checks):
@@ -680,11 +690,6 @@ def check(ws, project, spec) -> dict:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     out = {"verb": "synth-check", "project": project.name, "data": "synthetic", "profile": info.get("profile", "standard"),
            "summary": counts, "results": results}
-    if not _built_stamp_ok(info):
-        out["drift"] = {"built": "the synthetic build timestamp is not comparable"}
-    elif _stale(project, info):
-        out["drift"] = {"synth_stale": "the synthetic copy is older than the mirror model and still runs the old DAX: "
-                                       "rebuild and reopen it (`pbz synth build`, `pbz synth open`)"}
     if info.get("profile", "standard") != "edge":
         out["hint"] = "pbz synth build --edge plants blanks, orphans, zero and negative values and boundary dates"
     return out

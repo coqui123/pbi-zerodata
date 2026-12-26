@@ -171,6 +171,33 @@ class SynthtestHonestyTests(unittest.TestCase):
         self.assertIn("synth_stale", stale.get("drift", {}))
         self.assertEqual(self.calls["query"], 0)
 
+    def test_check_refuses_stale_evidence_before_executing(self):
+        spec = {"checks": [{"id": "e", "kind": "executes", "expr": "1"}]}
+        self._mark("not-a-timestamp")
+        with patch("pbz.synthtest.QUERY", self._counted_query):
+            bad = synthtest.check(self.ws, self.project, spec)
+        self.assertEqual(bad["result"], "NOT_COMPARABLE")
+        self.assertIn("built", bad.get("drift", {}))
+        self.assertEqual(bad["results"], [])
+        self.assertEqual(self.calls["query"], 0)
+        old = (datetime.now() - timedelta(days=2)).isoformat(timespec="seconds")
+        self._mark(old)
+        for path in synthtest._model_files(self.project):
+            os.utime(path, None)
+        with patch("pbz.synthtest.QUERY", self._counted_query):
+            stale = synthtest.check(self.ws, self.project, spec)
+        self.assertEqual(stale["result"], "NOT_COMPARABLE")
+        self.assertIn("synth_stale", stale.get("drift", {}))
+        self.assertEqual(stale["results"], [])
+        self.assertEqual(self.calls["query"], 0)
+        # Guard: a fresh build still executes the check.
+        self._mark(datetime.now().isoformat(timespec="seconds"))
+        with patch("pbz.synthtest.QUERY", self._counted_query):
+            fresh = synthtest.check(self.ws, self.project, spec)
+        self.assertEqual(fresh["results"][0]["status"], "PASS")
+        self.assertNotIn("drift", fresh)
+        self.assertEqual(self.calls["query"], 1)
+
     def test_identical_errors_are_not_same(self):
         compared = synthtest.compare({"error": "SYNTAX"}, {"error": "SYNTAX"})
         self.assertNotEqual(compared["result"], "SAME")

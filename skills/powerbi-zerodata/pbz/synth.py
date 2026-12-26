@@ -13,8 +13,10 @@ and after execution, and releases buffered rows only when both checks agree.
 """
 from __future__ import annotations
 
+from collections.abc import Hashable, Iterable
 import datetime as dt
 import hashlib
+import heapq
 import json
 import os
 import random
@@ -275,14 +277,162 @@ def _fmt(value, dtype: str) -> str:
     return lexers.dax_string(str(value))
 
 
+def _components(nodes: list[Hashable], edges: Iterable[tuple[Hashable, Hashable]],
+                priority: dict[Hashable, int]) -> list[list[Hashable]]:
+    """Return strongly connected components in priority-aware topological order."""
+    outgoing = {node: set() for node in nodes}
+    incoming = {node: set() for node in nodes}
+    for u, v in edges:
+        if u in outgoing and v in outgoing and u != v:
+            outgoing[u].add(v)
+            incoming[v].add(u)
+
+    # Record DFS finish order, then traverse reversed edges to find each cycle group.
+    finished = []
+    seen = set()
+    for node in nodes:
+        if node in seen:
+            continue
+        seen.add(node)
+        stack = [(node, iter(outgoing[node]))]
+        while stack:
+            current, neighbors = stack[-1]
+            for neighbor in neighbors:
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    stack.append((neighbor, iter(outgoing[neighbor])))
+                    break
+            else:
+                finished.append(current)
+                stack.pop()
+
+    groups = []
+    group_of = {}
+    for node in reversed(finished):
+        if node in group_of:
+            continue
+        index = len(groups)
+        members = []
+        pending = [node]
+        group_of[node] = index
+        while pending:
+            current = pending.pop()
+            members.append(current)
+            for neighbor in incoming[current]:
+                if neighbor not in group_of:
+                    group_of[neighbor] = index
+                    pending.append(neighbor)
+        groups.append(sorted(members, key=priority.__getitem__))
+
+    dependents = [set() for _ in groups]
+    indegree = [0] * len(groups)
+    for u, neighbors in outgoing.items():
+        source = group_of[u]
+        for v in neighbors:
+            target = group_of[v]
+            if source != target and target not in dependents[source]:
+                dependents[source].add(target)
+                indegree[target] += 1
+
+    ranks = [priority[members[0]] for members in groups]
+    ready = [(ranks[i], i) for i, degree in enumerate(indegree) if degree == 0]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        _, index = heapq.heappop(ready)
+        ordered.append(groups[index])
+        for target in dependents[index]:
+            indegree[target] -= 1
+            if indegree[target] == 0:
+                heapq.heappush(ready, (ranks[target], target))
+    return ordered
+
+
+def _repair_sort_by(t, cols, data, one_side, many_side) -> None:
+    """Make eligible sort-by mappings functional without changing protected columns."""
+    by_name = {c.name.lower(): i for i, c in enumerate(cols)}
+    table = t.name.lower()
+    targets = {}
+    for source, c in enumerate(cols):
+        if not c.sort_by:
+            continue
+        target = by_name.get(c.sort_by.lower())
+        if target is None or target == source:
+            continue
+        s = cols[target]
+        key = (table, s.name.lower())
+        if key in one_side or key in many_side or (s.node is not None and s.node.flag("isKey")):
+            continue
+        targets[source] = target
+    if not targets:
+        return
+
+    incoming = {target: [] for target in targets.values()}
+    for source, target in targets.items():
+        incoming[target].append(source)
+
+    rows = range(len(data[0]))
+    priority = {i: i for i in range(len(cols))}
+    for component in _components(list(priority), targets.items(), priority):
+        if component[0] not in incoming:
+            continue
+        parent = list(rows)
+
+        def root(row):
+            while parent[row] != row:
+                parent[row] = parent[parent[row]]
+                row = parent[row]
+            return row
+
+        def merge_equal(values, indices):
+            first = {}
+            changed = False
+            for row in indices:
+                left = root(row)
+                right = root(first.setdefault(values[row], row))
+                if left != right:
+                    # The root is also the earliest row, which supplies the assigned value.
+                    parent[max(left, right)] = min(left, right)
+                    changed = True
+            return changed
+
+        # Incoming columns outside the component already have their final values.
+        sources = {source for target in component for source in incoming[target]}
+        for source in sources:
+            merge_equal(data[source], rows)
+
+        if len(component) > 1:
+            # Each cycle column is an internal source. Close over equal assignments
+            # before writing any of them back, using the original values at the roots.
+            while True:
+                roots = [row for row in rows if parent[row] == row]
+                changed = False
+                for target in component:
+                    changed |= merge_equal(data[target], roots)
+                if not changed:
+                    break
+
+        representatives = [root(row) for row in rows]
+        for target in component:
+            data[target][:] = [data[target][row] for row in representatives]
+
+
 def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
     """{table: (columns [(name, dtype)], rows [[python values]])} with relationship-consistent keys."""
     rng = random.Random(seed)
     lo, hi = pools.lo, pools.hi
     span = max(1, (hi - lo).days)
     one_side, many_side = {}, {}
+    by_name = {}
+    for t in plan:
+        by_name.setdefault(t.name.lower(), id(t))
+    edges = []
     for r in model.relationships:
         to = (r.to_table, r.to_column)
+        parent = by_name.get(r.to_table.lower())
+        dependent = by_name.get(r.from_table.lower())
+        if parent is not None and dependent is not None and parent != dependent:
+            edges.append((parent, dependent))
         many = r.node is not None and r.node.props.get("toCardinality", "").strip() == "many"
         if not many:
             one_side.setdefault((r.to_table.lower(), r.to_column.lower()), to)
@@ -290,7 +440,11 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
     dims = {k[0] for k in one_side}
     keys: dict[tuple, list] = {}
     out = {}
-    order = sorted(plan, key=lambda t: t.name.lower() not in dims)  # dimensions first: their keys feed facts
+    # Keep dimensions first where relationship dependencies allow it.
+    preferred = sorted(plan, key=lambda t: t.name.lower() not in dims)
+    tables = {id(t): t for t in preferred}
+    priority = {node: i for i, node in enumerate(tables)}
+    order = [tables[node] for group in _components(list(tables), edges, priority) for node in group]
     for t in order:
         cols = [c for c in t.columns.values() if not c.calculated]
         if not cols:
@@ -304,14 +458,20 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
             low = (t.name.lower(), c.name.lower())
             vals: list = []
             if low in one_side or (c.node is not None and c.node.flag("isKey")):
-                if dtp == "string":
+                pk = _pk(keys, many_side[low]) if low in many_side else []
+                if pk and len(pk) >= n:
+                    # Reuse the parent keys without introducing duplicates through padding.
+                    vals = list(pk[:n])
+                elif dtp == "string":
                     base = [v for v in pool if isinstance(v, str)]
                     vals = (base + [f"{c.name} {i}" for i in range(1, n + 1) if f"{c.name} {i}" not in base])[:n]
                 elif dtp in NUMERIC:
                     base = [v for v in pool if isinstance(v, int)]
                     vals = (base + [i for i in range(1, 10 * n) if i not in base])[:n]
                 elif dtp.startswith("date"):
-                    vals = [(lo + dt.timedelta(days=i % (span + 1))).isoformat() for i in range(n)]
+                    # Unique keys win over the calendar span: past span + 1 rows the
+                    # dates extend beyond hi instead of repeating.
+                    vals = [(lo + dt.timedelta(days=i)).isoformat() for i in range(n)]
                 else:
                     vals = [f"{c.name} {i}" for i in range(1, n + 1)]
                 vals += [vals[i % len(vals)] for i in range(n - len(vals))]
@@ -354,6 +514,7 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
                         vals.append("")
                 vals = [_coerce(v, dtp) for v in vals]
             data.append(vals)
+        _repair_sort_by(t, cols, data, one_side, many_side)
         out[t.name] = ([(c.name, (c.data_type or "string").lower()) for c in cols], [list(r) for r in zip(*data)])
     return out
 
