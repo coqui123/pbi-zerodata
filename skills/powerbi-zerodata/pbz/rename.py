@@ -272,24 +272,42 @@ def _verify_plan(ws, project, model, mdef, ops, kind, home, old, new):
             texts[rel] = op[2]
     planned = tmdl.load_model(mdef, texts=texts)
     after = _inventory(planned)
+    destinations = set()
     for site, ref in before.items():
         k, table, name = ref
-        if k != kind or _fold(name) != _fold(old) or (kind != "table" and _fold(table) != _fold(home)):
-            continue
-        if kind == "measure" and len(site) == 4 and site[1] == "dax":
-            qualifier = before.get((site[0], "qualifier", *site[2:]))
-            if qualifier and _fold(qualifier[2]) != _fold(home):
-                continue
         dest = (moved.get(site[0], site[0]), *site[1:])
-        expected = (kind, table, new)
-        if after.get(dest) != expected:
-            raise PbzError("REFUSED", "a binding did not follow the rename; nothing renamed")
+        destinations.add(dest)
+        target = (
+            k == kind
+            and _fold(name) == _fold(old)
+            and (kind == "table" or _fold(table) == _fold(home))
+        )
+        expected = set()
+        if target and kind == "measure" and len(site) == 4 and site[1] == "dax":
+            qualifier = before.get((site[0], "qualifier", *site[2:]))
+            if qualifier is not None and _fold(qualifier[2]) != _fold(home):
+                target = False
+                expected.add(("unresolved", qualifier[2], name))
+        if target:
+            expected.add((kind, table, new))
+        elif kind == "table" and k in ("column", "measure") and _fold(table) == _fold(old):
+            expected.add((k, new, name))
+        else:
+            expected.add(ref)
+        if after.get(dest) not in expected:
+            if target:
+                raise PbzError("REFUSED", "a binding did not follow the rename; nothing renamed")
+            raise PbzError("REFUSED", "a binding did not retain its identity; nothing renamed")
+        if not target:
+            continue
         if kind == "column" and planned.column(home, new) is None:
             raise PbzError("REFUSED", "renamed binding has no target; nothing renamed")
         if kind == "measure" and planned.measure(new) is None:
             raise PbzError("REFUSED", "renamed binding has no target; nothing renamed")
         if kind == "table" and planned.table(new) is None:
             raise PbzError("REFUSED", "renamed binding has no target; nothing renamed")
+    if set(after) != destinations:
+        raise PbzError("REFUSED", "a binding did not retain its identity; nothing renamed")
 
     # Inventory report field sites before editing too, even when a missed rewrite
     # produced no write operation for the containing file.
