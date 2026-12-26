@@ -234,7 +234,7 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertNotIn("CANARY-OUTSIDE", str(caught.exception))
 
     def test_human_show_non_markdown_is_bad_request(self):
-        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8", newline="\n") as f:
             f.write("spent 1000 hours\n")
         with self.assertRaises(PbzError) as caught:
             memscrub.run(self.ws, None, self.notes, show="notes.txt", human=True)
@@ -252,7 +252,7 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
 
     def test_nonhuman_show_non_markdown_is_bad_request(self):
-        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.notes, "notes.txt"), "w", encoding="utf-8", newline="\n") as f:
             f.write("spent 1000 hours\n")
         with self.assertRaises(PbzError) as caught:
             memscrub.run(self.ws, None, self.notes, show="notes.txt", human=False)
@@ -261,7 +261,7 @@ class MemscrubAtomicTests(unittest.TestCase):
                          "show names a Markdown (.md) file in the memory folder")
 
     def test_human_show_uppercase_markdown_returns_scrubbed_text(self):
-        with open(os.path.join(self.notes, "upper.MD"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.notes, "upper.MD"), "w", encoding="utf-8", newline="\n") as f:
             f.write("spent 1000 hours\n")
         out = memscrub.run(self.ws, None, self.notes, show="upper.MD", human=True)
         self.assertEqual(out["scrubbed_text"], "spent [count] hours\n")
