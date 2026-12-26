@@ -324,6 +324,12 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_fallback_predicate_adds_filter(self):
         self._assert_predicate_adds_filter(f"try {self._range_predicate} otherwise true")
 
+    def test_nested_each_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(f"each true and {self._range_predicate}")
+
+    def test_error_predicate_adds_filter(self):
+        self._assert_predicate_adds_filter(f'error "x" and {self._range_predicate}')
+
     def test_parenthesized_disjunction_conjunct_existing(self):
         ws, project, _ = self._filtered_project(
             f"{self._range_predicate} and ([Flag] = true or [Override] = true)",
@@ -412,6 +418,10 @@ class RefreshPolicyParameterTests(_RefreshPolicyFixture):
 
     def test_duplicate_meta_field_refused(self):
         meta = self._metadata.removesuffix("]") + ', Type="DateTime"]'
+        self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
+
+    def test_incomplete_extra_metadata_refused(self):
+        meta = self._metadata.removesuffix("]") + ", Other=1 +]"
         self._refused(self._param("RangeStart", meta=meta) + self._param("RangeEnd"))
 
 
