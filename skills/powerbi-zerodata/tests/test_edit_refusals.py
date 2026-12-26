@@ -7,6 +7,7 @@ from __future__ import annotations
 import decimal
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -527,6 +528,119 @@ class MoveRelateResidualTests(unittest.TestCase):
         out = move.move_measure(self.ws, self.project, "Amount", "Destination")
         self.assertEqual(out["to"], "Destination")
         self.assertEqual(tmdl.load_model(self.mdef).measure("Amount").table, "Destination")
+
+
+    def test_set_active_removes_space_indented_is_active(self):
+        neighbor = ("relationship r2\n\tfromColumn: Sales.CustomerKey\n"
+                    "\ttoColumn: Destination.Note\n")
+        self._rels("relationship r1\n    isActive: false\n\tisActiveNote: keep\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+        r1 = next(r for r in tmdl.load_model(self.mdef).relationships if r.name == "r1")
+        self.assertIs(r1.active, True)
+        self.assertIn("\n    isActive: false\n", self._rel_text())
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          active=True)
+        self.assertEqual(out["action"], "updated")
+        text = self._rel_text()
+        self.assertNotRegex(text, r"(?m)^[ \t]*isActive[ \t]*:")
+        self.assertIn("isActiveNote: keep", text)
+        self.assertEqual(text[text.index("relationship r2"):], neighbor)
+
+    def test_set_single_removes_unterminated_final_cross_filtering(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\tcrossFilteringBehavior: bothDirections")
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, True)
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          both=False)
+        self.assertEqual(out["action"], "updated")
+        self.assertNotIn("crossFilteringBehavior", self._rel_text())
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, False)
+
+    def test_set_active_false_no_duplicate_space_indented(self):
+        self._rels("relationship r1\n    isActive: true\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=False)
+        self.assertEqual(re.findall(r"(?m)^[ \t]*isActive[ \t]*:.*$", self._rel_text()),
+                         ["\tisActive: false"])
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].active, False)
+
+    def test_set_both_true_no_duplicate_space_indented(self):
+        self._rels("relationship r1\n    crossFilteringBehavior: singleDirection\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    both=True)
+        self.assertEqual(re.findall(r"(?m)^[ \t]*crossFilteringBehavior[ \t]*:.*$", self._rel_text()),
+                         ["\tcrossFilteringBehavior: bothDirections"])
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, True)
+
+    def test_deeper_indented_property_line_preserved(self):
+        self._rels("relationship r1\n    isActive: false\n\t\tisActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=True)
+        text = self._rel_text()
+        self.assertEqual(text.splitlines().count("\t\tisActive: false"), 1)
+        self.assertNotRegex(text, r"(?m)^(?:\t| +)isActive[ \t]*:")
+
+    def test_remove_space_indented_block_leaves_no_orphans(self):
+        neighbor = ("    /// Description belonging to r2\n"
+                    "relationship r2\n\tfromColumn: Destination.Note\n\ttoColumn: Customer.CustomerKey\n")
+        self._rels("relationship r1\n    isActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        text = self._rel_text()
+        self.assertNotIn("relationship r1", text)
+        self.assertNotIn("fromColumn: Sales.CustomerKey", text)
+        self.assertNotIn("isActive: false", text)
+        self.assertTrue(text.endswith(neighbor))
+
+    def test_remove_internal_blank_block_leaves_no_orphans(self):
+        neighbor = ("relationship r2\n\tfromColumn: Destination.Note\n"
+                    "\ttoColumn: Sales.Region\n")
+        self._rels("relationship r1\n    isActive: false\n\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        text = self._rel_text()
+        self.assertNotIn("relationship r1", text)
+        self.assertNotIn("isActive: false", text)
+        self.assertNotIn("fromColumn: Sales.CustomerKey", text)
+        self.assertNotIn("toColumn: Customer.CustomerKey", text)
+        self.assertTrue(text.endswith(neighbor))
+
+    def test_set_noop_canonical_property_after_endpoints(self):
+        for prop, value, options in (
+            ("isActive", "false", {"active": False}),
+            ("crossFilteringBehavior", "bothDirections", {"both": True}),
+        ):
+            with self.subTest(prop=prop):
+                self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                           f"\ttoColumn: Customer.CustomerKey\n\t{prop}: {value}\n")
+                before = _bytes(self.ws.mirror)
+
+                out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                                  **options)
+                self.assertEqual(out["action"], "unchanged")
+                self.assertEqual(out["files"], [])
+                self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_set_preserves_indented_neighbor_description(self):
+        neighbor = ("    /// Description belonging to r2\n"
+                    "relationship r2\n\tfromColumn: Sales.CustomerKey\n\ttoColumn: Destination.Note\n")
+        self._rels("relationship r1\n    isActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=True)
+        self.assertTrue(self._rel_text().endswith(neighbor))
 
 
 if __name__ == "__main__":
