@@ -211,7 +211,16 @@ def _compatible_datetime_param(text: str) -> bool:
         name = field[0].text
         if name in fields:
             return False
-        fields[name] = [(t.kind, t.value if t.kind == "str" else t.text) for t in field[2:]]
+        value = field[2:]
+        if ((value[0].kind == "op" and value[0].text not in {"[", "{", "(", "#"})
+                or (value[-1].kind == "op" and value[-1].text not in {"]", "}", ")"})):
+            return False
+        if any(depth == 0 and (
+                (t.kind == "op" and t.text in {"+", "-", "*", "/", "&", "=", "<>", "<", ">", "<=", ">="})
+                or (t.kind == "ident" and t.text in {"and", "or", "as", "is", "meta"}))
+                for t, depth in zip(value, _depths(value))):
+            return False
+        fields[name] = [(t.kind, t.value if t.kind == "str" else t.text) for t in value]
     return (fields.get("IsParameterQuery") == [("ident", "true")]
             and fields.get("Type") == [("str", "DateTime")]
             and fields.get("IsParameterQueryRequired") == [("ident", "true")])
@@ -257,7 +266,7 @@ def _has_range_filter(steps, result, column) -> bool:
     predicate = _unwrap(args[1][1:])
     # These operators can make a top-level comparison conditional.
     if any(depth == 0 and (
-            (t.kind == "ident" and t.text in {"or", "if", "then", "else", "try", "otherwise", "let", "in"})
+            (t.kind == "ident" and t.text in {"or", "if", "then", "else", "try", "otherwise", "let", "in", "each", "error"})
             or (t.kind == "op" and t.text in {"=>", "?"})) for t, depth in zip(predicate, _depths(predicate))):
         return False
     bounds = {_range_bound(_unwrap(part), column) for part in _split_top(predicate, "ident", "and")}
