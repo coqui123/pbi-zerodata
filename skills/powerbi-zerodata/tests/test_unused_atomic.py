@@ -422,6 +422,26 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertFalse(os.path.isdir(os.path.join(ws.mirror, ".pbz-trash")))
 
+    def test_cascade_dry_run_discloses_first_round_only(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        out = unused.remove(ws, project, only=["measure"], cascade=True, dry_run=True)
+        self.assertEqual(out["result"], "DRY_RUN")
+        self.assertEqual(sorted(out["removed"]), ["measure [Gone]", "measure [Mid]"])
+        self.assertNotIn("measure [Leaf]", out["removed"])
+        self.assertEqual(out["rounds"], 1)
+        self.assertIn("first cascade round only", out.get("note", ""))
+        self.assertEqual(_bytes(ws.mirror), before)
+        plain = unused.remove(ws, project, only=["measure"], dry_run=True)
+        self.assertNotIn("note", plain)
+
+    def test_cascade_dry_run_nothing_to_remove_has_no_note(self):
+        ws, project = self._project()
+        unused.remove(ws, project, only=["measure"], cascade=True)
+        out = unused.remove(ws, project, only=["measure"], cascade=True, dry_run=True)
+        self.assertEqual(out["result"], "NOTHING_TO_REMOVE")
+        self.assertNotIn("note", out)
+
     def test_bom_crlf_round_trip(self):
         ws, project = self._project(bom=True)
         path = self._sales(ws, project)
