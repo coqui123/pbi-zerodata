@@ -442,6 +442,58 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(out["result"], "NOTHING_TO_REMOVE")
         self.assertNotIn("note", out)
 
+    def _two_partition_sales(self, ws, project, second, first=None):
+        sales = (
+            "table Sales\n\n"
+            "\tmeasure Keep = SUM(Sales[KeepCol])\n\n"
+            "\tcolumn KeepCol\n\t\tdataType: int64\n\t\tsummarizeBy: none\n\t\tsourceColumn: KeepSrc\n\n"
+            "\tcolumn DropCol\n\t\tdataType: int64\n\t\tsummarizeBy: none\n\t\tsourceColumn: DropSrc\n\n"
+            + (first or "\tpartition P1 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed1\n\t\t\t\tin\n\t\t\t\t    Source\n\n")
+            + second)
+        _write(self._sales(ws, project), sales)
+        return sales
+
+    def test_column_removal_edits_every_m_partition(self):
+        ws, project = self._project()
+        self._two_partition_sales(ws, project,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n")
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertNotIn("column DropCol", text)
+        self.assertIn("column KeepCol", text)
+        self.assertEqual(text.count("Table.RemoveColumns"), 2)
+        self.assertEqual(text.count('"DropSrc"'), 2)
+        self.assertNotIn('"KeepSrc"', text)
+
+    def test_column_removal_skips_non_simple_partition_by_name(self):
+        ws, project = self._project()
+        self._two_partition_sales(ws, project,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n",
+            first="\tpartition P1 = m\n\t\tmode: import\n\t\tsource = Feed1\n\n")
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertEqual(text.count("Table.RemoveColumns"), 1)
+        self.assertIn("partition P1", " ".join(s["object"] for s in out["skipped"]))
+
+    def test_column_removal_leaves_non_m_partition_and_none_step(self):
+        ws, project = self._project()
+        entity = "\tpartition P2 = entity\n\t\tsource = Feed2\n"
+        self._two_partition_sales(ws, project, entity)
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertIn(entity.strip(), text)
+        self.assertEqual(text.count("Table.RemoveColumns"), 1)
+        self.assertNotIn("column DropCol", text)
+        ws2, project2 = self._project()
+        self._two_partition_sales(ws2, project2,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n")
+        unused.remove(ws2, project2, only=["column"], m_step="none")
+        text2 = open(self._sales(ws2, project2), encoding="utf-8").read()
+        self.assertNotIn("Table.RemoveColumns", text2)
+
     def test_bom_crlf_round_trip(self):
         ws, project = self._project(bom=True)
         path = self._sales(ws, project)
