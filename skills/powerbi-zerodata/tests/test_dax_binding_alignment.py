@@ -636,6 +636,39 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(b.ref.kind, "extension")
         self.assertTrue(b.uncertain)
 
+    def test_var_shadowing_is_scope_aware(self):
+        # A-deps-1: a VAR name shadows a model table only inside its scope:
+        # later initializers of the same block and the RETURN expression,
+        # never its own initializer, before the block, or after it closes.
+        def refs(expr, **kw):
+            return [(b.ref.kind, b.ref.table, b.ref.name)
+                    for b in deps.dax_bindings(expr, "Sales", self.res, **kw).bindings]
+
+        column = [("column", "Sales", "Qty")]
+        for expr in (
+            "VAR Sales = SUM(Sales[Qty]) RETURN Sales",
+            "(VAR Sales = 1 RETURN Sales) + SUM(Sales[Qty])",
+            "SUM(Sales[Qty]) + (VAR Sales = 1 RETURN Sales)",
+            "VAR x = VAR Sales = 1 RETURN Sales RETURN SUM(Sales[Qty])",
+            "VAR Sales = VAR x = SUM(Sales[Qty]) RETURN x RETURN Sales",
+            "IF(TRUE(), VAR Sales = 1 RETURN Sales, SUM(Sales[Qty]))",
+            "SUMX(VAR Sales = 1, Sales[Qty])",
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(refs(expr), column)
+        self.assertEqual(refs("(VAR Sales = 1 RETURN Sales) + COUNTROWS(Sales)"),
+                         [("table", "Sales", "Sales")])
+        # Guards: in-scope VAR tables and qualified VAR columns keep working,
+        # later initializers see earlier names, UDF parameters shadow the body.
+        self.assertEqual(refs("VAR t = Sales RETURN SUMX(t, [Qty])"),
+                         [("table", "Sales", "Sales"), ("column", "Sales", "Qty")])
+        self.assertEqual(refs("VAR t = Sales RETURN t[Qty]"),
+                         [("table", "Sales", "Sales"), ("extension", "t", "Qty")])
+        self.assertEqual(refs("VAR a = Sales VAR b = SUMX(a, [Qty]) RETURN b"),
+                         [("table", "Sales", "Sales"), ("column", "Sales", "Qty")])
+        self.assertEqual(refs("(Sales) => SUM(Sales[Qty])", function=True),
+                         [("extension", "Sales", "Qty")])
+
     def test_index_omitted_relation_is_conservative(self):
         # Whether an omitted INDEX relation is defined by its ORDERBY
         # columns is engine semantics pbz does not prove; fail closed.
