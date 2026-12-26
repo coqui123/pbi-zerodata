@@ -507,6 +507,286 @@ class RequirementsHonestyTests(unittest.TestCase):
         self._accept("R1")
         self.assertEqual(self._rows(), {i: ("ACCEPTED", "ACCEPTED") for i in ("R1", "R2", "R3", "R4")})
 
+    # --- A-requirements-2: public/private writes recoverable as one operation ---
+
+    def _ledger(self):
+        return json.loads(self._ledger_text())
+
+    def _write_ledger(self, ledger):
+        Path(requirements._path(self.ws, self.project)).write_text(
+            json.dumps(ledger), encoding="utf-8")
+
+    def _private_path(self):
+        return os.path.join(self.ws.private, "requirements", self._ledger()["config"] + ".bin")
+
+    def _private(self):
+        return json.loads(self.store[os.path.abspath(self._private_path())].decode())
+
+    def _write_private_payload(self, private):
+        data = json.dumps(private).encode()
+        path = self._private_path()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(data)
+        self.store[os.path.abspath(path)] = data
+
+    def _live(self):
+        return requirements._binding(self.ws, self.project, strict=True, need_sync=True)
+
+    def _save_boom(self):
+        real_save = requirements.control.save
+
+        def boom(path, value, *, root=None):
+            if os.path.abspath(path) == os.path.abspath(requirements._path(self.ws, self.project)):
+                raise OSError("save")
+            return real_save(path, value, root=root)
+
+        return boom
+
+    def test_generation_advances_each_operation(self):
+        self._import([self._task(checks=[CHECK])])
+        self.assertEqual(self._ledger()["generation"], 1)
+        self.assertEqual(self._private()["_generation"], 1)
+        self._verify("R1")
+        self.assertEqual(self._ledger()["generation"], 2)
+        self.assertEqual(self._private()["_generation"], 2)
+        self._accept("R1")
+        self.assertEqual(self._ledger()["generation"], 3)
+        self.assertEqual(self._private()["_generation"], 3)
+
+    def test_failed_public_save_rolls_back_private(self):
+        self._import([self._task(checks=[CHECK])])
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()), patch("pbz.control.save", self._save_boom()):
+            with self.assertRaises(OSError):
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertIsNone(self._private()["R1"]["verification"])
+        self.assertIsNone(self._ledger()["tasks"]["R1"]["verification"])
+        self.assertEqual(self._private()["_generation"], self._ledger()["generation"])
+
+    def test_interrupted_accept_rolls_forward_on_status(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        private = self._private()
+        private["R1"]["accepted_revision"] = self._live()
+        private["_generation"] += 1
+        self._write_private_payload(private)
+        before = self._live()
+        out = requirements.status(self.ws, self.project)
+        self.assertEqual(out["tasks"][0]["status"], "ACCEPTED")
+        self.assertEqual(self._ledger()["generation"], private["_generation"])
+        self.assertEqual(self._ledger()["tasks"]["R1"]["accepted_revision"], private["R1"]["accepted_revision"])
+        after = self._live()
+        self.assertIsNotNone(after)
+        self.assertEqual(before, after)
+
+    def test_interrupted_reverify_clears_acceptance_on_status(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        self._accept("R1")
+        self.assertEqual(self._rows()["R1"][0], "ACCEPTED")
+        private = self._private()
+        private["R1"]["verification"] = {"revision": self._live(), "passed": False,
+                                         "checks": [{"id": "c1", "status": "FAIL"}]}
+        private["R1"]["accepted_revision"] = None
+        private["_generation"] += 1
+        self._write_private_payload(private)
+        out = requirements.status(self.ws, self.project)
+        self.assertEqual(out["tasks"][0]["status"], "INCOMPLETE")
+        self.assertIsNone(self._ledger()["tasks"]["R1"]["accepted_revision"])
+
+    def test_failed_rollback_still_rolls_forward(self):
+        self._import([self._task(checks=[CHECK])])
+        self.ran = []
+        calls = []
+        real_write = self.protect
+
+        def flaky_write(path, data):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("restore")
+            return real_write(path, data)
+
+        with patch("pbz.checks.run_checks", self._pass()), \
+                patch("pbz.control.save", self._save_boom()), \
+                patch("pbz.dpapi.write_protected", flaky_write):
+            with self.assertRaises(OSError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(str(caught.exception), "save")
+        out = requirements.status(self.ws, self.project)
+        self.assertEqual(out["tasks"][0]["status"], "VERIFIED")
+        self.assertEqual(self._ledger()["generation"], self._private()["_generation"])
+
+    def test_reconciliation_save_failure_retries(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        private = self._private()
+        private["R1"]["accepted_revision"] = self._live()
+        private["_generation"] += 1
+        self._write_private_payload(private)
+        with patch("pbz.control.save", self._save_boom()):
+            out = requirements.status(self.ws, self.project)
+        self.assertEqual(out["tasks"][0]["status"], "ACCEPTED")
+        self.assertNotEqual(self._ledger().get("generation"), private["_generation"])
+        requirements.status(self.ws, self.project)
+        self.assertEqual(self._ledger()["generation"], private["_generation"])
+
+    def test_public_ahead_refuses_verify_and_accept(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        ledger = self._ledger()
+        ledger["generation"] += 1
+        self._write_ledger(ledger)
+        before = self._ledger_text()
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()):
+            with self.assertRaises(PbzError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        with patch("pbz.requirements._human_terminal", return_value=True):
+            with self.assertRaises(PbzError) as caught:
+                requirements.accept(self.ws, self.project, "R1", human=True)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._ledger_text(), before)
+
+    def test_legacy_store_without_generation(self):
+        self._import([self._task(checks=[CHECK])])
+        ledger = self._ledger()
+        del ledger["generation"]
+        self._write_ledger(ledger)
+        private = self._private()
+        del private["_generation"]
+        del private["R1"]["verification"]
+        del private["R1"]["accepted_revision"]
+        self._write_private_payload(private)
+        self.assertEqual(self._rows()["R1"][0], "OPEN")
+        self._verify("R1")
+        self.assertEqual(self._ledger()["generation"], 1)
+        self.assertEqual(self._private()["_generation"], 1)
+
+    def test_malformed_generations(self):
+        self._import([self._task(checks=[CHECK])])
+        private = self._private()
+        private["_generation"] = "x"
+        self._write_private_payload(private)
+        self.assertEqual(self._rows()["R1"][0], "OPEN")
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()):
+            with self.assertRaises(PbzError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        ledger = self._ledger()
+        ledger["generation"] = True
+        self._write_ledger(ledger)
+        with self.assertRaises(PbzError) as caught:
+            requirements.status(self.ws, self.project)
+        self.assertEqual(caught.exception.code, "REFUSED")
+
+    def test_incomplete_snapshot_does_not_reconcile(self):
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2")])
+        self._verify("R1")
+        private = self._private()
+        private["R1"]["accepted_revision"] = self._live()
+        private["_generation"] += 1
+        del private["R2"]
+        self._write_private_payload(private)
+        out = requirements.status(self.ws, self.project)
+        self.assertNotEqual(self._ledger()["generation"], private["_generation"])
+        self.assertEqual({t["id"]: t["status"] for t in out["tasks"]}["R1"], "VERIFIED")
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()):
+            with self.assertRaises(PbzError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(caught.exception.code, "REFUSED")
+
+    def test_transient_private_read_failure_refuses_mutation(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        private = self._private()
+        private["R1"]["accepted_revision"] = self._live()
+        private["_generation"] += 1
+        self._write_private_payload(private)
+        before_ledger = self._ledger_text()
+        before_private = dict(self.store)
+        calls = []
+        real_read = lambda path: self.store.get(os.path.abspath(path))
+
+        def flaky_read(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError("transient")
+            return real_read(path)
+
+        self.ran = []
+        with patch("pbz.dpapi.read_protected", flaky_read), \
+                patch("pbz.checks.run_checks", self._pass()):
+            with self.assertRaises(PbzError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._ledger_text(), before_ledger)
+        self.assertEqual(self.store, before_private)
+
+    def test_status_works_without_private_or_config(self):
+        self._import([self._task(checks=[CHECK])])
+        self.store.pop(os.path.abspath(self._private_path()), None)
+        Path(self._private_path()).unlink(missing_ok=True)
+        self.assertEqual(self._rows()["R1"][0], "OPEN")
+        ledger = self._ledger()
+        ledger["config"] = "not-a-config"
+        self._write_ledger(ledger)
+        self.assertEqual(self._rows()["R1"][0], "OPEN")
+
+    def test_forged_public_evidence_cleared_by_projection(self):
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2")])
+        ledger = self._ledger()
+        del ledger["generation"]
+        ledger["tasks"]["R2"]["accepted_revision"] = self._live()
+        self._write_ledger(ledger)
+        private = self._private()
+        del private["_generation"]
+        for spec in private.values():
+            if isinstance(spec, dict):
+                spec.pop("verification", None)
+                spec.pop("accepted_revision", None)
+        self._write_private_payload(private)
+        self._verify("R1")
+        self.assertIsNone(self._ledger()["tasks"]["R2"]["accepted_revision"])
+        self.assertNotEqual(self._rows()["R2"][0], "ACCEPTED")
+        self.assertEqual(self._ledger()["generation"], self._private()["_generation"])
+
+    def test_other_task_missing_spec_refuses_before_write(self):
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2")])
+        private = self._private()
+        del private["R2"]
+        self._write_private_payload(private)
+        before_ledger = self._ledger_text()
+        before_private = dict(self.store)
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()):
+            with self.assertRaises(PbzError) as caught:
+                requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(self._ledger_text(), before_ledger)
+        self.assertEqual(self.store, before_private)
+
+    def test_legacy_interrupted_first_verify_rolls_forward(self):
+        self._import([self._task("R1", checks=[CHECK]), self._task("R2")])
+        ledger = self._ledger()
+        del ledger["generation"]
+        self._write_ledger(ledger)
+        private = self._private()
+        private["_generation"] = 1
+        for spec in private.values():
+            if isinstance(spec, dict):
+                spec.setdefault("verification", None)
+                spec.setdefault("accepted_revision", None)
+        private["R1"]["verification"] = {"revision": self._live(), "passed": True,
+                                         "checks": [{"id": "c1", "status": "PASS"}]}
+        private["R1"]["accepted_revision"] = None
+        self._write_private_payload(private)
+        out = requirements.status(self.ws, self.project)
+        self.assertEqual({t["id"]: t["status"] for t in out["tasks"]}["R1"], "VERIFIED")
+        self.assertEqual(self._ledger()["generation"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
