@@ -191,7 +191,8 @@ def _inventory(model):
                     names = None
                 if isinstance(names, list):
                     for j, name in enumerate(names):
-                        out[rel, "query-order", i, j] = ("table", "", name)
+                        if isinstance(name, str):
+                            out[rel, "query-order", i, j] = ("table", "", name)
             if reg.kind != "dax":
                 continue
             for j, binding in enumerate(deps.dax_region(doc.text, reg, res).bindings):
