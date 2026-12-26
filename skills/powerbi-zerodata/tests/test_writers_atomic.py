@@ -259,6 +259,21 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_as_numeric_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] as 1")
 
+    def test_is_list_type_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] is {{number}}")
+
+    def test_as_list_type_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] as {{number}}")
+
+    def test_is_record_type_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] is [X = number]")
+
+    def test_is_nullable_suffix_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and ([Flag] is number?)")
+
+    def test_as_nullable_suffix_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and ([Flag] as number?)")
+
     def test_is_double_nullable_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(
             f"{self._range_predicate} and [Flag] is nullable nullable number"
@@ -430,6 +445,14 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
 
     def test_null_coalescing_predicate_adds_filter(self):
         self._assert_predicate_adds_filter(f"true ?? [Flag] = true and {self._range_predicate}")
+
+    def test_separated_coalesce_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and ([Flag] = true ? ? false)")
+
+    def test_comment_separated_coalesce_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and ([Flag] = true ? /*c*/ ? false)"
+        )
 
     def test_parenthesized_null_coalescing_conjunct_existing(self):
         ws, project, _ = self._filtered_project(
