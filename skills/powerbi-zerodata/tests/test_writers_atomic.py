@@ -259,6 +259,28 @@ class RefreshPolicyExistingFilterTests(_RefreshPolicyFixture):
     def test_as_numeric_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] as 1")
 
+    def test_is_double_nullable_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and [Flag] is nullable nullable number"
+        )
+
+    def test_as_double_nullable_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(
+            f"{self._range_predicate} and [Flag] as nullable nullable number"
+        )
+
+    def test_section_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and section")
+
+    def test_shared_conjunct_adds_filter(self):
+        self._assert_predicate_adds_filter(f"{self._range_predicate} and shared")
+
+    def test_nullable_type_test_conjunct_existing(self):
+        ws, project, _ = self._filtered_project(
+            f"{self._range_predicate} and [Flag] is nullable number", exprs=PROPER_PARAMS
+        )
+        self._assert_existing(ws, project)
+
     def test_double_equals_conjunct_adds_filter(self):
         self._assert_predicate_adds_filter(f"{self._range_predicate} and [Flag] = = true")
 
