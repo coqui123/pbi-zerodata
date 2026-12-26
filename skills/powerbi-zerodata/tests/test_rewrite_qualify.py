@@ -78,9 +78,23 @@ class QualifyUnitTests(unittest.TestCase):
     def test_qualified_measure_reference_is_stripped(self):
         self.assertEqual(self.q("'Sales'[Margin]"), "[Margin]")
 
-    def test_unquoted_measure_qualifier_is_not_stripped(self):
-        expr = "SUMX(Other, Sales[Margin])"
-        self.assertEqual(self.q(expr), expr)
+    def test_unquoted_measure_qualifier_is_stripped(self):
+        self.assertEqual(self.q("SUMX(Other, Sales[Margin])"), "SUMX(Other, [Margin])")
+
+    def test_unquoted_measure_qualifier_matches_referenced_measure_home(self):
+        model = tmdl.load_model("", texts={
+            "tables/Sales.tmdl": "table Sales\n\n\tmeasure M = 1\n\n\tmeasure Margin = 2\n",
+            "tables/Other.tmdl": "table Other\n\n\tmeasure OtherMargin = 3\n",
+        })
+        for expr, expected in (
+            ("Sales[Margin]", "[Margin]"),
+            ("Other[Margin]", "Other[Margin]"),
+            ("Other[OtherMargin]", "[OtherMargin]"),
+            ("SALES[Margin]", "[Margin]"),
+            ("Missing[Margin]", "Missing[Margin]"),
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(rewrite._qualify(expr, model.measure("M"), model), expected)
 
     def test_strip_decodes_escaped_apostrophes(self):
         self.assertEqual(self.q("'Bob''s Sales'[Bob Margin]"), "[Bob Margin]")

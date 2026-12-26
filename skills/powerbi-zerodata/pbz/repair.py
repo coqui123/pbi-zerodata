@@ -129,6 +129,23 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
         if os.path.isdir(pdir) else []
     visuals: dict[str, set] = {}
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model)) if fields else None
+
+    def field_exists(ref: pbir.FieldRef) -> bool:
+        if ref.kind == "measure":
+            return model.measure(ref.name) is not None
+        table = model.table(ref.table)
+        if table is None:
+            return False
+        if ref.kind != "hierarchy" or ref.variation:
+            return model.column(ref.table, ref.name) is not None
+        if not ref.hierarchy or not ref.level:
+            return False
+        hierarchy_name = ref.hierarchy.lower()
+        level_name = ref.level.lower()
+        return any(name.lower() == hierarchy_name and
+                   any(level.lower() == level_name for level in levels)
+                   for name, levels in table.hierarchies.items())
+
     for pid in page_ids:
         pp = os.path.join(pdir, pid, "page.json")
         page, ptext, pbom = _load(ws, pp)
@@ -178,10 +195,7 @@ def run(ws, project, dry_run: bool = False, fields: bool = False, lineage: bool 
                         if not isinstance(proj, dict):
                             raise PbzError("REFUSED", rel)
                         refs = pbir.walk_fields(pbir.parse_json(json.dumps(proj.get("field", {}))), model)
-                        ok = all(model.measure(r.name) if r.kind == "measure" else
-                                 (model.table(r.table) is not None and (r.kind == "hierarchy" or model.column(r.table, r.name)))
-                                 for r in refs)
-                        if ok:
+                        if all(field_exists(ref) for ref in refs):
                             keep.append(proj)
                         else:
                             fix("UNKNOWN_FIELD", f"pages/{pid}/visuals/{vid}", f"dropped a {role} projection on a missing field")
