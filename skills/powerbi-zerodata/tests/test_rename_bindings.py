@@ -3362,5 +3362,20 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual([b.ref for b in bound], [deps.Ref('column', 'Sales', 'Qty')])
 
 
+class RenameResidualContainerTests(unittest.TestCase):
+    _project = fixtures.ModelingAtomicTests._project
+    _column_project = fixtures.ModelingAtomicTests._column_project
+
+    def test_query_order_non_string_entries_preserved(self):
+        ws, project, mdef = self._project()
+        model_path = Path(mdef, 'model.tmdl')
+        model_path.write_text(model_path.read_text() +
+                              '\nannotation PBI_QueryOrder = [123, "Sales", null, true]\n')
+        rename.rename(ws, project, 'table', 'Sales', 'Revenue')
+        query_order = model_path.read_text().split('PBI_QueryOrder = ', 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(query_order), [123, 'Revenue', None, True])
+        self.assertTrue(Path(mdef, 'tables', 'Revenue.tmdl').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
