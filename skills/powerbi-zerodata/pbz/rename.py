@@ -2140,10 +2140,15 @@ def _safe_file(name: str) -> str:
 
 
 def _refuse_file_collision(mdef: str, table_file: str, new: str) -> None:
-    """Refuse a new table name whose sanitized file name is already another table file."""
+    """Refuse an occupied destination using Windows path identity on every host."""
     src = os.path.join(mdef, *table_file.split("/"))
     dest = os.path.join(mdef, *table_file.split("/")[:-1], _safe_file(new) + ".tmdl")
-    if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(os.path.abspath(src)):
+    if ntpath.normcase(os.path.abspath(dest)) == ntpath.normcase(os.path.abspath(src)):
         return
-    if os.path.lexists(dest):
+    try:
+        entries = os.listdir(os.path.dirname(dest))
+    except FileNotFoundError:
+        entries = []
+    dest_name = ntpath.normcase(os.path.basename(dest))
+    if any(ntpath.normcase(entry) == dest_name for entry in entries):
         raise PbzError("NAME_TAKEN", new)
