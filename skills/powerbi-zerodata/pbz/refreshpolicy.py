@@ -170,6 +170,10 @@ def _split_top(toks, kind, text):
     yield toks[start:]
 
 
+_CALLABLE_INTRINSICS = ("binary", "date", "datetime", "datetimezone", "duration", "table", "time")
+_VALUE_INTRINSICS = ("infinity", "nan", "sections", "shared")
+
+
 def _metadata_value_end(toks, i: int) -> int | None:
     """Return the index after one metadata primary, or None on invalid syntax."""
     if i >= len(toks):
@@ -186,6 +190,12 @@ def _metadata_value_end(toks, i: int) -> int | None:
         if i >= len(toks) or toks[i].kind != "ident":
             return None
         kind, text = toks[i].kind, toks[i].text
+        if text in _VALUE_INTRINSICS:
+            if i + 1 < len(toks) and (toks[i + 1].kind, toks[i + 1].text) == ("op", "("):
+                return None
+            return i + 1
+        if text not in _CALLABLE_INTRINSICS:
+            return None
     if kind == "ident":
         if text in {"and", "as", "each", "else", "error", "false", "if", "in", "is", "let",
                     "meta", "not", "null", "or", "otherwise", "section", "shared", "then", "true",
@@ -365,7 +375,9 @@ class _ConjunctParser:
         if self.take("op", "{"):
             return self.arguments("}")
         if self.take("op", "#"):
-            return self.identifier() and self.take("op", "(") and self.arguments(")")
+            if self.take("ident", *_VALUE_INTRINSICS):
+                return self.tokens[self.i:self.i + 1] != [("op", "(")]
+            return self.take("ident", *_CALLABLE_INTRINSICS) and self.take("op", "(") and self.arguments(")")
         if self.identifier():
             if self.take("op", "("):
                 return self.arguments(")")
