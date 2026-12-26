@@ -222,6 +222,8 @@ def run(ws, project, memory_dir: str, apply: bool = False, show: str | None = No
     directory = _approved_dir(memory_dir, approved_memory_roots(ws))
     if show:
         _stat_approved(os.path.join(memory_dir, show), directory)
+    if show and not show.lower().endswith(".md"):
+        raise PbzError("BAD_REQUEST", "show names a Markdown (.md) file in the memory folder")
     try:
         names = list_names(memory_dir)
     except OSError:
