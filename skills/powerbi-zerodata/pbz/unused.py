@@ -361,6 +361,9 @@ def remove(ws, project, extra_reports=(), m_step: str = "remove", cascade: bool 
     out = {"verb": "unused-remove", "project": project.name, "result": "DRY_RUN" if dry_run else "REMOVED",
            "removed": removed, "skipped": skipped, "rounds": committed,
            "files": sorted(touched)}
+    if dry_run and cascade:
+        out["note"] = ("dry run previews the first cascade round only; "
+                       "objects that become unused in later rounds are not listed")
     if not dry_run:
         out["restore_point"] = stamp
         out["next"] = "pbz diff, then pbz push (or `pbz unused --restore " + stamp + "`)"
