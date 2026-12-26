@@ -242,5 +242,70 @@ class RepairPropsAtomicTests(unittest.TestCase):
                         self.assertEqual(_bytes(ws.mirror), before)
 
 
+class RepairHierarchyFieldTests(unittest.TestCase):
+    def _project(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws = common.Workspace(tmp.name)
+        _write(os.path.join(tmp.name, "Mini.pbip"), "{}")
+        project = common.Project(ws, "Mini")
+        mdef = os.path.join(project.mirror_model, "definition")
+        _write(os.path.join(mdef, "tables", "Sales.tmdl"),
+               "table Sales\n\n"
+               "\tcolumn Region\n\t\tdataType: string\n\n"
+               "\tcolumn OrderDate\n\t\tdataType: dateTime\n\n"
+               "\thierarchy Geo\n\n"
+               "\t\tlevel Region\n\t\t\tcolumn: Region\n")
+        _write(os.path.join(mdef, "model.tmdl"), MODEL.replace("ref table Other\n", ""))
+        _write(os.path.join(mdef, "database.tmdl"), DATABASE)
+        pages = Path(project.mirror_report) / "definition" / "pages"
+        _write(str(pages / "p1/page.json"), PAGE)
+        _write(str(pages / "pages.json"), '{"pageOrder": ["p1"]}\n')
+        return ws, project, pages / "p1/visuals/v1/visual.json"
+
+    def test_repair_drops_invalid_hierarchy_projections(self):
+        ws, project, path = self._project()
+        cases = (
+            ("missing hierarchy", "Sales", "Missing", "Region", None),
+            ("missing level", "Sales", "Geo", "Missing", None),
+            ("valid level", "Sales", "Geo", "Region", None),
+            ("valid date variation", "Sales", "Date Hierarchy", "Year", "OrderDate"),
+            ("missing date base", "Sales", "Date Hierarchy", "Year", "MissingDate"),
+            ("mixed case level", "SALES", "geo", "REGION", None),
+            ("empty hierarchy", "Sales", "", "Region", None),
+            ("empty level", "Sales", "Geo", "", None),
+        )
+        projections = []
+        for label, table, hierarchy, level, base in cases:
+            source = {"SourceRef": {"Entity": table}}
+            if base is not None:
+                source = {"PropertyVariationSource": {
+                    "Expression": source, "Name": "Variation", "Property": base,
+                }}
+            field = {"HierarchyLevel": {
+                "Expression": {"Hierarchy": {"Expression": source, "Hierarchy": hierarchy}},
+                "Level": level,
+            }}
+            projections.append({"field": field, "queryRef": label})
+        _write(str(path), json.dumps({
+            "name": "v1",
+            "visual": {"query": {"queryState": {"Rows": {"projections": projections}}}},
+        }))
+
+        out = repair.run(ws, project, fields=True)
+
+        visual = json.loads(path.read_text(encoding="utf-8"))
+        rows = visual["visual"]["query"]["queryState"]["Rows"]["projections"]
+        kept = [projection["queryRef"] for projection in rows]
+        expected = ["valid level", "valid date variation", "mixed case level"]
+        for label, *_ in cases:
+            with self.subTest(query_ref=label):
+                self.assertEqual(label in kept, label in expected)
+        with self.subTest(check="retained queryRefs"):
+            self.assertEqual(kept, expected)
+        with self.subTest(check="UNKNOWN_FIELD count"):
+            self.assertEqual([fix["code"] for fix in out["fixes"]].count("UNKNOWN_FIELD"), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
