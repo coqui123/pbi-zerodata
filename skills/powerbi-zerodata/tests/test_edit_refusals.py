@@ -7,6 +7,7 @@ from __future__ import annotations
 import decimal
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import cli, common, filters, move, props, rename, tmdl, unused  # noqa: E402
+from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 SALES = "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n\tmeasure Amount = 1\n\n"
@@ -472,6 +473,320 @@ class EditRefusalTests(unittest.TestCase):
         args = parser.parse_args(["relationship", "set", "'A'[A]", "'B'[B]", "--active", "--single"])
         self.assertTrue(args.active)
         self.assertTrue(args.single)
+
+
+class MoveRelateResidualTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=SKILL)
+        self.addCleanup(tmp.cleanup)
+        root = tmp.name
+        self.ws = common.Workspace(root)
+        self.ws.private = os.path.join(root, "private")
+        os.makedirs(self.ws.private)
+        _write(os.path.join(root, "Mini.pbip"), "{}")
+        self.project = common.Project(self.ws, "Mini")
+        self.mdef = os.path.join(self.project.mirror_model, "definition")
+        tables = os.path.join(self.mdef, "tables")
+        _write(os.path.join(tables, "Sales.tmdl"),
+               "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n"
+               "\tcolumn CustomerKey\n\t\tdataType: int64\n\n\tmeasure Amount = 1\n\n")
+        _write(os.path.join(tables, "Customer.tmdl"),
+               "table Customer\n\n\tcolumn CustomerKey\n\t\tdataType: int64\n")
+        _write(os.path.join(tables, "Destination.tmdl"),
+               "table Destination\n\n\tcolumn Note\n\t\tdataType: string\n")
+        _write(os.path.join(self.mdef, "model.tmdl"), MODEL + "ref table Customer\nref table Destination\n")
+        _write(os.path.join(self.mdef, "database.tmdl"), DATABASE)
+        _write(os.path.join(self.project.mirror_report, "definition", "report.json"), "{}\n")
+
+    def _rels(self, text):
+        _write(os.path.join(self.mdef, "relationships.tmdl"), text)
+
+    def _rel_text(self):
+        return common.read_checked(os.path.join(self.mdef, "relationships.tmdl"),
+                                   root=self.ws.mirror).decode("utf-8")
+
+    def _duplicate_endpoint_relationships(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\n"
+                   "relationship r2\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\tisActive: false\n")
+
+    def test_remove_canonical_block_exact_remaining_bytes(self):
+        r1 = ("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+              "\ttoColumn: Customer.CustomerKey\n")
+        r2 = ("relationship r2\n\tfromColumn: Sales.Region\n"
+              "\ttoColumn: Destination.Note\n")
+        self._rels(r1 + "\n" + r2)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+
+        self.assertEqual(self._rel_text(), r2)
+
+    def test_remove_duplicate_relationships_is_ambiguous(self):
+        self._duplicate_endpoint_relationships()
+        before = _bytes(self.ws.mirror)
+
+        with self.assertRaises(PbzError) as caught:
+            relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+
+        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_set_duplicate_relationships_is_ambiguous(self):
+        self._duplicate_endpoint_relationships()
+        before = _bytes(self.ws.mirror)
+
+        with self.assertRaises(PbzError) as caught:
+            relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                        active=False)
+
+        self.assertEqual(caught.exception.code, "AMBIGUOUS")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_single_relationship_remove_and_set_still_work(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n")
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          active=False)
+        self.assertEqual(out["action"], "updated")
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].active, False)
+
+        out = relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        self.assertEqual(out["action"], "removed")
+        self.assertNotIn("relationship r1", self._rel_text())
+
+    def test_plan_add_many_many_verify(self):
+        model = tmdl.load_model(self.mdef)
+        planned, info = relate.plan_add(
+            model, "", "'Sales'[CustomerKey]", "'Customer'[CustomerKey]", many_to_many=True,
+        )
+        self.assertEqual(info["checks"]["cardinality"], "many-many")
+        self.assertIn("toCardinality: many", planned)
+        self.assertEqual(
+            info["verify"],
+            "pbz check: no_orphans from Sales[CustomerKey]; "
+            "destination uniqueness not required for many-many (Desktop open)",
+        )
+
+    def test_plan_add_many_one_verify(self):
+        model = tmdl.load_model(self.mdef)
+        _, info = relate.plan_add(
+            model, "", "'Sales'[CustomerKey]", "'Customer'[CustomerKey]", many_to_many=False,
+        )
+        self.assertEqual(info["checks"]["cardinality"], "many-one")
+        self.assertEqual(
+            info["verify"],
+            "pbz check: unique on Customer[CustomerKey], no_orphans from Sales[CustomerKey] (Desktop open)",
+        )
+
+    def test_paths_single_direction_is_directed(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
+
+    def test_paths_both_directions_traverses_reverse(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\tcrossFilteringBehavior: bothDirections\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "ONE", "relationships": ["r1"]},
+        )
+
+    def test_paths_inactive_is_none(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\tisActive: false\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "NONE", "relationships": []},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
+
+    def test_paths_many_many_single_direction_stays_directed(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n"
+                   "\ttoCardinality: many\n")
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Customer", "Sales"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Customer", "to": "Sales", "status": "ONE", "relationships": ["r1"]},
+        )
+        self.assertEqual(
+            relate.paths(self.ws, self.project, "Sales", "Customer"),
+            {"verb": "relationship", "action": "paths",
+             "from": "Sales", "to": "Customer", "status": "NONE", "relationships": []},
+        )
+
+    def test_constant_measure_move_is_verified_in_destination(self):
+        before = _bytes(self.ws.mirror)
+        real_load_model = tmdl.load_model
+        intercepted = False
+
+        class ModelWithoutMeasure:
+            def measure(self, name):
+                return None
+
+        def fake(mdef, texts=None, root=None):
+            nonlocal intercepted
+            if texts is not None and mdef == self.mdef:
+                intercepted = True
+                return ModelWithoutMeasure()
+            return real_load_model(mdef, texts=texts, root=root)
+
+        with patch.object(move.tmdl, "load_model", side_effect=fake):
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(self.ws, self.project, "Amount", "Destination")
+        self.assertTrue(intercepted)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_constant_measure_move_still_works(self):
+        out = move.move_measure(self.ws, self.project, "Amount", "Destination")
+        self.assertEqual(out["to"], "Destination")
+        self.assertEqual(tmdl.load_model(self.mdef).measure("Amount").table, "Destination")
+
+
+    def test_set_active_removes_space_indented_is_active(self):
+        neighbor = ("relationship r2\n\tfromColumn: Sales.CustomerKey\n"
+                    "\ttoColumn: Destination.Note\n")
+        self._rels("relationship r1\n    isActive: false\n\tisActiveNote: keep\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+        model = tmdl.load_model(self.mdef)
+        r1 = next(r for r in model.relationships if r.name == "r1")
+        self.assertEqual((r1.from_table, r1.from_column), ("Sales", "CustomerKey"))
+        self.assertEqual((r1.to_table, r1.to_column), ("Customer", "CustomerKey"))
+        self.assertIs(r1.active, True)
+        node = r1.node
+        doc = model.docs[node.file]
+        start, end = tmdl.block_span(doc, node)
+        line = "    isActive: false\n"
+        line_start = doc.text.index("\n" + line) + 1
+        self.assertTrue(line_start + len(line) <= start or line_start >= end)
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          active=True)
+        self.assertEqual(out["action"], "updated")
+        text = self._rel_text()
+        self.assertNotRegex(text, r"(?m)^[ \t]*isActive[ \t]*:")
+        self.assertIn("isActiveNote: keep", text)
+        self.assertEqual(text[text.index("relationship r2"):], neighbor)
+
+    def test_set_single_removes_unterminated_final_cross_filtering(self):
+        self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                   "\ttoColumn: Customer.CustomerKey\n\tcrossFilteringBehavior: bothDirections")
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, True)
+
+        out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                          both=False)
+        self.assertEqual(out["action"], "updated")
+        self.assertNotIn("crossFilteringBehavior", self._rel_text())
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, False)
+
+    def test_set_active_false_no_duplicate_space_indented(self):
+        self._rels("relationship r1\n    isActive: true\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=False)
+        self.assertEqual(re.findall(r"(?m)^[ \t]*isActive[ \t]*:.*$", self._rel_text()),
+                         ["\tisActive: false"])
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].active, False)
+
+    def test_set_both_true_no_duplicate_space_indented(self):
+        self._rels("relationship r1\n    crossFilteringBehavior: singleDirection\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    both=True)
+        self.assertEqual(re.findall(r"(?m)^[ \t]*crossFilteringBehavior[ \t]*:.*$", self._rel_text()),
+                         ["\tcrossFilteringBehavior: bothDirections"])
+        self.assertIs(tmdl.load_model(self.mdef).relationships[0].both, True)
+
+    def test_deeper_indented_property_line_preserved(self):
+        self._rels("relationship r1\n    isActive: false\n\t\tisActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n")
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=True)
+        text = self._rel_text()
+        self.assertEqual(text.splitlines().count("\t\tisActive: false"), 1)
+        self.assertNotRegex(text, r"(?m)^(?:\t| +)isActive[ \t]*:")
+
+    def test_remove_space_indented_block_leaves_no_orphans(self):
+        neighbor = ("    /// Description belonging to r2\n"
+                    "relationship r2\n\tfromColumn: Destination.Note\n\ttoColumn: Customer.CustomerKey\n")
+        self._rels("relationship r1\n    isActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        text = self._rel_text()
+        self.assertNotIn("relationship r1", text)
+        self.assertNotIn("fromColumn: Sales.CustomerKey", text)
+        self.assertNotIn("isActive: false", text)
+        self.assertTrue(text.endswith(neighbor))
+
+    def test_remove_internal_blank_block_leaves_no_orphans(self):
+        neighbor = ("relationship r2\n\tfromColumn: Destination.Note\n"
+                    "\ttoColumn: Sales.Region\n")
+        self._rels("relationship r1\n    isActive: false\n\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.remove(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]")
+        text = self._rel_text()
+        self.assertNotIn("relationship r1", text)
+        self.assertNotIn("isActive: false", text)
+        self.assertNotIn("fromColumn: Sales.CustomerKey", text)
+        self.assertNotIn("toColumn: Customer.CustomerKey", text)
+        self.assertTrue(text.endswith(neighbor))
+
+    def test_set_noop_canonical_property_after_endpoints(self):
+        for prop, value, options in (
+            ("isActive", "false", {"active": False}),
+            ("crossFilteringBehavior", "bothDirections", {"both": True}),
+        ):
+            with self.subTest(prop=prop):
+                self._rels("relationship r1\n\tfromColumn: Sales.CustomerKey\n"
+                           f"\ttoColumn: Customer.CustomerKey\n\t{prop}: {value}\n")
+                before = _bytes(self.ws.mirror)
+
+                out = relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                                  **options)
+                self.assertEqual(out["action"], "unchanged")
+                self.assertEqual(out["files"], [])
+                self.assertEqual(_bytes(self.ws.mirror), before)
+
+    def test_set_preserves_indented_neighbor_description(self):
+        neighbor = ("    /// Description belonging to r2\n"
+                    "relationship r2\n\tfromColumn: Sales.CustomerKey\n\ttoColumn: Destination.Note\n")
+        self._rels("relationship r1\n    isActive: false\n"
+                   "\tfromColumn: Sales.CustomerKey\n\ttoColumn: Customer.CustomerKey\n\n"
+                   + neighbor)
+
+        relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
+                    active=True)
+        self.assertTrue(self._rel_text().endswith(neighbor))
 
 
 if __name__ == "__main__":

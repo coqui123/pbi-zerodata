@@ -42,8 +42,23 @@ def _find(model, a, b):
             if {(r.from_table.lower(), r.from_column.lower()), (r.to_table.lower(), r.to_column.lower())} == ends]
 
 
+def _one(model, a, b):
+    hits = _find(model, a, b)
+    if not hits:
+        raise PbzError("NOT_FOUND", "no relationship between these columns")
+    if len(hits) > 1:
+        files = ", ".join(sorted({r.node.file for r in hits}))
+        pair = f"{a.table}[{a.name}] -> {b.table}[{b.name}]"
+        raise PbzError("AMBIGUOUS", f"found {len(hits)} relationships for {pair} in {files}. "
+                       f"Remove the duplicate relationship block(s) by hand from {files}, then retry.")
+    return hits[0]
+
+
 def _active_path(model, t1: str, t2: str, skip=None) -> bool:
-    """Is t2 reachable from t1 over active relationships (either direction)?"""
+    """Check active relationship connectivity for the ambiguity guard.
+
+    This check is undirected by design.
+    """
     adj: dict[str, set] = {}
     for r in model.relationships:
         if r.active and r is not skip:
@@ -101,7 +116,10 @@ def plan_add(model, text: str, from_ref: str, to_ref: str, inactive: bool = Fals
                  "checks": {"types_match": a.data_type.lower() == b.data_type.lower(), "active": not inactive,
                             "cross_filter": "both" if both else "single",
                             "cardinality": "many-many" if many_to_many else "many-one"},
-                 "verify": f"pbz check: unique on {b.table}[{b.name}], no_orphans from {a.table}[{a.name}] (Desktop open)"}
+                 "verify": (
+                     f"pbz check: no_orphans from {a.table}[{a.name}]; destination uniqueness not required for many-many (Desktop open)"
+                     if many_to_many else
+                     f"pbz check: unique on {b.table}[{b.name}], no_orphans from {a.table}[{a.name}] (Desktop open)")}
 
 
 def _mirror_rel(ws, path: str) -> str:
@@ -127,15 +145,35 @@ def add(ws, project, from_ref: str, to_ref: str, inactive: bool = False, both: b
     return _apply(path, bom, new, dry_run, out, _mirror_rel(ws, path))
 
 
+def _edit_region(model, rel, text: str) -> tuple[int, int]:
+    node = rel.node
+    start, end = tmdl.block_span(model.docs[node.file], node)
+    limit = min((r.node.block_start for r in model.relationships
+                 if r is not rel and r.node is not None and r.node.file == node.file
+                 and r.node.block_start > start), default=len(text))
+    end = min(end, limit)
+    offset = end
+    for line in text[end:limit].splitlines(keepends=True):
+        offset += len(line)
+        if not line.strip():
+            continue
+        if not re.match(r"^[ \t]+\S", line):
+            break
+        end = offset
+    trailing = re.search(r"(?m)^(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*\Z", text[start:end])
+    return start, start + trailing.start() if trailing else end
+
+
 def remove(ws, project, from_ref: str, to_ref: str, dry_run: bool = False) -> dict:
     mdef, model = _model(project)
     a, b = _col(model, from_ref), _col(model, to_ref)
-    hits = _find(model, a, b)
-    if not hits:
-        raise PbzError("NOT_FOUND", "no relationship between these columns")
-    r = hits[0]
+    r = _one(model, a, b)
     doc = model.docs[r.node.file]
-    s, e = tmdl.block_span(doc, r.node)
+    s, e = _edit_region(model, r, doc.text)
+    # Remove separator lines that the parser included in the original span.
+    if e < r.node.block_end:
+        blanks = re.match(r"(?:[^\S\r\n]*\r?\n)*(?:[^\S\r\n]+\Z)?", doc.text[e:r.node.block_end])
+        e += blanks.end()
     path = os.path.join(mdef, *r.node.file.split("/"))
     _t, bom = mirror.read_mirror_text(path, root=ws.mirror)
     out = {"verb": "relationship", "action": "removed", "relationship": f"{a.table}[{a.name}] -> {b.table}[{b.name}]",
@@ -147,31 +185,36 @@ def set_(ws, project, from_ref: str, to_ref: str, active: bool | None = None, bo
          dry_run: bool = False) -> dict:
     mdef, model = _model(project)
     a, b = _col(model, from_ref), _col(model, to_ref)
-    hits = _find(model, a, b)
-    if not hits:
-        raise PbzError("NOT_FOUND", "no relationship between these columns")
-    r = hits[0]
+    r = _one(model, a, b)
     if active and not r.active and _active_path(model, r.from_table, r.to_table, skip=r):
         raise PbzError("AMBIGUOUS_PATH", "activating it would create a second active path between the tables")
     doc = model.docs[r.node.file]
-    s, e = tmdl.block_span(doc, r.node)
+    s, e = _edit_region(model, r, doc.text)
     block = doc.text[s:e]
 
-    def drop(prop, blk):
-        return re.sub(rf"(?m)^\t{prop}\s*:.*\r?\n", "", blk)
-
     edits_block = block
-    if active is True:
-        edits_block = drop("isActive", edits_block)
-    if both is False:
-        edits_block = drop("crossFilteringBehavior", edits_block)
+    insertions = []
+    for prop, option, enabled, disabled, insert_when in (
+        ("isActive", active, "true", "false", False),
+        ("crossFilteringBehavior", both, "bothDirections", "singleDirection", True),
+    ):
+        if option is None:
+            continue
+        value = enabled if option else disabled
+        direct = re.compile(rf"(?m)^(?:\t| +){prop}[ \t]*:.*(?:\r?\n|$)")
+        matches = direct.findall(edits_block)
+        if (len(matches) == 1 and matches[0].startswith("\t")
+                and matches[0].partition(":")[2].strip() == value):
+            continue
+        edits_block = direct.sub("", edits_block)
+        if option is insert_when:
+            insertions.append((prop, value))
     sub = tmdl.parse(doc.path, edits_block)
     node = next((n for n in sub.nodes if n.kind == "relationship"), None)
     eds = []
-    if active is False and node is not None:
-        eds += tmdl.prop_edit(sub, node, "isActive", "false")
-    if both is True and node is not None:
-        eds += tmdl.prop_edit(sub, node, "crossFilteringBehavior", "bothDirections")
+    if node is not None:
+        for prop, value in insertions:
+            eds += tmdl.prop_edit(sub, node, prop, value)
     edits_block = apply_edits(edits_block, sorted(eds)) if eds else edits_block
     if edits_block == block:
         return {"verb": "relationship", "action": "unchanged",
@@ -206,8 +249,9 @@ def _active_paths(model, left: str, right: str) -> list[list[str]]:
     for rel in model.relationships:
         if not rel.active:
             continue
-        adj.setdefault(rel.from_table.lower(), []).append((rel.to_table.lower(), rel.name))
         adj.setdefault(rel.to_table.lower(), []).append((rel.from_table.lower(), rel.name))
+        if rel.both:
+            adj.setdefault(rel.from_table.lower(), []).append((rel.to_table.lower(), rel.name))
     start, goal = left.lower(), right.lower()
     if start == goal:
         return []
@@ -229,7 +273,14 @@ def _active_paths(model, left: str, right: str) -> list[list[str]]:
 
 
 def paths(ws, project, left: str, right: str) -> dict:
-    """Active filter paths between two tables. ONE lists relationship names; AMBIGUOUS and NONE do not."""
+    """Find active filter paths from the filter source to the filtered endpoint.
+
+    `from` is the filter source table or column reference.
+    `to` is the filtered table or column reference.
+    For paths, active relationships traverse from the toColumn table to the fromColumn table, with the reverse edge added when bothDirections is represented.
+    In this traversal, cardinality-specific semantics are not modeled.
+    ONE lists relationship names. AMBIGUOUS and NONE return an empty list.
+    """
     _mdef, model = _model(project)
     a, b = _table_arg(model, left), _table_arg(model, right)
     found = _active_paths(model, a, b)

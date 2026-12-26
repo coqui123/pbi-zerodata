@@ -424,16 +424,23 @@ class PlanCliWireTests(unittest.TestCase):
             self.assertIs(run_mock.call_args.kwargs.get("strict"), False)
 
     def test_relationship_paths_on_the_parity_model(self):
-        rc, body, _err = self._cli(["relationship", "paths", "Sales", "Date"])
+        rc, body, _err = self._cli(["relationship", "paths", "Date", "Sales"])
         self.assertEqual(rc, 0, body)
         self.assertEqual(body["action"], "paths")
         self.assertEqual(body["status"], "ONE")
         self.assertEqual(body["relationships"], ["r2"])
-        self.assertEqual(body["from"], "Sales")
-        self.assertEqual(body["to"], "Date")
+        self.assertEqual(body["from"], "Date")
+        self.assertEqual(body["to"], "Sales")
         missing, rejected, _err = self._cli(["relationship", "add"])
         self.assertNotEqual(missing, 0)
         self.assertEqual(rejected["error"], "BAD_REQUEST")
+        rc, body, _err = self._cli(["relationship", "paths", "Sales", "Date"])
+        self.assertEqual(rc, 0, body)
+        self.assertEqual(body["action"], "paths")
+        self.assertEqual(body["status"], "NONE")
+        self.assertEqual(body["relationships"], [])
+        self.assertEqual(body["from"], "Sales")
+        self.assertEqual(body["to"], "Date")
 
     def test_what_if_and_circular_dependencies(self):
         rc, body, _err = self._cli(["unused", "--what-if"])
