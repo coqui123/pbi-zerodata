@@ -3376,6 +3376,42 @@ class RenameResidualContainerTests(unittest.TestCase):
         self.assertEqual(json.loads(query_order), [123, 'Revenue', None, True])
         self.assertTrue(Path(mdef, 'tables', 'Revenue.tmdl').exists())
 
+    def test_file_collision_case_differing_sibling_refused(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mdef = Path(temp_dir) / 'mdef'
+            tables = mdef / 'tables'
+            tables.mkdir(parents=True)
+            (tables / 'Sales.tmdl').touch()
+            (tables / 'REVENUE.tmdl').touch()
+
+            with self.assertRaises(PbzError) as caught:
+                rename._refuse_file_collision(mdef, 'tables/Sales.tmdl', 'Revenue')
+            self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+    def test_file_collision_guards(self):
+        cases = (
+            ('no sibling', 'Sales.tmdl', 'Revenue', None),
+            ('exact destination sibling', 'Sales.tmdl', 'Revenue', 'Revenue.tmdl'),
+            ('destination identical to source', 'Sales.tmdl', 'Sales', None),
+            ('sanitized destination sibling', 'Sales.tmdl', 'A/B', 'A_B.tmdl'),
+            ('sanitized destination identical to source', 'A_B.tmdl', 'A:B', None),
+        )
+        for label, source, new, sibling in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp_dir:
+                mdef = Path(temp_dir) / 'mdef'
+                tables = mdef / 'tables'
+                tables.mkdir(parents=True)
+                (tables / source).touch()
+                table_file = f'tables/{source}'
+
+                if sibling is None:
+                    self.assertIsNone(rename._refuse_file_collision(mdef, table_file, new))
+                else:
+                    (tables / sibling).touch()
+                    with self.assertRaises(PbzError) as caught:
+                        rename._refuse_file_collision(mdef, table_file, new)
+                    self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
 
 if __name__ == '__main__':
     unittest.main()
