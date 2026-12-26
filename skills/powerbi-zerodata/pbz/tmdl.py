@@ -324,8 +324,14 @@ def prop_edit(doc: TmdlDoc, node: Node, prop: str, value: str | None) -> list[tu
     expression. Returns [] when the property already has that value."""
     lines = doc.lines
     s, e = block_span(doc, node)
+    # Lines starting inside an expression or text region of this node or its
+    # descendants are body text (fenced bodies have no indentation limit),
+    # never properties. A genuine property line starts before its region.
+    regions = node_regions(doc, node)
     for off, ln in lines[bisect_left(doc.line_offsets, s):bisect_left(doc.line_offsets, e)]:
         if off < s or off >= e or _indent(ln) != node.indent + 1:
+            continue
+        if any(r.start <= off < r.end for r in regions):
             continue
         m = PROP_RE.match(ln)
         if m and m.group("prop") == prop:
