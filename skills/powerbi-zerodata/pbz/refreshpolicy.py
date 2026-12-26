@@ -298,6 +298,9 @@ def _range_bound(toks, column):
 class _ConjunctParser:
     keywords = {"let", "in", "if", "then", "else", "try", "otherwise", "each",
                 "error", "meta", "and", "or", "not", "is", "as"}
+    primitive_types = {"logical", "number", "text", "date", "datetime", "datetimezone",
+                       "time", "duration", "binary", "table", "record", "list",
+                       "function", "any", "none"}
 
     def __init__(self, toks):
         self.toks = toks
@@ -382,13 +385,46 @@ class _ConjunctParser:
     def additive(self):
         return self.chain(self.primary, "op", "+", "-", "*", "/", "&")
 
+    def record_type(self):
+        if self.take("op", "]"):
+            return True
+        names = set()
+        while self.take("ident") or self.take("qident"):
+            field = self.toks[self.i - 1]
+            name = field.text if field.kind == "ident" else field.value
+            if name in names or not self.take("op", "=") or not self.type_expression():
+                return False
+            names.add(name)
+            if self.take("op", "]"):
+                return True
+            if not self.take("op", ","):
+                break
+        return False
+
+    def type_expression(self):
+        if self.take("ident", "nullable"):
+            return self.type_expression()
+        if self.take("op", "{"):
+            return self.type_expression() and self.take("op", "}")
+        if self.take("op", "("):
+            return self.type_expression() and self.take("op", ")")
+        if self.take("op", "["):
+            return self.record_type()
+        if not self.take("ident", *self.primitive_types):
+            return False
+        if self.tokens[self.i - 1][1] == "table" and self.take("op", "["):
+            return self.record_type()
+        if self.tokens[self.i:self.i + 2] != [("op", "?"), ("op", "?")]:
+            self.take("op", "?")
+        return True
+
     def comparison(self):
         if not self.additive():
             return False
         if self.take("op", "=", "<>", "<", ">", "<=", ">="):
             return self.additive()
         if self.take("ident", "is", "as"):
-            return self.primary()
+            return self.type_expression()
         return True
 
     def coalesce(self):
