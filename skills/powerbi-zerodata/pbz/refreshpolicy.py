@@ -4,6 +4,7 @@ the table's query, and the refreshPolicy block (store / refresh windows, optiona
 Partitions are created by the service on publish; nothing here can prove refresh or folding."""
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import uuid
@@ -104,13 +105,19 @@ def _partition(model, t):
 
 def _params(mdef: str, model) -> tuple[list[str], str | None]:
     """Plan RangeStart / RangeEnd parameters. Returns created names and the new file text, or None."""
-    have = {e.lower() for e in model.expressions}
     made = []
     path = os.path.join(mdef, "expressions.tmdl")
     text = read_definition_text(path)[0] if os.path.exists(path) else ""
     eol = "\r\n" if "\r\n" in text else "\n"
     for name, (y, mo) in (("RangeStart", (2024, 1)), ("RangeEnd", (2024, 2))):
-        if name.lower() in have:
+        variant = next((e for e in model.expressions if e != name and e.lower() == name.lower()), None)
+        if variant is not None:
+            raise PbzError("UNSUPPORTED", f"expression {variant} conflicts with required parameter {name}")
+        if name in model.expressions:
+            node = model.expressions[name]
+            expr = model.text_of(node.expr) if node.expr is not None else ""
+            if not _compatible_datetime_param(expr):
+                raise PbzError("UNSUPPORTED", f"{name} exists but is not a compatible DateTime parameter; fix or remove it")
             continue
         block = (f"expression {name} = #datetime({y}, {mo}, 1, 0, 0, 0) meta [IsParameterQuery=true, Type=\"DateTime\", "
                  f"IsParameterQueryRequired=true]{eol}\tlineageTag: {uuid.uuid4()}{eol}{eol}\tannotation PBI_ResultType = DateTime{eol}")
@@ -152,6 +159,47 @@ def _split_top(toks, kind, text):
             yield toks[start:i]
             start = i + 1
     yield toks[start:]
+
+
+def _compatible_datetime_param(text: str) -> bool:
+    toks = lexers.significant(lexers.lex_m(text))
+    shape = [(t.kind, t.text) for t in toks]
+    if (len(toks) < 18 or shape[:3] != [("op", "#"), ("ident", "datetime"), ("op", "(")]
+            or toks[0].end != toks[1].start or shape[4:14:2] != [("op", ",")] * 5
+            or shape[14:17] != [("op", ")"), ("ident", "meta"), ("op", "[")]
+            or shape[-1] != ("op", "]")):
+        return False
+    args = toks[3:14:2]
+    if any(t.kind != "num" or not re.fullmatch(r"[0-9]+", t.text) for t in args):
+        return False
+    try:
+        datetime.datetime(*(int(t.text) for t in args))
+    except (ValueError, OverflowError):
+        return False
+
+    body = toks[17:-1]
+    closers = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    for t in body:
+        if t.kind == "op":
+            if t.text in closers:
+                stack.append(closers[t.text])
+            elif t.text in closers.values() and (not stack or stack.pop() != t.text):
+                return False
+    if stack:
+        return False
+
+    fields = {}
+    for field in _split_top(body, "op", ","):
+        if len(field) < 3 or field[0].kind != "ident" or (field[1].kind, field[1].text) != ("op", "="):
+            return False
+        name = field[0].text
+        if name in fields:
+            return False
+        fields[name] = [(t.kind, t.value if t.kind == "str" else t.text) for t in field[2:]]
+    return (fields.get("IsParameterQuery") == [("ident", "true")]
+            and fields.get("Type") == [("str", "DateTime")]
+            and fields.get("IsParameterQueryRequired") == [("ident", "true")])
 
 
 def _range_bound(toks, column):
