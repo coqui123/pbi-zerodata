@@ -295,114 +295,119 @@ def _range_bound(toks, column):
     return None
 
 
-def _valid_conjunct(toks) -> bool:
-    """Parse the entire conjunct using the supported predicate grammar."""
-    tokens = [(t.kind, t.text) for t in toks]
-    i = 0
+class _ConjunctParser:
     keywords = {"let", "in", "if", "then", "else", "try", "otherwise", "each",
                 "error", "meta", "and", "or", "not", "is", "as"}
 
-    def take(kind, *texts):
-        nonlocal i
-        if i < len(tokens) and tokens[i][0] == kind and (not texts or tokens[i][1] in texts):
-            i += 1
+    def __init__(self, toks):
+        self.toks = toks
+        self.tokens = [(t.kind, t.text) for t in toks]
+        self.i = 0
+
+    def take(self, kind, *texts):
+        if self.i < len(self.tokens) and self.tokens[self.i][0] == kind and (not texts or self.tokens[self.i][1] in texts):
+            self.i += 1
             return True
         return False
 
-    def arguments(closer):
-        if take("op", closer):
+    def arguments(self, closer):
+        if self.take("op", closer):
             return True
-        while expr():
-            if take("op", closer):
+        while self.expr():
+            if self.take("op", closer):
                 return True
-            if not take("op", ","):
+            if not self.take("op", ","):
                 break
         return False
 
-    def identifier():
-        return i < len(tokens) and tokens[i][1] not in keywords and take("ident")
+    def identifier(self):
+        return self.i < len(self.tokens) and self.tokens[self.i][1] not in self.keywords and self.take("ident")
 
-    def field_or_record(allow_record):
-        if take("bracket"):
-            name = toks[i - 1].value
+    def field_or_record(self, allow_record):
+        if self.take("bracket"):
+            name = self.toks[self.i - 1].value
             if allow_record and not name:
                 return True
             field = lexers.significant(lexers.lex_m(name))
             return len(field) == 1 and field[0].kind == "ident"
-        if not take("op", "["):
+        if not self.take("op", "["):
             return False
-        if allow_record and take("op", "]"):
+        if allow_record and self.take("op", "]"):
             return True
         names = set()
-        while take("ident") or take("qident") or take("str"):
-            name = toks[i - 1].value
-            if allow_record and not names and take("op", "]"):
+        while self.take("ident") or self.take("qident") or self.take("str"):
+            name = self.toks[self.i - 1].value
+            if allow_record and not names and self.take("op", "]"):
                 return True
             if not allow_record:
-                return take("op", "]")
-            if name in names or not take("op", "=") or not expr():
+                return self.take("op", "]")
+            if name in names or not self.take("op", "=") or not self.expr():
                 return False
             names.add(name)
-            if take("op", "]"):
+            if self.take("op", "]"):
                 return True
-            if not take("op", ","):
+            if not self.take("op", ","):
                 break
         return False
 
-    def primary():
-        if take("num") or take("str") or take("ident", "true", "false", "null"):
+    def primary(self):
+        if self.take("num") or self.take("str") or self.take("ident", "true", "false", "null"):
             return True
-        if take("ident", "not"):
-            return primary()
-        if take("op", "+", "-"):
-            return take("num")
-        if take("op", "("):
-            return expr() and take("op", ")")
-        if take("op", "{"):
-            return arguments("}")
-        if take("op", "#"):
-            return identifier() and take("op", "(") and arguments(")")
-        if identifier():
-            if take("op", "("):
-                return arguments(")")
-            if i < len(tokens) and (tokens[i][0] == "bracket" or tokens[i] == ("op", "[")):
-                return field_or_record(False)
+        if self.take("ident", "not"):
+            return self.primary()
+        if self.take("op", "+", "-"):
+            return self.take("num")
+        if self.take("op", "("):
+            return self.expr() and self.take("op", ")")
+        if self.take("op", "{"):
+            return self.arguments("}")
+        if self.take("op", "#"):
+            return self.identifier() and self.take("op", "(") and self.arguments(")")
+        if self.identifier():
+            if self.take("op", "("):
+                return self.arguments(")")
+            if self.i < len(self.tokens) and (self.tokens[self.i][0] == "bracket" or self.tokens[self.i] == ("op", "[")):
+                return self.field_or_record(False)
             return True
-        return field_or_record(True)
+        return self.field_or_record(True)
 
-    def chain(operand, kind, *operators):
+    def chain(self, operand, kind, *operators):
         if not operand():
             return False
-        while take(kind, *operators):
+        while self.take(kind, *operators):
             if not operand():
                 return False
         return True
 
-    def additive():
-        return chain(primary, "op", "+", "-", "*", "/", "&")
+    def additive(self):
+        return self.chain(self.primary, "op", "+", "-", "*", "/", "&")
 
-    def comparison():
-        if not additive():
+    def comparison(self):
+        if not self.additive():
             return False
-        if take("op", "=", "<>", "<", ">", "<=", ">="):
-            return additive()
-        if take("ident", "is", "as"):
-            return primary()
+        if self.take("op", "=", "<>", "<", ">", "<=", ">="):
+            return self.additive()
+        if self.take("ident", "is", "as"):
+            return self.primary()
         return True
 
-    def coalesce():
-        if not chain(comparison, "ident", "and"):
+    def coalesce(self):
+        if not self.chain(self.comparison, "ident", "and"):
             return False
-        while take("op", "?"):
-            if not take("op", "?") or not chain(comparison, "ident", "and"):
+        while self.take("op", "?"):
+            if not self.take("op", "?") or not self.chain(self.comparison, "ident", "and"):
                 return False
         return True
 
-    def expr():
-        return chain(coalesce, "ident", "or")
+    def expr(self):
+        return self.chain(self.coalesce, "ident", "or")
 
+
+def _valid_conjunct(toks) -> bool:
+    """Parse the entire conjunct using the supported predicate grammar."""
+    parser = _ConjunctParser(toks)
     try:
-        return expr() and i == len(tokens)
+        return parser.expr() and parser.i == len(parser.tokens)
     except RecursionError:
         return False
 
