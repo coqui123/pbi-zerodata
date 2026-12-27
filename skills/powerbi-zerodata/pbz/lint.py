@@ -101,8 +101,15 @@ def run(model) -> list[dict]:
                                     "message": f"{t.text.upper()} with a {len(needle[0].value.strip())}-character literal "
                                                "matches inside longer values (case-insensitive). Prefer exact match."})
             prev = sig[i - 1] if i > 0 else None
+            prev2 = sig[i - 2] if i > 1 else None
+            prev_is_keyword = (prev is not None and prev.kind == "ident" and prev.value.upper() == "RETURN"
+                               and prev2 is not None
+                               and not (prev2.kind == "ident" and prev2.value.upper() in ("VAR", "NOT", "AND", "OR", "IN"))
+                               and (prev2.kind in ("num", "str", "bracket", "ident", "table")
+                                    or prev2.text in (")", "}")))
             keyword_return = (t.kind == "ident" and t.value.upper() == "RETURN" and prev is not None
-                              and not (prev.kind == "ident" and prev.value.upper() in ("RETURN", "VAR", "NOT", "AND", "OR", "IN"))
+                              and not prev_is_keyword
+                              and not (prev.kind == "ident" and prev.value.upper() in ("VAR", "NOT", "AND", "OR", "IN"))
                               and (prev.kind in ("num", "str", "bracket", "ident", "table")
                                    or prev.text in (")", "}")))
             if not keyword_return and t.kind in ("table", "ident") and i + 1 < len(sig) and sig[i + 1].kind == "bracket":
