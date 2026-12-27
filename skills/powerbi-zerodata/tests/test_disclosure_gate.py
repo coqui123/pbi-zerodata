@@ -95,6 +95,7 @@ class InputGateTests(unittest.TestCase):
         back, unknown = tokens.detokenize_pbir(out, self.tm)
         self.assertEqual(unknown, [])
         self.assertEqual(json.loads(back)["displayName"], "SECRET PAYLOAD")
+        self.assertEqual(back, text)
 
     def test_unmodeled_visual_container_schema_reads_generically(self):
         # PKG-N-16: a recognized visualContainer declaration takes the standard walk
@@ -153,6 +154,7 @@ class InputGateTests(unittest.TestCase):
         out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, self.clf, self.tm)
         self.assertNotIn("SECRET PAGE", out)
         self.assertIn("«payload:schema#", out)
+        self.assertEqual(tokens.detokenize_pbir(out, self.tm), (text, []))
 
     def test_malformed_deneb_is_opaque(self):
         raw = "'{\"data\":{\"values\":[{\"name\":\"CANARY-DENEB\"}'"
@@ -164,6 +166,7 @@ class InputGateTests(unittest.TestCase):
         out = tokens.tokenize_pbir(text, "definition/pages/p/visuals/v/visual.json", None, self.clf, self.tm)
         self.assertNotIn("CANARY-DENEB", out)
         self.assertIn("payload:deneb", out)
+        self.assertEqual(tokens.detokenize_pbir(out, self.tm), (text, []))
 
 
 class IndexMatchTests(unittest.TestCase):
