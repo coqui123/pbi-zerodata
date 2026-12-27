@@ -370,13 +370,13 @@ class _HandleTracker:
     def _track_io_open(self, file, *args, **kwargs):
         return self._open_wrapped(self._io_open, file, args, kwargs)
 
-def spec_of_byte_size(size: int) -> str:
+def spec_of_byte_size(size: int, *, multibyte: bool = True) -> str:
     """Valid SPEC JSON serialized to exactly size UTF-8 bytes (multibyte pad)."""
     base = {"checks": [{"id": "c1", "kind": "compiles", "expr": "1"}], "pad": ""}
     overhead = len(json.dumps(base, ensure_ascii=False).encode("utf-8"))
     pad_bytes = size - overhead
     # two-byte characters distinguish byte length from character length
-    pad = "\u00e9" * (pad_bytes // 2) + ("x" if pad_bytes % 2 else "")
+    pad = ("\u00e9" * (pad_bytes // 2) + ("x" if pad_bytes % 2 else "")) if multibyte else "x" * pad_bytes
     base["pad"] = pad
     text = json.dumps(base, ensure_ascii=False)
     assert len(text.encode("utf-8")) == size
@@ -665,7 +665,7 @@ class SpecInputGateTests(unittest.TestCase):
     def test_sibling_inline_specs_use_shared_gate(self):
         depth = 5000
         deep = ('{"a":' * depth) + "1" + ("}" * depth)
-        oversize = '{"a":"' + ("x" * (control.SPEC_CAP + 1)) + '"}'
+        oversize = spec_of_byte_size(control.SPEC_CAP + 1, multibyte=False)
         surrogate = '{"k":"' + "\ud800" + '"}'
         ran = {"n": 0}
 
