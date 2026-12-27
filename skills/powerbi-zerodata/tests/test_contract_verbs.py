@@ -575,11 +575,14 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
         if not isinstance(entry, dict) or not isinstance(entry.get("$ref"), str):
             continue
         ref = entry["$ref"]
-        if not ref.startswith("#/$defs/"):
+        if not ref.startswith("#/"):
             continue
-        token = ref[len("#/$defs/"):].replace("~1", "/").replace("~0", "~")
-        if "/" not in token:
-            referenced.add(token)
+        from urllib.parse import unquote
+        pointer = unquote(ref[1:])
+        parts = pointer.split("/")
+        if len(parts) != 3 or parts[1] != "$defs":
+            continue
+        referenced.add(parts[2].replace("~1", "/").replace("~0", "~"))
     for name, branch in doc.get("$defs", {}).items():
         if name not in referenced:
             continue
@@ -1608,9 +1611,13 @@ class OracleDecoyProbeTests(unittest.TestCase):
                   "oneOf": [{"$ref": "#/$defs/foo/bar"}]}
         self.assertEqual(schema_verbs(nested), ({"check"}, set()))
         escaped = {"$defs": {"verb": {"enum": ["check"]},
-                             "foo~1bar": {"properties": {"verb": {"const": "check"}}}},
+                             "foo/bar": {"properties": {"verb": {"const": "check"}}}},
                    "oneOf": [{"$ref": "#/$defs/foo~1bar"}]}
-        self.assertEqual(schema_verbs(escaped), ({"check"}, set()))
+        self.assertEqual(schema_verbs(escaped), ({"check"}, {"check"}))
+        percent = {"$defs": {"verb": {"enum": ["check"]},
+                             "foo%2Fbar": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#/$defs/foo%2Fbar"}]}
+        self.assertEqual(schema_verbs(percent), ({"check"}, set()))
 
 
 if __name__ == "__main__":
