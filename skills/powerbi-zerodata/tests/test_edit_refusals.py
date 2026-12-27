@@ -19,26 +19,16 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness_support import file_map as _bytes, write_fixture_file as _write  # noqa: E402
 
 SALES = "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n\tmeasure Amount = 1\n\n"
 MODEL = "model Model\n\tculture: en-US\n\nref table Sales\n"
 DATABASE = "database\n\tcompatibilityLevel: 1400\n"
 
 
-def _bytes(root: str) -> dict[str, bytes]:
-    out = {}
-    for cur, _dirs, files in os.walk(root):
-        for name in files:
-            path = os.path.join(cur, name)
-            with open(path, "rb") as f:
-                out[os.path.relpath(path, root)] = f.read()
-    return out
 
 
-def _write(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
 
 
 class EditRefusalTests(unittest.TestCase):

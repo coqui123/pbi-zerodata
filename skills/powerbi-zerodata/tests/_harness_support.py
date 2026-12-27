@@ -68,3 +68,14 @@ def mini_project(testcase, *, broken=False, bom=False):
 
 def mini_sales_path(ws, project) -> str:
     return os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
+
+
+def file_map(root: str) -> dict[str, bytes]:
+    """Relative path to bytes for every file under root."""
+    out = {}
+    for cur, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(cur, name)
+            with open(path, "rb") as handle:
+                out[os.path.relpath(path, root)] = handle.read()
+    return out

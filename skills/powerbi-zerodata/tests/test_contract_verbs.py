@@ -570,24 +570,30 @@ def _decode_cs_string(raw: str) -> str:
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     enum = set(doc["$defs"]["verb"]["enum"])
     consts = set()
-
-    def walk(node):
-        if isinstance(node, dict):
-            verb = node.get("verb")
+    for branch in doc.get("$defs", {}).values():
+        if isinstance(branch, dict):
+            verb = branch.get("properties", {}).get("verb", {})
             if isinstance(verb, dict) and isinstance(verb.get("const"), str):
                 consts.add(verb["const"])
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(doc)
     return enum, consts
 
 
 def headings(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.startswith("### ")]
+
+def heading_verbs(text: str) -> set[str]:
+    """Verbs among the leading backtick tokens of a ### heading."""
+    import re
+    verbs = set()
+    for line in headings(text):
+        rest = line[4:].lstrip()
+        while rest.startswith("`"):
+            match = re.match(r"`([^`]+)`\s*(?:/\s*)?", rest)
+            if not match:
+                break
+            verbs.add(match.group(1))
+            rest = rest[match.end():].lstrip()
+    return verbs
 
 
 def _contract_problems(program, schema, contract):
@@ -605,7 +611,7 @@ def _contract_problems(program, schema, contract):
     for verb in dispatch:
         if verb not in enum or verb not in consts:
             missing.append(f"schema:{verb}")
-        if not any(f"`{verb}`" in line for line in headings(contract)):
+        if verb not in heading_verbs(contract):
             missing.append(f"contract:{verb}")
     return missing
 
@@ -673,9 +679,12 @@ class ContractVerbTests(unittest.TestCase):
                          {"ok": False, "verb": "check", "class": "ENGINE_UNAVAILABLE"})
 
     def test_every_dispatch_verb_is_in_the_schema_and_the_contract(self):
-        program = open(os.path.join(ENGINE, "Program.cs"), encoding="utf-8").read()
-        schema = json.load(open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8"))
-        contract = open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8").read()
+        with open(os.path.join(ENGINE, "Program.cs"), encoding="utf-8") as handle:
+            program = handle.read()
+        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
+            schema = json.load(handle)
+        with open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8") as handle:
+            contract = handle.read()
         self.assertEqual(_contract_problems(program, schema, contract), [])
         dispatch = dispatch_verbs(program)
         self.assertTrue(dispatch)
@@ -1564,7 +1573,7 @@ class OracleDecoyProbeTests(unittest.TestCase):
 
     def test_decoy_const_and_heading_mention_are_not_credited(self):
         schema = {"$defs": {"verb": {"enum": ["probe", "health", "synth-query", "deps", "check"]},
-                            "unrelated": {"properties": {"verb": {"const": "check"}}}}}
+                            "unrelated": {"properties": {"other": {"properties": {"verb": {"const": "check"}}}}}}}
         contract = "### `probe`\n### `health`\n### `synth-query`\n### `deps`\n### Notes about `check` later\n"
         program = (
             "static JsonObject Dispatch(string verb) => verb switch {"
