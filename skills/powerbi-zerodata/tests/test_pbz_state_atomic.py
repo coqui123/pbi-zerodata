@@ -104,6 +104,48 @@ class StateAtomicTests(unittest.TestCase):
         open(os.path.join(self.tmp.name, "Canary.pbip"), "w", encoding="utf-8").close()
         self.project = self.ws.project()
 
+    def _assert_case_failure_is_isolated(self, method, expected_values, case_count):
+        test = StateAtomicTests(method)
+        assert_equal = test.assertEqual
+        cases_seen = 0
+
+        def fail_first_case(actual, expected, *args, **kwargs):
+            nonlocal cases_seen
+            if expected in expected_values:
+                cases_seen += 1
+                if cases_seen == 1:
+                    test.fail("injected first-case failure")
+            assert_equal(actual, expected, *args, **kwargs)
+
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": self.tmp.name}), \
+                patch.object(test, "assertEqual", side_effect=fail_first_case):
+            result = test.run()
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 1)
+        failed_case, traceback = result.failures[0]
+        self.assertIn("injected first-case failure", traceback)
+        self.assertEqual(
+            (failed_case.id().startswith(test.id() + " ("), cases_seen),
+            (True, case_count),
+            "expected a case label in the failure and every case to run",
+        )
+
+    def test_windows_allocator_retry_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_windows_allocator_retry_classification_and_deadline", (1, 2), 4
+        )
+
+    def test_append_path_swap_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_append_checked_refuses_same_inode_path_swap", ("UNSAFE_PATH",), 3
+        )
+
+    def test_malformed_audit_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_structurally_malformed_audit_state_is_refused", ("REFUSED",), 8
+        )
+
     def test_save_state_refuses_swapped_private_directory(self):
         private = Path(self.tmp.name, "private")
         self.ws.private = str(private)
