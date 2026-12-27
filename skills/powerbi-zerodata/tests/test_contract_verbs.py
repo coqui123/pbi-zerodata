@@ -573,7 +573,8 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     referenced = {entry["$ref"][len("#/$defs/"):]
                   for entry in doc.get("oneOf", []) if isinstance(entry, dict)
                   and isinstance(entry.get("$ref"), str)
-                  and entry["$ref"].startswith("#/$defs/")}
+                  and entry["$ref"].startswith("#/$defs/")
+                  and "/" not in entry["$ref"][len("#/$defs/"):]}
     for name, branch in doc.get("$defs", {}).items():
         if name not in referenced:
             continue
@@ -1597,6 +1598,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                                 "decoy": {"properties": {"verb": {"const": "check"}}}},
                       "oneOf": [{"$ref": "#/properties/decoy"}]}
         self.assertEqual(schema_verbs(wrong_path), ({"check"}, set()))
+        nested = {"$defs": {"verb": {"enum": ["check"]},
+                            "foo/bar": {"properties": {"verb": {"const": "check"}}}},
+                  "oneOf": [{"$ref": "#/$defs/foo/bar"}]}
+        self.assertEqual(schema_verbs(nested), ({"check"}, set()))
 
 
 if __name__ == "__main__":
