@@ -30278,6 +30278,64 @@ class PkgT243R072Tests(unittest.TestCase):
         self.assertEqual(validate_posix_doc(posix), posix)
 
 
+
+class PkgT244WorkflowTests(unittest.TestCase):
+    """PKG-T2-44: CI workflow conditions, bounds, diagnosis, and pinning."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[3]
+        cls.text = (root / '.github/workflows/tests.yml').read_text()
+        cls.jobs = {}
+        current = None
+        for line in cls.text.splitlines():
+            match = re.match(r'^  ([a-z][a-z0-9-]*):\s*$', line)
+            if match:
+                current = match.group(1)
+                cls.jobs[current] = []
+            if current is not None:
+                cls.jobs[current].append(line)
+        cls.jobs = {name: '\n'.join(lines) for name, lines in cls.jobs.items()}
+
+    @staticmethod
+    def _steps(job_text):
+        steps, current = [], None
+        for line in job_text.splitlines():
+            if re.match(r'^      - ', line):
+                current = [line]
+                steps.append(current)
+            elif current is not None:
+                current.append(line)
+        return ['\n'.join(step) for step in steps]
+
+    def _step(self, job, needle):
+        matches = [s for s in self._steps(self.jobs[job]) if needle in s]
+        self.assertEqual(len(matches), 1, f'{job}: step containing {needle!r}')
+        return matches[0]
+
+    def test_offline_suites_gated_on_python_dependencies_only(self):
+        for job in ('serial', 'shard'):
+            pip = self._step(job, 'pip install')
+            self.assertIn('id: python-deps', pip, job)
+            steps = self._steps(self.jobs[job])
+            pip_at = next(i for i, s in enumerate(steps) if 'pip install' in s)
+            dotnet_at = next(i for i, s in enumerate(steps)
+                             if 'actions/setup-dotnet' in s)
+            self.assertLess(pip_at, dotnet_at, job)
+            step = self._step(job, 'tests/run_offline.py')
+            self.assertIn('id: offline-suites', step, job)
+            self.assertIn(
+                "if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}",
+                step, job)
+
+    def test_offline_uploads_skip_only_when_suites_were_skipped(self):
+        for job in ('serial', 'shard'):
+            step = self._step(job, 'actions/upload-artifact')
+            self.assertIn(
+                "if: always() && steps.offline-suites.outcome != 'skipped'",
+                step, job)
+            self.assertIn('if-no-files-found: error', step, job)
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
