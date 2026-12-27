@@ -30352,6 +30352,13 @@ class PkgT244WorkflowTests(unittest.TestCase):
                        "throw 'serial failed or incomplete'"):
             self.assertIn(needle, step)
 
+    def test_jsonschema_installs_are_pinned(self):
+        installs = [line.strip() for line in self.text.splitlines()
+                    if 'pip install' in line and 'jsonschema' in line]
+        self.assertEqual(len(installs), 4)
+        for line in installs:
+            self.assertIn('jsonschema==4.26.0', line)
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
