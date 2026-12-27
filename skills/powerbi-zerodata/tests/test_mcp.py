@@ -3230,6 +3230,25 @@ class ProtectedWriteLifecycleTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), v3_bytes)
 
 
+class MainWorkspaceLifecycleTests(unittest.TestCase):
+    def test_malformed_mcp_stdout_reports_failure_and_removes_workspace(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            workspace = Path(tmp, "pbzmcp")
+            workspace.mkdir()
+            response = subprocess.CompletedProcess([], 0, stdout=b"{malformed\n")
+            # Skip the initial suite and fixture build to isolate stdout decoding.
+            # Supply a synthetic MCP response without launching a subprocess.
+            with patch.object(unittest.TextTestRunner, "run",
+                              return_value=Mock(**{"wasSuccessful.return_value": True})), \
+                    patch.object(test_parity, "build"), \
+                    patch.object(tempfile, "mkdtemp", return_value=str(workspace)), \
+                    patch.object(subprocess, "run", return_value=response):
+                with self.subTest("reports failure"):
+                    self.assertNotEqual(main(), 0)
+                with self.subTest("removes workspace"):
+                    self.assertFalse(workspace.exists(), "main() left its workspace behind")
+
+
 def main() -> int:
     fails: list[str] = []
 
