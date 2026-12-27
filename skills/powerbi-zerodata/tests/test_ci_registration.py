@@ -30093,11 +30093,11 @@ class PkgT243R042Tests(unittest.TestCase):
             baseline_pages = [dict(total_count=len(baseline), jobs=baseline)]
         attempt = f"{self._base}/attempts/{self.run_doc['run_attempt']}"
         responses = {self._base: latest, attempt: attempt_run}
-        for endpoint, pages in ((attempt + '/jobs', attempt_pages),
-                                (self._base + '/attempts/1/jobs', baseline_pages),
-                                (self._base + '/jobs', attempt_pages)):
-            if endpoint == self._base + '/attempts/1/jobs' and self.run_doc['run_attempt'] == 1:
-                continue
+        job_responses = [(attempt + '/jobs', attempt_pages),
+                         (self._base + '/jobs', attempt_pages)]
+        if self.run_doc['run_attempt'] != 1:
+            job_responses.append((self._base + '/attempts/1/jobs', baseline_pages))
+        for endpoint, pages in job_responses:
             for page, payload in enumerate(pages, 1):
                 responses[f'{endpoint}?per_page=100&page={page}'] = payload
         calls = []
