@@ -405,13 +405,14 @@ def check_lint_unknown_ref(check):
         ("Sales[Amount]", None),
         ("Unknown[Nope]", None),
         ("Return [X]", "'Return'[X]"),
-        ("Return [Amount]", None),
+        ("Return [Amount]", "'Return'[Amount]"),
+        ("SUMX(Sales, VAR v = 1 RETURN [Amount] + v)", None),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
             "tables/Sales.tmdl": "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n"
                                  f"\tmeasure M = {expression}\n",
-            "tables/Return.tmdl": "table Return\n\tcolumn Amount\n\t\tdataType: int64\n",
+            "tables/Return.tmdl": "table Return\n\tcolumn Other\n\t\tdataType: int64\n",
         })
         hits = [f for f in lint.run(model) if f["code"] == "UNKNOWN_REF"]
         expected = []
