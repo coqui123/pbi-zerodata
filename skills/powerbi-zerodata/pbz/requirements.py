@@ -5,6 +5,7 @@ Descriptions and check expressions remain in protected storage; public ledgers c
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -49,7 +50,54 @@ def _load(ws, project):
             values = task.get(field)
             if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
                 raise PbzError("REFUSED", "requirement ledger is malformed")
+    generation = _generation(ledger.get("generation", 0))
+    if generation is None:
+        raise PbzError("REFUSED", "requirement ledger is malformed")
+    ledger["generation"] = generation
+    _reconcile(ws, project, ledger)
     return ledger
+
+
+def _generation(value):
+    """Generation counter value, or None when malformed. Missing reads as 0 at call sites."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _reconcile(ws, project, ledger) -> None:
+    """Roll the public ledger forward when an interrupted write left private ahead.
+
+    Only a complete private snapshot (every public task carrying both evidence
+    fields with valid types) may advance the public generation. Unreadable
+    private evidence leaves public state as-is; path-safety refusals propagate.
+    """
+    try:
+        private = _read_private_raw(ws, ledger)
+    except OSError:
+        return
+    except PbzError as e:
+        if e.code == "BAD_REQUEST":
+            return
+        raise
+    generation = _generation(private.get("_generation", 0))
+    if generation is None or generation <= ledger["generation"]:
+        return
+    for ident in ledger["tasks"]:
+        spec = private.get(ident)
+        if (not isinstance(spec, dict)
+                or not isinstance(spec.get("verification"), (dict, type(None)))
+                or "verification" not in spec or "accepted_revision" not in spec
+                or not isinstance(spec.get("accepted_revision"), (dict, str, type(None)))):
+            return
+    for ident, task in ledger["tasks"].items():
+        task["verification"] = copy.deepcopy(private[ident]["verification"])
+        task["accepted_revision"] = copy.deepcopy(private[ident]["accepted_revision"])
+    ledger["generation"] = generation
+    try:
+        control.save(_path(ws, project), ledger, root=ws.mirror)
+    except OSError:
+        pass  # in-memory ledger is reconciled; the next load retries persistence
 
 
 def _binding(ws, project, *, strict: bool, need_sync: bool):
@@ -168,7 +216,7 @@ def import_spec(ws, project, spec):
             raise PbzError("BAD_REQUEST", "invalid registered acceptance checks")
         # Text is intentionally opaque to the agent. Do not echo descriptions or source captions.
         private[ident] = {"description": task.get("description", ""), "source": source, "checks": spec_checks,
-                          "depends_on": list(deps)}
+                          "depends_on": list(deps), "verification": None, "accepted_revision": None}
         public[ident] = {"id": ident, "source_fingerprint": hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest(),
                          "cells": cells, "targets": targets, "depends_on": deps,
                          "required_checks": seen, "verification": None, "accepted_revision": None}
@@ -192,8 +240,9 @@ def import_spec(ws, project, spec):
     ledger = _path(ws, project)
     config = uuid.uuid4().hex
     location = os.path.join(ws.private, "requirements", config + ".bin")
+    private["_generation"] = 1
     dpapi.write_protected(location, json.dumps(private, ensure_ascii=False).encode())
-    control.save(ledger, {"version": 1, "config": config, "tasks": public}, root=ws.mirror)
+    control.save(ledger, {"version": 1, "config": config, "generation": 1, "tasks": public}, root=ws.mirror)
     return {"verb": "requirements import", "result": "IMPORTED", "tasks": sorted(public),
             "note": "Descriptions and source captions remain private. Source workbook cells were not read."}
 
@@ -237,7 +286,8 @@ def _private_path(ws, ledger) -> str:
     return os.path.join(ws.private, "requirements", config + ".bin")
 
 
-def _read_private(ws, ledger) -> dict:
+def _read_private_raw(ws, ledger) -> dict:
+    """Decode the private payload without any generation check (reconciliation)."""
     payload = dpapi.read_protected(_private_path(ws, ledger))
     if not payload:
         raise PbzError("BAD_REQUEST", _EVIDENCE)
@@ -248,6 +298,60 @@ def _read_private(ws, ledger) -> dict:
     if not isinstance(private, dict):
         raise PbzError("BAD_REQUEST", _EVIDENCE)
     return private
+
+
+def _read_private(ws, ledger) -> dict:
+    """Mutation-boundary reader: generations must match exactly before any write."""
+    private = _read_private_raw(ws, ledger)
+    generation = _generation(private.get("_generation", 0))
+    if generation is None or generation != ledger.get("generation", 0):
+        raise PbzError("REFUSED", "requirement evidence is inconsistent; re-import the specification")
+    return private
+
+
+def _prepare_private(ledger, private) -> None:
+    """Validate every public task's private spec and persist-complete the snapshot.
+
+    Absent evidence keys default to None, never to public-ledger values: the
+    protected store is the trusted side and private writes happen first, so
+    absence legitimately means no evidence was recorded.
+    """
+    for ident in ledger["tasks"]:
+        spec = private.get(ident)
+        if not isinstance(spec, dict):
+            raise PbzError("REFUSED", "requirement evidence is inconsistent; re-import the specification")
+        for field, types in (("verification", (dict, type(None))),
+                             ("accepted_revision", (dict, str, type(None)))):
+            if field not in spec:
+                spec[field] = None
+            elif not isinstance(spec[field], types):
+                raise PbzError("REFUSED",
+                               "requirement evidence is inconsistent; re-import the specification")
+
+
+def _publish(ws, project, ledger, private, snapshot) -> None:
+    """Write private then public at the next generation, projecting all evidence.
+
+    A raised public save means the new ledger was not published (temp file
+    plus os.replace as the final step), so restore the previous private
+    payload best-effort and re-raise. If the restore also fails, private
+    stays ahead and the next load rolls forward from the complete snapshot.
+    """
+    generation = ledger.get("generation", 0) + 1
+    private["_generation"] = generation
+    for ident, task in ledger["tasks"].items():
+        task["verification"] = copy.deepcopy(private[ident]["verification"])
+        task["accepted_revision"] = copy.deepcopy(private[ident]["accepted_revision"])
+    ledger["generation"] = generation
+    _write_private(ws, ledger, private)
+    try:
+        control.save(_path(ws, project), ledger, root=ws.mirror)
+    except Exception:
+        try:
+            _write_private(ws, ledger, snapshot)
+        except Exception:
+            pass
+        raise
 
 
 def _write_private(ws, ledger, private) -> None:
@@ -315,6 +419,8 @@ def verify(ws, project, ident):
     registered = spec["checks"]
     if not registered:
         return {"verb": "requirements verify", "result": "HUMAN_REVIEW_REQUIRED", "id": ident, "checks": []}
+    snapshot = copy.deepcopy(private)
+    _prepare_private(ledger, private)
     before = _binding(ws, project, strict=True, need_sync=True)
     output = checks.run_checks(ws, project, {"checks": registered})
     after = _binding(ws, project, strict=True, need_sync=True)
@@ -325,10 +431,7 @@ def verify(ws, project, ident):
     proof = {"revision": after, "passed": passed, "checks": statuses}
     spec["verification"] = proof
     spec["accepted_revision"] = None
-    _write_private(ws, ledger, private)
-    task["verification"] = proof
-    task["accepted_revision"] = None
-    control.save(_path(ws, project), ledger, root=ws.mirror)
+    _publish(ws, project, ledger, private, snapshot)
     return {"verb": "requirements verify", "id": ident, "result": "VERIFIED" if passed else "INCOMPLETE",
             "results": statuses, "human_review": "PENDING"}
 
@@ -371,8 +474,8 @@ def accept(ws, project, ident, human=False):
         revision = other.get("accepted_revision") if isinstance(other, dict) else None
         if not _bound(revision, live):
             raise PbzError("DEPENDENCY_PENDING", "accept dependencies first")
+    snapshot = copy.deepcopy(private)
+    _prepare_private(ledger, private)
     spec["accepted_revision"] = live
-    _write_private(ws, ledger, private)
-    task["accepted_revision"] = live
-    control.save(_path(ws, project), ledger, root=ws.mirror)
+    _publish(ws, project, ledger, private, snapshot)
     return {"verb": "requirements accept", "id": ident, "result": "ACCEPTED", "revision": live["mirror"]}

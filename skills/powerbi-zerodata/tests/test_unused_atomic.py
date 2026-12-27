@@ -422,6 +422,96 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertFalse(os.path.isdir(os.path.join(ws.mirror, ".pbz-trash")))
 
+    def test_cascade_dry_run_discloses_first_round_only(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        out = unused.remove(ws, project, only=["measure"], cascade=True, dry_run=True)
+        self.assertEqual(out["result"], "DRY_RUN")
+        self.assertEqual(sorted(out["removed"]), ["measure [Gone]", "measure [Mid]"])
+        self.assertNotIn("measure [Leaf]", out["removed"])
+        self.assertEqual(out["rounds"], 1)
+        self.assertIn("first cascade round only", out.get("note", ""))
+        self.assertEqual(_bytes(ws.mirror), before)
+        plain = unused.remove(ws, project, only=["measure"], dry_run=True)
+        self.assertNotIn("note", plain)
+
+    def test_cascade_dry_run_nothing_to_remove_has_no_note(self):
+        ws, project = self._project()
+        unused.remove(ws, project, only=["measure"], cascade=True)
+        out = unused.remove(ws, project, only=["measure"], cascade=True, dry_run=True)
+        self.assertEqual(out["result"], "NOTHING_TO_REMOVE")
+        self.assertNotIn("note", out)
+
+    def _two_partition_sales(self, ws, project, second, first=None):
+        sales = (
+            "table Sales\n\n"
+            "\tmeasure Keep = SUM(Sales[KeepCol])\n\n"
+            "\tcolumn KeepCol\n\t\tdataType: int64\n\t\tsummarizeBy: none\n\t\tsourceColumn: KeepSrc\n\n"
+            "\tcolumn DropCol\n\t\tdataType: int64\n\t\tsummarizeBy: none\n\t\tsourceColumn: DropSrc\n\n"
+            + (first or "\tpartition P1 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed1\n\t\t\t\tin\n\t\t\t\t    Source\n\n")
+            + second)
+        _write(self._sales(ws, project), sales)
+        return sales
+
+    def test_column_removal_edits_every_m_partition(self):
+        ws, project = self._project()
+        self._two_partition_sales(ws, project,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n")
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertNotIn("column DropCol", text)
+        self.assertIn("column KeepCol", text)
+        self.assertEqual(text.count("Table.RemoveColumns"), 2)
+        self.assertEqual(text.count('"DropSrc"'), 2)
+        self.assertNotIn('"KeepSrc"', text)
+        p1 = text.split("partition P2")[0]
+        p2 = text.split("partition P2")[1]
+        self.assertEqual(p1.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p1.count('"DropSrc"'), 1)
+        self.assertEqual(p2.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p2.count('"DropSrc"'), 1)
+
+    def test_column_removal_skips_non_simple_partition_by_name(self):
+        ws, project = self._project()
+        self._two_partition_sales(ws, project,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n",
+            first="\tpartition P1 = m\n\t\tmode: import\n\t\tsource = Feed1\n\n")
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertEqual(text.count("Table.RemoveColumns"), 1)
+        p1 = text.split("partition P2")[0]
+        p2 = text.split("partition P2")[1]
+        self.assertEqual(p1.count("Table.RemoveColumns"), 0)
+        self.assertEqual(p2.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p2.count('"DropSrc"'), 1)
+        self.assertIn("partition P1", " ".join(s["object"] for s in out["skipped"]))
+
+    def test_column_removal_leaves_non_m_partition_and_none_step(self):
+        ws, project = self._project()
+        entity = "\tpartition P2 = entity\n\t\tsource = Feed2\n"
+        self._two_partition_sales(ws, project, entity)
+        out = unused.remove(ws, project, only=["column"])
+        self.assertEqual(out["result"], "REMOVED")
+        text = open(self._sales(ws, project), encoding="utf-8").read()
+        self.assertIn(entity.strip(), text)
+        self.assertEqual(text.count("Table.RemoveColumns"), 1)
+        self.assertNotIn("column DropCol", text)
+        ws2, project2 = self._project()
+        self._two_partition_sales(ws2, project2,
+            "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n")
+        before2 = open(self._sales(ws2, project2), encoding="utf-8").read()
+        out2 = unused.remove(ws2, project2, only=["column"], m_step="none")
+        self.assertEqual(out2["result"], "REMOVED")
+        text2 = open(self._sales(ws2, project2), encoding="utf-8").read()
+        self.assertNotIn("Table.RemoveColumns", text2)
+        self.assertNotIn("column DropCol", text2)
+        for marker in ("partition P1", "partition P2"):
+            self.assertEqual(
+                before2.split(marker)[1].split("partition")[0].split("column")[0],
+                text2.split(marker)[1].split("partition")[0].split("column")[0])
+
     def test_bom_crlf_round_trip(self):
         ws, project = self._project(bom=True)
         path = self._sales(ws, project)
