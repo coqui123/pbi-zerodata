@@ -7,6 +7,7 @@ Run: python tests/test_synth.py           (offline: build, TOM validation, keys,
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -58,6 +59,8 @@ def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    _check_provenance_deadline(check)
 
     # PKG-T2-03 (E10-1) source pin: Provenance.Run must account explicitly
     # for zero-partition tables and delegate the verdict to the
@@ -1478,6 +1481,25 @@ def provenance_fixtures() -> int:
             return build.returncode
         return subprocess.run(["dotnet", "run", "--project", project,
                                "--", os.path.join(tmp, "private")], timeout=300).returncode
+
+
+def _check_provenance_deadline(check) -> None:
+    wrapper = inspect.getsource(provenance_fixtures)
+    outer_timeout = int(re.search(
+        r'return subprocess\.run\(\["dotnet", "run",.*?timeout=(\d+)\)',
+        wrapper, re.S,
+    )[1])
+    finish_child = PROVENANCE_FIXTURES.split("void FinishChild(", 1)[1].split("void DisposeChild(", 1)[0]
+    dispose_child = PROVENANCE_FIXTURES.split("void DisposeChild(", 1)[1].split("void AssertNoSnapshots(", 1)[0]
+    live_owner = PROVENANCE_FIXTURES.split("void LiveOwnerPhase(", 1)[1].split('LiveOwnerPhase("copy")', 1)[0]
+    pause_timeout = int(re.search(r"WaitOne\(TimeSpan\.FromSeconds\((\d+)\)\)", live_owner)[1])
+    finish_timeout = int(re.search(r"WaitForExit\((\d+)\)", finish_child)[1]) / 1000
+    dispose_timeout = sum(map(int, re.findall(r"WaitForExit\((\d+)\)", dispose_child))) / 1000
+    # Even one live-owner phase can time out waiting for the peer, then dispose both children.
+    phase_budget = pause_timeout + finish_timeout + 2 * dispose_timeout
+    check(outer_timeout > phase_budget,
+          f"T11-8: provenance fixture timeout {outer_timeout}s must exceed {phase_budget:g}s "
+          "for one live-owner phase and child cleanup")
 
 
 def require_live() -> None:
