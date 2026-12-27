@@ -95,9 +95,11 @@ def run(model) -> list[dict]:
                         out.append({"severity": "info", "code": "SHORT_SUBSTRING", "where": f"{m.table}[{m.name}]",
                                     "message": f"{t.text.upper()} with a {len(needle[0].value.strip())}-character literal "
                                                "matches inside longer values (case-insensitive). Prefer exact match."})
-            keyword_return = (t.kind == "ident" and t.value.upper() == "RETURN" and i > 0
-                              and (sig[i - 1].kind in ("num", "str", "bracket", "ident", "table")
-                                   or sig[i - 1].text == ")"))
+            prev = sig[i - 1] if i > 0 else None
+            keyword_return = (t.kind == "ident" and t.value.upper() == "RETURN" and prev is not None
+                              and not (prev.kind == "ident" and prev.value.upper() in ("RETURN", "VAR"))
+                              and (prev.kind in ("num", "str", "bracket", "ident", "table")
+                                   or prev.text in (")", "}")))
             if not keyword_return and t.kind in ("table", "ident") and i + 1 < len(sig) and sig[i + 1].kind == "bracket":
                 tab, col = t.value, sig[i + 1].value
                 if tab.lower() in names and not model.column(tab, col) and not model.measure(col):
