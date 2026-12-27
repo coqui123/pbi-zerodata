@@ -115,10 +115,15 @@ def run(model) -> list[dict]:
                                 and sig[k].value.upper() in ("RETURN", "VAR") \
                                 and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                          and sig[k].value.upper() == "VAR"):
+                            groups = len({f[2] for f in var_frames if f[0] == nest})
+                            bracket_name = sig[j + 1].value
+                            known = model.measure(bracket_name) or any(
+                                c.name.lower() == bracket_name.lower()
+                                for c in model.all_columns())
                             if sig[k].value.upper() == "VAR" or (
-                                    k + 1 < len(sig) and sig[k + 1].kind == "bracket"
-                                    and (sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
-                                         or sig[k - 1].text in (")", "}"))):
+                                    (sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                     or sig[k - 1].text in (")", "}"))
+                                    and (groups == 1 or not known)):
                                 negated_qualifier = True
                                 break
                 if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
