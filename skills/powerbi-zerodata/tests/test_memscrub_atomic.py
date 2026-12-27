@@ -37,6 +37,17 @@ def _hardlink(tc, src, dst):
         raise
 
 
+def _count_reads(handle, reads):
+    real_read = handle.read
+
+    def counting(*args, **kwargs):
+        reads["n"] += 1
+        return real_read(*args, **kwargs)
+
+    handle.read = counting
+    return handle
+
+
 def isolation_problems(out):
     if not out["isolation"]:
         return ["no isolation entries"]
@@ -313,15 +324,7 @@ class MemscrubAtomicTests(unittest.TestCase):
                         with real_open(path, "wb") as restored:
                             restored.write(original)
                         raise
-                    handle = real_open(path, "rb")
-                    real_read = handle.read
-
-                    def counting(*a, **k):
-                        reads["n"] += 1
-                        return real_read(*a, **k)
-
-                    handle.read = counting
-                    return handle
+                    return _count_reads(real_open(path, "rb"), reads)
                 return real_open(path, *args, **kwargs)
 
             before_private = open(private, "rb").read()
@@ -349,6 +352,27 @@ class MemscrubAtomicTests(unittest.TestCase):
 
         run_kind("hardlink")
         run_kind("symlink")
+
+    def test_read_guard_counts_alternate_reads(self):
+        content = b"synthetic note\n"
+        path = os.path.join(self.tmp.name, "read-probe.txt")
+        with open(path, "wb") as handle:
+            handle.write(content)
+
+        for operation in ("readinto", "readline", "iteration"):
+            with self.subTest(operation=operation):
+                reads = {"n": 0}
+                with open(path, "rb") as handle:
+                    guarded = _count_reads(handle, reads)
+                    if operation == "readinto":
+                        buffer = bytearray(len(content))
+                        self.assertEqual(guarded.readinto(buffer), len(content))
+                        self.assertEqual(buffer, content)
+                    elif operation == "readline":
+                        self.assertEqual(guarded.readline(), content)
+                    else:
+                        self.assertEqual(next(iter(guarded)), content)
+                self.assertEqual(reads["n"], 1)
 
     def test_intermediate_junction_refuses_before_enumeration(self):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
