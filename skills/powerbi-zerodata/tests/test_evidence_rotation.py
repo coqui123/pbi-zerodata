@@ -168,6 +168,30 @@ class EvidenceRotationTests(unittest.TestCase):
                 handle.write("\n".join(lines) + "\n")
             self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
 
+    def test_chain_rejects_a_valid_mac_for_the_wrong_predecessor(self):
+        day = dt.date.today().isoformat()
+        evidence._append_lines(self.ws, [_entry(day + "T00:00:01", 1),
+                                         _entry(day + "T00:00:02", 2)])
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "OK")
+        self.assertEqual(checked["records"], 2)
+
+        path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+        with open(path, encoding="utf-8") as handle:
+            first, second = handle.readlines()
+        forged = json.loads(second)
+        wrong_prev = evidence.GENESIS
+        self.assertNotEqual(forged["chain_prev"], wrong_prev)
+        forged["chain_prev"] = wrong_prev
+        forged["chain_mac"] = evidence._mac(evidence._chain_key(self.ws), wrong_prev, forged)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(first + json.dumps(forged) + "\n")
+
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "MISMATCH")
+        self.assertEqual(checked["records"], 1)
+
     def test_over_cap_does_not_rotate(self):
         with self._cap(200):
             os.makedirs(self.ws.pbz_dir, exist_ok=True)
