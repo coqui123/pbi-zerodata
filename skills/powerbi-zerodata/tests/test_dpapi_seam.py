@@ -184,10 +184,12 @@ class DpapiSeamTests(unittest.TestCase):
     def test_real_dpapi_interop_fresh_process(self):
         child = self._child(_WIN32_DPAPI + textwrap.dedent("""
             from pbz import dpapi
-            if not (raw(unprotect):
-                raise SystemExit("check failed: " + repr(dpapi.protect(b"seam-probe")) == b"seam-probe"))
-            if not (dpapi.unprotect(raw(protect):
-                raise SystemExit("check failed: " + repr(b"seam-probe")) == b"seam-probe"))
+            _round1 = raw(unprotect, dpapi.protect(b"seam-probe"))
+            if _round1 != b"seam-probe":
+                raise SystemExit("check failed: " + repr(_round1))
+            _round2 = dpapi.unprotect(raw(protect, b"seam-probe"))
+            if _round2 != b"seam-probe":
+                raise SystemExit("check failed: " + repr(_round2))
             print("interop ok")
         """), {})
         self.assertEqual(child.returncode, 0, child.stderr)
