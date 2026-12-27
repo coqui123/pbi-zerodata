@@ -2375,37 +2375,42 @@ with ExitStack() as stack:
 
 
     @unittest.skipUnless(os.name == "posix", "POSIX flock observer")
-    def test_case_10_same_name_saves_wait_for_compare_and_other_saves(self):
-        for first in ("compare", "save"):
-            with self.subTest(first=first):
-                self._seed_pair()
-                self.assertEqual(
-                    (_public_budget(str(self.private_root), self.ws.root),
-                     (self.pending / "different.lock").exists()),
-                    (0, False),
-                    "expected zero snapshot queries and no pending lock at scenario start",
-                )
-                first_process = self._start_public_child(first, "hold-at-engine")
-                try:
-                    self.assertEqual(self._child_signal(first_process), "ready")
-                    newest = self.new_result_bytes + b" "
-                    second = self._start_public_child("save", "watch-lock", result=newest)
-                    try:
-                        signal = self._child_signal(second)
-                        self.assertEqual(signal, "contended")
-                        self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
-                        self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
-                        out, err = first_process.communicate("\n", timeout=10)
-                        self.assertEqual(first_process.returncode, 0, out + err)
-                        out, err = second.communicate(timeout=10)
-                        self.assertEqual(second.returncode, 0, out + err)
-                        self.assertEqual(self.result.read_bytes(), newest)
-                        self.assertEqual(self.spec.read_bytes(), self.new_spec_bytes)
-                        self.assertFalse(self.journal.exists())
-                    finally:
-                        self._stop_child(second)
-                finally:
-                    self._stop_child(first_process)
+    def test_case_10_same_name_saves_wait_compare_first(self):
+        self._assert_same_name_save_waits("compare")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX flock observer")
+    def test_case_10_same_name_saves_wait_save_first(self):
+        self._assert_same_name_save_waits("save")
+
+    def _assert_same_name_save_waits(self, first):
+        self._seed_pair()
+        self.assertEqual(
+            (_public_budget(str(self.private_root), self.ws.root),
+             (self.pending / "different.lock").exists()),
+            (0, False),
+            "expected zero snapshot queries and no pending lock at scenario start",
+        )
+        first_process = self._start_public_child(first, "hold-at-engine")
+        try:
+            self.assertEqual(self._child_signal(first_process), "ready")
+            newest = self.new_result_bytes + b" "
+            second = self._start_public_child("save", "watch-lock", result=newest)
+            try:
+                signal = self._child_signal(second)
+                self.assertEqual(signal, "contended")
+                self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
+                self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
+                out, err = first_process.communicate("\n", timeout=10)
+                self.assertEqual(first_process.returncode, 0, out + err)
+                out, err = second.communicate(timeout=10)
+                self.assertEqual(second.returncode, 0, out + err)
+                self.assertEqual(self.result.read_bytes(), newest)
+                self.assertEqual(self.spec.read_bytes(), self.new_spec_bytes)
+                self.assertFalse(self.journal.exists())
+            finally:
+                self._stop_child(second)
+        finally:
+            self._stop_child(first_process)
 
     def _start_public_child(self, action, interruption, **options):
         command, env = self._public_child_command(action, interruption, **options)
