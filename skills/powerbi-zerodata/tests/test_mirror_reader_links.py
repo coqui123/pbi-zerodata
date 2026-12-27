@@ -2897,5 +2897,30 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertEqual(mismatches, {}, mismatches)
 
 
+class MirrorFixtureCleanupTests(unittest.TestCase):
+    def test_collection_fixture_preserves_process_state(self):
+        from unittest.mock import patch
+        from pbz import common, dpapi
+
+        def sentinel_hook(path):
+            pass
+
+        original_path = sys.path.copy()
+        fixture = CurrentMirrorCollectionTests()
+        with (
+            patch.object(common, "_read_checked_hook", sentinel_hook),
+            patch.object(sys, "path", original_path.copy()),
+            patch.object(dpapi, "protect", return_value=b"synthetic token data"),
+        ):
+            try:
+                fixture.setUp()
+                fixture.tearDown()
+            finally:
+                fixture.doCleanups()
+
+            self.assertIs(common._read_checked_hook, sentinel_hook)
+            self.assertTrue(sys.path == original_path, "fixture cleanup changed sys.path")
+
+
 if __name__ == "__main__":
     unittest.main()
