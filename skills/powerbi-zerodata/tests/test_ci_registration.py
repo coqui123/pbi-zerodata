@@ -30336,6 +30336,12 @@ class PkgT244WorkflowTests(unittest.TestCase):
                 step, job)
             self.assertIn('if-no-files-found: error', step, job)
 
+    def test_deps_boundary_steps_have_step_level_timeout(self):
+        for job, job_timeout in (('serial', '60'), ('shard', '25')):
+            step = self._step(job, 'Deps boundary tests')
+            self.assertIn('timeout-minutes: 10', step, job)
+            self.assertIn(f'    timeout-minutes: {job_timeout}', self.jobs[job], job)
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
