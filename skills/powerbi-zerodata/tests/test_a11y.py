@@ -406,7 +406,15 @@ class ParityAccessibilityTests(unittest.TestCase):
               f"remove phone position: {r}")
         self.assertTrue(not [f for f in pbircheck.run(project.mirror_report) if f["severity"] == "error"], "a11y edits fail PBIR checks")
         style.run(ws, project, pg, card["id"], sets=["container.general.altText=Total sales"])  # the planted token is not in the map
-        res = mirror.push(ws, project)
+        calls = []
+
+        def recording_author(*args, **kwargs):
+            calls.append((args, kwargs))
+            return []
+
+        with mock.patch.object(validate, "report_author", recording_author):
+            res = mirror.push(ws, project)
+        self.assertTrue(calls, "push did not run the author validator")
         errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
         self.assertTrue(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
         real = os.path.join(project.report_dir, os.path.relpath(os.path.dirname(self.path(ch)), project.mirror_report), "mobile.json")
