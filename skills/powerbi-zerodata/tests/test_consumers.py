@@ -705,5 +705,21 @@ def main() -> int:
     return 0
 
 
+
+class MonolithHygieneProbeTests(__import__("unittest").TestCase):
+    """T40-6 red probe: managed workspace, scoped validator, TestCase entry."""
+
+    _harness_probe = True
+
+    def test_monolith_hygiene(self):
+        with open(__import__("os").path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class MonolithHygieneProbeTests")[0]
+        self.assertFalse("mkd" + "temp(prefix=" in body, "unmanaged mkdtemp workspace")
+        self.assertFalse("validate.report_author" + " = lambda" in body,
+                         "validator assigned directly")
+        self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
