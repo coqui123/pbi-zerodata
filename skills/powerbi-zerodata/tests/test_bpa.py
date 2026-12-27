@@ -16,7 +16,7 @@ import tempfile
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import bpa, common, mirror  # noqa: E402
+from pbz import bpa, common, mirror, tmdl  # noqa: E402
 
 SECRETS = ["Zed Quill", "jane.doe@example.invalid", "918273"]
 SCHEMA_R = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.3.0/schema.json"
@@ -748,6 +748,16 @@ def main() -> int:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    model = tmdl.load_model(os.path.join(root, "Bpa.SemanticModel", "definition"))
+    declared_measures = {(table.name, measure.name) for table in model.tables.values()
+                         for measure in table.measures.values()}
+    table_visual = next(v for v in OVERVIEW if v["name"] == "v_table")
+    for projection in table_visual["visual"]["query"]["queryState"]["Values"]["projections"]:
+        measure = projection["field"].get("Measure")
+        if measure is not None:
+            binding = (measure["Expression"]["SourceRef"]["Entity"], measure["Property"])
+            check(binding in declared_measures, f"v_table binds undeclared measure {binding!r}")
 
     check_omitted_probes(check)
     check_regex_compile_refusal(check)
