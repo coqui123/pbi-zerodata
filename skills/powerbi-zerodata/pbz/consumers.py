@@ -714,6 +714,10 @@ def _parse_rdl(entry: dict, project) -> dict:
             providers.append(el.text.strip())
         elif tag == "ConnectString" and el.text:
             catalogs.append(_kv(el.text, "Initial Catalog"))
+        elif tag == "SharedDataSetReference":
+            gaps["shared_dataset_reference"] = gaps.get("shared_dataset_reference", 0) + 1
+        elif tag == "DataSourceReference":
+            gaps["shared_data_source_reference"] = gaps.get("shared_data_source_reference", 0) + 1
         elif tag == "CommandText" and el.text:
             q = el.text.strip()
             if q.startswith("="):
