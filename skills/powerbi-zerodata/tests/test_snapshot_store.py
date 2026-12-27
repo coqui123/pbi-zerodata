@@ -1153,10 +1153,12 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(_tree(self.snaps), before)
         self.assertEqual(self._state_bytes(), state)
 
-    def _reaches_port(self, spec, *, creates_lock=False):
-        before = _tree(self.snaps)
-        if creates_lock:
-            before = _tree_after_first_use(before, "different")
+    def _reaches_port(self, spec):
+        self.assertFalse(
+            (self.snaps / "pending" / "different.lock").exists(),
+            "accepted specs must start without pending/different.lock",
+        )
+        expected = _tree_after_first_use(_tree(self.snaps), "different")
         state = self._state_bytes()
         with patch("pbz.desktop.require_port", side_effect=PbzError("ENGINE_UNAVAILABLE", "desktop down")) as port, \
              patch("pbz.checks.engine_call", return_value=self._ping()) as engine:
@@ -1165,7 +1167,7 @@ class SnapshotStoreTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "ENGINE_UNAVAILABLE")
             port.assert_called_once()
             engine.assert_called_once_with("ping", {})
-        self.assertEqual(_tree(self.snaps), before)
+        self.assertEqual(_tree(self.snaps), expected)
         self.assertEqual(self._state_bytes(), state)
 
     def test_query_shape_is_rejected_before_port_or_spend(self):
@@ -1198,9 +1200,11 @@ class SnapshotStoreTests(unittest.TestCase):
         ):
             with self.subTest(spec=spec):
                 self._refuse_before_port(spec, "keys must be a list of strings")
-        boundary = {"queries": [{"id": "a" * 128, "dax": "EVALUATE {1}"}]}
-        with self.subTest(spec=boundary):
-            self._reaches_port(boundary, creates_lock=True)
+
+    def test_query_id_at_max_length_reaches_port(self):
+        self._reaches_port({"queries": [{"id": "a" * 128, "dax": "EVALUATE {1}"}]})
+
+    def test_accepted_query_shapes_reach_port(self):
         accepted = [
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}"}]},
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}", "keys": None}]},
@@ -1209,12 +1213,9 @@ class SnapshotStoreTests(unittest.TestCase):
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}", "keys": []}]},
             {"queries": [{"id": "A", "dax": "EVALUATE {1}"}, {"id": "a", "dax": "EVALUATE {2}"}]},
         ]
-        self.assertFalse(
-            (self.snaps / "pending" / "different.lock").exists(),
-            "accepted specs must start without pending/different.lock",
-        )
         for spec in accepted:
             with self.subTest(spec=spec):
+                self.setUp()
                 self._reaches_port(spec)
 
     def test_specs_file_does_not_spend_or_call_engine(self):
