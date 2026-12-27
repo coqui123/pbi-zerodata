@@ -284,7 +284,7 @@ def check_calculate_wrap_alias(tmp, check):
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"wrap fixture: lossy files {res['lossy_files']}")
     sim = similar.run(ws, project)
-    check(sim["aliases"] == [{"measure": "[Plain Alias]", "table": "Calc", "alias_of": "[Base]"}],
+    check(sim["aliases"] == [{"measure": "[Plain Alias]", "table": "Calc", "alias_of": "[Base]", "uncertain": False}],
           f"A-similar-2: aliases must be exactly the plain alias: {sim['aliases']}")
     check(not any({p["a"], p["b"]} == {"[CalcWrap]", "[Base]"} for p in sim["pairs"]),
           f"A-similar-2 pin: CalcWrap/Base listed as a fuzzy pair: {sim['pairs']}")
@@ -374,7 +374,7 @@ def main() -> int:
     sim = keep(similar.run(ws, project))
     ident = [set(g["measures"]) for g in sim["identical"]]
     check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
-    check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]"} in sim["aliases"],
+    check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]", "uncertain": False} in sim["aliases"],
           f"alias: {sim['aliases']}")
     shape = next((g for g in sim["same_shape"] if {"[Hours 2025]", "[Hours 2026]"} <= set(g["measures"])), None)
     check(shape is not None and any("literal differs" in d["slots"] for d in shape["differences"]),
