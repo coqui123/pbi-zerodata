@@ -104,6 +104,48 @@ class StateAtomicTests(unittest.TestCase):
         open(os.path.join(self.tmp.name, "Canary.pbip"), "w", encoding="utf-8").close()
         self.project = self.ws.project()
 
+    def _assert_case_failure_is_isolated(self, method, expected_values, case_count):
+        test = StateAtomicTests(method)
+        assert_equal = test.assertEqual
+        cases_seen = 0
+
+        def fail_first_case(actual, expected, *args, **kwargs):
+            nonlocal cases_seen
+            if expected in expected_values:
+                cases_seen += 1
+                if cases_seen == 1:
+                    test.fail("injected first-case failure")
+            assert_equal(actual, expected, *args, **kwargs)
+
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": self.tmp.name}), \
+                patch.object(test, "assertEqual", side_effect=fail_first_case):
+            result = test.run()
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 1)
+        failed_case, traceback = result.failures[0]
+        self.assertIn("injected first-case failure", traceback)
+        self.assertEqual(
+            (failed_case.id().startswith(test.id() + " ("), cases_seen),
+            (True, case_count),
+            "expected a case label in the failure and every case to run",
+        )
+
+    def test_windows_allocator_retry_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_windows_allocator_retry_classification_and_deadline", (1, 2), 4
+        )
+
+    def test_append_path_swap_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_append_checked_refuses_same_inode_path_swap", ("UNSAFE_PATH",), 3
+        )
+
+    def test_malformed_audit_cases_report_failure_and_continue(self):
+        self._assert_case_failure_is_isolated(
+            "test_structurally_malformed_audit_state_is_refused", ("REFUSED",), 8
+        )
+
     def test_save_state_refuses_swapped_private_directory(self):
         private = Path(self.tmp.name, "private")
         self.ws.private = str(private)
@@ -467,28 +509,29 @@ class StateAtomicTests(unittest.TestCase):
             sleep.assert_not_called()
 
     def test_windows_allocator_retry_classification_and_deadline(self):
-        for errors, clock, expected in (
-            ([OSError(errno.EACCES, "busy"), None], [0, 1], None),
-            ([OSError(errno.EAGAIN, "busy"), None], [0, 1], None),
-            ([OSError(errno.EIO, "broken")], [0], OSError),
-            ([OSError(errno.EACCES, "busy")], [0, 120], PbzError),
+        for case, errors, clock, expected in (
+            ("eacces-retry", [OSError(errno.EACCES, "busy"), None], [0, 1], None),
+            ("eagain-retry", [OSError(errno.EAGAIN, "busy"), None], [0, 1], None),
+            ("eio", [OSError(errno.EIO, "broken")], [0], OSError),
+            ("deadline", [OSError(errno.EACCES, "busy")], [0, 120], PbzError),
         ):
-            msvcrt = Mock(LK_NBLCK=1)
-            msvcrt.locking.side_effect = errors
-            with patch.dict(sys.modules, {"msvcrt": msvcrt}), \
-                    patch.object(tokens.os, "name", "nt"), \
-                    patch.object(tokens.time, "monotonic", side_effect=clock), \
-                    patch.object(tokens.time, "sleep"):
-                if expected:
-                    with self.assertRaises(expected) as caught:
+            with self.subTest(case=case):
+                msvcrt = Mock(LK_NBLCK=1)
+                msvcrt.locking.side_effect = errors
+                with patch.dict(sys.modules, {"msvcrt": msvcrt}), \
+                        patch.object(tokens.os, "name", "nt"), \
+                        patch.object(tokens.time, "monotonic", side_effect=clock), \
+                        patch.object(tokens.time, "sleep"):
+                    if expected:
+                        with self.assertRaises(expected) as caught:
+                            with tokens.WorkspaceLock(self.ws.private):
+                                self.fail("lock should fail")
+                        if expected is PbzError:
+                            self.assertEqual(caught.exception.code, "COMMIT_BUSY")
+                    else:
                         with tokens.WorkspaceLock(self.ws.private):
-                            self.fail("lock should fail")
-                    if expected is PbzError:
-                        self.assertEqual(caught.exception.code, "COMMIT_BUSY")
-                else:
-                    with tokens.WorkspaceLock(self.ws.private):
-                        pass
-                self.assertEqual(msvcrt.locking.call_count, len(errors))
+                            pass
+                    self.assertEqual(msvcrt.locking.call_count, len(errors))
 
     def test_allocator_competing_initializer_retries_under_lock(self):
         real_write = os.write
@@ -751,17 +794,8 @@ class StateAtomicTests(unittest.TestCase):
         import pbz.common as common_mod
         os.makedirs(self.ws.pbz_dir)
         path = os.path.join(self.ws.pbz_dir, "push-log.jsonl")
-        with open(path, "wb") as handle:
-            handle.write(b"safe\n")
         outside = self._outside()
         canary = os.path.join(outside, "canary.jsonl")
-        with open(canary, "wb") as handle:
-            handle.write(CANARY)
-        before = open(path, "rb").read()
-        external = open(canary, "rb").read()
-        writes = {"n": 0}
-        closed = {"n": 0}
-        opened = {"n": 0}
         real_open = os.open
         real_write = os.write
         real_close = os.close
@@ -800,32 +834,32 @@ class StateAtomicTests(unittest.TestCase):
                 raise PbzError("UNSAFE_PATH", "refusing to write through a link")
             return real_contained(target, root)
 
-        for injector in (
-            {"os.lstat": lstat_identity_break},
-            {"pbz.common._reparse_link": reparse_after},
-            {"pbz.common._contained": contained_after},
+        for case, injector in (
+            ("os.lstat", lstat_identity_break),
+            ("pbz.common._reparse_link", reparse_after),
+            ("pbz.common._contained", contained_after),
         ):
-            writes["n"] = 0
-            closed["n"] = 0
-            opened["n"] = 0
-            patches = [patch("os.open", mark_open), patch("os.write", count_write), patch("os.close", count_close)]
-            if "os.lstat" in injector:
-                patches.append(patch("os.lstat", injector["os.lstat"]))
-            if "pbz.common._reparse_link" in injector:
-                patches.append(patch.object(common_mod, "_reparse_link", injector["pbz.common._reparse_link"]))
-            if "pbz.common._contained" in injector:
-                patches.append(patch.object(common_mod, "_contained", injector["pbz.common._contained"]))
-            from contextlib import ExitStack
-            with ExitStack() as stack:
-                for item in patches:
-                    stack.enter_context(item)
-                with self.assertRaises(PbzError) as caught:
-                    append_checked(path, "line\n", root=self.ws.root)
-            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-            self.assertEqual(writes["n"], 0)
-            self.assertGreaterEqual(closed["n"], 1)
-            self.assertEqual(open(path, "rb").read(), before)
-            self.assertEqual(open(canary, "rb").read(), external)
+            with self.subTest(injector=case):
+                Path(path).write_bytes(b"safe\n")
+                Path(canary).write_bytes(CANARY)
+                before = Path(path).read_bytes()
+                external = Path(canary).read_bytes()
+                writes = {"n": 0}
+                closed = {"n": 0}
+                opened = {"n": 0}
+                patches = [patch("os.open", mark_open), patch("os.write", count_write),
+                           patch("os.close", count_close), patch(case, injector)]
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    for item in patches:
+                        stack.enter_context(item)
+                    with self.assertRaises(PbzError) as caught:
+                        append_checked(path, "line\n", root=self.ws.root)
+                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+                self.assertEqual(writes["n"], 0)
+                self.assertGreaterEqual(closed["n"], 1)
+                self.assertEqual(open(path, "rb").read(), before)
+                self.assertEqual(open(canary, "rb").read(), external)
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
 
@@ -1009,35 +1043,42 @@ class StateAtomicTests(unittest.TestCase):
         before = self._project_map()
         waiver = os.path.join(self.ws.pbz_dir, "audit", "waivers.json")
         os.makedirs(os.path.dirname(waiver), exist_ok=True)
-        samples = [
-            {"bad": None},
-            {"bad": []},
-            {"ok": {"reason": "x", "expires": ["not-a-date"]}},
-        ]
-        for sample in samples:
-            with open(waiver, "w", encoding="utf-8") as handle:
-                json.dump(sample, handle)
-            with self.assertRaises(PbzError) as caught:
-                audit.run(self.ws, self.project)
-            self.assertEqual(caught.exception.code, "REFUSED")
-            self.assertEqual(caught.exception.detail, "audit state is malformed")
-            self.assertNotIn("CANARY", str(caught.exception))
-            self.assertNotIn(waiver, str(caught.exception))
+        for case, sample in (
+            ("null-entry", {"bad": None}),
+            ("list-entry", {"bad": []}),
+            ("list-expiration", {"ok": {"reason": "x", "expires": ["not-a-date"]}}),
+        ):
+            with self.subTest(state="waiver", case=case):
+                with open(waiver, "w", encoding="utf-8") as handle:
+                    json.dump(sample, handle)
+                with self.assertRaises(PbzError) as caught:
+                    audit.run(self.ws, self.project)
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "audit state is malformed")
+                self.assertNotIn("CANARY", str(caught.exception))
+                self.assertNotIn(waiver, str(caught.exception))
         os.remove(waiver)
         base_dir = os.path.join(self.ws.pbz_dir, "audit", "baselines")
         os.makedirs(base_dir, exist_ok=True)
         base = os.path.join(base_dir, "b1.json")
-        for sample in ({}, {"saved": "x"}, {"findings": None}, {"findings": [{}]}, {"findings": [{"id": 1}]}):
-            with open(base, "w", encoding="utf-8") as handle:
-                json.dump(sample, handle)
-            before_base = open(base, "rb").read()
-            with self.assertRaises(PbzError) as caught:
-                audit.run(self.ws, self.project, since="b1", save_baseline="should-not")
-            self.assertEqual(caught.exception.code, "REFUSED")
-            self.assertEqual(caught.exception.detail, "audit state is malformed")
-            self.assertNotIn("CANARY", str(caught.exception))
-            self.assertEqual(open(base, "rb").read(), before_base)
-            self.assertFalse(os.path.exists(os.path.join(base_dir, "should-not.json")))
+        for case, sample in (
+            ("empty-object", {}),
+            ("saved-only", {"saved": "x"}),
+            ("null-findings", {"findings": None}),
+            ("missing-finding-id", {"findings": [{}]}),
+            ("numeric-finding-id", {"findings": [{"id": 1}]}),
+        ):
+            with self.subTest(state="baseline", case=case):
+                with open(base, "w", encoding="utf-8") as handle:
+                    json.dump(sample, handle)
+                before_base = open(base, "rb").read()
+                with self.assertRaises(PbzError) as caught:
+                    audit.run(self.ws, self.project, since="b1", save_baseline="should-not")
+                self.assertEqual(caught.exception.code, "REFUSED")
+                self.assertEqual(caught.exception.detail, "audit state is malformed")
+                self.assertNotIn("CANARY", str(caught.exception))
+                self.assertEqual(open(base, "rb").read(), before_base)
+                self.assertFalse(os.path.exists(os.path.join(base_dir, "should-not.json")))
         with open(base, "w", encoding="utf-8") as handle:
             json.dump({"findings": []}, handle)
         empty = audit.run(self.ws, self.project, since="b1")

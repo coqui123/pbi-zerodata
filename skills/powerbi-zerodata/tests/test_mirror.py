@@ -188,117 +188,119 @@ def read_tree(base):
 
 
 def main() -> int:
-    tmp = tempfile.mkdtemp(prefix="pbzmirror-")
-    root = os.path.join(tmp, "ws")
-    build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")  # keep test secrets out of the real store
-    project = ws.project()
     fails = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
-    before = read_tree(os.path.join(root))
-    res = mirror.pull(ws, project)
-    check(not res["lossy_files"], f"lossy files: {res['lossy_files']}")
-    mtexts = {rel: open(os.path.join(ws.mirror, *rel.split("/")), encoding="utf-8").read()
-              for rel in mirror.load_manifest(ws, project)["files"]}
-    blob = "\n".join(mtexts.values())
-    for s in SECRETS:
-        check(s not in blob, f"secret visible in mirror: {s!r}")
-    for v in VISIBLE:
-        check(v in blob, f"expected visible text missing: {v!r}")
-    check("«Person[Name]#" in blob, "column-bound token for Person[Name] missing")
-    check("«payload:Person#" in blob, "Enter Data payload marker missing")
-    check("«pii#" in blob, "pii token missing")
-    check("«num#" in blob, "textbox number token missing")
-    check(not os.path.exists(os.path.join(ws.mirror, "Mini.SemanticModel", ".pbi")), ".pbi mirrored")
-    check(os.path.exists(os.path.join(ws.mirror, "MIRROR.md")), "MIRROR.md missing")
+    with ExitStack() as bypass:
+        with tempfile.TemporaryDirectory(prefix="pbzmirror-") as tmp:
+            root = os.path.join(tmp, "ws")
+            build(root)
+            with patch.dict(os.environ, PBZ_PRIVATE_ROOT=os.path.join(tmp, "private")):
+                ws = common.Workspace(root)
+            project = ws.project()
 
-    # zero-edit push is a no-op and real files are untouched
-    check(mirror.push(ws, project)["result"] == "NOTHING_TO_PUSH", "zero-edit push not a no-op")
-    check(read_tree(root) == {**before, **{k: v for k, v in read_tree(root).items() if k.startswith(("pbz-workspace", ".pbz"))}},
-          "real files changed by pull")
+            before = read_tree(os.path.join(root))
+            res = mirror.pull(ws, project)
+            check(not res["lossy_files"], f"lossy files: {res['lossy_files']}")
+            mtexts = {rel: open(os.path.join(ws.mirror, *rel.split("/")), encoding="utf-8").read()
+                      for rel in mirror.load_manifest(ws, project)["files"]}
+            blob = "\n".join(mtexts.values())
+            for s in SECRETS:
+                check(s not in blob, f"secret visible in mirror: {s!r}")
+            for v in VISIBLE:
+                check(v in blob, f"expected visible text missing: {v!r}")
+            check("«Person[Name]#" in blob, "column-bound token for Person[Name] missing")
+            check("«payload:Person#" in blob, "Enter Data payload marker missing")
+            check("«pii#" in blob, "pii token missing")
+            check("«num#" in blob, "textbox number token missing")
+            check(not os.path.exists(os.path.join(ws.mirror, "Mini.SemanticModel", ".pbi")), ".pbi mirrored")
+            check(os.path.exists(os.path.join(ws.mirror, "MIRROR.md")), "MIRROR.md missing")
 
-    # edit the mirror: change a format string, copy a token into a new measure, add a visible literal
-    pt = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Person.tmdl")
-    text = open(pt, encoding="utf-8", newline="").read()
-    tok = next(t for t in tokens.TOKEN_RE.findall(text) if t.startswith("«Person[Name]#"))
-    text = text.replace("formatString: #,0", "formatString: #,0.0")
-    text += f'\n\tmeasure \'Copy Hours\' = CALCULATE([Total Hours], Person[Name] = "{tok}", Project[Status] = "Closed")\n\t\tlineageTag: dddddddd-dddd-dddd-dddd-dddddddddddd\n'
-    open(pt, "w", encoding="utf-8", newline="").write(text)
-    validate.run_stage = lambda *a, **k: []  # report validator needs a full Desktop-made report; covered in e2e
-    out = mirror.push(ws, project)
-    check(out["result"] == "PUSHED", f"push failed: {out}")
-    real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Person.tmdl"), encoding="utf-8").read()
-    check("formatString: #,0.0" in real, "edit not pushed")
-    check('Person[Name] = "Jane Doe"' in real and real.count("Jane Doe") >= 3, "token not restored in real file")
-    check("«" not in real, "token leaked into real file")
-    check("Closed" in real, "new literal not pushed")
-    check(BLOB in real, "payload not restored exactly")
-    proj_real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl"), "rb").read()
-    check(proj_real == before[os.path.join("Mini.SemanticModel", "definition", "tables", "Project.tmdl")], "untouched file changed")
+            # zero-edit push is a no-op and real files are untouched
+            check(mirror.push(ws, project)["result"] == "NOTHING_TO_PUSH", "zero-edit push not a no-op")
+            check(read_tree(root) == {**before, **{k: v for k, v in read_tree(root).items() if k.startswith(("pbz-workspace", ".pbz"))}},
+                  "real files changed by pull")
 
-    # rename a measure used by a visual, then push
-    r = rename.rename(ws, project, "measure", "Owner Hours", "Owner Hrs")
-    check(any("card1" in f for f in r["files"]), f"rename missed visual: {r}")
-    out = mirror.push(ws, project)
-    check(out["result"] == "PUSHED", f"rename push failed: {out}")
-    card = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read()
-    check('"Owner Hrs"' in card and "Person.Owner Hrs" in card and "Owner Hours" not in card, "visual refs not renamed")
-    page = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "page.json"), encoding="utf-8").read()
-    check(page == json.dumps(PAGE, indent=2), "page.json not byte-identical after round trip")
+            # edit the mirror: change a format string, copy a token into a new measure, add a visible literal
+            pt = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Person.tmdl")
+            text = open(pt, encoding="utf-8", newline="").read()
+            tok = next(t for t in tokens.TOKEN_RE.findall(text) if t.startswith("«Person[Name]#"))
+            text = text.replace("formatString: #,0", "formatString: #,0.0")
+            text += f'\n\tmeasure \'Copy Hours\' = CALCULATE([Total Hours], Person[Name] = "{tok}", Project[Status] = "Closed")\n\t\tlineageTag: dddddddd-dddd-dddd-dddd-dddddddddddd\n'
+            open(pt, "w", encoding="utf-8", newline="").write(text)
+            # Report validation needs a full Desktop-made report, covered in e2e.
+            bypass.enter_context(patch.object(validate, "run_stage", side_effect=lambda *a, **k: []))
+            out = mirror.push(ws, project)
+            check(out["result"] == "PUSHED", f"push failed: {out}")
+            real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Person.tmdl"), encoding="utf-8").read()
+            check("formatString: #,0.0" in real, "edit not pushed")
+            check('Person[Name] = "Jane Doe"' in real and real.count("Jane Doe") >= 3, "token not restored in real file")
+            check("«" not in real, "token leaked into real file")
+            check("Closed" in real, "new literal not pushed")
+            check(BLOB in real, "payload not restored exactly")
+            proj_real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl"), "rb").read()
+            check(proj_real == before[os.path.join("Mini.SemanticModel", "definition", "tables", "Project.tmdl")], "untouched file changed")
 
-    # describe / smoke query builder / handoff / scan (metadata only, no engine)
-    from pbz import describe, handoff, pbir as pbir_mod, scan, smoke, tmdl as tmdl_mod
-    ov = describe.overview(ws, project)
-    check([t["table"] for t in ov["tables"]] == ["Person", "Project"], f"overview tables: {ov['tables']}")
-    dm = describe.describe(ws, project, "[Owner Hrs]")
-    check(dm["used_by_visuals"] and "«Person[Name]#" in dm["dax"], f"describe measure: {dm}")
-    dc = describe.describe(ws, project, "'Project'[Status]")
-    check(dc["class"] == "category", f"describe column class: {dc}")
-    model = tmdl_mod.load_model(os.path.join(project.mirror_model, "definition"))
-    tm = tokens.TokenMap(ws.private)
-    vroot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read())
-    proot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "page.json"), encoding="utf-8").read())
-    dax, note = smoke.build_query(vroot, proot, model, tm)
-    check(dax and "TREATAS" in dax and '"Jane Doe"' in dax and "[Owner Hrs]" in dax and "918273" in dax,
-          f"smoke query: {dax!r} {note!r}")
-    ho = handoff.build(ws, project)
-    check(ho.get("checklist") and "Overview" in ho["checklist"] and "Jane" not in ho["checklist"], f"handoff: {ho}")
-    write(os.path.join(root, "exports", "a.csv"), "x")
-    write(os.path.join(root, "exports", "b.csv"), "y")
-    write(os.path.join(root, "report-figures.md"), "Totals: $1,234 and 45% and 12,345 rows and 9,876 more " * 20)
-    write(os.path.join(root, "tools", "pull.py"), "import requests\nrequests.get('https://x/odata/Projects?$expand=Fields')\n")
-    sc = scan.scan(ws, apply=True)
-    check("exports/**" in sc["added"]["deny"] and "report-figures.md" in sc["added"]["deny"], f"scan deny: {sc['added']}")
-    check("pull.py" in sc["added"]["deny_scripts"], f"scan scripts: {sc['added']}")
+            # rename a measure used by a visual, then push
+            r = rename.rename(ws, project, "measure", "Owner Hours", "Owner Hrs")
+            check(any("card1" in f for f in r["files"]), f"rename missed visual: {r}")
+            out = mirror.push(ws, project)
+            check(out["result"] == "PUSHED", f"rename push failed: {out}")
+            card = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read()
+            check('"Owner Hrs"' in card and "Person.Owner Hrs" in card and "Owner Hours" not in card, "visual refs not renamed")
+            page = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "page.json"), encoding="utf-8").read()
+            check(page == json.dumps(PAGE, indent=2), "page.json not byte-identical after round trip")
 
-    # conflict: real file changes behind the mirror's back
-    rp = os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
-    open(rp, "ab").write(b"\r\n")
-    mp = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
-    open(mp, "a", encoding="utf-8", newline="").write("\r\n\t// note\r\n")
-    check(mirror.push(ws, project)["result"] == "CONFLICT", "conflict not detected")
+            # describe / smoke query builder / handoff / scan (metadata only, no engine)
+            from pbz import describe, handoff, pbir as pbir_mod, scan, smoke, tmdl as tmdl_mod
+            ov = describe.overview(ws, project)
+            check([t["table"] for t in ov["tables"]] == ["Person", "Project"], f"overview tables: {ov['tables']}")
+            dm = describe.describe(ws, project, "[Owner Hrs]")
+            check(dm["used_by_visuals"] and "«Person[Name]#" in dm["dax"], f"describe measure: {dm}")
+            dc = describe.describe(ws, project, "'Project'[Status]")
+            check(dc["class"] == "category", f"describe column class: {dc}")
+            model = tmdl_mod.load_model(os.path.join(project.mirror_model, "definition"))
+            tm = tokens.TokenMap(ws.private)
+            vroot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read())
+            proot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "page.json"), encoding="utf-8").read())
+            dax, note = smoke.build_query(vroot, proot, model, tm)
+            check(dax and "TREATAS" in dax and '"Jane Doe"' in dax and "[Owner Hrs]" in dax and "918273" in dax,
+                  f"smoke query: {dax!r} {note!r}")
+            ho = handoff.build(ws, project)
+            check(ho.get("checklist") and "Overview" in ho["checklist"] and "Jane" not in ho["checklist"], f"handoff: {ho}")
+            write(os.path.join(root, "exports", "a.csv"), "x")
+            write(os.path.join(root, "exports", "b.csv"), "y")
+            write(os.path.join(root, "report-figures.md"), "Totals: $1,234 and 45% and 12,345 rows and 9,876 more " * 20)
+            write(os.path.join(root, "tools", "pull.py"), "import requests\nrequests.get('https://x/odata/Projects?$expand=Fields')\n")
+            sc = scan.scan(ws, apply=True)
+            check("exports/**" in sc["added"]["deny"] and "report-figures.md" in sc["added"]["deny"], f"scan deny: {sc['added']}")
+            check("pull.py" in sc["added"]["deny_scripts"], f"scan scripts: {sc['added']}")
 
-    shutil.rmtree(tmp, ignore_errors=True)
-    scoped_visual_scenarios(check)
-    diff_observed_scenarios(check)
-    zip_scenarios(check)
-    unsupported_schema_scenarios(check)
-    generic_edit_scenarios(check)
-    masked_form_scenarios(check)
-    edit_resolution_scenarios(check)
-    grow_to_fit_scenarios(check)
-    scoped_edit_guard_scenarios(check)
-    scan_disclosure(check)
-    for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-        res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
-        for test_case, tb in res.failures + res.errors:
-            fails.append(f"{test_case.id()}: {tb}")
+            # conflict: real file changes behind the mirror's back
+            rp = os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
+            open(rp, "ab").write(b"\r\n")
+            mp = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
+            open(mp, "a", encoding="utf-8", newline="").write("\r\n\t// note\r\n")
+            check(mirror.push(ws, project)["result"] == "CONFLICT", "conflict not detected")
+
+        scoped_visual_scenarios(check)
+        diff_observed_scenarios(check)
+        zip_scenarios(check)
+        unsupported_schema_scenarios(check)
+        generic_edit_scenarios(check)
+        masked_form_scenarios(check)
+        edit_resolution_scenarios(check)
+        grow_to_fit_scenarios(check)
+        scoped_edit_guard_scenarios(check)
+        scan_disclosure(check)
+        for cls in (UnsafePushWaiverTests, UnsafeProvenanceAndArtifactTests, UnsafeDiffRenderTests, PersistedLoaderShapeTests):
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+            res = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+            for test_case, tb in res.failures + res.errors:
+                fails.append(f"{test_case.id()}: {tb}")
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")

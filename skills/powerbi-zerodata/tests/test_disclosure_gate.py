@@ -95,6 +95,7 @@ class InputGateTests(unittest.TestCase):
         back, unknown = tokens.detokenize_pbir(out, self.tm)
         self.assertEqual(unknown, [])
         self.assertEqual(json.loads(back)["displayName"], "SECRET PAYLOAD")
+        self.assertEqual(back, text)
 
     def test_unmodeled_visual_container_schema_reads_generically(self):
         # PKG-N-16: a recognized visualContainer declaration takes the standard walk
@@ -142,6 +143,9 @@ class InputGateTests(unittest.TestCase):
         out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, self.clf, self.tm)
         self.assertIn("Canary Page", out)
         self.assertNotIn("payload:schema", out)
+        preserved = json.loads(out)
+        self.assertEqual(preserved["name"], body["name"])
+        self.assertEqual(preserved["displayOption"], body["displayOption"])
 
     def test_spoofed_pbir_schema_host_is_fail_closed(self):
         body = {
@@ -153,6 +157,7 @@ class InputGateTests(unittest.TestCase):
         out = tokens.tokenize_pbir(text, "definition/pages/p1/page.json", None, self.clf, self.tm)
         self.assertNotIn("SECRET PAGE", out)
         self.assertIn("«payload:schema#", out)
+        self.assertEqual(tokens.detokenize_pbir(out, self.tm), (text, []))
 
     def test_malformed_deneb_is_opaque(self):
         raw = "'{\"data\":{\"values\":[{\"name\":\"CANARY-DENEB\"}'"
@@ -164,6 +169,7 @@ class InputGateTests(unittest.TestCase):
         out = tokens.tokenize_pbir(text, "definition/pages/p/visuals/v/visual.json", None, self.clf, self.tm)
         self.assertNotIn("CANARY-DENEB", out)
         self.assertIn("payload:deneb", out)
+        self.assertEqual(tokens.detokenize_pbir(out, self.tm), (text, []))
 
 
 class IndexMatchTests(unittest.TestCase):
@@ -1700,7 +1706,7 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
         for expr in (self._m3_context, self._m3_context_default):
             with self.subTest(expr=expr):
                 source = self._m3_source("Events", self.EVENTS, expr)
-                output, _ = self._m3_tok(source, model)
+                output = self._m3_roundtrip(source, model)
                 self.assertNotIn("12345", output)
 
     def test_bare_function_reference_binds(self):
@@ -1781,7 +1787,7 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
             base64 = "QUJD" * 60
             expr = f'Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("{base64}"))))'
             source = self._m3_source("Events", self.EVENTS, expr)
-            output, _ = self._m3_tok(source, model)
+            output = self._m3_roundtrip(source, model)
             self.assertEqual(output.count("«payload:"), 1)
             self.assertIn("«payload:Events#", output)
             self.assertNotIn(base64, output)

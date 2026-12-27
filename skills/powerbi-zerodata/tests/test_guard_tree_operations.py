@@ -28,7 +28,11 @@ class GuardTreeOperations(unittest.TestCase):
     def _shell(self, cmd, cwd=None):
         if hasattr(guard, "_reset"):
             guard._reset()
-        return guard.check_shell(cmd, cwd or self.root)
+        else:
+            guard._ROOT.clear()
+            guard._SYN.clear()
+            guard._POL.clear()
+        return guard.check_shell(cmd, self.root if cwd is None else cwd)
 
     def test_recursive_pbz_copy_and_root_delete_denied(self):
         self.assertEqual(self._shell("Copy-Item -Recurse .pbz ..\\backup"), "policy")
@@ -304,10 +308,33 @@ class GuardTreeOperations(unittest.TestCase):
         with open(os.path.join(root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
         sibling = os.path.join(os.path.dirname(root), "workspace-old")
-        self.assertIsNone(guard.check_shell(f"robocopy {sibling} C:\\empty /MIR", root))
-        self.assertIsNone(guard.check_shell(
+        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR", root))
+        self.assertIsNone(self._shell(
             "Remove-Item -Recurse " + os.path.join(os.path.dirname(root), "workspace-old."), root))
-        self.assertEqual(guard.check_shell("Remove-Item -Recurse sub\\pkg~1", root), "policy")
+        self.assertEqual(self._shell("Remove-Item -Recurse sub\\pkg~1", root), "policy")
+
+    def test_existing_short_prefix_resets_before_each_shell_check(self):
+        import ctypes
+
+        def get_short_path(_path, buffer, _size):
+            buffer.value = os.path.join(self.root, "LONGNA~1")
+            return len(buffer.value)
+
+        calls = mock.Mock()
+        calls.check_shell.side_effect = [None, None, "policy"]
+        windows_api = mock.Mock()
+        windows_api.kernel32.GetShortPathNameW.side_effect = get_short_path
+        with (
+            mock.patch.object(ctypes, "windll", windows_api, create=True),
+            mock.patch.object(guard, "_reset", calls.reset, create=True),
+            mock.patch.object(guard, "check_shell", calls.check_shell),
+        ):
+            self.test_existing_short_prefix_is_not_a_policy_name()
+
+        self.assertEqual(
+            [call[0] for call in calls.mock_calls],
+            ["reset", "check_shell"] * 3,
+        )
 
 
 if __name__ == "__main__":

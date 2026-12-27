@@ -6,17 +6,20 @@ Run: python tests/test_bpa.py
 """
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import shutil
 import sys
 import tempfile
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import bpa, common, mirror  # noqa: E402
+from pbz import bpa, common, mirror, tmdl  # noqa: E402
 
 SECRETS = ["Zed Quill", "jane.doe@example.invalid", "918273"]
 SCHEMA_R = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/report/3.3.0/schema.json"
@@ -232,7 +235,7 @@ OVERVIEW = [
     visual("v_pie", "pieChart", {"Category": [cref("Customer", "City")], "Y": [mref("Sales", "Total Amount")]}, **fconf(topn("t1"))),
     visual("v_table", "tableEx", {"Values": [cref("Customer", "City"), cref("Customer", "Name"), cref("Product", "Category"),
                                              mref("Sales", "Total Amount"), mref("Sales", "Total Qty"), mref("Sales", "Amount Pct"),
-                                             mref("Sales", "Half Amount"), mref("Sales", "Margin Total")]}, **fconf(mfilter("mf2"))),
+                                             mref("Sales", "Half Amount"), mref("Measures", "Margin Total")]}, **fconf(mfilter("mf2"))),
     visual("v_col", "clusteredColumnChart", {"Category": [cref("Product", "Category")],
                                              "Y": [mref("Sales", m) for m in ("Total Amount", "Total Qty", "Amount Pct",
                                                                                "Half Amount", "Safe Amount", "Log Amount")]},
@@ -737,58 +740,43 @@ def _report_score_matches(reported, raw):
     return reported == round(raw, 1)
 
 
-def main() -> int:
-    tmp = tempfile.mkdtemp(prefix="pbzbpa-")
-    root = os.path.join(tmp, "ws")
-    build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    fails: list[str] = []
+def check_report_bindings(check, root):
+    model = tmdl.load_model(os.path.join(root, "Bpa.SemanticModel", "definition"))
+    declared_measures = {(table.name, measure.name) for table in model.tables.values()
+                         for measure in table.measures.values()}
+    table_visual = next(v for v in OVERVIEW if v["name"] == "v_table")
+    for projection in table_visual["visual"]["query"]["queryState"]["Values"]["projections"]:
+        measure = projection["field"].get("Measure")
+        if measure is not None:
+            binding = (measure["Expression"]["SourceRef"]["Entity"], measure["Property"])
+            check(binding in declared_measures, f"v_table binds undeclared measure {binding!r}")
 
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
 
-    check_omitted_probes(check)
-    check_regex_compile_refusal(check)
-    check_nonascii_literals(check)
-    check_threshold_bounds(check)
-    check_excessive_union(check)
-    check_explicit_is_hidden(check)
+def hits(out, rule):
+    return [f for f in out["findings"] if f["rule"] == rule]
 
-    main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
-    for p in (main_p, lite_p):
-        res = mirror.pull(ws, p)
-        check(not res["lossy_files"], f"lossy files in {p.name}: {res['lossy_files']}")
-    outputs = []
 
-    def run(project, **kw):
-        out = bpa.run(ws, project, **kw)
-        outputs.append(json.dumps(out, ensure_ascii=False))
-        return out
+def _overlay_problems(base, ov):
+    problems = []
+    overlay_hits = hits(ov, "HIDE_FOREIGN_KEYS")
+    if not all(f["severity"] == 3 for f in overlay_hits):
+        problems.append("overlay severity")
+    overlay_ids = sorted((f["object"], f.get("id")) for f in overlay_hits)
+    base_ids = sorted((f["object"], f.get("id")) for f in hits(base, "HIDE_FOREIGN_KEYS"))
+    if overlay_ids != base_ids:
+        problems.append("overlay HIDE_FOREIGN_KEYS identities")
+    return problems
 
-    def hits(out, rule):
-        return [f for f in out["findings"] if f["rule"] == rule]
 
-    def _overlay_problems(base, ov):
-        problems = []
-        overlay_hits = hits(ov, "HIDE_FOREIGN_KEYS")
-        if not all(f["severity"] == 3 for f in overlay_hits):
-            problems.append("overlay severity")
-        overlay_ids = sorted((f["object"], f.get("id")) for f in overlay_hits)
-        base_ids = sorted((f["object"], f.get("id")) for f in hits(base, "HIDE_FOREIGN_KEYS"))
-        if overlay_ids != base_ids:
-            problems.append("overlay HIDE_FOREIGN_KEYS identities")
-        return problems
+def has(out, rule, obj=None, id=None):
+    return any((obj is None or f["object"] == obj) and (id is None or f.get("id") == id) for f in hits(out, rule))
 
-    def has(out, rule, obj=None, id=None):
-        return any((obj is None or f["object"] == obj) and (id is None or f.get("id") == id) for f in hits(out, rule))
 
+def check_model_rules(check, run, main_p):
     out = run(main_p)
     yes = lambda rule, obj=None, id=None: check(has(out, rule, obj, id), f"expected {rule} on {obj or id}")
     no = lambda rule, obj=None, id=None: check(not has(out, rule, obj, id), f"unexpected {rule} on {obj or id}")
 
-    # --- model rules: positive and negative
     yes("REMOVE_AUTO-DATE_TABLE", "LocalDateTable_1a2b")
     no("REMOVE_AUTO-DATE_TABLE", "Date")
     yes("DATE/CALENDAR_TABLES_SHOULD_BE_MARKED_AS_A_DATE_TABLE", "Holiday Calendar")
@@ -895,7 +883,12 @@ def main() -> int:
     for data_rule in ("SPLIT_DATE_AND_TIME", "LARGE_TABLES_SHOULD_BE_PARTITIONED", "FIX_REFERENTIAL_INTEGRITY_VIOLATIONS"):
         check(data_rule in out["coverage"]["skipped_data_rules"] and not hits(out, data_rule), f"data rule ran: {data_rule}")
 
-    # --- report rules
+
+def check_report_rules(check, run, main_p):
+    out = run(main_p)
+    yes = lambda rule, obj=None, id=None: check(has(out, rule, obj, id), f"expected {rule} on {obj or id}")
+    no = lambda rule, obj=None, id=None: check(not has(out, rule, obj, id), f"unexpected {rule} on {obj or id}")
+
     no("REDUCE_PAGES")
     no("REDUCE_BOOKMARKS")
     yes("REDUCE_VISUALS_ON_PAGE", id="p_busy")
@@ -920,6 +913,7 @@ def main() -> int:
     no("AVOID_IMPLICIT_MEASURES", id="v_card")
     check(any("Ghost Measure" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "invalid reference not found")
     check(not any("Report Measure" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "report measure flagged invalid")
+    check(not any("Margin Total" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "Margin Total flagged invalid")
     yes("AVOID_REPORT_LEVEL_MEASURES", id="Report Measure")
     yes("REMOVE_INVALID_BOOKMARKS", id="bm_dead")
     yes("REMOVE_INVALID_BOOKMARKS", id="bm_badvis")
@@ -935,7 +929,8 @@ def main() -> int:
     no("GIVE_VISIBLE_PAGES_MEANINGFUL_NAMES", id="p_over")
     check(not hits(out, "ENSURE_ALTTEXT"), "alt text rule on by default")
 
-    # --- second project: model-level positives, model-wide suppression, cardinality defaults
+
+def check_lite_rules(check, run, lite_p):
     lite = run(lite_p, scope="model")
     lyes = lambda rule, obj=None: check(has(lite, rule, obj), f"Lite: expected {rule} on {obj}")
     lno = lambda rule, obj=None: check(not has(lite, rule, obj), f"Lite: unexpected {rule} on {obj}")
@@ -952,7 +947,8 @@ def main() -> int:
               for s in lite.get("suppressed", [])), "model annotation not honored")
     check("report" not in lite, "model scope printed a report score")
 
-    # --- opinion flag and overlay
+
+def check_opinion_rules(check, run, main_p, lite_p):
     op = run(main_p, opinion=True, scope="model")
     check(has(op, "MARK_PRIMARY_KEYS", "Customer[CustomerKey]"), "opinion: MARK_PRIMARY_KEYS")
     check(not has(op, "MARK_PRIMARY_KEYS", "Date[Date]"), "opinion: isKey honored")
@@ -969,11 +965,19 @@ def main() -> int:
     check(has(lop, "FIRST_LETTER_OF_OBJECTS_MUST_BE_CAPITALIZED", "A[k]")
           and not has(lop, "FIRST_LETTER_OF_OBJECTS_MUST_BE_CAPITALIZED", "A"), "opinion: lowercase name")
     check(op["ruleset"] != run(main_p, scope="model")["ruleset"], "ruleset hash ignores the opinion switch")
+
+
+def write_overlay(tmp):
     ov_path = os.path.join(tmp, "overlay.json")
     with open(ov_path, "w", encoding="utf-8") as f:
         json.dump({"disable": ["AVOID_PIE_CHARTS"], "enable": ["ENSURE_ALTTEXT"], "severity": {"HIDE_FOREIGN_KEYS": 3},
                    "thresholds": {"REDUCE_PAGES": 5}}, f)
-    ov = run(main_p, rules_path=ov_path)
+    return ov_path
+
+
+def check_overlay(check, run, main_p, tmp):
+    out = run(main_p)
+    ov = run(main_p, rules_path=write_overlay(tmp))
     check(not hits(ov, "AVOID_PIE_CHARTS") and "AVOID_PIE_CHARTS" in ov["coverage"]["disabled"], "overlay disable")
     check(has(ov, "ENSURE_ALTTEXT", id="v_pie") and not has(ov, "ENSURE_ALTTEXT", id="v_card")
           and not has(ov, "ENSURE_ALTTEXT", id="t_p1"), "overlay enable (alt text)")
@@ -991,7 +995,10 @@ def main() -> int:
     ])
     check(_overlay_problems(out, ov3), "T16-2 witness: overlay replaces HIDE_FOREIGN_KEYS finding")
 
-    # --- scores: formula and cutoffs
+
+def check_scores(check, run, main_p, tmp):
+    out = run(main_p)
+    ov = run(main_p, rules_path=write_overlay(tmp))
     for o, label in ((out, "default"), (ov, "overlay")):
         n = o["model"]["objects"]
         model_raw = sum(f["severity"] for f in o["findings"] if f["scope"] == "model")
@@ -1017,6 +1024,8 @@ def main() -> int:
     mk = run(main_p, labels="measure-killer", scope="report")
     check(mk["report"]["grade"] in bpa.LABELS["measure-killer"] and "model" not in mk, "labels / scope output")
 
+
+def check_imported_rules(check, run, ws, main_p, tmp):
     # --- A-bpa-6: imported (Tabular Editor) rules evaluate model views only, so a report-only scope
     # refuses them instead of emitting scoped-out model findings
     te_path = os.path.join(tmp, "te_rules.json")
@@ -1035,7 +1044,8 @@ def main() -> int:
               for f in imp["findings"]), "A-bpa-6 control: model scope lost the custom finding")
     check(imp["model"]["by_rule"].get("CUSTOM1") == 1, f"A-bpa-6 control: model.by_rule {imp['model']['by_rule']}")
 
-    # --- name matching, catalog shape, no values anywhere
+
+def check_catalog(check):
     check(bpa.words("DimDate") == ["dim", "date"] and bpa.words("Updates") == ["updates"]
           and bpa.words("FYMonth") == ["fy", "month"] and "city" not in bpa.words("Capacity"), "word splitting")
     ids = [r["id"] for r in bpa.catalog()]
@@ -1045,16 +1055,109 @@ def main() -> int:
         check({"id", "category", "object", "severity", "evidence", "opinion", "message", "fix", "source"} <= set(r),
               f"catalog entry incomplete: {r['id']}")
         check(r["severity"] in (1, 2, 3), f"severity out of range: {r['id']}")
-    blob = "\n".join(outputs)
-    for s in SECRETS:
-        check(s not in blob, f"secret in bpa output: {s!r}")
 
-    shutil.rmtree(tmp, ignore_errors=True)
+
+def main() -> int:
+    fails: list[str] = []
+    outputs: list[str] = []
+
+    def check(cond, msg):
+        if not cond:
+            fails.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="pbzbpa-") as tmp:
+        root = os.path.join(tmp, "ws")
+        build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        main_p, lite_p = ws.project("Bpa"), ws.project("Lite")
+
+        def run(project, **kw):
+            out = bpa.run(ws, project, **kw)
+            outputs.append(json.dumps(out, ensure_ascii=False))
+            return out
+
+        def check_mirror(check, project):
+            res = mirror.pull(ws, project)
+            check(not res["lossy_files"], f"lossy files in {project.name}: {res['lossy_files']}")
+
+        scenarios = (
+            ("report bindings", check_report_bindings, (root,)),
+            ("omitted probes", check_omitted_probes, ()),
+            ("regex compile refusal", check_regex_compile_refusal, ()),
+            ("non-ASCII literals", check_nonascii_literals, ()),
+            ("threshold bounds", check_threshold_bounds, ()),
+            ("excessive relationship union", check_excessive_union, ()),
+            ("explicit isHidden", check_explicit_is_hidden, ()),
+            ("Bpa mirror", check_mirror, (main_p,)),
+            ("Lite mirror", check_mirror, (lite_p,)),
+            ("Bpa model rules", check_model_rules, (run, main_p)),
+            ("Bpa report rules", check_report_rules, (run, main_p)),
+            ("Lite model rules", check_lite_rules, (run, lite_p)),
+            ("opinion rules", check_opinion_rules, (run, main_p, lite_p)),
+            ("overlay", check_overlay, (run, main_p, tmp)),
+            ("scores and grades", check_scores, (run, main_p, tmp)),
+            ("imported rules", check_imported_rules, (run, ws, main_p, tmp)),
+            ("catalog", check_catalog, ()),
+        )
+        for label, scenario, args in scenarios:
+            def scenario_check(cond, msg):
+                check(cond, f"{label}: {msg}")
+
+            try:
+                scenario(scenario_check, *args)
+            except Exception as exc:
+                scenario_check(False, f"{type(exc).__name__}: {exc}")
+
+        blob = "\n".join(outputs)
+        for s in SECRETS:
+            check(s not in blob, f"secret in bpa output: {s!r}")
+
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
 
 
+def test_main_isolates_analysis_failure():
+    error = RuntimeError("T16-4 injected BPA analysis failure")
+    real_run = bpa.run
+    workspace = None
+    lite_ran = False
+
+    def run(ws, project, **kwargs):
+        nonlocal workspace, lite_ran
+        if project.name == "Bpa" and not kwargs and workspace is None:
+            workspace = os.path.dirname(ws.root)
+            raise error
+        result = real_run(ws, project, **kwargs)
+        if workspace is not None and project.name == "Lite":
+            lite_ran = True
+        return result
+
+    status = None
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="pbzbpa-isolation-") as parent:
+        with patch.object(tempfile, "tempdir", parent), patch.object(bpa, "run", run), redirect_stdout(io.StringIO()):
+            try:
+                status = main()
+            except RuntimeError as exc:
+                if exc is not error:
+                    raise
+                failures.append(f"main() propagated {type(exc).__name__}: {exc}")
+        if workspace is None:
+            failures.append("Bpa analysis never reached the injected failure")
+        elif os.path.exists(workspace):
+            failures.append("main() left its temporary workspace behind")
+        if not lite_ran:
+            failures.append("later Lite analysis did not run")
+        if status != 1:
+            failures.append(f"main() expected to return 1, got {status!r}")
+    assert not failures, "\n".join(failures)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    status = main()
+    if status == 0:
+        test_main_isolates_analysis_failure()
+    sys.exit(status)
