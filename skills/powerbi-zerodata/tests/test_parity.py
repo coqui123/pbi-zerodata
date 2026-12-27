@@ -783,5 +783,17 @@ class LifecycleTests(CheckCase):
         check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
 
 
+
+class CanaryScanCleanupProbeTests(unittest.TestCase):
+    """T42-1 red probe: canary scan workspace is managed."""
+
+    def test_canary_scan_uses_temporary_directory(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src[src.index("def heuristic_canary_scan"):src.index("class CheckCase")]
+        self.assertTrue("TemporaryDirectory" in body, "canary scan workspace unmanaged")
+        self.assertFalse("mkd" + "temp" in body, "canary scan still uses mkdtemp")
+
+
 if __name__ == "__main__":
     unittest.main()
