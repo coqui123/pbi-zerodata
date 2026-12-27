@@ -2403,10 +2403,12 @@ with ExitStack() as stack:
 
     def _start_public_child(self, action, interruption, **options):
         command, env = self._public_child_command(action, interruption, **options)
-        return subprocess.Popen(
+        child = subprocess.Popen(
             command, cwd=self.ws.root, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
+        self.addCleanup(self._stop_child, child)
+        return child
 
     def test_start_public_child_registers_cleanup(self):
         with patch.object(subprocess, "Popen") as popen:
@@ -4150,9 +4152,7 @@ result.write_bytes(bytes.fromhex(release.read_text()))
 
     def _start_writer_for_denied_reader(self, *, pending):
         if pending:
-            child = self._start_public_child("save", "hold-at-engine")
-            self.addCleanup(self._stop_child, child)
-            return child
+            return self._start_public_child("save", "hold-at-engine")
         return self._start_snapshot_script("""
     def hold_at_port(project):
         print("ready", file=sys.stderr, flush=True)
@@ -4207,7 +4207,6 @@ result.write_bytes(bytes.fromhex(release.read_text()))
 
         self._seed_pair()
         child = self._start_public_child("save", "hold-at-engine")
-        self.addCleanup(self._stop_child, child)
         self.assertEqual(self._child_signal(child), "ready")
         lock = self.pending / "different.lock"
         open_patch, attempts = self._posix_read_only_lock_open()
@@ -4460,7 +4459,6 @@ finally:
             self.assertEqual(self._child_signal(holder), "kill-interrupted")
         self.assertNotEqual(holder.wait(timeout=10), 0)
         contender = self._start_public_child("compare", "watch-lock")
-        self.addCleanup(self._stop_child, contender)
         self.assertEqual(self._child_signal(contender), "contended")
         self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
         self.assertEqual(json.loads(self.journal.read_bytes())["state"], "PREPARED")
@@ -4686,7 +4684,6 @@ hooks = {{"CreateFileW": create_file}}
     def _assert_windows_sharing_retry(self, *, step_two):
         self._seed_pair()
         holder = self._start_public_child("save", "hold-at-engine")
-        self.addCleanup(self._stop_child, holder)
         self.assertEqual(self._child_signal(holder), "ready")
         contender = self._start_windows_lock_reader(step_two=step_two)
         if step_two:
