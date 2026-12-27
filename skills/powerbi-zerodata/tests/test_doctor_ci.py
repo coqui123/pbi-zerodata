@@ -1440,22 +1440,16 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         }
         self.assertEqual(doctor.evaluate_ci_outcome(ci_sec_satisfied), "SUCCEEDED")
 
-    def test_doctor_ci_required_check_app_id_constraint(self):
-        """Required check with designated app_id:
-        A same-named check from the wrong app does not satisfy the requirement (fails to INCOMPLETE).
-        Only the designated app satisfies it (SUCCEEDED).
-        """
-        bp_with_app = {
-            "status": "protected",
-            "required_contexts": ["security"],
-            "required_checks": [{"context": "security", "app_id": 15368}],
-        }
-        # Wrong app (app_id 99999)
-        ci_wrong_app = {
+    def _wrong_app_ci(self):
+        return {
             "sha": "b" * 40,
             "dirty": False,
             "hook_mode": "full",
-            "branch_protection": bp_with_app,
+            "branch_protection": {
+                "status": "protected",
+                "required_contexts": ["security"],
+                "required_checks": [{"context": "security", "app_id": 15368}],
+            },
             "hosted_checks": {
                 "checked_sha": "b" * 40,
                 "status": "success",
@@ -1466,6 +1460,12 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             },
             "skips": {"status": "match"},
         }
+    def test_doctor_ci_required_check_app_id_constraint(self):
+        """Required check with designated app_id:
+        A same-named check from the wrong app does not satisfy the requirement (fails to INCOMPLETE).
+        Only the designated app satisfies it (SUCCEEDED).
+        """
+        ci_wrong_app = self._wrong_app_ci()
         self.assertEqual(doctor.evaluate_ci_outcome(ci_wrong_app), "INCOMPLETE")
 
         # Correct app (app_id 15368)
@@ -1473,7 +1473,7 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             "sha": "b" * 40,
             "dirty": False,
             "hook_mode": "full",
-            "branch_protection": bp_with_app,
+            "branch_protection": ci_wrong_app["branch_protection"],
             "hosted_checks": {
                 "checked_sha": "b" * 40,
                 "status": "success",
@@ -1486,6 +1486,11 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             "artifact_provenance": _REPLAY_PROVENANCE,
         }
         self.assertEqual(doctor.evaluate_ci_outcome(ci_correct_app), "SUCCEEDED")
+
+    def test_doctor_ci_correcting_wrong_app_alone_succeeds(self):
+        ci = self._wrong_app_ci()
+        ci["hosted_checks"]["checks"][1]["app_id"] = 15368
+        self.assertEqual(doctor.evaluate_ci_outcome(ci), "SUCCEEDED")
 
     def test_doctor_ci_long_check_name_untruncated(self):
         """Check names longer than 100 characters preserve full name and reconcile cleanly."""
@@ -1625,10 +1630,8 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         }
         self.assertEqual(doctor.evaluate_ci_outcome(ci_both_apps), "SUCCEEDED")
 
-    def test_doctor_ci_evaluator_shape_hardening(self):
-        """Malformed or empty check collections fail closed to INCOMPLETE without raising."""
-        # checks=None with PR-only policy -> INCOMPLETE
-        ci_none_checks = {
+    def _none_checks_ci(self):
+        return {
             "sha": "e" * 40,
             "dirty": False,
             "hook_mode": "full",
@@ -1636,6 +1639,18 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             "hosted_checks": {"checked_sha": "e" * 40, "status": "success", "checks": None},
             "skips": {"status": "match"},
         }
+
+    def test_doctor_ci_correcting_none_checks_alone_succeeds(self):
+        ci = self._none_checks_ci()
+        ci["hosted_checks"]["checks"] = [
+            {"name": "tests", "status": "completed", "conclusion": "success"},
+        ]
+        self.assertEqual(doctor.evaluate_ci_outcome(ci), "SUCCEEDED")
+
+    def test_doctor_ci_evaluator_shape_hardening(self):
+        """Malformed or empty check collections fail closed to INCOMPLETE without raising."""
+        # checks=None with PR-only policy -> INCOMPLETE
+        ci_none_checks = self._none_checks_ci()
         self.assertEqual(doctor.evaluate_ci_outcome(ci_none_checks), "INCOMPLETE")
 
         # checks=[] with PR-only policy -> INCOMPLETE (requires at least one completed success)
