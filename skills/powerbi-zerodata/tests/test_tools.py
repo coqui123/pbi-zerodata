@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -317,9 +318,11 @@ def check_pa_band_overflow(ws, project, tmp, check):
 
 
 def edit(path, old, new):
-    text = open(path, encoding="utf-8", newline="").read()
+    with open(path, encoding="utf-8", newline="") as handle:
+        text = handle.read()
     assert old in text, f"edit anchor missing in {path}: {old!r}"
-    open(path, "w", encoding="utf-8", newline="").write(text.replace(old, new, 1))
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text.replace(old, new, 1))
 
 
 def impact_problems(w):
@@ -333,25 +336,27 @@ def tools_hygiene_witness(check) -> None:
     """T44-1: validator stub scoped, workspace managed, handles with-open."""
     with open(os.path.abspath(__file__), encoding="utf-8") as handle:
         src = handle.read()
-    check("validate.run_stage =" not in src, "T44-1 witness: run_stage assigned directly")
+    check("validate.run_stage" + " =" not in src, "T44-1 witness: run_stage assigned directly")
     check("patch.object(validate, \"run_stage\"" in src, "T44-1 witness: run_stage not scoped")
-    check("mkd" + "temp" not in src, "T44-1 witness: unmanaged mkdtemp")
+    check("mkd" + "temp" not in src, "T44-1 witness: unmanaged temp dir")
     check("TemporaryDirectory" in src, "T44-1 witness: workspace unmanaged")
 
 
 def main() -> int:
-    tmp = tempfile.mkdtemp(prefix="pbztools-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbztools-")
+    tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     build(root)
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")  # keep test secrets out of the real store
     project = ws.project()
     fails, outputs = [], []
-    tools_hygiene_witness(check)
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    tools_hygiene_witness(check)
 
     def keep(obj):
         outputs.append(json.dumps(obj, ensure_ascii=False))
@@ -443,8 +448,9 @@ def main() -> int:
     check(r.get("impact", {}).get("visuals") == 1, f"impact of a measure on one visual: {r}")
 
     # push, then the same changes appear between the pull and push snapshots
-    validate.run_stage = lambda *a, **k: []  # report validator needs a Desktop-made report; covered in e2e
-    out = mirror.push(ws, project)
+    # report validator needs a Desktop-made report; covered in e2e
+    with patch.object(validate, "run_stage", return_value=[]):
+        out = mirror.push(ws, project)
     check(out.get("result") == "PUSHED", f"push failed: {out}")
     snaps = keep(changes.list_snapshots(ws, project))["snapshots"]
     check([s["event"] for s in snaps][-2:] == ["pull", "push"], f"snapshots: {snaps}")
@@ -472,7 +478,8 @@ def main() -> int:
         d = keep(docs.run(ws, project, fmt))
         path = os.path.join(root, *d["file"].split("/"))
         check(os.path.exists(path), f"docs {fmt} not written")
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
         outputs.append(text)
         check("«" not in text, f"token in docs without --dax ({fmt})")
         check("Total Hours" in text and "Overview" in text, f"docs {fmt} missing names")
@@ -482,7 +489,8 @@ def main() -> int:
         if fmt == "md":
             check("erDiagram" in text and "OData.Feed" in text and "Kept" in text, "md docs missing ER diagram or M summary")
     d = keep(docs.run(ws, project, "md", dax=True))
-    text = open(os.path.join(root, *d["file"].split("/")), encoding="utf-8").read()
+    with open(os.path.join(root, *d["file"].split("/")), encoding="utf-8") as handle:
+        text = handle.read()
     outputs.append(text)
     check("SUM(Hours[Hours])" in text and "«" in text, "docs --dax missing DAX or tokens")
 
@@ -491,7 +499,7 @@ def main() -> int:
     for s in SECRETS:
         check(s not in seen, f"SECRET LEAK: {s!r}")
 
-    shutil.rmtree(tmp, ignore_errors=True)
+    tmp_obj.cleanup()
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
