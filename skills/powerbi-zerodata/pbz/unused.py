@@ -361,6 +361,9 @@ def remove(ws, project, extra_reports=(), m_step: str = "remove", cascade: bool 
     out = {"verb": "unused-remove", "project": project.name, "result": "DRY_RUN" if dry_run else "REMOVED",
            "removed": removed, "skipped": skipped, "rounds": committed,
            "files": sorted(touched)}
+    if dry_run and cascade:
+        out["note"] = ("dry run previews the first cascade round only; "
+                       "objects that become unused in later rounds are not listed")
     if not dry_run:
         out["restore_point"] = stamp
         out["next"] = "pbz diff, then pbz push (or `pbz unused --restore " + stamp + "`)"
@@ -577,20 +580,21 @@ def _plan(ws, project, g, todo, rep, m_step, skipped) -> dict[str, str | None]:
         if m_step == "none":
             continue
         t = model.table(tname)
-        p = next((p for p in t.partition_nodes if (p.decl_value.strip().lower() or "m") == "m"), None)
-        if p is None:
-            continue
-        reg = next((r for r in model.docs[p.file].regions if r.node is p and r.kind == "m"), None)
-        if reg is None:
-            continue
         keep = [c.source_column for c in t.columns.values()
                 if c.source_column and not c.calculated and c.source_column not in cols]
-        edit = _m_remove_step(model.docs[p.file].text[reg.start:reg.end], cols, keep, m_step)
-        if edit is None:
-            skipped.append({"object": f"M query of {tname}", "reason": "not a simple `let ... in <step>` query: "
-                            "remove the columns in Power Query yourself, or rerun with --m-step none"})
-            continue
-        doc(p.file).cut(reg.start, reg.end, edit)
+        for p in t.partition_nodes:
+            if (p.decl_value.strip().lower() or "m") != "m":
+                continue
+            reg = next((r for r in model.docs[p.file].regions if r.node is p and r.kind == "m"), None)
+            if reg is None:
+                continue
+            edit = _m_remove_step(model.docs[p.file].text[reg.start:reg.end], cols, keep, m_step)
+            if edit is None:
+                skipped.append({"object": f"M query of {tname} partition {p.name}",
+                                "reason": "not a simple `let ... in <step>` query: "
+                                "remove the columns in Power Query yourself, or rerun with --m-step none"})
+                continue
+            doc(p.file).cut(reg.start, reg.end, edit)
     # Power Query editor order lists query names: drop removed tables and queries
     gone_queries = {g.objects[k].name for k in todo if k[0] in ("table", "m_query")}
     for rel, d0 in model.docs.items():
