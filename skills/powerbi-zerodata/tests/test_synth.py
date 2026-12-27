@@ -125,7 +125,7 @@ def offline(fails: list) -> None:
     smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
     staged_text = open(smp, encoding="utf-8").read()
     marker = f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n"
-    open(smp, "w", encoding="utf-8", newline="").write(open(smp, encoding="utf-8").read() + marker)
+    open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
     check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
     validate.report_author = lambda *a, **k: []
     found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
