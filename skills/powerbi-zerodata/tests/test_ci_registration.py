@@ -23887,6 +23887,35 @@ class CiRegistrationTests(unittest.TestCase):
         records, expected = controls(self.entries, 'skills/powerbi-zerodata/tests/ci_controls.json')
         self.assertIn('injected-control', expected)
 
+    def test_historical_revision_preserves_outer_git_index(self):
+        revision = 'a' * 40
+        historical_source = b''
+
+        def fixture_git(argv, *, cwd, env=None, text=False):
+            nonlocal historical_source
+            command = argv[1:]
+            if command == ['add', '.']:
+                historical_source = (cwd / 'suite.py').read_bytes()
+                index = (os.environ if env is None else env).get('GIT_INDEX_FILE')
+                if index:
+                    Path(index).write_bytes(b'fixture index')
+            elif command == ['rev-parse', 'HEAD']:
+                return revision if text else revision.encode()
+            elif command == ['show', f'{revision}:suite.py']:
+                return historical_source
+            elif command[0] not in {'init', 'config', 'commit'}:
+                self.fail(f'Unexpected fixture command: {argv!r}')
+            return '' if text else b''
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer_index = Path(tmp) / 'outer-index'
+            sentinel = b'outer index sentinel'
+            outer_index.write_bytes(sentinel)
+            with patch.dict(os.environ, {'GIT_INDEX_FILE': str(outer_index)}, clear=True), \
+                    patch.object(subprocess, 'check_output', side_effect=fixture_git):
+                self.test_historical_revision_executes_old_script()
+            self.assertEqual(outer_index.read_bytes(), sentinel)
+
     def test_historical_revision_executes_old_script(self):
         import ci_manifest
         with tempfile.TemporaryDirectory() as tmp, patch.object(ci_manifest, 'ROOT', Path(tmp)):
