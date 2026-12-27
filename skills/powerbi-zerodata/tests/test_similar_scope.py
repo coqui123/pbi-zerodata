@@ -487,7 +487,7 @@ class SimilarScopeTests(unittest.TestCase):
     def _canon(self, name):
         measure = self.model.measure(name)
         self.assertIsNotNone(measure)
-        return similar.canon(measure.expression, "Sales", self.resolver)
+        return similar.canon(measure.expression, measure.table, self.resolver)
 
     def _key(self, name):
         return self._canon(name).words("hash")
