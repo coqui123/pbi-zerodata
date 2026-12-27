@@ -41,8 +41,7 @@ def _rows(text: str, table_col_names: list[str]) -> list[list[str]]:
 
 def _offline_query_refusal(ws, project, check) -> None:
     with (
-        patch.object(synth.desktop, "find_instance", return_value={"pid": 12345}),
-        patch.object(synth.desktop, "engine_port", return_value=54321),
+        patch.object(synth.desktop, "find_instance", return_value=None) as discovery,
         patch.object(synth, "engine_call", return_value=None) as engine,
     ):
         try:
@@ -50,6 +49,7 @@ def _offline_query_refusal(ws, project, check) -> None:
             check(False, "query without the synthetic model open must fail")
         except PbzError as e:
             check(e.code == "ENGINE_UNAVAILABLE", f"query refusal: {e.code}")
+        check(discovery.called, "offline query refusal skipped Desktop discovery")
         check(engine.call_count == 0,
               f"offline query refusal reached the engine ({engine.call_count} call(s))")
 
