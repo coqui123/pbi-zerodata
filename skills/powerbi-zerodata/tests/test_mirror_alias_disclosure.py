@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,7 +18,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 from pbz.common import PbzError, Project, Workspace  # noqa: E402
-from pbz import guard, mirror  # noqa: E402
+from pbz import dpapi, guard, mirror, validate  # noqa: E402
 
 CANARY = "CANARY-LITERAL-99"
 
@@ -384,6 +385,74 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         _reset()
         page_event = {"tool_name": "Read", "cwd": self.ws.root, "tool_input": {"file_path": visual}}
         self.assertIsNotNone(guard.decide(page_event))
+
+
+class MirrorFixtureLifecycleTests(unittest.TestCase):
+    def test_mirror_fixtures_release_state(self):
+        from test_mirror import main
+        from test_mirror_writers_root import MirrorWriterTests
+
+        def prior_validator(*args, **kwargs):
+            return []
+
+        with tempfile.TemporaryDirectory() as sandbox:
+            prior_root = os.path.join(sandbox, "prior-private")
+            with patch.dict(os.environ, PBZ_PRIVATE_ROOT=prior_root), \
+                    patch.object(validate, "run_stage", prior_validator), \
+                    patch.object(tempfile, "tempdir", sandbox), \
+                    patch.multiple(guard, _ROOT={}, _SYN={}, _POL={}):
+                # Keep the real synthetic pull and edit. Stop at the edited
+                # push, after main installs its validator stub.
+                push_results = [
+                    {"result": "NOTHING_TO_PUSH"},
+                    RuntimeError("synthetic push failure"),
+                ]
+                # Pass through DPAPI for this synthetic pull on any platform.
+                with patch.object(dpapi, "protect", side_effect=lambda data: data), \
+                        patch.object(dpapi, "unprotect", side_effect=lambda data: data), \
+                        patch.object(mirror, "push", side_effect=push_results):
+                    with self.assertRaisesRegex(RuntimeError, "^synthetic push failure$"):
+                        main()
+                with self.subTest(state="main validator"):
+                    self.assertIs(validate.run_stage, prior_validator)
+                with self.subTest(state="main environment"):
+                    self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), prior_root)
+                with self.subTest(state="main temporary paths"):
+                    self.assertEqual(os.listdir(sandbox), [])
+
+                alias = MirrorAliasDisclosureTests()
+                try:
+                    alias.setUp()
+                    guard._ROOT[alias.tmp.name] = alias.tmp.name
+                    guard._SYN[alias.tmp.name] = True
+                    guard._POL[alias.tmp.name] = {"version": 1}
+                    alias.tearDown()
+                finally:
+                    alias.doCleanups()
+                with self.subTest(state="alias environment"):
+                    self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), prior_root)
+                for cache_name in ("_ROOT", "_SYN", "_POL"):
+                    with self.subTest(state=f"alias guard cache {cache_name}"):
+                        self.assertFalse(getattr(guard, cache_name))
+                for path in (alias.tmp.name, alias.private_tmp.name):
+                    with self.subTest(state="alias temporary path", path=path):
+                        self.assertFalse(os.path.lexists(path))
+
+                # Seed the writer independently of the alias cleanup result.
+                with patch.dict(os.environ, PBZ_PRIVATE_ROOT=prior_root):
+                    writer = MirrorWriterTests()
+                    try:
+                        writer.setUp()
+                        with self.subTest(state="writer private root"):
+                            fixture_root = Path(writer.tmp.name).resolve()
+                            private_root = Path(writer.ws.private).resolve()
+                            self.assertIn(fixture_root, private_root.parents,
+                                          f"{private_root} must be inside {fixture_root}")
+                        writer.tearDown()
+                    finally:
+                        writer.doCleanups()
+                with self.subTest(state="writer temporary path"):
+                    self.assertFalse(os.path.lexists(writer.tmp.name))
 
 
 if __name__ == "__main__":
