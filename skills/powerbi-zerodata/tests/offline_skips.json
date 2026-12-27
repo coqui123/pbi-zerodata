@@ -98,7 +98,11 @@
     "reason": "POSIX read-only flock"
    },
    {
-    "test": "__main__.SnapshotPairPublicationTests.test_case_10_same_name_saves_wait_for_compare_and_other_saves",
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_same_name_saves_wait_compare_first",
+    "reason": "POSIX flock observer"
+   },
+   {
+    "test": "__main__.SnapshotPairPublicationTests.test_case_10_same_name_saves_wait_save_first",
     "reason": "POSIX flock observer"
    },
    {
