@@ -115,6 +115,26 @@ class DpapiSeamTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('import ok', child.stdout)
 
+
+    def test_optimized_child_checks_survive(self):
+        # T56-1: explicit checks must survive PYTHONOPTIMIZE=1; boom accesses
+        # are nonempty here, so a surviving check exits nonzero.
+        child = self._child(_BOOM + textwrap.dedent('''
+            import ctypes, sys
+            if sys.flags.optimize < 1:
+                raise SystemExit("probe child is not optimized")
+            boom = _Boom()
+            ctypes.windll = boom
+            try:
+                boom.crypt32
+            except AttributeError:
+                pass
+            assert not boom.accesses, "boom accessed"
+            print("import ok")
+        '''), {'PYTHONOPTIMIZE': '1'})
+        self.assertNotEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertIn('boom accessed', child.stderr + child.stdout)
+
     def test_fake_var_without_harness_marker_is_refused(self):
         child = self._child('''
             from pbz import dpapi
