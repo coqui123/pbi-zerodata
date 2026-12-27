@@ -6,12 +6,15 @@ Run: python tests/test_bpa.py
 """
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import shutil
 import sys
 import tempfile
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -1067,5 +1070,45 @@ def main() -> int:
     return 1 if fails else 0
 
 
+def test_main_isolates_analysis_failure():
+    error = RuntimeError("T16-4 injected BPA analysis failure")
+    real_run = bpa.run
+    workspace = None
+    lite_ran = False
+
+    def run(ws, project, **kwargs):
+        nonlocal workspace, lite_ran
+        if project.name == "Bpa" and not kwargs and workspace is None:
+            workspace = os.path.dirname(ws.root)
+            raise error
+        result = real_run(ws, project, **kwargs)
+        if workspace is not None and project.name == "Lite":
+            lite_ran = True
+        return result
+
+    status = None
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="pbzbpa-isolation-") as parent:
+        with patch.object(tempfile, "tempdir", parent), patch.object(bpa, "run", run), redirect_stdout(io.StringIO()):
+            try:
+                status = main()
+            except RuntimeError as exc:
+                if exc is not error:
+                    raise
+                failures.append(f"main() propagated {type(exc).__name__}: {exc}")
+        if workspace is None:
+            failures.append("Bpa analysis never reached the injected failure")
+        elif os.path.exists(workspace):
+            failures.append("main() left its temporary workspace behind")
+        if not lite_ran:
+            failures.append("later Lite analysis did not run")
+        if status != 1:
+            failures.append(f"main() expected to return 1, got {status!r}")
+    assert not failures, "\n".join(failures)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    status = main()
+    if status == 0:
+        test_main_isolates_analysis_failure()
+    sys.exit(status)
