@@ -18,18 +18,22 @@ from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pbz import common, consumers, engdeps, unused, usage  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 from pbz.outcomes import envelope  # noqa: E402
 
-SALES = "table Sales\n\n\tmeasure Keep = 1\n\n\tmeasure Mid = [Leaf]\n\n\tmeasure Leaf = 1\n\n"
-ORPHAN = "table Orphan\n\n\tmeasure Gone = 1\n\n"
-MODEL = "model Model\n\tculture: en-US\n\nref table Sales\nref table Orphan\n"
-DATABASE = "database\n\tcompatibilityLevel: 1400\n"
-VISUAL = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
-    {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Keep"}}}
-]}}}}}
+from _harness_support import (  # noqa: E402
+    MINI_DATABASE as DATABASE,
+    MINI_MODEL as MODEL,
+    MINI_ORPHAN as ORPHAN,
+    MINI_SALES as SALES,
+    MINI_VISUAL as VISUAL,
+    mini_project,
+    mini_sales_path,
+    write_fixture_file as _write,
+)
 
 
 def _bytes(root: str) -> dict[str, bytes]:
@@ -42,47 +46,14 @@ def _bytes(root: str) -> dict[str, bytes]:
     return out
 
 
-def _write(path: str, data: str | bytes, *, bom: bool = False, newline: str = "\n") -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if isinstance(data, bytes):
-        with open(path, "wb") as f:
-            f.write(data)
-        return
-    raw = data.encode("utf-8")
-    if bom:
-        raw = b"\xef\xbb\xbf" + raw
-    if newline != "\n":
-        raw = raw.replace(b"\n", newline.encode("ascii"))
-    with open(path, "wb") as f:
-        f.write(raw)
 
 
 class UnusedAtomicTests(unittest.TestCase):
     def _project(self, *, broken=False, bom=False):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = tmp.name
-        ws = common.Workspace(root)
-        ws.private = os.path.join(root, "private")
-        os.makedirs(ws.private)
-        _write(os.path.join(root, "Mini.pbip"), "{}")
-        project = common.Project(ws, "Mini")
-        mdef = os.path.join(project.mirror_model, "definition")
-        sales = SALES.replace("\n", "\r\n") if bom else SALES
-        _write(os.path.join(mdef, "tables", "Sales.tmdl"), sales, bom=bom)
-        _write(os.path.join(mdef, "tables", "Orphan.tmdl"), ORPHAN)
-        _write(os.path.join(mdef, "model.tmdl"), MODEL)
-        _write(os.path.join(mdef, "database.tmdl"), DATABASE)
-        report = project.mirror_report
-        _write(os.path.join(report, "definition.pbir"),
-               json.dumps({"datasetReference": {"byPath": {"path": "../Mini.SemanticModel"}}}))
-        page = os.path.join(report, "definition", "pages", "p1")
-        _write(os.path.join(page, "page.json"), json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        _write(os.path.join(page, "visuals", "v1", "visual.json"), "{" if broken else json.dumps(VISUAL))
-        return ws, project
+        return mini_project(self, broken=broken, bom=bom)
 
     def _sales(self, ws, project) -> str:
-        return os.path.join(project.mirror_model, "definition", "tables", "Sales.tmdl")
+        return mini_sales_path(ws, project)
 
     def test_m_tracker_graph_and_query_removal(self):
         ws, project = self._project()
