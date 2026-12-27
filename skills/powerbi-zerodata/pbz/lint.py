@@ -85,7 +85,9 @@ def run(model) -> list[dict]:
             elif tok.kind == "ident" and tok.value.upper() == "VAR" and not (
                     j + 1 < len(sig) and sig[j + 1].kind == "bracket"):
                 sibling = (var_frames and var_frames[-1][0] == nest and var_frames[-1][1]
-                           and j > 0 and sig[j - 1].text != "=")
+                           and j > 0 and (j - 1) not in return_keywords
+                           and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                or sig[j - 1].text in (")", "}")))
                 var_frames.append([nest, False, var_frames[-1][2] if sibling else j])
             elif tok.text == "=" and var_frames and var_frames[-1][0] == nest:
                 var_frames[-1][1] = True
@@ -107,10 +109,18 @@ def run(model) -> list[dict]:
                             if scan_nest == nest:
                                 break
                             scan_nest -= 1
-                        elif scan_nest == nest and sig[k].kind == "ident" \
-                                and sig[k].value.upper() in ("RETURN", "VAR"):
-                            negated_qualifier = True
+                        elif scan_nest == nest and sig[k].text == ",":
                             break
+                        elif scan_nest == nest and sig[k].kind == "ident" \
+                                and sig[k].value.upper() in ("RETURN", "VAR") \
+                                and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
+                                         and sig[k].value.upper() == "VAR"):
+                            if sig[k].value.upper() == "VAR" or (
+                                    k + 1 < len(sig) and sig[k + 1].kind == "bracket"
+                                    and (sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                         or sig[k - 1].text in (")", "}"))):
+                                negated_qualifier = True
+                                break
                 if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
