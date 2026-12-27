@@ -811,5 +811,26 @@ class RequirementsHonestyTests(unittest.TestCase):
         self.assertEqual(self.store, before_private)
 
 
+    def test_reconcile_and_publish_save_failures_still_recover(self):
+        self._import([self._task(checks=[CHECK])])
+        self._verify("R1")
+        private = self._private()
+        private["R1"]["accepted_revision"] = self._live()
+        private["_generation"] += 1
+        self._write_private_payload(private)
+        persisted_generation = self._ledger()["generation"]
+        self.ran = []
+        with patch("pbz.checks.run_checks", self._pass()), patch("pbz.control.save", self._save_boom()):
+            with self.assertRaises(OSError):
+                requirements.verify(self.ws, self.project, "R1")
+        # Private restored to the pre-operation ahead snapshot; persisted
+        # public ledger unchanged, so the pair is still recoverable.
+        self.assertEqual(self._private()["_generation"], private["_generation"])
+        self.assertEqual(self._ledger()["generation"], persisted_generation)
+        out = requirements.status(self.ws, self.project)
+        self.assertEqual(out["tasks"][0]["status"], "ACCEPTED")
+        self.assertEqual(self._ledger()["generation"], private["_generation"])
+
+
 if __name__ == "__main__":
     unittest.main()
