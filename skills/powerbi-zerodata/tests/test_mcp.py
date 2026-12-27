@@ -965,12 +965,56 @@ class GitHookTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        git_dir = self.root / ".git"
+        git_dir.mkdir()
+        for name in ("fixture-global-config", "fixture-system-config"):
+            (git_dir / name).touch()
+        self._run(["git", "init", "-q", str(self.root)], check=True)
         self.hooks = self.root / ".git" / "hooks"
         self.source = self.root / "source"
         self.source.mkdir()
         for name in self.inst.NAMES:
             (self.source / name).write_bytes(b'#!/bin/sh\n# PBZ owned fixture\nprintf "pbz:%s" "$*"\ncat\n')
+
+    def _git_env(self, extra=None):
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith("GIT_")}
+        git_dir = self.root / ".git"
+        env.update(GIT_CONFIG_GLOBAL=str(git_dir / "fixture-global-config"),
+                   GIT_CONFIG_SYSTEM=str(git_dir / "fixture-system-config"),
+                   GIT_CONFIG_NOSYSTEM="1")
+        env.update(extra or {})
+        return env
+
+    def _run(self, argv, **kw):
+        capture_for_check = kw.get("check") and not any(
+            key in kw for key in ("capture_output", "stdout", "stderr"))
+        if capture_for_check:
+            kw["capture_output"] = True
+        result = self._git_subprocess(subprocess.run, argv, **kw)
+        if capture_for_check:
+            result.stdout = result.stderr = None
+        return result
+
+    def _check_output(self, argv, **kw):
+        kw.setdefault("stderr", subprocess.PIPE)
+        return self._git_subprocess(subprocess.check_output, argv, **kw)
+
+    def _git_subprocess(self, call, argv, **kw):
+        kw.setdefault("timeout", 180)
+        env = self._git_env(kw.pop("env", None))
+        try:
+            return call(argv, env=env, **kw)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                status = f"timeout after {exc.timeout}s, returncode unavailable"
+            else:
+                status = f"returncode={exc.returncode}"
+            raise AssertionError(
+                f"{argv!r}: {status}\n"
+                f"stdout tail: {exc.stdout[-2048:] if exc.stdout else exc.stdout!r}\n"
+                f"stderr tail: {exc.stderr[-2048:] if exc.stderr else exc.stderr!r}"
+            ) from None
 
     def test_git_fixture_calls_are_bounded_and_isolated(self):
         probe = GitHookTests("test_split_hooks_behavior_and_staged_content")
@@ -1018,8 +1062,8 @@ class GitHookTests(unittest.TestCase):
         (tests / 'test_ci_registration.py').write_text('import smoke\n', encoding='utf-8')
         (tests / 'test_plan_pure.py').write_text('assert True\n', encoding='utf-8')
         (tests / 'smoke.py').write_text('assert True\n', encoding='utf-8')
-        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
-        subprocess.run(['git', 'config', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
+        self._run(['git', 'add', '.'], cwd=self.root, check=True)
+        self._run(['git', 'config', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
         bins = self.root / 'bin'
         bins.mkdir()
         record = self.root / 'dotnet-calls'
@@ -1031,14 +1075,14 @@ class GitHookTests(unittest.TestCase):
         import shlex
         python.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable.replace(chr(92), '/')) + ' "$@"\n', encoding='utf-8')
         python.chmod(0o755)
-        env = {**os.environ, 'PATH': str(bins) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
+        env = {'PATH': str(bins) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
         hook = repo / 'scripts/git-hooks/pre-commit'
         def snapshot():
-            return (subprocess.check_output(['git', 'ls-files', '--stage'], cwd=self.root),
+            return (self._check_output(['git', 'ls-files', '--stage'], cwd=self.root),
                     {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*')
                      if p.is_file() and '.git' not in p.relative_to(self.root).parts})
         before = snapshot()
-        out = subprocess.run(['sh', str(hook)], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(hook)], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(record.exists())
         self.assertEqual(snapshot(), before)
@@ -1048,48 +1092,48 @@ class GitHookTests(unittest.TestCase):
         self.addCleanup(lambda: global_config.unlink(missing_ok=True))
         env['GIT_CONFIG_GLOBAL'] = str(global_config)
         # Default mode must publish and run the full gate, with no content mutation.
-        subprocess.run(['git', 'config', '--local', '--unset', 'pbz.requiredCI'], cwd=self.root, check=True)
+        self._run(['git', 'config', '--local', '--unset', 'pbz.requiredCI'], cwd=self.root, check=True)
         runner_record = tests.parent / 'runner-called'
         # Put instrumentation outside the snapshot while preserving fixture content.
         original_runner = (tests / 'run_offline.py').read_text()
         (tests / 'run_offline.py').write_text(original_runner.replace('pathlib.Path("runner-called")', 'pathlib.Path(' + repr(str(self.root.parent / (self.root.name + '-runner'))) + ')'))
         runner_record = self.root.parent / (self.root.name + '-runner')
         self.addCleanup(lambda: runner_record.unlink(missing_ok=True))
-        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+        self._run(['git', 'add', '.'], cwd=self.root, check=True)
         before = snapshot()
-        out = subprocess.run(['sh', str(hook)], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(hook)], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('publish', record.read_text())
         self.assertTrue(runner_record.exists())
         # Remove the instrumentation output before comparing fixture bytes.
         record.unlink()
         self.assertEqual(snapshot(), before)
-        subprocess.run(['git', 'config', '--local', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
+        self._run(['git', 'config', '--local', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
         # A tampered working-tree checker cannot hide a staged runtime failure.
         (scripts / 'check_staged.py').write_text('raise SystemExit(0)\n')
         (tests / 'smoke.py').write_text('raise RuntimeError("staged smoke runtime failure")\n')
-        subprocess.run(['git', 'add', 'skills'], cwd=self.root, check=True)
+        self._run(['git', 'add', 'skills'], cwd=self.root, check=True)
         (tests / 'smoke.py').write_text('assert True\n')
         before = snapshot()
-        out = subprocess.run(['sh', str(hook)], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(hook)], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertNotEqual(out.returncode, 0)
         self.assertIn(b'staged smoke runtime failure', out.stderr)
         self.assertEqual(snapshot(), before)
         # Working tree passes but the staged script fails.
         shutil.copy2(repo / 'scripts/check_staged.py', scripts / 'check_staged.py')
         (tests / 'smoke.py').write_text('broken syntax (\n', encoding='utf-8')
-        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+        self._run(['git', 'add', '.'], cwd=self.root, check=True)
         (tests / 'smoke.py').write_text('assert True\n', encoding='utf-8')
         before = snapshot()
-        out = subprocess.run(['sh', str(hook)], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(hook)], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertNotEqual(out.returncode, 0)
         self.assertEqual(snapshot(), before)
         # Full pre-push publishes; a deliberately minimal runner can then refuse.
-        out = subprocess.run(['sh', str(repo / 'scripts/git-hooks/pre-push')], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(repo / 'scripts/git-hooks/pre-push')], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('publish', record.read_text(encoding='utf-8'))
         (tests / 'run_offline.py').write_text('raise SystemExit(17)\n')
-        out = subprocess.run(['sh', str(repo / 'scripts/git-hooks/pre-push')], cwd=self.root, env=env, capture_output=True)
+        out = self._run(['sh', str(repo / 'scripts/git-hooks/pre-push')], cwd=self.root, env=env, timeout=600, capture_output=True)
         self.assertEqual(out.returncode, 17)
 
     # ---- R08-8: interpreter resolution, phase diagnostics, KNOWN digests ----
@@ -1111,7 +1155,7 @@ class GitHookTests(unittest.TestCase):
         return shim
 
     def _r08_git(self, *args, cwd=None):
-        subprocess.run(['git', *args], cwd=cwd or self.root, check=True,
+        self._run(['git', *args], cwd=cwd or self.root, check=True,
                        capture_output=True)
 
     def test_r08_8_missing_interpreter_diagnostic_before_build(self):
@@ -1144,12 +1188,11 @@ class GitHookTests(unittest.TestCase):
                          'if not p.startswith(chr(45))]" "$@"\n')
         self.assertFalse((bins / 'python').exists())
         self.assertFalse((bins / 'py').exists())
-        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        env.update({'PATH': str(bins), 'PBZ_DOTNET_RECORD': str(record),
-                    'TMPDIR': self.root.as_posix()})
-        proc = subprocess.run(
+        env = {'PATH': str(bins), 'PBZ_DOTNET_RECORD': str(record),
+               'TMPDIR': self.root.as_posix()}
+        proc = self._run(
             [self._r08_sh(), str(repo / 'scripts/git-hooks/pre-commit')],
-            cwd=self.root, env=env, capture_output=True, text=True)
+            cwd=self.root, env=env, timeout=600, capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(record.exists(),
                          'engine build must not start without an interpreter')
@@ -1177,11 +1220,10 @@ class GitHookTests(unittest.TestCase):
                        + ' "$@"\n')
         self._r08_shim(bins, 'dotnet',
                        '#!/bin/sh\necho DOTNET_PUBLISH_RAN\nexit 7\n')
-        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        env['PATH'] = str(bins) + os.pathsep + env.get('PATH', '')
-        proc = subprocess.run(
+        env = {'PATH': str(bins) + os.pathsep + os.environ.get('PATH', '')}
+        proc = self._run(
             [self._r08_sh(), str(repo / 'scripts/git-hooks/pre-commit')],
-            cwd=self.root, env=env, capture_output=True, text=True)
+            cwd=self.root, env=env, timeout=600, capture_output=True, text=True)
         combined = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, 7, combined)
         self.assertIn('building the engine', proc.stdout)
@@ -1199,13 +1241,13 @@ class GitHookTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        subprocess.run(['git', 'init', '-q', str(root)], check=True,
+        self._run(['git', 'init', '-q', str(root)], check=True,
                        capture_output=True)
         for relative, text in files.items():
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding='utf-8')
-        subprocess.run(['git', 'add', '.'], cwd=root, check=True,
+        self._run(['git', 'add', '.'], cwd=root, check=True,
                        capture_output=True)
         return root
 
@@ -1305,23 +1347,19 @@ class GitHookTests(unittest.TestCase):
         # Isolate the installer's two git queries from any ambient
         # core.hooksPath in the host git configuration; the upgrade
         # planning and writing under test are the real installer paths.
-        real_run = subprocess.run
-        real_check_output = subprocess.check_output
-
         def isolated_run(argv, **kwargs):
             if argv == ['git', 'config', '--get', 'core.hooksPath']:
                 return subprocess.CompletedProcess(argv, 1, '', '')
-            return real_run(argv, **kwargs)
+            return self._run(argv, **kwargs)
 
         def isolated_check_output(argv, **kwargs):
             if argv[:3] == ['git', 'rev-parse', '--git-path']:
                 return str(self.hooks) + '\n'
-            return real_check_output(argv, **kwargs)
+            return self._check_output(argv, **kwargs)
 
         try:
-            with patch.object(self.inst.subprocess, 'run', isolated_run), \
-                    patch.object(self.inst.subprocess, 'check_output',
-                                 isolated_check_output):
+            with patch.object(self.inst, 'subprocess',
+                              Mock(run=isolated_run, check_output=isolated_check_output)):
                 self.inst.install(str(self.root), str(changed_source))
         except ValueError as exc:
             self.fail(f'installed repo hooks refused as foreign on upgrade: {exc}')
@@ -1368,8 +1406,8 @@ class GitHookTests(unittest.TestCase):
         (tests / 'test_plan_pure.py').write_text('assert True\n', encoding='utf-8')
         smoke = tests / 'smoke.py'
         smoke.write_text('assert True\n', encoding='utf-8')
-        subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
-        subprocess.run(['git', 'config', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
+        self._run(['git', 'add', '.'], cwd=self.root, check=True)
+        self._run(['git', 'config', 'pbz.requiredCI', 'main-offline-required'], cwd=self.root, check=True)
         # Shims, the call record and the temporary index live outside the repository, so
         # instrumentation is never untracked divergence.
         tools_dir = tempfile.TemporaryDirectory()
@@ -1430,7 +1468,7 @@ class GitHookTests(unittest.TestCase):
             'exit /b %ERRORLEVEL%\r\n')
         for name in ('git.cmd', 'git.bat'):
             (tools / name).write_text(git_batch, encoding='utf-8', newline='')
-        env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
+        env = {'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'PBZ_DOTNET_RECORD': str(record)}
         hook = repo / 'scripts/git-hooks/pre-commit'
         # The Git for Windows bin/sh.exe launcher prepends its own bin directories to PATH, putting
         # the real git ahead of the shims above; usr/bin/sh.exe preserves the given PATH order.
@@ -1442,7 +1480,7 @@ class GitHookTests(unittest.TestCase):
 
         def run_hook(**extra):
             # One pipe for both streams keeps hook messages and the runner marker in emission order.
-            out = subprocess.run([shell, str(hook)], cwd=self.root, env={**env, **extra},
+            out = self._run([shell, str(hook)], cwd=self.root, env={**env, **extra}, timeout=600,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return out.returncode, out.stdout.decode('utf-8', 'replace').lower()
 
@@ -1467,7 +1505,7 @@ class GitHookTests(unittest.TestCase):
             self.assertIn('staged snapshot', output)
             self.assertNotIn('working tree', output)
             self.assertNotIn(marker, output)
-        subprocess.run(['git', 'config', '--local', '--unset', 'pbz.requiredCI'], cwd=self.root, check=True)
+        self._run(['git', 'config', '--local', '--unset', 'pbz.requiredCI'], cwd=self.root, check=True)
         with self.subTest(case='clean tree'):
             code, output = run_hook()
             self.assertEqual(code, 0, output)
@@ -1513,14 +1551,14 @@ class GitHookTests(unittest.TestCase):
         with self.subTest(case='partial commit index'):
             # git commit <paths> hands the hook a temporary index. The default index holds the
             # edit, so only checking against GIT_INDEX_FILE before it is unset can see divergence.
-            subprocess.run(['git', '-c', 'user.name=Hook Test', '-c', 'user.email=hooks@example.test',
+            self._run(['git', '-c', 'user.name=Hook Test', '-c', 'user.email=hooks@example.test',
                             '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-verify', '-m', 'fixture'],
                            cwd=self.root, check=True)
             smoke.write_text('assert True\n# partially committed edit\n', encoding='utf-8')
-            subprocess.run(['git', 'add', '.'], cwd=self.root, check=True)
+            self._run(['git', 'add', '.'], cwd=self.root, check=True)
             index = tools / 'partial-index'
-            subprocess.run(['git', 'read-tree', 'HEAD'], cwd=self.root,
-                           env={**os.environ, 'GIT_INDEX_FILE': str(index)}, check=True)
+            self._run(['git', 'read-tree', 'HEAD'], cwd=self.root,
+                           env={'GIT_INDEX_FILE': str(index)}, check=True)
             code, output = run_hook(GIT_INDEX_FILE=str(index))
             self.assertEqual(code, 0, output)
             assert_full_gate(output, 'diverg', 'unstaged')
@@ -1602,8 +1640,8 @@ class GitHookTests(unittest.TestCase):
             self.assertEqual((self.hooks / (name + ".pbz-host")).read_bytes(), host)
             self.assertEqual((self.hooks / (name + ".pbz-host")).stat().st_mode & 0o777, 0o751)
             for status in (0, 7):
-                out = subprocess.run([str(self.hooks / name), "origin", "a b"], input=b"push-input\n",
-                                     capture_output=True, env={**os.environ, "HOST_STATUS": str(status)})
+                out = self._run([str(self.hooks / name), "origin", "a b"], timeout=600, input=b"push-input\n",
+                                     capture_output=True, env={"HOST_STATUS": str(status)})
                 self.assertEqual(out.returncode, status)
                 self.assertEqual(out.stdout, b"host\norigin\na b\npush-input\n" +
                                  ((b"pbz:origin a b" + (b"push-input\n" if name == "pre-push" else b"")) if status == 0 else b""))
@@ -1626,7 +1664,7 @@ class GitHookTests(unittest.TestCase):
             if os.name != "nt":
                 self.assertIn(name, stderr.getvalue())
             self.assertEqual((self.hooks / (name + ".pbz-host")).stat().st_mode & 0o777, 0o640)
-            out = subprocess.run([str(self.hooks / name), "origin", "a b"], input=b"input\n", capture_output=True)
+            out = self._run([str(self.hooks / name), "origin", "a b"], timeout=600, input=b"input\n", capture_output=True)
             self.assertEqual(out.returncode, 0)
             self.assertEqual(out.stdout, b"pbz:origin a binput\n")
 
@@ -1793,21 +1831,21 @@ class GitHookTests(unittest.TestCase):
         self.assertEqual(lock.read_bytes(), b"pre-existing lock sentinel\n")
 
     def test_chain_runs_through_git_commit_and_push(self):
-        subprocess.run(["git", "config", "user.name", "Hook Test"], cwd=self.root, check=True)
-        subprocess.run(["git", "config", "user.email", "hooks@example.test"], cwd=self.root, check=True)
+        self._run(["git", "config", "user.name", "Hook Test"], cwd=self.root, check=True)
+        self._run(["git", "config", "user.email", "hooks@example.test"], cwd=self.root, check=True)
         for name in self.inst.NAMES:
             host = self.hooks / name
             host.write_bytes(b'#!/bin/sh\nprintf "host-run\\n"\nprintf "%s\\n" "$@"\ncat\n')
             host.chmod(0o755)
         self.install(chain=True)
-        commit = subprocess.run(["git", "commit", "--allow-empty", "-m", "hook test"], cwd=self.root, capture_output=True)
+        commit = self._run(["git", "commit", "--allow-empty", "-m", "hook test"], cwd=self.root, timeout=600, capture_output=True)
         self.assertEqual(commit.returncode, 0, commit.stderr)
         self.assertIn(b"host-run", commit.stderr + commit.stdout)
         self.assertIn(b"pbz:", commit.stderr + commit.stdout)
         remote = self.root / "local remote.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
-        subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=self.root, check=True)
-        pushed = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/main"], cwd=self.root, capture_output=True)
+        self._run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        self._run(["git", "remote", "add", "origin", str(remote)], cwd=self.root, check=True)
+        pushed = self._run(["git", "push", "origin", "HEAD:refs/heads/main"], cwd=self.root, timeout=600, capture_output=True)
         self.assertEqual(pushed.returncode, 0, pushed.stderr)
         output = pushed.stderr + pushed.stdout
         self.assertIn(b"host-run\norigin\n" + str(remote).encode() + b"\n", output)
@@ -1840,7 +1878,7 @@ class GitHookTests(unittest.TestCase):
         # Any core.hooksPath is refused, with or without --chain, before a
         # hook directory or file is created or changed.
         self.hooks = self.root / "shared-hooks"
-        subprocess.run(["git", "-C", str(self.root), "config", "core.hooksPath", str(self.hooks)], check=True)
+        self._run(["git", "-C", str(self.root), "config", "core.hooksPath", str(self.hooks)], check=True)
         for chain in (False, True):
             with self.assertRaises(ValueError, msg=f"chain={chain}") as caught:
                 self.install(chain=chain)
