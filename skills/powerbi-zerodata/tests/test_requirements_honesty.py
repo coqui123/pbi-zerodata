@@ -144,6 +144,7 @@ class RequirementsHonestyTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BAD_REQUEST")
             self.assertEqual(caught.exception.detail, "invalid registered acceptance checks")
             self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(self.store, before)
         self.assertEqual(self.store, before)
         path = os.path.join(self.tmp.name, "bad-checks.json")
         with open(path, "w", encoding="utf-8") as handle:
@@ -205,6 +206,7 @@ class RequirementsHonestyTests(unittest.TestCase):
                     requirements.verify(self.ws, self.project, "R1")
             self.assertEqual(caught.exception.code, "BAD_REQUEST")
             self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(self._ledger_text(), before)
         self.assertEqual(self._ledger_text(), before)
 
     def test_missing_sync_blocks_before_checks(self):
