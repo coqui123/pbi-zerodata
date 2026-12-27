@@ -381,6 +381,7 @@ def check_lint_short_substring(check):
         ('SEARCH("ab")', 0),
         ('FIND("ab")', 0),
         ('SEARCH("ab", col', 0),
+        ('CONTAINSSTRING("a" IN {"a", "b"}, "ab")', 2),
     ]
     for expression, length in cases:
         model = tmdl.load_model("", {"tables/Sample.tmdl": f"table Sample\n\tmeasure M = {expression}\n"})
