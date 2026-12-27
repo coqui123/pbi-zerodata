@@ -309,6 +309,29 @@ class GuardTreeOperations(unittest.TestCase):
             "Remove-Item -Recurse " + os.path.join(os.path.dirname(root), "workspace-old."), root))
         self.assertEqual(guard.check_shell("Remove-Item -Recurse sub\\pkg~1", root), "policy")
 
+    def test_existing_short_prefix_resets_before_each_shell_check(self):
+        import ctypes
+
+        def get_short_path(_path, buffer, _size):
+            buffer.value = os.path.join(self.root, "LONGNA~1")
+            return len(buffer.value)
+
+        calls = mock.Mock()
+        calls.check_shell.side_effect = [None, None, "policy"]
+        windows_api = mock.Mock()
+        windows_api.kernel32.GetShortPathNameW.side_effect = get_short_path
+        with (
+            mock.patch.object(ctypes, "windll", windows_api, create=True),
+            mock.patch.object(guard, "_reset", calls.reset, create=True),
+            mock.patch.object(guard, "check_shell", calls.check_shell),
+        ):
+            self.test_existing_short_prefix_is_not_a_policy_name()
+
+        self.assertEqual(
+            [call[0] for call in calls.mock_calls],
+            ["reset", "check_shell"] * 3,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
