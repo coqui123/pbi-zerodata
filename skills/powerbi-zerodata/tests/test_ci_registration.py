@@ -29886,6 +29886,53 @@ class PkgT243R034Tests(unittest.TestCase):
         self.assertEqual(totals['tom']['calls'], 1)
 
 
+class PkgT243R035Tests(unittest.TestCase):
+    def setUp(self):
+        pbz = types.ModuleType('pbz')
+        pbz.desktop = types.ModuleType('pbz.desktop')
+        pbz.desktop.processes = lambda: 'discovered'
+        pbz.validate = types.ModuleType('pbz.validate')
+        pbz.validate.engine_call = lambda verb, request=None: (verb, request)
+        self.validate = pbz.validate
+        self.enterContext(patch.dict(sys.modules, pbz=pbz))
+        self.enterContext(patch('ci_timing.atexit.register'))
+
+    def test_keyword_tmdl_validate_is_counted(self):
+        totals = instrument()
+        request = {'fixture': True}
+
+        self.assertEqual(self.validate.engine_call(verb='tmdl-validate', request=request),
+                         ('tmdl-validate', request))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_keyword_other_is_not_counted(self):
+        totals = instrument()
+
+        self.assertEqual(self.validate.engine_call(verb='other'), ('other', None))
+        self.assertEqual(totals['tom']['calls'], 0)
+
+    def test_positional_verbs_keep_their_classification(self):
+        totals = instrument()
+
+        self.assertEqual(self.validate.engine_call('other'), ('other', None))
+        self.assertEqual(totals['tom']['calls'], 0)
+        self.assertEqual(self.validate.engine_call('tmdl-validate'), ('tmdl-validate', None))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_measured_passes_args_and_kwargs_to_predicate(self):
+        totals = {}
+
+        def accept(args, kwargs):
+            self.assertEqual(args, ('fixture',))
+            self.assertEqual(kwargs, {'request': True})
+            return True
+
+        call = measured(self.validate.engine_call, 'tom', totals, accept)
+
+        self.assertEqual(call('fixture', request=True), ('fixture', True))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
