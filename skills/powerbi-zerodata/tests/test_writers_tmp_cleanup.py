@@ -176,8 +176,12 @@ class WriterTmpCleanupTests(unittest.TestCase):
             return real_open(path, *args, **kwargs)
 
         with patch("builtins.open", watch):
-            for op in (("write", self.path), ("write", self.path, 1), ("write_bytes", self.path, "x"),
-                       ("delete", self.path, "extra"), ("nope", self.path)):
+            for label, op in (("write-missing-data", ("write", self.path)),
+                              ("write-int-data", ("write", self.path, 1)),
+                              ("write-bytes-str", ("write_bytes", self.path, "x")),
+                              ("delete-extra", ("delete", self.path, "extra")),
+                              ("unknown-op", ("nope", self.path))):
+              with self.subTest(op=label):
                 with self.assertRaises(PbzError) as caught:
                     commit_bytes([op], root=self.tmp.name)
                 self.assertEqual(caught.exception.code, "BAD_REQUEST")
