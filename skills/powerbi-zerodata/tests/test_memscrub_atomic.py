@@ -37,15 +37,39 @@ def _hardlink(tc, src, dst):
         raise
 
 
-def _count_reads(handle, reads):
-    real_read = handle.read
+class _ReadCountingHandle:
+    def __init__(self, handle, reads):
+        self.handle = handle
+        self.reads = reads
 
-    def counting(*args, **kwargs):
-        reads["n"] += 1
-        return real_read(*args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self.handle, name)
 
-    handle.read = counting
-    return handle
+    def __enter__(self):
+        self.handle.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self.handle.__exit__(*exc)
+
+    def read(self, *args, **kwargs):
+        self.reads["n"] += 1
+        return self.handle.read(*args, **kwargs)
+
+    def readinto(self, *args, **kwargs):
+        self.reads["n"] += 1
+        return self.handle.readinto(*args, **kwargs)
+
+    def readline(self, *args, **kwargs):
+        self.reads["n"] += 1
+        return self.handle.readline(*args, **kwargs)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.reads["n"] += 1
+        return next(self.handle)
 
 
 def isolation_problems(out):
@@ -303,14 +327,17 @@ class MemscrubAtomicTests(unittest.TestCase):
         private = os.path.join(self.ws.private, "secret.md")
         with open(private, "wb") as f:
             f.write(b"CANARY-PRIVATE")
-        original = open(self.a, "rb").read()
+        with open(self.a, "rb") as handle:
+            original = handle.read()
         real_open = open
 
         def run_kind(kind: str) -> None:
             done = {"n": 0}
             reads = {"n": 0}
+            swapped_link = None
 
             def watch(path, *args, **kwargs):
+                nonlocal swapped_link
                 mode = args[0] if args else kwargs.get("mode", "r")
                 if not done["n"] and os.path.abspath(str(path)) == os.path.abspath(self.a) and "rb" in str(mode):
                     done["n"] = 1
@@ -324,31 +351,41 @@ class MemscrubAtomicTests(unittest.TestCase):
                         with real_open(path, "wb") as restored:
                             restored.write(original)
                         raise
-                    return _count_reads(real_open(path, "rb"), reads)
+                    swapped_link = os.lstat(path)
+                    return _ReadCountingHandle(real_open(path, "rb"), reads)
                 return real_open(path, *args, **kwargs)
 
-            before_private = open(private, "rb").read()
+            with open(private, "rb") as handle:
+                before_private = handle.read()
             try:
-                with patch("builtins.open", watch):
-                    with self.assertRaises(PbzError) as caught:
-                        memscrub.run(self.ws, None, self.notes, apply=True, human=True)
-            except OSError:
-                if kind == "symlink":
-                    self.skipTest("file symlink is unavailable")
-                raise
+                try:
+                    with patch("builtins.open", watch):
+                        with self.assertRaises(PbzError) as caught:
+                            memscrub.run(self.ws, None, self.notes, apply=True, human=True)
+                except OSError:
+                    if kind == "symlink":
+                        self.skipTest("file symlink is unavailable")
+                    raise
+
+                self.assertTrue(done["n"])
+                self.assertEqual(reads["n"], 0)
+                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+                self.assertNotIn("CANARY-PRIVATE", str(caught.exception))
+                self.assertTrue(os.path.samestat(os.lstat(self.a), swapped_link))
+                self.assertEqual(os.path.islink(self.a), kind == "symlink")
+                self.assertTrue(os.path.samefile(self.a, private))
+                self.assertFalse(os.path.lexists(os.path.join(self.ws.private, "memory-backup")))
+                with open(private, "rb") as handle:
+                    self.assertEqual(handle.read(), before_private)
+                with open(self.b, "rb") as handle:
+                    self.assertEqual(handle.read(), b"spent 1000 hours\n")
             finally:
                 if os.path.lexists(self.a):
                     os.remove(self.a)
                 with real_open(self.a, "wb") as restored:
                     restored.write(original)
-            self.assertTrue(done["n"])
-            self.assertEqual(reads["n"], 0)
-            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-            self.assertNotIn("CANARY-PRIVATE", str(caught.exception))
-            self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
-            self.assertEqual(open(private, "rb").read(), before_private)
-            self.assertEqual(open(self.a, "rb").read(), original)
-            self.assertEqual(open(self.b, "rb").read(), b"spent 1000 hours\n")
+            with open(self.a, "rb") as handle:
+                self.assertEqual(handle.read(), original)
 
         run_kind("hardlink")
         run_kind("symlink")
@@ -359,12 +396,14 @@ class MemscrubAtomicTests(unittest.TestCase):
         with open(path, "wb") as handle:
             handle.write(content)
 
-        for operation in ("readinto", "readline", "iteration"):
+        for operation in ("read", "readinto", "readline", "iteration"):
             with self.subTest(operation=operation):
                 reads = {"n": 0}
                 with open(path, "rb") as handle:
-                    guarded = _count_reads(handle, reads)
-                    if operation == "readinto":
+                    guarded = _ReadCountingHandle(handle, reads)
+                    if operation == "read":
+                        self.assertEqual(guarded.read(), content)
+                    elif operation == "readinto":
                         buffer = bytearray(len(content))
                         self.assertEqual(guarded.readinto(buffer), len(content))
                         self.assertEqual(buffer, content)
