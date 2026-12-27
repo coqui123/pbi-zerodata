@@ -233,7 +233,7 @@ def check_unstated_compat(check):
             check(e.code == "COMPAT_LEVEL" and e.detail == want,
                   f"{fn.__name__}: {e.code} {e.detail} (want COMPAT_LEVEL {want!r})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzmodel-unstated-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzmodel-unstated-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -391,14 +391,14 @@ def main() -> int:
         check(res["result"] == "PUSHED" and not errs and not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])),
               f"push after {label}: {res.get('result')} {errs}")
 
-    tmp = tempfile.mkdtemp(prefix="pbzmodel-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzmodel-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
     mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()
     mdef = os.path.join(project.mirror_model, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
@@ -761,6 +761,8 @@ def main() -> int:
     refused(md.role_ols, ws, project, "Limited", "Orphan", "hidden", code="BAD_REQUEST")
     pushed("ols removal")
 
+    _author_patch.stop()
+    tmp_obj.cleanup()
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1
