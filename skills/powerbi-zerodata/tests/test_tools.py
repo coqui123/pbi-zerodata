@@ -330,7 +330,24 @@ def impact_problems(w):
     return []
 
 
+def check_body_matches():
+    old = [changes.Rec("measure", "Items", name, "Items.tmdl", "", ("measure", name),
+                       props={"formatString": "0"}) for name in ("Old A", "Old B")]
+    new = [changes.Rec("measure", "Items", name, "Items.tmdl", "", ("measure", name),
+                       props={"formatString": "0"}) for name in ("New A", "New B")]
+    compared = changes._compare_model(old, new, None, None)
+    assert {(r["status"], r["name"]) for r in compared} == {
+        ("removed", "Old A"), ("removed", "Old B"), ("added", "New A"), ("added", "New B"),
+    }, compared
+
+    body_pass = [(changes.Rec.body, True)]
+    for left, right in ((old, new), (old, new[:1]), (old[:1], new)):
+        assert changes._match(left, right, body_pass) == ([], left, right)
+    assert changes._match(old[:1], new[:1], body_pass) == ([(old[0], new[0])], [], [])
+
+
 def main() -> int:
+    check_body_matches()
     tmp = tempfile.mkdtemp(prefix="pbztools-")
     root = os.path.join(tmp, "ws")
     build(root)
