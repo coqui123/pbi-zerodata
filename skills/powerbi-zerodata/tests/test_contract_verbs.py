@@ -570,7 +570,11 @@ def _decode_cs_string(raw: str) -> str:
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     enum = set(doc["$defs"]["verb"]["enum"])
     consts = set()
-    for branch in doc.get("$defs", {}).values():
+    referenced = {entry.get("$ref", "").rsplit("/", 1)[-1]
+                  for entry in doc.get("oneOf", []) if isinstance(entry, dict)}
+    for name, branch in doc.get("$defs", {}).items():
+        if name not in referenced:
+            continue
         if isinstance(branch, dict):
             verb = branch.get("properties", {}).get("verb", {})
             if isinstance(verb, dict) and isinstance(verb.get("const"), str):
@@ -1583,6 +1587,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
         problems = _contract_problems(program, schema, contract)
         self.assertIn("schema:check", problems)
         self.assertIn("contract:check", problems)
+        unreferenced = {"$defs": {"verb": {"enum": ["check"]},
+                                  "decoy": {"properties": {"verb": {"const": "check"}}}},
+                        "oneOf": [{"$ref": "#/$defs/verb"}]}
+        self.assertEqual(schema_verbs(unreferenced), ({"check"}, set()))
 
 
 if __name__ == "__main__":
