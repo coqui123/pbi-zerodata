@@ -30209,6 +30209,75 @@ class PkgT243R042Tests(unittest.TestCase):
                     self.assertRegex(stderr, rf'(?=.*job.*\b0\b)(?=.*\b{field}\b)')
 
 
+class PkgT243R072Tests(unittest.TestCase):
+    def test_offline_additions_duplicate_names_both_positions(self):
+        from ci_manifest import validate_inventory_doc
+
+        doc = {'suites': [dict(id=suite_id, argv=['tests/test_fixture.py'])
+                          for suite_id in ('shared', 'other', 'shared')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*suites\[0\])(?=.*suites\[2\])"):
+            validate_inventory_doc(doc, 'offline_additions.json')
+
+    def test_offline_suites_duplicate_names_both_positions(self):
+        from ci_manifest import validate_suites_doc
+
+        rows = [dict(id=suite_id, argv=['tests/test_fixture.py'],
+                     windows=False, engine=False)
+                for suite_id in ('shared', 'other', 'shared')]
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*\brow 0\b)(?=.*\brow 2\b)"):
+            validate_suites_doc(rows)
+
+    def test_posix_test_duplicate_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': ['shared', 'other', 'shared'], 'exceptions': []}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*tests\[0\])(?=.*tests\[2\])"):
+            validate_posix_doc(doc)
+
+    def test_posix_exception_duplicate_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': [], 'exceptions': [
+            dict(id=test_id, owner='CI', rationale='fixture')
+            for test_id in ('shared', 'other', 'shared')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*exceptions\[0\])(?=.*exceptions\[2\])"):
+            validate_posix_doc(doc)
+
+    def test_posix_cross_list_collision_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': ['other', 'shared'], 'exceptions': [
+            dict(id='shared', owner='CI', rationale='fixture')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*tests\[1\])(?=.*exceptions\[0\])"):
+            validate_posix_doc(doc)
+
+    def test_validate_entries_duplicate_names_both_positions(self):
+        from ci_manifest import validate
+
+        entries = [dict(id=suite_id, argv=['tests/test_fixture.py'],
+                        windows=False, engine=False)
+                   for suite_id in ('shared', 'other', 'shared')]
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*\bshared\b)(?=.*\b0\b)(?=.*\b2\b)"):
+            validate(entries)
+
+    def test_offline_suite_id_can_also_be_a_posix_test_id(self):
+        from ci_manifest import validate_inventory_doc, validate_posix_doc, validate_suites_doc
+
+        row = dict(id='shared', argv=['tests/test_fixture.py'])
+        additions = {'suites': [row]}
+        suites = [dict(row, windows=False, engine=False)]
+        posix = {'tests': ['shared'], 'exceptions': []}
+        self.assertEqual(validate_inventory_doc(additions, 'offline_additions.json'), additions)
+        self.assertEqual(validate_suites_doc(suites), suites)
+        self.assertEqual(validate_posix_doc(posix), posix)
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
