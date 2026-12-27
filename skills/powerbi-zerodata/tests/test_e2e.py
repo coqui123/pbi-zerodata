@@ -746,7 +746,7 @@ class Runner:
     def __init__(self, ws: str, private_root: str):
         self.ws = ws
         self.synth_root = os.path.join(os.path.dirname(private_root), "synth")  # keep `pbz synth` inside the temp dir
-        self.env = {**os.environ, "PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root, "PYTHONUTF8": "1"}
+        self.env = {**os.environ, "PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root}
         self.records: list[tuple[str, str, str]] = []  # (kind, verb or "verb:target", text)
         self.log: list[str] = []
 
@@ -754,7 +754,7 @@ class Runner:
         # values / describe record their target, so scan_corpus binds a values list to its column
         verb = f"{args[0]}:{args[1]}" if args[0] in ("values", "describe") and len(args) > 1 else args[0]
         try:
-            p = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.ws, env=self.env,
+            p = subprocess.run([sys.executable, "-I", "-X", "utf8", CLI, *args], cwd=self.ws, env=self.env,
                                capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             out = (e.output or b"").decode("utf-8", errors="replace")
