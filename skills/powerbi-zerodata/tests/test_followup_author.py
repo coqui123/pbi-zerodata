@@ -95,6 +95,18 @@ class FollowupAuthorTests(unittest.TestCase):
                 self.assertFalse(line.rstrip().endswith("="), line)
                 self.assertIn("=>", line)
 
+    def test_expand_escapes_measure_identifiers(self):
+        mdef = self._model("table Sales\n\tmeasure Leaf = 1\n")
+        _write(
+            os.path.join(mdef, "tables", "Other.tmdl"),
+            "table 'O''Brien'\n\tmeasure 'A]B' = [Leaf] + 1\n",
+        )
+        out = expand.run(self.ws, self.project, "A]B")
+        self.assertEqual(
+            out["dax"],
+            "DEFINE\nMEASURE 'Sales'[Leaf] = 1\nMEASURE 'O''Brien'[A]]B] = [Leaf] + 1",
+        )
+
     def test_expand_omits_unresolved_functions_and_stops_on_cycles(self):
         self._model(
             "table Sales\n"
