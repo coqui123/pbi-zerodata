@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import subprocess
+from subprocess import TimeoutExpired
 import sys
 import tempfile
 from pathlib import Path
@@ -99,7 +100,7 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
     try:
         shared = subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=root,
                                 capture_output=True, text=True, timeout=180, env=_git_env())
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, TimeoutExpired) as error:
         raise ValueError(f"core.hooksPath lookup could not run: {error}") from None
     # git config --get exits 1 when the key is unset; any other nonzero exit is a failed lookup.
     if shared.returncode not in (0, 1):
@@ -111,7 +112,7 @@ def install(root: str, source: str, chain: bool = False) -> list[str]:
                          "because they would run in every repository sharing it; unset core.hooksPath to install")
     try:
         git_path = subprocess.check_output(["git", "rev-parse", "--git-path", "hooks"], cwd=root, text=True, timeout=180, env=_git_env()).strip()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+    except (subprocess.CalledProcessError, TimeoutExpired, OSError) as error:
         raise ValueError(f"could not resolve the git hooks directory: {error}") from None
     hooks = Path(git_path if os.path.isabs(git_path) else os.path.join(root, git_path))
     sources = {name: (Path(source) / name).read_bytes() for name in NAMES}
@@ -244,7 +245,7 @@ def main() -> int:
             result = subprocess.run(["git", "config", "--local", "pbz.requiredCI", "main-offline-required"],
                                     cwd=ROOT, capture_output=True, text=True, timeout=180, env=_git_env())
             recorded, detail = result.returncode == 0, result.stderr.strip()
-        except (OSError, subprocess.TimeoutExpired) as error:
+        except (OSError, TimeoutExpired) as error:
             recorded, detail = False, str(error)
         if not recorded:
             print("hooks installed, but recording the required-CI attestation failed"
