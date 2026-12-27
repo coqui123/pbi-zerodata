@@ -2408,6 +2408,17 @@ with ExitStack() as stack:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
 
+    def test_start_public_child_registers_cleanup(self):
+        with patch.object(subprocess, "Popen") as popen:
+            child = popen.return_value
+            child.poll.return_value = 0
+            self._start_public_child("save", "hold-at-engine")
+
+        self.assertTrue(
+            any(cleanup == (self._stop_child, (child,), {}) for cleanup in self._cleanups),
+            "_start_public_child returned without registering _stop_child for the spawned child",
+        )
+
     def _child_signal(self, child):
         from queue import Empty, Queue
         from threading import Thread
