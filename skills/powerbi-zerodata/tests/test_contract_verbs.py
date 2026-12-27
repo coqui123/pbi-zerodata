@@ -1558,5 +1558,23 @@ class E18_5ContractConsolidationTests(unittest.TestCase):
         ], "contract tail pointer")
 
 
+
+class OracleDecoyProbeTests(unittest.TestCase):
+    """T39-15 red probe: decoy verb consts and heading mentions earn no credit."""
+
+    def test_decoy_const_and_heading_mention_are_not_credited(self):
+        schema = {"$defs": {"verb": {"enum": ["probe", "health", "synth-query", "deps", "check"]},
+                            "unrelated": {"properties": {"verb": {"const": "check"}}}}}
+        contract = "### `probe`\n### `health`\n### `synth-query`\n### `deps`\n### Notes about `check` later\n"
+        program = (
+            "static JsonObject Dispatch(string verb) => verb switch {"
+            ' "probe" => P(), "health" => H(), "synth-query" => S(),'
+            ' "deps" => D(), "check" => C(), _ => throw new Exception() };'
+            " static readonly JsonSerializerOptions Out = new();")
+        problems = _contract_problems(program, schema, contract)
+        self.assertIn("schema:check", problems)
+        self.assertIn("contract:check", problems)
+
+
 if __name__ == "__main__":
     unittest.main()
