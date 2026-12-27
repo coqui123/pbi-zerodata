@@ -441,7 +441,7 @@ def check_archive_budget(ws, project, root, keep, check):
 
 
 def run(audit, check) -> None:
-    tmp = tempfile.mkdtemp(prefix="pbzcons-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzcons-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)

@@ -77,7 +77,7 @@ def main() -> int:
         check(not changed, f"refused {fn.__name__} {args[2:]} {kw} changed files: {changed}")
         check(page_order() == order, f"refused {fn.__name__} {args[2:]} {kw} changed the page order")
 
-    tmp = tempfile.mkdtemp(prefix="pbzcomp-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzcomp-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
