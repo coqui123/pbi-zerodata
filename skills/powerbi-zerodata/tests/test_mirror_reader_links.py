@@ -1557,23 +1557,30 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertNotIn("PBZ_CANARY_LINK", str(caught.exception))
 
     def test_toctou_swap_refused(self):
+        from unittest.mock import patch
         from pbz import common
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "page.json")
+            replacement = os.path.join(tmp, "replacement.json")
+            held = os.path.join(tmp, "page.held")
             with open(path, "wb") as handle:
                 handle.write(b'{"id":"p"}')
+            with open(replacement, "wb") as handle:
+                handle.write(b"PBZ_CANARY_SWAP")
+            original_inode = os.stat(path).st_ino
+            self.assertNotEqual(original_inode, os.stat(replacement).st_ino)
+            swapped = False
 
-            def swap(_path):
-                os.remove(_path)
-                with open(_path, "wb") as handle:
-                    handle.write(b"PBZ_CANARY_SWAP")
+            def swap(checked_path):
+                nonlocal swapped
+                os.rename(checked_path, held)
+                os.rename(replacement, checked_path)
+                swapped = True
 
-            common._read_checked_hook = swap
-            try:
+            with patch.object(common, "_read_checked_hook", swap):
                 with self.assertRaises(PbzError) as caught:
                     open_mirror_file_readonly(path, mirror_root=tmp)
-            finally:
-                common._read_checked_hook = None
+            self.assertTrue(swapped, "swap hook did not complete")
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
             self.assertNotIn("PBZ_CANARY_SWAP", str(caught.exception))
 
@@ -2578,7 +2585,10 @@ class UnrootedLoadCallMatcherTests(unittest.TestCase):
 
 class CurrentMirrorCollectionTests(unittest.TestCase):
     def setUp(self):
-        sys.path.insert(0, os.path.dirname(__file__))
+        from unittest.mock import patch
+        path_patch = patch.object(sys, "path", [os.path.dirname(__file__), *sys.path])
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
         import test_parity
         from pbz import common, mirror
         self.tmp = tempfile.TemporaryDirectory()
