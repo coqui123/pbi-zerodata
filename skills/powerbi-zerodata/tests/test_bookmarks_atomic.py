@@ -16,7 +16,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import bookmarks, common  # noqa: E402
+from pbz import bookmarks, cli, common  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 ROLLBACK_REGISTRY = []
@@ -119,6 +119,22 @@ class BookmarkAtomicTests(unittest.TestCase):
 
     def test_add_second_write_persistent_failure_rolls_back(self):
         self._add_second_write_failure(persistent=True)
+
+    def test_add_empty_only_refuses_before_writing(self):
+        ws, project = self._project(meta=None)
+        before = _bytes(ws.mirror)
+        with self.assertRaises(PbzError) as caught:
+            bookmarks.add(ws, project, "Shown", "Page", only=[])
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+        self.assertEqual(
+            caught.exception.detail,
+            "only must name at least one visual; omit only to apply the bookmark to all visuals",
+        )
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_cli_omitted_only_is_none(self):
+        args = cli.argument_parser().parse_args(["bookmark", "add", "Shown", "--page", "Page"])
+        self.assertIsNone(args.only)
 
     def test_remove_meta_failure_restores_bookmark(self):
         ws, project = self._project(meta=None)
@@ -275,6 +291,28 @@ class BookmarkResolutionTests(unittest.TestCase):
         ws, project = self._project(two_visuals=True)
         self.assertEqual(bookmarks.add(ws, project, "BmA", "Page", hide=["1"])["hidden"], ["2"])
         self.assertEqual(bookmarks.add(ws, project, "BmB", "Page", hide=["v1"])["hidden"], ["v1"])
+
+    def test_hide_or_show_outside_only_refuses_before_writing(self):
+        for option in ("hide", "show"):
+            with self.subTest(option=option):
+                ws, project = self._project(two_visuals=True)
+                before = _bytes(ws.mirror)
+                with self.assertRaises(PbzError) as caught:
+                    bookmarks.add(ws, project, "Bm", "Page", only=["2"], **{option: ["v1"]})
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertIn("v1", caught.exception.detail)
+                self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_hide_with_unrestricted_or_matching_scope(self):
+        ws, project = self._project(two_visuals=True)
+        for name, only, expected in (("All", None, {"2", "v1"}), ("Scoped", ["v1"], {"v1"})):
+            with self.subTest(only=only):
+                out = bookmarks.add(ws, project, name, "Page", hide=["v1"], only=only)
+                self.assertEqual(out["hidden"], ["v1"])
+                path = Path(ws.mirror, out["files"][0])
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(set(data["explorationState"]["sections"]["p1"]["visualContainers"]), expected)
+                self.assertEqual(data["options"].get("targetVisualNames"), only)
 
     def test_find_id_beats_display_name(self):
         _ws, project = self._project(bookmark_files={"BookmarkAAA": "BookmarkBBB", "BookmarkBBB": "Other"})
