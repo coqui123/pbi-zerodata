@@ -1830,6 +1830,54 @@ class GitHookTests(unittest.TestCase):
             self.assertEqual(state(), before)
 
 
+class HarnessHonestyClassTests(unittest.TestCase):
+    def test_inherited_git_state_bounded_and_continuation(self):
+        calls = []
+
+        def record(real_call):
+            def spy(argv, *args, **kwargs):
+                env = kwargs.get("env")
+                calls.append((tuple(argv), kwargs.get("timeout"), None if env is None else dict(env)))
+                return real_call(argv, *args, **kwargs)
+            return spy
+
+        def run_hook_test(name):
+            stream = io.StringIO()
+            result = unittest.TextTestRunner(stream=stream).run(GitHookTests(name))
+            self.assertTrue(result.wasSuccessful(), stream.getvalue())
+
+        with tempfile.TemporaryDirectory() as directory:
+            sentinels = {
+                "GIT_INDEX_FILE": (Path(directory) / "index", b"synthetic index sentinel\n"),
+                "GIT_CONFIG_GLOBAL": (Path(directory) / "config", b"# synthetic config sentinel\n"),
+            }
+            inherited = {key: str(path) for key, (path, _) in sentinels.items()}
+            for path, content in sentinels.values():
+                path.write_bytes(content)
+
+            with patch.dict(os.environ, inherited), patch.object(
+                subprocess, "run", side_effect=record(subprocess.run)
+            ), patch.object(
+                subprocess, "check_output", side_effect=record(subprocess.check_output)
+            ):
+                run_hook_test("test_split_hooks_behavior_and_staged_content")
+                for argv, timeout, env in calls:
+                    if Path(argv[0]).name not in {"git", "sh", "pre-commit", "pre-push"}:
+                        continue
+                    self.assertTrue(timeout is not None and timeout > 0,
+                                    f"{argv!r} must have a positive timeout")
+                    effective_env = os.environ if env is None else env
+                    for key, value in inherited.items():
+                        self.assertNotEqual(effective_env.get(key), value,
+                                            f"{argv!r} inherited {key}")
+                for path, content in sentinels.values():
+                    self.assertEqual(path.read_bytes(), content)
+
+                run_hook_test("test_preflight_second_foreign_hook")
+                for path, content in sentinels.values():
+                    self.assertEqual(path.read_bytes(), content)
+
+
 def load_catalog():
     spec = importlib.util.spec_from_file_location(
         'pbz_catalog', os.path.join(SKILL, 'install', 'build_visual_catalog.py'))
