@@ -1951,6 +1951,10 @@ class HarnessHonestyClassTests(unittest.TestCase):
                                             f"{argv!r} must have a positive timeout")
                             effective_env = os.environ if env is None else env
                             for key, value in inherited.items():
+                                if key == "GIT_CONFIG_GLOBAL" and argv in (
+                                        ("git", "config", "--get", "core.hooksPath"),
+                                        ("git", "rev-parse", "--git-path", "hooks")):
+                                    continue  # installer reads user git config
                                 self.assertNotEqual(effective_env.get(key), value,
                                                     f"{argv!r} inherited {key}")
                         self.assertTrue(expected_commands <= observed, observed)
