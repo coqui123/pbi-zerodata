@@ -12,6 +12,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass, field
 
 from . import deps, lexers, mirror, pbir, tmdl, tokens, usage
@@ -220,19 +221,24 @@ def expr_change(a: str, b: str, lang: str) -> dict | None:
 
 
 def _match(a: list, b: list, keyfns) -> tuple[list, list, list]:
-    """Pair records by each key function in turn; returns (pairs, removed, added)."""
+    """Return (pairs, removed, added), matching by each key function in turn.
+
+    A (function, True) entry requires the key to occur once on each side of its pass.
+    """
     pairs, left, right = [], list(a), list(b)
-    for fn in keyfns:
+    for entry in keyfns:
+        fn, unique = entry if isinstance(entry, tuple) else (entry, False)
         idx: dict = {}
         for r in right:
             k = fn(r)
             if k is not None:
                 idx.setdefault(k, []).append(r)
         nl = []
-        for r in left:
-            k = fn(r)
+        left_keys = [fn(r) for r in left]
+        left_counts = Counter(left_keys) if unique else None
+        for r, k in zip(left, left_keys):
             cand = idx.get(k) if k is not None else None
-            if cand:
+            if cand and (left_counts is None or (left_counts[k] == 1 and len(cand) == 1)):
                 other = cand.pop(0)
                 pairs.append((r, other))
                 right.remove(other)
@@ -246,7 +252,7 @@ def _compare_model(a: list, b: list, ares, bres, *, tm_a=None, tm_b=None, unsafe
     pairs, removed, added = _match(a, b, [
         lambda r: ("lt", r.kind, r.lt) if r.lt else None,
         lambda r: r.pkey,
-        lambda r: ("body", r.kind, r.table.lower(), r.body()) if r.exprs or r.props else None,
+        (lambda r: ("body", r.kind, r.table.lower(), r.body()) if r.exprs or r.props else None, True),
     ])
     out = []
     for r in removed:
@@ -282,7 +288,6 @@ def _compare_model(a: list, b: list, ares, bres, *, tm_a=None, tm_b=None, unsafe
                 # Same token spelling resolves per workspace; pair occurrences by
                 # spelling, not position, so inserted/removed literals cannot
                 # shift a shared token out of comparison.
-                from collections import Counter
                 counts_a = Counter(_expr_literals(ta, la))
                 counts_b = Counter(_expr_literals(tb, lb))
                 reported_a = Counter(old_lits)
