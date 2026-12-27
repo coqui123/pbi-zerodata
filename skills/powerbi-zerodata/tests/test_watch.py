@@ -763,6 +763,20 @@ class TestWatch(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
         self.assertEqual(ctx.exception.detail, "refusing to scan link")
 
+    def test_native_dangling_policy_symlink_is_rejected(self):
+        policy_path = self.ws.policy_path
+        try:
+            os.symlink(os.path.join(self.tmp, "nonexistent"), policy_path)
+        except FileExistsError:
+            pass
+
+        self.assertTrue(os.path.islink(policy_path), "Policy fixture must be a symlink")
+        self.assertFalse(os.path.exists(policy_path), "Policy symlink target must be absent")
+        with self.assertRaises(PbzError) as ctx:
+            watch.tree_digest(self.ws, self.project)
+        self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+        self.assertEqual(ctx.exception.detail, "refusing to scan link")
+
     def test_ancestor_symlink_within_workspace_is_rejected(self):
         nested_dir = os.path.join(self.root, "dir_a", "dir_b")
         os.makedirs(nested_dir, exist_ok=True)
