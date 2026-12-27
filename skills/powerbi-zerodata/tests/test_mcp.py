@@ -972,6 +972,40 @@ class GitHookTests(unittest.TestCase):
         for name in self.inst.NAMES:
             (self.source / name).write_bytes(b'#!/bin/sh\n# PBZ owned fixture\nprintf "pbz:%s" "$*"\ncat\n')
 
+    def test_git_fixture_calls_are_bounded_and_isolated(self):
+        probe = GitHookTests("test_split_hooks_behavior_and_staged_content")
+        with tempfile.TemporaryDirectory() as directory:
+            sentinels = {
+                "GIT_INDEX_FILE": str(Path(directory) / "synthetic-index"),
+                "GIT_CONFIG_GLOBAL": str(Path(directory) / "synthetic-config"),
+            }
+            with patch.dict(os.environ, sentinels), patch.object(
+                subprocess, "run", wraps=subprocess.run
+            ) as run, patch.object(
+                subprocess, "check_output", wraps=subprocess.check_output
+            ) as check_output:
+                try:
+                    probe.setUp()
+                finally:
+                    probe.doCleanups()
+
+                git_calls = [
+                    call for call in run.call_args_list + check_output.call_args_list
+                    if Path(call.args[0][0]).name in {"git", "git.exe"}
+                ]
+                self.assertTrue(git_calls, "fixture setup must invoke git")
+                for call in git_calls:
+                    argv = call.args[0]
+                    with self.subTest(command=argv, check="timeout"):
+                        timeout = call.kwargs.get("timeout")
+                        self.assertTrue(timeout is not None and timeout > 0,
+                                        f"expected a positive timeout, got {timeout!r}")
+                    env = call.kwargs.get("env")
+                    effective_env = os.environ if env is None else env
+                    for key, value in sentinels.items():
+                        with self.subTest(command=argv, check=key):
+                            self.assertNotEqual(effective_env.get(key), value, f"inherited {key}")
+
     def test_split_hooks_behavior_and_staged_content(self):
         # Use the real staged checker on a minimal repository and actual shell hooks.
         repo = Path(SKILL).parents[1]
