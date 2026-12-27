@@ -382,6 +382,9 @@ def check_lint_short_substring(check):
         ('FIND("ab")', 0),
         ('SEARCH("ab", col', 0),
         ('CONTAINSSTRING("a" IN {"a", "b"}, "ab")', 2),
+        ('SEARCH("ab",)', 0),
+        ('FIND("ab",)', 0),
+        ('CONTAINSSTRING(, "ab")', 0),
     ]
     for expression, length in cases:
         model = tmdl.load_model("", {"tables/Sample.tmdl": f"table Sample\n\tmeasure M = {expression}\n"})
@@ -410,6 +413,7 @@ def check_lint_unknown_ref(check):
         ("SUMX(Sales, VAR v = 1 RETURN [Amount] + v)", None),
         ("VAR v = 1 RETURN Return[Nope]", "'Return'[Nope]"),
         ("NOT Return[Nope]", "'Return'[Nope]"),
+        ("SUMX(Sales, NOT [Amount])", None),
         ("VAR t = Return RETURN [Amount]", None),
         ("VAR t = VAR u = 1 RETURN Return RETURN [Amount]", None),
         ("SUMX(Sales, VAR v = {1} RETURN [Amount] + COUNTROWS(v))", None),
@@ -419,6 +423,7 @@ def check_lint_unknown_ref(check):
             "tables/Sales.tmdl": "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n"
                                  f"\tmeasure M = {expression}\n",
             "tables/Return.tmdl": "table Return\n\tcolumn Other\n\t\tdataType: int64\n",
+            "tables/Not.tmdl": "table Not\n\tcolumn Other\n\t\tdataType: int64\n",
         })
         hits = [f for f in lint.run(model) if f["code"] == "UNKNOWN_REF"]
         expected = []
