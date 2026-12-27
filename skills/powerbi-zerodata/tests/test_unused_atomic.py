@@ -501,9 +501,16 @@ class UnusedAtomicTests(unittest.TestCase):
         ws2, project2 = self._project()
         self._two_partition_sales(ws2, project2,
             "\tpartition P2 = m\n\t\tmode: import\n\t\tsource =\n\t\t\t\tlet\n\t\t\t\t    Source = Feed2\n\t\t\t\tin\n\t\t\t\t    Source\n")
-        unused.remove(ws2, project2, only=["column"], m_step="none")
+        before2 = open(self._sales(ws2, project2), encoding="utf-8").read()
+        out2 = unused.remove(ws2, project2, only=["column"], m_step="none")
+        self.assertEqual(out2["result"], "REMOVED")
         text2 = open(self._sales(ws2, project2), encoding="utf-8").read()
         self.assertNotIn("Table.RemoveColumns", text2)
+        self.assertNotIn("column DropCol", text2)
+        for marker in ("partition P1", "partition P2"):
+            self.assertEqual(
+                before2.split(marker)[1].split("partition")[0].split("column")[0],
+                text2.split(marker)[1].split("partition")[0].split("column")[0])
 
     def test_bom_crlf_round_trip(self):
         ws, project = self._project(bom=True)
