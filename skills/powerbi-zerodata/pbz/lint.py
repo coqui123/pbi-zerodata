@@ -84,7 +84,9 @@ def run(model) -> list[dict]:
                 var_frames = [f for f in var_frames if f[0] <= nest]
             elif tok.kind == "ident" and tok.value.upper() == "VAR" and not (
                     j + 1 < len(sig) and sig[j + 1].kind == "bracket"):
-                var_frames.append([nest, False])
+                sibling = (var_frames and var_frames[-1][0] == nest and var_frames[-1][1]
+                           and j > 0 and sig[j - 1].text != "=")
+                var_frames.append([nest, False, var_frames[-1][2] if sibling else j])
             elif tok.text == "=" and var_frames and var_frames[-1][0] == nest:
                 var_frames[-1][1] = True
             elif tok.kind == "ident" and tok.value.upper() == "RETURN" and var_frames \
@@ -94,15 +96,27 @@ def run(model) -> list[dict]:
                 operator_prev = (prev_tok.kind == "ident"
                                  and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
                                  and not (prev2_tok is not None and prev2_tok.text in ("=", "(", ",")))
-                negated_qualifier = (prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT"
-                                     and j + 2 < len(sig) and sig[j + 1].kind == "bracket"
-                                     and sig[j + 2].kind == "ident"
-                                     and sig[j + 2].value.upper() == "RETURN")
+                negated_qualifier = False
+                if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
+                        and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
+                    scan_nest = nest
+                    for k in range(j + 2, len(sig)):
+                        if sig[k].text in ("(", "{"):
+                            scan_nest += 1
+                        elif sig[k].text in (")", "}"):
+                            if scan_nest == nest:
+                                break
+                            scan_nest -= 1
+                        elif scan_nest == nest and sig[k].kind == "ident" \
+                                and sig[k].value.upper() in ("RETURN", "VAR"):
+                            negated_qualifier = True
+                            break
                 if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
-                    var_frames.pop()
+                    group = var_frames[-1][2]
+                    var_frames = [f for f in var_frames if f[2] != group]
         for i, t in enumerate(sig):
             if (t.kind == "ident" and t.text.upper() in ("CONTAINSSTRING", "SEARCH", "FIND")
                     and i + 1 < len(sig) and sig[i + 1].text == "("):
