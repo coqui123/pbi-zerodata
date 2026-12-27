@@ -819,6 +819,17 @@ class PublicTests(unittest.TestCase):
         self.assertEqual(out["same_shape"], [])
         self.assertEqual(out["pairs"], [])
 
+        all_measures = tmdl.Model.all_measures
+
+        def total_sales_first(model):
+            return sorted(all_measures(model), key=lambda measure: measure.name != "Total Sales")
+
+        calls.clear()
+        with patch.object(tmdl.Model, "all_measures", total_sales_first):
+            with patch.object(similar, "canon", side_effect=mixed):
+                similar.run(ws, project)
+        self.assertCountEqual([c.uncertain for c in calls[1:]], [True, False])
+
     def test_public_rename_unknown_source_refuses_without_writes(self):
         for expr in (E1, WITNESSES[1], WITNESSES[2], WITNESSES[3],
                      "VAR t = Sales RETURN SUMX(t, [Price])"):
