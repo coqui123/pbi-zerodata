@@ -801,34 +801,35 @@ class PublicTests(unittest.TestCase):
         self.assertTrue(any({"[A]", "[B]"} <= set(g["measures"]) for g in out["same_shape"]))
 
     def test_mixed_certainty_raw_hash_group_is_wholly_uncertain(self):
-        ws, project = self.project({"A": CONTROL, "B": CONTROL})
+        expr_b = "SUMX(Sales,[Price])"
+        ws, project = self.project({"A": CONTROL, "B": expr_b})
         real = similar.canon
-        calls = []
-
-        def mixed(*args, **kwargs):
-            c = real(*args, **kwargs)
-            calls.append(c)
-            if len(calls) == 1:
-                c.uncertain = True
-            return c
-
-        with patch.object(similar, "canon", side_effect=mixed):
-            out = similar.run(ws, project)
-        self.assertEqual(out["identical"], [])
-        self.assertEqual([set(g["measures"]) for g in out["identical_uncertain"]], [{"[A]", "[B]"}])
-        self.assertEqual(out["same_shape"], [])
-        self.assertEqual(out["pairs"], [])
-
         all_measures = tmdl.Model.all_measures
 
-        def total_sales_first(model):
-            return sorted(all_measures(model), key=lambda measure: measure.name != "Total Sales")
+        for order in (("A", "B"), ("B", "A")):
+            with self.subTest(order=order):
+                uncertainty = {}
 
-        calls.clear()
-        with patch.object(tmdl.Model, "all_measures", total_sales_first):
-            with patch.object(similar, "canon", side_effect=mixed):
-                similar.run(ws, project)
-        self.assertCountEqual([c.uncertain for c in calls[1:]], [True, False])
+                def mixed(expr, home, res):
+                    canon = real(expr, home, res)
+                    if (expr, home) == (expr_b, "Sales"):
+                        canon.uncertain = True
+                    uncertainty[expr, home] = canon.uncertain
+                    return canon
+
+                def first_member_first(model):
+                    return sorted(all_measures(model), key=lambda measure: measure.name != order[0])
+
+                with patch.object(tmdl.Model, "all_measures", first_member_first):
+                    with patch.object(similar, "canon", side_effect=mixed):
+                        out = similar.run(ws, project)
+                self.assertIs(uncertainty[CONTROL, "Sales"], False)
+                self.assertIs(uncertainty[expr_b, "Sales"], True)
+                self.assertEqual(out["identical"], [])
+                self.assertEqual([g["measures"] for g in out["identical_uncertain"]],
+                                 [[f"[{name}]" for name in order]])
+                self.assertEqual(out["same_shape"], [])
+                self.assertEqual(out["pairs"], [])
 
     def test_public_rename_unknown_source_refuses_without_writes(self):
         for expr in (E1, WITNESSES[1], WITNESSES[2], WITNESSES[3],
