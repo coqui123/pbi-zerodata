@@ -407,6 +407,8 @@ def check_lint_unknown_ref(check):
         ("Return [X]", "'Return'[X]"),
         ("Return [Amount]", "'Return'[Amount]"),
         ("SUMX(Sales, VAR v = 1 RETURN [Amount] + v)", None),
+        ("VAR v = 1 RETURN Return[Nope]", "'Return'[Nope]"),
+        ("SUMX(Sales, VAR v = {1} RETURN [Amount] + COUNTROWS(v))", None),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
