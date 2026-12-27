@@ -400,5 +400,15 @@ class FollowupStateTests(unittest.TestCase):
                     self.assertNotIn("not-closed", str(caught.exception))
 
 
+class PinnedClockProbeTests(unittest.TestCase):
+    """T34-2 red probe: state tests pin the date checks looks up."""
+
+    def test_state_tests_pin_the_clock(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertFalse("dt.date.today" + "()" in src, "live date read in state tests")
+        self.assertTrue("PINNED_DAY" in src, "pinned day constant missing")
+
+
 if __name__ == "__main__":
     unittest.main()
