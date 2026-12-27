@@ -26,12 +26,15 @@ class GuardProtectedMutations(unittest.TestCase):
             handle.write(json.dumps({"version": 1}))
         with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
-        guard._reset() if hasattr(guard, "_reset") else None
 
-    def _shell(self, cmd):
+    def _shell(self, cmd, cwd=None):
         if hasattr(guard, "_reset"):
             guard._reset()
-        return guard.check_shell(cmd, self.root)
+        else:
+            guard._ROOT.clear()
+            guard._SYN.clear()
+            guard._POL.clear()
+        return guard.check_shell(cmd, self.root if cwd is None else cwd)
 
     def test_content_writes_denied(self):
         for cmd in (
@@ -88,18 +91,14 @@ class GuardProtectedMutations(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self._shell(cmd), "policy", cmd)
-        if hasattr(guard, "_reset"):
-            guard._reset()
         inside = os.path.join(self.root, ".pbz")
-        self.assertEqual(guard.check_shell("Set-Content POLICY~1.JSO x", inside), "policy")
+        self.assertEqual(self._shell("Set-Content POLICY~1.JSO x", inside), "policy")
         self.assertIsNone(self._shell("Set-Content notes.txt x"))
         self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
 
     def test_stream_write_inside_pbz_denied(self):
         inside = os.path.join(self.root, ".pbz")
-        if hasattr(guard, "_reset"):
-            guard._reset()
-        self.assertEqual(guard.check_shell("Set-Content policy.json::$DATA x", inside), "policy")
+        self.assertEqual(self._shell("Set-Content policy.json::$DATA x", inside), "policy")
 
     def test_wildcard_from_inside_pbz(self):
         inside = os.path.join(self.root, ".pbz")
@@ -110,12 +109,8 @@ class GuardProtectedMutations(unittest.TestCase):
             "Clear-Content .\\pol*.json",
         ):
             with self.subTest(cmd=cmd):
-                if hasattr(guard, "_reset"):
-                    guard._reset()
-                self.assertEqual(guard.check_shell(cmd, inside), "policy", cmd)
-        if hasattr(guard, "_reset"):
-            guard._reset()
-        self.assertIsNone(guard.check_shell("Set-Content notes.txt x", inside))
+                self.assertEqual(self._shell(cmd, inside), "policy", cmd)
+        self.assertIsNone(self._shell("Set-Content notes.txt x", inside))
 
     def test_notes_write_allowed(self):
         self.assertIsNone(self._shell("Set-Content notes.md hello"))

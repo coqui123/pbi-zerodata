@@ -18,7 +18,18 @@ sys.path.insert(0, SKILL)
 from pbz import guard  # noqa: E402
 
 
-class GuardFalsePositives(unittest.TestCase):
+class ShellChecks:
+    def _shell(self, cmd, cwd=None):
+        if hasattr(guard, "_reset"):
+            guard._reset()
+        else:
+            guard._ROOT.clear()
+            guard._SYN.clear()
+            guard._POL.clear()
+        return guard.check_shell(cmd, self.root if cwd is None else cwd)
+
+
+class GuardFalsePositives(ShellChecks, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -59,9 +70,7 @@ class GuardFalsePositives(unittest.TestCase):
         self.assertGreaterEqual(len(allowed), 40)
         for cmd in allowed:
             with self.subTest(cmd=cmd):
-                if hasattr(guard, "_reset"):
-                    guard._reset()
-                self.assertIsNone(guard.check_shell(cmd, self.root), cmd)
+                self.assertIsNone(self._shell(cmd), cmd)
 
     def test_legitimate_tool_payload_variants_remain_allowed(self):
         variants = [
@@ -385,7 +394,7 @@ class GuardHostUserinfoTests(unittest.TestCase):
                 self.assertIs(guard.host_blocked(url, {}, True), False)
 
 
-class GuardInlineDepthTests(unittest.TestCase):
+class GuardInlineDepthTests(ShellChecks, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -415,7 +424,7 @@ class GuardInlineDepthTests(unittest.TestCase):
 
     def _check(self, kind, n):
         with mock.patch.object(guard, "interpreter_targets", side_effect=self._fake_targets):
-            return guard.check_shell(self._nest(kind, n), self.root)
+            return self._shell(self._nest(kind, n))
 
     def test_double_and_triple_nested_search_denied(self):
         for n in (2, 3):
@@ -434,7 +443,7 @@ class GuardInlineDepthTests(unittest.TestCase):
         self.assertEqual(getattr(guard, "MAX_INLINE_DEPTH", None), 3)
 
 
-class GuardByteCapTests(unittest.TestCase):
+class GuardByteCapTests(ShellChecks, unittest.TestCase):
     cap = 64
 
     def setUp(self):
@@ -454,7 +463,7 @@ class GuardByteCapTests(unittest.TestCase):
     def _check_script(self, data):
         self._write(os.path.join(self.root, "script.py"), data)
         with mock.patch.object(guard, "MAX_SCRIPT_BYTES", self.cap, create=True):
-            return guard.check_shell("python script.py", self.root)
+            return self._shell("python script.py")
 
     def _read_policy(self, data):
         self._write(self.policy_path, data)
