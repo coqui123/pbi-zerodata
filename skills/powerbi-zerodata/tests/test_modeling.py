@@ -394,6 +394,33 @@ def check_lint_short_substring(check):
         check(hits == expected, f"short substring for {expression}: {hits}")
 
 
+def check_lint_unknown_ref(check):
+    from pbz import lint
+
+    cases = [
+        ("'Sales' [Nope]", "'Sales'[Nope]"),
+        ("Sales[Nope]", "'Sales'[Nope]"),
+        ("Sales [Nope]", "'Sales'[Nope]"),
+        ("sales [Nope]", "'sales'[Nope]"),
+        ("Sales[Amount]", None),
+        ("Unknown[Nope]", None),
+        ("Return [X]", "'Return'[X]"),
+        ("Return [Amount]", None),
+    ]
+    for expression, reference in cases:
+        model = tmdl.load_model("", {
+            "tables/Sales.tmdl": "table Sales\n\tcolumn Amount\n\t\tdataType: int64\n"
+                                 f"\tmeasure M = {expression}\n",
+            "tables/Return.tmdl": "table Return\n\tcolumn Amount\n\t\tdataType: int64\n",
+        })
+        hits = [f for f in lint.run(model) if f["code"] == "UNKNOWN_REF"]
+        expected = []
+        if reference:
+            expected.append({"severity": "warning", "code": "UNKNOWN_REF", "where": "Sales[M]",
+                             "message": f"reference {reference} not found in the model"})
+        check(hits == expected, f"unknown reference for {expression}: {hits} (want {expected})")
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -420,6 +447,7 @@ def main() -> int:
     check_unstated_compat(check)
     check_lint_casing(check)
     check_lint_short_substring(check)
+    check_lint_unknown_ref(check)
 
     def pushed(label):
         res = mirror.push(ws, project)
