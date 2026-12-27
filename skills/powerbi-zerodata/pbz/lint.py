@@ -74,13 +74,27 @@ def run(model) -> list[dict]:
                                        f"table. Scope it to columns or use ALLSELECTED for the selected window."})
         sig = lexers.significant(lexers.lex_dax(m.expression))
         for i, t in enumerate(sig):
-            if t.kind == "ident" and t.text.upper() in ("CONTAINSSTRING", "SEARCH", "FIND") and i + 1 < len(sig):
-                for k in range(i + 2, min(i + 8, len(sig))):
-                    if sig[k].kind == "str" and 0 < len(sig[k].value.strip()) <= 4:
-                        out.append({"severity": "info", "code": "SHORT_SUBSTRING", "where": f"{m.table}[{m.name}]",
-                                    "message": f"{t.text.upper()} with a {len(sig[k].value.strip())}-character literal "
-                                               "matches inside longer values (case-insensitive). Prefer exact match."})
+            if (t.kind == "ident" and t.text.upper() in ("CONTAINSSTRING", "SEARCH", "FIND")
+                    and i + 1 < len(sig) and sig[i + 1].text == "("):
+                depth = 1
+                arg_start = i + 2
+                args = []
+                for k in range(arg_start, len(sig)):
+                    if sig[k].text == "(":
+                        depth += 1
+                    elif sig[k].text == ")":
+                        depth -= 1
+                    if depth == 0 or (depth == 1 and sig[k].text == ","):
+                        args.append(sig[arg_start:k])
+                        arg_start = k + 1
+                    if depth == 0:
                         break
+                if depth == 0 and len(args) >= 2:
+                    needle = args[1 if t.text.upper() == "CONTAINSSTRING" else 0]
+                    if len(needle) == 1 and needle[0].kind == "str" and 0 < len(needle[0].value.strip()) <= 4:
+                        out.append({"severity": "info", "code": "SHORT_SUBSTRING", "where": f"{m.table}[{m.name}]",
+                                    "message": f"{t.text.upper()} with a {len(needle[0].value.strip())}-character literal "
+                                               "matches inside longer values (case-insensitive). Prefer exact match."})
             if t.kind == "table" and i + 1 < len(sig) and sig[i + 1].kind == "bracket" and sig[i + 1].start == t.end:
                 tab, col = t.value, sig[i + 1].value
                 if tab.lower() in names and not model.column(tab, col) and not model.measure(col):
