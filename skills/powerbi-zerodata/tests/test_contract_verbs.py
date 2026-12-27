@@ -570,11 +570,16 @@ def _decode_cs_string(raw: str) -> str:
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     enum = set(doc["$defs"]["verb"]["enum"])
     consts = set()
-    referenced = {entry["$ref"][len("#/$defs/"):]
-                  for entry in doc.get("oneOf", []) if isinstance(entry, dict)
-                  and isinstance(entry.get("$ref"), str)
-                  and entry["$ref"].startswith("#/$defs/")
-                  and "/" not in entry["$ref"][len("#/$defs/"):]}
+    referenced = set()
+    for entry in doc.get("oneOf", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("$ref"), str):
+            continue
+        ref = entry["$ref"]
+        if not ref.startswith("#/$defs/"):
+            continue
+        token = ref[len("#/$defs/"):].replace("~1", "/").replace("~0", "~")
+        if "/" not in token:
+            referenced.add(token)
     for name, branch in doc.get("$defs", {}).items():
         if name not in referenced:
             continue
@@ -1602,6 +1607,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                             "foo/bar": {"properties": {"verb": {"const": "check"}}}},
                   "oneOf": [{"$ref": "#/$defs/foo/bar"}]}
         self.assertEqual(schema_verbs(nested), ({"check"}, set()))
+        escaped = {"$defs": {"verb": {"enum": ["check"]},
+                             "foo~1bar": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#/$defs/foo~1bar"}]}
+        self.assertEqual(schema_verbs(escaped), ({"check"}, set()))
 
 
 if __name__ == "__main__":
