@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -75,7 +76,7 @@ def main() -> int:
             fails.append(problem.replace("{label}", label, 1))
         return res
 
-    tmp = tempfile.mkdtemp(prefix="pbzgov-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzgov-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     real_def = os.path.join(root, "Parity.SemanticModel", "definition")
@@ -89,7 +90,7 @@ def main() -> int:
     project = ws.project()
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"lossy: {res['lossy_files']}")
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()  # schema validator needs a Desktop-made report; TOM still runs
     mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
     cdir = os.path.join(mdef, "cultures")
 
@@ -428,7 +429,8 @@ def main() -> int:
                                 root, None)
     check(argv[-2:] == ["Customer", "[Segment] = 1"], f"MCP role args: {argv}")
 
-    shutil.rmtree(tmp, ignore_errors=True)
+    _author_patch.stop()
+    tmp_obj.cleanup()
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
