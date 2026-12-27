@@ -465,6 +465,12 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(text.count("Table.RemoveColumns"), 2)
         self.assertEqual(text.count('"DropSrc"'), 2)
         self.assertNotIn('"KeepSrc"', text)
+        p1 = text.split("partition P2")[0]
+        p2 = text.split("partition P2")[1]
+        self.assertEqual(p1.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p1.count('"DropSrc"'), 1)
+        self.assertEqual(p2.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p2.count('"DropSrc"'), 1)
 
     def test_column_removal_skips_non_simple_partition_by_name(self):
         ws, project = self._project()
@@ -475,6 +481,11 @@ class UnusedAtomicTests(unittest.TestCase):
         self.assertEqual(out["result"], "REMOVED")
         text = open(self._sales(ws, project), encoding="utf-8").read()
         self.assertEqual(text.count("Table.RemoveColumns"), 1)
+        p1 = text.split("partition P2")[0]
+        p2 = text.split("partition P2")[1]
+        self.assertEqual(p1.count("Table.RemoveColumns"), 0)
+        self.assertEqual(p2.count("Table.RemoveColumns"), 1)
+        self.assertEqual(p2.count('"DropSrc"'), 1)
         self.assertIn("partition P1", " ".join(s["object"] for s in out["skipped"]))
 
     def test_column_removal_leaves_non_m_partition_and_none_step(self):
