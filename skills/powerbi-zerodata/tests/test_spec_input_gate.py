@@ -369,6 +369,20 @@ class _HandleTracker:
 
     def _track_io_open(self, file, *args, **kwargs):
         return self._open_wrapped(self._io_open, file, args, kwargs)
+
+def spec_of_byte_size(size: int) -> str:
+    """Valid SPEC JSON serialized to exactly size UTF-8 bytes (multibyte pad)."""
+    base = {"checks": [{"id": "c1", "kind": "compiles", "expr": "1"}], "pad": ""}
+    overhead = len(json.dumps(base, ensure_ascii=False).encode("utf-8"))
+    pad_bytes = size - overhead
+    # two-byte characters distinguish byte length from character length
+    pad = "\u00e9" * (pad_bytes // 2) + ("x" if pad_bytes % 2 else "")
+    base["pad"] = pad
+    text = json.dumps(base, ensure_ascii=False)
+    assert len(text.encode("utf-8")) == size
+    return text
+
+
 SPEC = {"checks": [{"id": "c1", "kind": "compiles", "expr": "1"}]}
 TASK = {"tasks": [{"id": "R1", "source": {"file": "Tasks.xlsx", "sheet": "Tasks", "cells": ["A1"]}}]}
 
@@ -591,6 +605,31 @@ class SpecInputGateTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "BAD_REQUEST")
         self.assertEqual(caught.exception.detail, "invalid specification")
         self.assertNotIn(path, str(caught.exception))
+
+    def test_valid_spec_at_exact_cap_boundaries(self):
+        for size, ok in ((control.SPEC_CAP - 1, True), (control.SPEC_CAP, True),
+                         (control.SPEC_CAP + 1, False)):
+            text = spec_of_byte_size(size)
+            with self.subTest(size=size, route="inline"):
+                if ok:
+                    self.assertEqual(control.load_spec(text, root=self.ws.root)["checks"][0]["id"], "c1")
+                else:
+                    with self.assertRaises(PbzError) as caught:
+                        control.load_spec(text, root=self.ws.root)
+                    self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                    self.assertEqual(caught.exception.detail, "invalid specification")
+            path = os.path.join(self.tmp.name, f"cap-{size}.json")
+            self._file(path, text.encode("utf-8"))
+            with self.subTest(size=size, route="file"):
+                if ok:
+                    self.assertEqual(control.load_spec(path, root=self.ws.root)["checks"][0]["id"], "c1")
+                else:
+                    with self.assertRaises(PbzError) as caught:
+                        control.load_spec(path, root=self.ws.root)
+                    self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                    self.assertEqual(caught.exception.detail, "invalid specification")
+                    self.assertNotIn(path, str(caught.exception))
+
 
     def test_deep_nesting_and_surrogate_are_invalid_spec(self):
         depth = 5000
