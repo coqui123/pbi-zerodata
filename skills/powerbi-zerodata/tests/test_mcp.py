@@ -3262,7 +3262,15 @@ def main() -> int:
                                             RewriteStrictForwardingTests, LifecycleReportTests,
                                             ProtectedWriteLifecycleTests)])
     check(unittest.TextTestRunner().run(suite).wasSuccessful(), "budget / git hook fixtures")
-    tmp = tempfile.mkdtemp(prefix="pbzmcp-")
+    with tempfile.TemporaryDirectory(prefix="pbzmcp-") as tmp:
+        _check_mcp_workspace(tmp, fails, check)
+    for f in fails:
+        print("FAIL", f)
+    print("ok" if not fails else f"{len(fails)} failure(s)")
+    return 1 if fails else 0
+
+
+def _check_mcp_workspace(tmp, fails, check):
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     env = {**os.environ, "PBZ_PRIVATE_ROOT": os.path.join(tmp, "private"), "PYTHONUTF8": "1"}
@@ -3295,11 +3303,19 @@ def main() -> int:
         [rpc(31, "ping")],                                         # batch
     ]
     lines = "".join(json.dumps(m) + "\n" for m in msgs) + "{not json\n" + json.dumps({"jsonrpc": "2.0", "id": 99}) + "\n"
-    p = subprocess.run([sys.executable, "-I", CLI, "--workspace", root, "mcp"], input=lines.encode("utf-8"),
-                       capture_output=True, env=env, timeout=900)
-    check(p.returncode == 0, f"server exit code {p.returncode}")
-    out = p.stdout.decode("utf-8")
-    resp = [json.loads(x) for x in out.splitlines() if x.strip()]
+    try:
+        p = subprocess.run([sys.executable, "-I", CLI, "--workspace", root, "mcp"], input=lines.encode("utf-8"),
+                           capture_output=True, env=env, timeout=900)
+        check(p.returncode == 0, f"server exit code {p.returncode}")
+        out = p.stdout.decode("utf-8")
+        resp = [json.loads(x) for x in out.splitlines() if x.strip()]
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        output = exc if isinstance(exc, subprocess.TimeoutExpired) else p
+        stdout_tail = (output.stdout or b"")[-2048:]
+        stderr_tail = (output.stderr or b"")[-2048:]
+        fails.append(f"MCP request failed ({type(exc).__name__}): "
+                     f"stdout tail={stdout_tail!r}, stderr tail={stderr_tail!r}")
+        return
     by_id = {r.get("id"): r for r in resp}
     check(all(r.get("jsonrpc") == "2.0" for r in resp), "non JSON-RPC line on stdout")
     from collections import Counter
@@ -3447,13 +3463,6 @@ def main() -> int:
     check(r.returncode == 0 and b"mcpServers.pbz" in r.stdout and b"[mcp_servers.pbz]" in r.stdout,
           f"install --what-if --mcp: {r.stdout[-300:]!r}")
     check(os.listdir(home) == [], f"--what-if wrote files: {os.listdir(home)}")
-
-    shutil.rmtree(tmp, ignore_errors=True)
-    for f in fails:
-        print("FAIL", f)
-    print("ok" if not fails else f"{len(fails)} failure(s)")
-    return 1 if fails else 0
-
 
 
 def installer_ownership_checks(check, tmp, inst):
