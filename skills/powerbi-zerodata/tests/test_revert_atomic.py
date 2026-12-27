@@ -107,10 +107,12 @@ class RevertAtomicTests(unittest.TestCase):
         self.assertEqual(common.read_text(path), (text, bom))
 
     def test_object_target_swap_refuses_stale_replacement(self):
+        pristine = file_map(self.ws.mirror)
         for seam in ("apply_block", "commit_bytes"):
             with self.subTest(seam=seam):
                 path = os.path.join(self.project.mirror_model, "definition", "tables", "Sales.tmdl")
                 before = file_map(self.ws.mirror)
+                self.assertEqual(before, pristine)
                 external = before[os.path.relpath(path, self.ws.mirror).replace("\\", "/")] + b"// external save\n"
                 real = getattr(mirror, seam)
 
