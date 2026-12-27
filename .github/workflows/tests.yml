@@ -39,30 +39,33 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Python dependencies
+        id: python-deps
+        run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-
-      - name: Python dependencies
-        run: python -m pip install --disable-pip-version-check jsonschema
 
       - name: Build the engine
         run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
 
       - name: Offline suites (single executor)
-        if: always()
+        id: offline-suites
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
         env:
           PYTHONIOENCODING: utf-8
           PBZ_CI_CONTROLS: ${{ vars.PBZ_CI_CONTROLS }}
         run: python tests/run_offline.py --report ci-results/serial.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.offline-suites.outcome != 'skipped'
         with:
           name: serial
           path: skills/powerbi-zerodata/ci-results/*.json
           if-no-files-found: error
       - name: Deps boundary tests
         if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: dotnet run --project engine/boundary-tests -c Release
 
   tmdl-boundary:
@@ -109,24 +112,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - id: python-deps
+        run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: python -m pip install --disable-pip-version-check jsonschema
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-      - if: always()
+      - id: offline-suites
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
         env:
           PYTHONIOENCODING: utf-8
           PBZ_CI_CONTROLS: ${{ vars.PBZ_CI_CONTROLS }}
         run: python tests/run_offline.py --shard ${{ matrix.shard }} --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.offline-suites.outcome != 'skipped'
         with:
           name: shard-${{ matrix.shard }}
           path: skills/powerbi-zerodata/ci-results/*.json
           if-no-files-found: error
       - name: Deps boundary tests
         if: ${{ !cancelled() }}
+        timeout-minutes: 10
         run: dotnet run --project engine/boundary-tests -c Release
       - name: Tmdl boundary tests
         if: ${{ !cancelled() }}
@@ -154,8 +160,10 @@ jobs:
           PBZ_CI_CONTROLS: ${{ vars.PBZ_CI_CONTROLS }}
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --inventory-only evidence
       - name: Stable required check (rollback selects serial with no protection gap)
+        if: always()
         shell: pwsh
         run: |
+          Write-Host "mode=${{ vars.PBZ_OFFLINE_MODE == 'sharded' && 'sharded' || 'serial' }} serial=${{ needs.serial.result }} tmdl-boundary=${{ needs.tmdl-boundary.result }} rollout-gate=${{ needs.rollout-gate.result }} shard=${{ needs.shard.result }}"
           if ('${{ vars.PBZ_OFFLINE_MODE }}' -eq 'sharded') {
             if ('${{ needs.rollout-gate.result }}' -ne 'success' -or '${{ needs.shard.result }}' -ne 'success') { throw 'shards failed or incomplete' }
           } elseif ('${{ needs.serial.result }}' -ne 'success' -or '${{ needs.tmdl-boundary.result }}' -ne 'success') { throw 'serial failed or incomplete' }
@@ -200,7 +208,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Python dependencies
-        run: python -m pip install --disable-pip-version-check jsonschema
+        run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
       - name: POSIX-only tests (DPAPI test seam)
         env:
           PYTHONIOENCODING: utf-8
@@ -228,7 +236,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - run: python -m pip install --disable-pip-version-check jsonschema
+      - run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
       - run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
       - name: Provenance and live synth acceptance (no skips)
         env:
