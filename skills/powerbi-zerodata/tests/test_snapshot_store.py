@@ -1209,6 +1209,10 @@ class SnapshotStoreTests(unittest.TestCase):
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}", "keys": []}]},
             {"queries": [{"id": "A", "dax": "EVALUATE {1}"}, {"id": "a", "dax": "EVALUATE {2}"}]},
         ]
+        self.assertFalse(
+            (self.snaps / "pending" / "different.lock").exists(),
+            "accepted specs must start without pending/different.lock",
+        )
         for spec in accepted:
             with self.subTest(spec=spec):
                 self._reaches_port(spec)
