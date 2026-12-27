@@ -883,5 +883,14 @@ class SmokeOutcomeDiagnosticsTests(unittest.TestCase):
         self.assertNotIn(sentinel, diagnostics)
 
 
+class SmokeFixtureBuilderProbeTests(unittest.TestCase):
+    """T33-8 red probe: module-level builder, no cross-class borrowing."""
+
+    def test_smoke_fixture_is_module_level(self):
+        src = Path(__file__).read_text(encoding="utf-8")
+        self.assertFalse("SmokeHonestyTests._smoke" + "_fixture" in src, "cross-class borrowing")
+        self.assertTrue("def build_smoke_fixture" in src, "module-level builder missing")
+
+
 if __name__ == "__main__":
     unittest.main()
