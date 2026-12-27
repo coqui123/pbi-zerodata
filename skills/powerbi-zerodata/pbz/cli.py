@@ -758,7 +758,7 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
     p.add_argument("--page", help="add: the page it opens")
     p.add_argument("--hide", nargs="+", default=[], help="add: visuals to hide (ids or layout labels)")
     p.add_argument("--show", nargs="+", default=[], help="add: hidden visuals to show")
-    p.add_argument("--only", nargs="+", default=[], help="add: apply to these visuals only")
+    p.add_argument("--only", nargs="+", default=None, help="add: apply to these visuals only")
     p = sub.add_parser("interaction", help="how one visual filters or highlights others on its page")
     p.add_argument("page")
     p.add_argument("source", nargs="?", help="visual id or layout label")

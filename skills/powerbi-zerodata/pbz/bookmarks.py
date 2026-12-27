@@ -77,6 +77,8 @@ def add(ws, project, name: str, page: str, hide: list[str] | None = None, show: 
     hidden one visible). `only`: the bookmark applies to these visuals alone."""
     from .author import _versions
     from .style import targets
+    if only == []:
+        raise PbzError("BAD_REQUEST", "only must name at least one visual; omit only to apply the bookmark to all visuals")
     if not name.strip() or TOKEN_RE.search(name):
         raise PbzError("BAD_REQUEST", "a bookmark needs a plain display name")
     if any(str(b.get("displayName", "")).lower() == name.lower() for b in _all(project).values()):
@@ -99,6 +101,10 @@ def add(ws, project, name: str, page: str, hide: list[str] | None = None, show: 
         return out
 
     hidden, shown, scope = set(pick(hide)), set(pick(show)), pick(only)
+    if only is not None:
+        outside = (hidden | shown).difference(scope)
+        if outside:
+            raise PbzError("BAD_REQUEST", f"visuals outside the only scope: {', '.join(sorted(outside))}")
     if hidden & shown:
         raise PbzError("BAD_REQUEST", "a visual cannot be both hidden and shown")
     pid = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(vis[0]["path"]))))
