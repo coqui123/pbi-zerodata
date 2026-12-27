@@ -788,5 +788,28 @@ class RequirementsHonestyTests(unittest.TestCase):
         self.assertEqual(self._ledger()["generation"], 1)
 
 
+    def test_accept_distrusts_forged_public_evidence_on_legacy_store(self):
+        self._import([self._task(checks=[CHECK])])
+        ledger = self._ledger()
+        del ledger["generation"]
+        ledger["tasks"]["R1"]["verification"] = {"revision": self._live(), "passed": True,
+                                                 "checks": [{"id": "c1", "status": "PASS"}]}
+        ledger["tasks"]["R1"]["accepted_revision"] = self._live()
+        self._write_ledger(ledger)
+        private = self._private()
+        del private["_generation"]
+        private["R1"].pop("verification", None)
+        private["R1"].pop("accepted_revision", None)
+        self._write_private_payload(private)
+        before_ledger = self._ledger_text()
+        before_private = dict(self.store)
+        with patch("pbz.requirements._human_terminal", return_value=True):
+            with self.assertRaises(PbzError) as caught:
+                requirements.accept(self.ws, self.project, "R1", human=True)
+        self.assertEqual(caught.exception.code, "STALE_EVIDENCE")
+        self.assertEqual(self._ledger_text(), before_ledger)
+        self.assertEqual(self.store, before_private)
+
+
 if __name__ == "__main__":
     unittest.main()
