@@ -40,8 +40,9 @@ class RecipePathTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.private_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.private_tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = self.private_tmp.name
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": self.private_tmp.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = self.tmp.name
         self.ws = common.Workspace(root)
         _write(os.path.join(root, "Mini.pbip"), "{}")

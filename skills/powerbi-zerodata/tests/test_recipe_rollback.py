@@ -49,6 +49,10 @@ class RecipeRollbackTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
+        env_patch = patch.dict(
+            os.environ, {"PBZ_PRIVATE_ROOT": root + "-private"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         ws = common.Workspace(root)
         _write(os.path.join(root, "Mini.pbip"), "{}")
         project = common.Project(ws, "Mini")
@@ -367,6 +371,10 @@ class RecipeSkipRestoreTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
+        env_patch = patch.dict(
+            os.environ, {"PBZ_PRIVATE_ROOT": root + "-private"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         ws = common.Workspace(root)
         _write(os.path.join(root, "Mini.pbip"), "{}")
         project = common.Project(ws, "Mini")
