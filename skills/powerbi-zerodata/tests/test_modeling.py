@@ -360,7 +360,7 @@ def check_lint_casing(check):
           f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
 
 
-def main() -> int:
+def _main_scenario() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -399,7 +399,7 @@ def main() -> int:
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
     mirror.pull(ws, project)
-    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch)
     mdef = os.path.join(project.mirror_model, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
@@ -770,6 +770,18 @@ def main() -> int:
     print("ok")
     return 0
 
+
+
+
+_ACTIVE_PATCHES = []
+
+
+def main() -> int:
+    try:
+        return _main_scenario()
+    finally:
+        while _ACTIVE_PATCHES:
+            _ACTIVE_PATCHES.pop().stop()
 
 
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):

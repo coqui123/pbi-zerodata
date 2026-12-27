@@ -633,7 +633,7 @@ def _final_push_problems(res) -> list[str]:
     return problems
 
 
-def main() -> int:
+def _main_scenario() -> int:
     original_cli_main = cli.main
     verb_counts: dict[str, int] = {}
 
@@ -704,7 +704,7 @@ def _run_checks(check) -> None:
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
     mirror.pull(ws, project)
-    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch)
     mdef = os.path.join(project.mirror_model, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
@@ -782,6 +782,18 @@ def _run_checks(check) -> None:
     tmp_obj.cleanup()
 
 
+
+
+
+_ACTIVE_PATCHES = []
+
+
+def main() -> int:
+    try:
+        return _main_scenario()
+    finally:
+        while _ACTIVE_PATCHES:
+            _ACTIVE_PATCHES.pop().stop()
 
 
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):

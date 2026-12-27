@@ -41,7 +41,7 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
-def main() -> int:
+def _main_scenario() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -90,7 +90,7 @@ def main() -> int:
     project = ws.project()
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"lossy: {res['lossy_files']}")
-    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()  # schema validator needs a Desktop-made report; TOM still runs
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch)  # schema validator needs a Desktop-made report; TOM still runs
     mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
     cdir = os.path.join(mdef, "cultures")
 
@@ -436,6 +436,18 @@ def main() -> int:
     print("ok" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
 
+
+
+
+_ACTIVE_PATCHES = []
+
+
+def main() -> int:
+    try:
+        return _main_scenario()
+    finally:
+        while _ACTIVE_PATCHES:
+            _ACTIVE_PATCHES.pop().stop()
 
 
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):

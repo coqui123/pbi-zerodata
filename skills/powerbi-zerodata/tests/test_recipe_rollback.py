@@ -49,8 +49,10 @@ class RecipeRollbackTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
+        private_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(private_tmp.cleanup)
         env_patch = patch.dict(
-            os.environ, {"PBZ_PRIVATE_ROOT": root + "-private"})
+            os.environ, {"PBZ_PRIVATE_ROOT": private_tmp.name})
         env_patch.start()
         self.addCleanup(env_patch.stop)
         ws = common.Workspace(root)
@@ -371,8 +373,10 @@ class RecipeSkipRestoreTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = tmp.name
+        private_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(private_tmp.cleanup)
         env_patch = patch.dict(
-            os.environ, {"PBZ_PRIVATE_ROOT": root + "-private"})
+            os.environ, {"PBZ_PRIVATE_ROOT": private_tmp.name})
         env_patch.start()
         self.addCleanup(env_patch.stop)
         ws = common.Workspace(root)
