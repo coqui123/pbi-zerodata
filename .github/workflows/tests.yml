@@ -160,8 +160,10 @@ jobs:
           PBZ_CI_CONTROLS: ${{ vars.PBZ_CI_CONTROLS }}
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --inventory-only evidence
       - name: Stable required check (rollback selects serial with no protection gap)
+        if: always()
         shell: pwsh
         run: |
+          Write-Host "mode=${{ vars.PBZ_OFFLINE_MODE == 'sharded' && 'sharded' || 'serial' }} serial=${{ needs.serial.result }} tmdl-boundary=${{ needs.tmdl-boundary.result }} rollout-gate=${{ needs.rollout-gate.result }} shard=${{ needs.shard.result }}"
           if ('${{ vars.PBZ_OFFLINE_MODE }}' -eq 'sharded') {
             if ('${{ needs.rollout-gate.result }}' -ne 'success' -or '${{ needs.shard.result }}' -ne 'success') { throw 'shards failed or incomplete' }
           } elseif ('${{ needs.serial.result }}' -ne 'success' -or '${{ needs.tmdl-boundary.result }}' -ne 'success') { throw 'serial failed or incomplete' }
