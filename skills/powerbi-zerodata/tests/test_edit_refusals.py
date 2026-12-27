@@ -779,5 +779,17 @@ class MoveRelateResidualTests(unittest.TestCase):
         self.assertTrue(self._rel_text().endswith(neighbor))
 
 
+
+class FencedMatrixIsolationProbeTests(unittest.TestCase):
+    """T39-8 red probe: each fenced-matrix case gets a fresh managed workspace."""
+
+    def test_fenced_matrix_cases_are_isolated(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src[src.index("def _check_fenced_edit"):src.index("def test_property_insert")]
+        self.assertTrue("setUp" in body or "TemporaryDirectory" in body,
+                        "fenced matrix reuses one workspace")
+
+
 if __name__ == "__main__":
     unittest.main()
