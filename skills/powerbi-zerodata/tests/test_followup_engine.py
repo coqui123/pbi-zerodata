@@ -146,6 +146,10 @@ class CalendarTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbz-cal-")
         self.addCleanup(self.tmp.cleanup)
+        env_patch = patch.dict(
+            os.environ, {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def _project(self, tables: dict[str, str | bytes]):
         root = Path(self.tmp.name) / "ws"
