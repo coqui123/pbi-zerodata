@@ -679,6 +679,8 @@ class ChangesCollisionTests(unittest.TestCase):
         self.assertEqual(evidence.classify(by_name['B'], 'model'), 'REFRESH_REQUIRED')
         self.assertEqual(by_name['C']['status'], 'added')
         self.assertEqual(evidence.classify(by_name['C'], 'model'), 'REFRESH_REQUIRED')
+        self.assertEqual(by_name['A']['status'], 'removed')
+        self.assertEqual(evidence.classify(by_name['A'], 'model'), 'REFRESH_REQUIRED')
 
     def test_09_mixed_edit_class_change(self):
         out = self.diff(self.meas(self.src('a') + self.src('b'), expr='1'),
