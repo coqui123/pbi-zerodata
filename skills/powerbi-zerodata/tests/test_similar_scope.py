@@ -34,6 +34,7 @@ SALES = (
     "\tmeasure VarB = VAR v = Other RETURN SUMX(v, Sales[Price])\n\n"
     "\tmeasure AliasUnres = 'Missing'[CtrlA]\n\n"
     "\tmeasure AliasOk = [CtrlA]\n\n"
+    "\tmeasure AliasTargetUnres = [unresa]\n\n"
     "\tmeasure WrapA = VAR v = Other RETURN SUMX(CALCULATETABLE(v, Sales[Price] > 0), [Price])\n\n"
     "\tmeasure WrapB = VAR v = Other RETURN SUMX(CALCULATETABLE(v, Sales[Price] > 0), Sales[Price])\n\n"
     "\tmeasure TabA = COUNTROWS('Missing')\n\n"
@@ -413,7 +414,7 @@ class SimilarScopeTests(unittest.TestCase):
             {(m.table, m.name) for m in self.model.all_measures()},
             {("Sales", name) for name in
              ("IterA", "IterB", "IterC", "IterD", "UnresA", "UnresB", "CtrlA", "CtrlB", "ShadowM",
-              "VarA", "VarB", "AliasUnres", "AliasOk", "WrapA", "WrapB",
+              "VarA", "VarB", "AliasUnres", "AliasOk", "AliasTargetUnres", "WrapA", "WrapB",
               "TabA", "TabB", "TabCtrlA", "TabCtrlB", "TopA", "TopB", "ScalarA", "ScalarB",
               "ExprA", "ExprB", "ChainA", "ChainB", "ValuesA", "ValuesB",
               "DerivedA", "DerivedB", "ScalarQA", "ScalarQB", "CrossA", "CrossB",
@@ -564,6 +565,24 @@ class SimilarScopeTests(unittest.TestCase):
         result = consolidate.merge(self.ws, self.project, "AliasOk", "CtrlA", dry_run=True)
         self.assertEqual(result["equivalence"], "alias")
         self.assertEqual(result["result"], "DRY_RUN")
+
+    def test_discovery_records_report_uncertainty(self):
+        result = similar.run(self.ws, self.project, threshold=0, max_pairs=10000)
+
+        aliases = {row["measure"]: row for row in result["aliases"]}
+        self.assertIs(aliases["[AliasUnres]"]["uncertain"], True)
+        self.assertIs(aliases["[AliasOk]"]["uncertain"], False)
+        self.assertIs(self._canon("AliasTargetUnres").uncertain, False)
+        self.assertIs(aliases["[AliasTargetUnres]"]["uncertain"], True)
+
+        shapes = {frozenset(row["measures"]): row for row in result["same_shape"]}
+        self.assertIs(shapes[frozenset(("[FiltCountA]", "[FiltCountB]"))]["uncertain"], True)
+        self.assertIs(shapes[frozenset(("[IterA]", "[IterB]"))]["uncertain"], False)
+
+        pairs = {(row["a"], row["b"]): row for row in result["pairs"]}
+        self.assertIs(pairs["[CalcPred2A]", "[CalcPred3B]"]["uncertain"], True)
+        self.assertIs(pairs["[CalcPred2B]", "[CalcPred3A]"]["uncertain"], True)
+        self.assertIs(pairs["[CalcPred2B]", "[CalcPred3B]"]["uncertain"], False)
 
     def test_wrapped_var_source_stays_uncertain(self):
         self._assert_uncertain_into_pair("WrapB", "WrapA")
