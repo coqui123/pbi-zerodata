@@ -3260,7 +3260,8 @@ def main() -> int:
                                 for cls in (OutputBudgetTests, InputBudgetTests, GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
                                             RewriteStrictForwardingTests, LifecycleReportTests,
-                                            ProtectedWriteLifecycleTests)])
+                                            ProtectedWriteLifecycleTests, HarnessHonestyClassTests,
+                                            MainWorkspaceLifecycleTests)])
     check(unittest.TextTestRunner().run(suite).wasSuccessful(), "budget / git hook fixtures")
     with tempfile.TemporaryDirectory(prefix="pbzmcp-") as tmp:
         _check_mcp_workspace(tmp, fails, check)
