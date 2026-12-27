@@ -778,6 +778,29 @@ class Runner:
         return res
 
 
+def utf8_witness(expect) -> None:
+    """T54-7: child must get UTF-8 mode via argv, not inert PYTHONUTF8 under -I."""
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env") or {}
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    runner = Runner(tempfile.gettempdir(), os.path.join(tempfile.gettempdir(), "private"))
+    real_run = subprocess.run
+    subprocess.run = fake_run
+    try:
+        runner.pbz("health")
+    finally:
+        subprocess.run = real_run
+    argv = captured.get("argv") or []
+    expect("-X" in argv and "utf8" in argv,
+           f"T54-7 witness: runner argv lacks -X utf8: {argv[:4]}")
+    expect("PYTHONUTF8" not in captured.get("env", {}),
+           "T54-7 witness: PYTHONUTF8 is inert under -I and must not be set")
+
+
 def outcome_pair(res) -> tuple:
     """(exit code, outcome.status) of a Runner.pbz result."""
     outcome = res.get("outcome")
@@ -936,6 +959,7 @@ def main() -> int:
     blocks_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     outcome_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    utf8_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]
