@@ -170,5 +170,23 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "UNSUPPORTED")
 
 
+class RefactorFixtureGuardProbeTests(unittest.TestCase):
+    """T47-10 red probe: fixture marker guarded, dead fragments removed."""
+
+    def test_fixture_marker_is_guarded_and_dead_fragments_gone(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "test_refactor.py"), encoding="utf-8") as f:
+            refactor_src = f.read()
+        marker = "measure 'Base Unused' = [Total Sales] * 2"
+        guard_at = refactor_src.find('assertIn("' + marker + '"')
+        replace_at = refactor_src.find('text.replace("' + marker + '"')
+        self.assertTrue(0 <= guard_at < replace_at,
+                        "fixture marker must be asserted before replace")
+        self.assertNotIn(r"\bCustomer\b(?!Key)", refactor_src)
+        with open(os.path.join(here, "test_rewrite_scopes.py"), encoding="utf-8") as f:
+            scopes_src = f.read()
+        self.assertNotIn("sys.path.insert(0, os.path.dirname(__file__))", scopes_src)
+
+
 if __name__ == "__main__":
     unittest.main()
