@@ -575,7 +575,7 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
         if not isinstance(entry, dict) or not isinstance(entry.get("$ref"), str):
             continue
         ref = entry["$ref"]
-        if not ref.startswith("#/"):
+        if not ref.startswith("#"):
             continue
         from urllib.parse import unquote
         pointer = unquote(ref[1:])
@@ -1618,6 +1618,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                              "foo%2Fbar": {"properties": {"verb": {"const": "check"}}}},
                    "oneOf": [{"$ref": "#/$defs/foo%2Fbar"}]}
         self.assertEqual(schema_verbs(percent), ({"check"}, set()))
+        encoded = {"$defs": {"verb": {"enum": ["check"]},
+                             "check": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#%2F$defs%2Fcheck"}]}
+        self.assertEqual(schema_verbs(encoded), ({"check"}, {"check"}))
 
 
 if __name__ == "__main__":
