@@ -251,5 +251,21 @@ class RecipePathTests(unittest.TestCase):
         }))
 
 
+class RecipeEnvRestoreProbeTests(unittest.TestCase):
+    """T53-2 red probe: caller PBZ_PRIVATE_ROOT survives recipe-path cleanup."""
+
+    def test_caller_private_root_survives_recipe_cleanup(self):
+        outer = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ""})
+        outer.start()
+        self.addCleanup(outer.stop)
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+            unittest.TestSuite([RecipePathTests(
+                "test_forbidden_second_step_refused_before_snapshot")]))
+        self.assertTrue(result.wasSuccessful(), stream.getvalue())
+        self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
+        self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

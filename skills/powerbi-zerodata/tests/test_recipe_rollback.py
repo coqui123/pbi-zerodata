@@ -473,5 +473,24 @@ class RecipeSkipRestoreTests(unittest.TestCase):
         self.assertEqual(out["files_changed"], [])
 
 
+class RollbackPrivateRootProbeTests(unittest.TestCase):
+    """T53-2 red probe: rollback fixture private root is fixture-owned."""
+
+    def test_rollback_private_root_is_fixture_owned(self):
+        import shutil
+        external = tempfile.mkdtemp(prefix="pbz-external-root-")
+        self.addCleanup(lambda: shutil.rmtree(external, ignore_errors=True))
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": external}):
+            case = RecipeRollbackTests("test_dry_run_restores")
+            ws, _project = case._project()
+            try:
+                self.assertFalse(
+                    os.path.abspath(ws.private).startswith(
+                        os.path.abspath(external) + os.sep),
+                    f"rollback private root inherited environment: {ws.private}")
+            finally:
+                case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
