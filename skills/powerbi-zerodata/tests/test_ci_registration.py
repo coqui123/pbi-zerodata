@@ -29776,6 +29776,116 @@ class PkgT243R014Tests(unittest.TestCase):
                     self._assert_original_environment()
 
 
+class PkgT243R034Tests(unittest.TestCase):
+    @staticmethod
+    def _fake_pbz():
+        pbz = types.ModuleType('pbz')
+        pbz.desktop = types.ModuleType('pbz.desktop')
+        pbz.desktop.processes = lambda: 'discovered'
+        pbz.validate = types.ModuleType('pbz.validate')
+        pbz.validate.engine_call = lambda verb: verb
+        return pbz
+
+    def setUp(self):
+        self.pbz = self._fake_pbz()
+        self.enterContext(patch.dict(sys.modules, pbz=self.pbz))
+        self.register = self.enterContext(patch('ci_timing.atexit.register'))
+        self.unregister = self.enterContext(patch('ci_timing.atexit.unregister'))
+
+    def test_repeat_installation_is_idempotent(self):
+        totals = instrument()
+        processes = self.pbz.desktop.processes
+        engine_call = self.pbz.validate.engine_call
+
+        self.assertIs(instrument(), totals)
+        self.register.assert_called_once()
+        self.unregister.assert_not_called()
+        self.assertIs(self.pbz.desktop.processes, processes)
+        self.assertIs(self.pbz.validate.engine_call, engine_call)
+        self.assertEqual(engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_different_pairs_get_distinct_totals(self):
+        totals = instrument()
+        other = self._fake_pbz()
+        with patch.dict(sys.modules, pbz=other):
+            other_totals = instrument()
+            other.validate.engine_call('tmdl-validate')
+
+        self.assertIsNot(other_totals, totals)
+        self.assertEqual(other_totals['tom']['calls'], 1)
+        self.assertEqual(totals['tom']['calls'], 0)
+
+    def test_replacement_reinstalls_without_nesting(self):
+        totals = instrument()
+        callback = self.register.call_args.args[0]
+        self.pbz.desktop.processes = lambda: 'replacement'
+
+        new_totals = instrument()
+        self.assertIsNot(new_totals, totals)
+        self.assertEqual(self.pbz.desktop.processes(), 'replacement')
+        self.assertEqual(new_totals['discovery']['calls'], 1)
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(new_totals['tom']['calls'], 1)
+        self.assertEqual(totals['tom']['calls'], 0)
+        self.assertEqual(totals['discovery']['calls'], 0)
+        self.unregister.assert_called_once_with(callback)
+        self.assertEqual(self.register.call_count, 2)
+
+    def test_overlapping_pair_is_rejected_without_changes(self):
+        totals = instrument()
+        before = copy.deepcopy(totals)
+        processes = self.pbz.desktop.processes
+        engine_call = self.pbz.validate.engine_call
+
+        for shared in ('desktop', 'validate'):
+            with self.subTest(shared=shared):
+                other = self._fake_pbz()
+                setattr(other, shared, getattr(self.pbz, shared))
+                other_processes = other.desktop.processes
+                other_engine_call = other.validate.engine_call
+                with patch.dict(sys.modules, pbz=other), self.assertRaisesRegex(RuntimeError, shared):
+                    instrument()
+                self.assertIs(other.desktop.processes, other_processes)
+                self.assertIs(other.validate.engine_call, other_engine_call)
+                self.assertIs(self.pbz.desktop.processes, processes)
+                self.assertIs(self.pbz.validate.engine_call, engine_call)
+                self.assertEqual(totals, before)
+                self.assertIs(instrument(), totals)
+                self.register.assert_called_once()
+                self.unregister.assert_not_called()
+
+    def test_restored_stale_wrapper_does_not_nest(self):
+        totals = instrument()
+        with patch.object(self.pbz.validate, 'engine_call', lambda verb: 'replacement'):
+            replacement_totals = instrument()
+        new_totals = instrument()
+
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(self.pbz.desktop.processes(), 'discovered')
+        self.assertEqual(new_totals['tom']['calls'], 1)
+        self.assertEqual(new_totals['discovery']['calls'], 1)
+        for old_totals in (totals, replacement_totals):
+            self.assertEqual(old_totals['tom']['calls'], 0)
+            self.assertEqual(old_totals['discovery']['calls'], 0)
+
+    def test_external_wraps_decorator_remains_effective(self):
+        from functools import wraps
+
+        instrument()
+        engine_call = self.pbz.validate.engine_call
+
+        @wraps(engine_call)
+        def decorated(verb):
+            return 'decorated ' + engine_call(verb)
+
+        self.pbz.validate.engine_call = decorated
+        totals = instrument()
+
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'decorated tmdl-validate')
+        self.assertEqual(totals['tom']['calls'], 1)
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
