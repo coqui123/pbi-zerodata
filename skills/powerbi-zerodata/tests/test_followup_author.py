@@ -1998,5 +1998,20 @@ class HarnessHonestyClassTests(unittest.TestCase):
             "test_forbidden_second_step_refused_before_snapshot"))
 
 
+class FollowupEnvRestoreProbeTests(unittest.TestCase):
+    """T34-1 red probe: caller PBZ_PRIVATE_ROOT (including empty) survives cleanup."""
+
+    def test_empty_caller_private_root_survives_author_cleanup(self):
+        outer = mock.patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ""})
+        outer.start()
+        self.addCleanup(outer.stop)
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+            unittest.TestSuite([FollowupAuthorTests("test_expand_compact_dax_unit")]))
+        self.assertTrue(result.wasSuccessful(), stream.getvalue())
+        self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
+        self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

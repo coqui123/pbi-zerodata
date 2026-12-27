@@ -333,5 +333,24 @@ class CalendarTests(unittest.TestCase):
         self.assertIn(b"kpi", before)
 
 
+class CalendarPrivateRootProbeTests(unittest.TestCase):
+    """T34-1 red probe: calendar fixture private root stays inside its temp dir."""
+
+    def test_calendar_private_root_is_fixture_owned(self):
+        external = tempfile.mkdtemp(prefix="pbz-external-root-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(external, ignore_errors=True))
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": external}):
+            case = CalendarTests("test_duplicate_name_on_the_table_is_refused_before_write")
+            case.setUp()
+            try:
+                ws, _project = case._project({"Date.tmdl": DATE})
+                self.assertTrue(
+                    os.path.abspath(ws.private).startswith(
+                        os.path.abspath(case.tmp.name) + os.sep),
+                    f"calendar private root escaped fixture: {ws.private}")
+            finally:
+                case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
