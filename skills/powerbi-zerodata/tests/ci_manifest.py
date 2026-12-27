@@ -71,7 +71,7 @@ def _argv_problem(argv):
 def _inventory_rows(rows, label):
     if not isinstance(rows, list):
         raise ValueError(f'{label}: suites must be a list of rows')
-    seen = set()
+    seen = {}
     for index, row in enumerate(rows):
         where = f'{label}: suites[{index}]'
         if not isinstance(row, dict):
@@ -83,8 +83,10 @@ def _inventory_rows(rows, label):
         if not isinstance(row['id'], str) or not row['id'].strip():
             raise ValueError(f'{where}.id must be a non-empty string')
         if row['id'] in seen:
-            raise ValueError(f'{where}.id duplicates suite id {row["id"]!r}')
-        seen.add(row['id'])
+            raise ValueError(
+                f'{where}.id duplicates suite id {row["id"]!r}'
+                f' first at suites[{seen[row["id"]]}]')
+        seen[row['id']] = index
         problem = _argv_problem(row['argv'])
         if problem:
             raise ValueError(f'{where}.{problem}')
@@ -116,7 +118,7 @@ def validate_suites_doc(rows):
     label = 'offline_suites.json'
     if not isinstance(rows, list):
         raise ValueError(f'{label}: document must be a list of suite rows')
-    seen = set()
+    seen = {}
     for index, row in enumerate(rows):
         where = f'{label}: row {index}'
         if not isinstance(row, dict):
@@ -130,8 +132,10 @@ def validate_suites_doc(rows):
         if not isinstance(row['id'], str) or not row['id'].strip():
             raise ValueError(f'{where}.id must be a non-empty string')
         if row['id'] in seen:
-            raise ValueError(f'{where}.id duplicates suite id {row["id"]!r}')
-        seen.add(row['id'])
+            raise ValueError(
+                f'{where}.id duplicates suite id {row["id"]!r}'
+                f' first at row {seen[row["id"]]}')
+        seen[row['id']] = index
         problem = _argv_problem(row['argv'])
         if problem:
             raise ValueError(f'{where}.{problem}')
@@ -158,17 +162,19 @@ def validate_posix_doc(doc):
     tests = doc['tests']
     if not isinstance(tests, list):
         raise ValueError(f'{label}: tests must be a list of test IDs')
-    seen = set()
+    seen = {}
     for index, test_id in enumerate(tests):
         if not isinstance(test_id, str) or not test_id.strip():
             raise ValueError(f'{label}: tests[{index}] must be a non-empty string')
         if test_id in seen:
-            raise ValueError(f'{label}: tests[{index}] duplicates test id {test_id!r}')
-        seen.add(test_id)
+            raise ValueError(
+                f'{label}: tests[{index}] duplicates test id {test_id!r}'
+                f' first at tests[{seen[test_id]}]')
+        seen[test_id] = index
     exceptions = doc['exceptions']
     if not isinstance(exceptions, list):
         raise ValueError(f'{label}: exceptions must be a list of records')
-    exception_ids = set()
+    exception_ids = {}
     for index, record in enumerate(exceptions):
         where = f'{label}: exceptions[{index}]'
         if not isinstance(record, dict):
@@ -181,11 +187,14 @@ def validate_posix_doc(doc):
             if not isinstance(record[field], str) or not record[field].strip():
                 raise ValueError(f'{where}.{field} must be a non-empty string')
         if record['id'] in exception_ids:
-            raise ValueError(f'{where}.id duplicates exception id {record["id"]!r}')
-        exception_ids.add(record['id'])
+            raise ValueError(
+                f'{where}.id duplicates exception id {record["id"]!r}'
+                f' first at exceptions[{exception_ids[record["id"]]}]')
+        exception_ids[record['id']] = index
         if record['id'] in seen:
             raise ValueError(
-                f'{where}.id {record["id"]!r} must not also appear in tests')
+                f'{where}.id {record["id"]!r} must not also appear in tests'
+                f'[{seen[record["id"]]}]')
     return doc
 
 
@@ -197,9 +206,14 @@ def validate(entries, tests=TESTS):
     if any(not isinstance(e['id'], str) or not isinstance(e['argv'], list) or not e['argv'] or
            not all(isinstance(a, str) for a in e['argv']) for e in entries):
         raise ValueError('invalid suite ID/argv')
-    ids = [e['id'] for e in entries]
-    if len(ids) != len(set(ids)):
-        raise ValueError('duplicate suite ID')
+    seen = {}
+    for index, entry in enumerate(entries):
+        suite_id = entry['id']
+        if suite_id in seen:
+            raise ValueError(
+                f'duplicate suite ID {suite_id!r} at entries[{index}]'
+                f' first at entries[{seen[suite_id]}]')
+        seen[suite_id] = index
     expected = {p.name for p in tests.glob('test_*.py')} - {'test_e2e.py'}
     scripts = []
     for e in entries:
