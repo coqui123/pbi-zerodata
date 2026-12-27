@@ -30342,6 +30342,16 @@ class PkgT244WorkflowTests(unittest.TestCase):
             self.assertIn('timeout-minutes: 10', step, job)
             self.assertIn(f'    timeout-minutes: {job_timeout}', self.jobs[job], job)
 
+    def test_stable_required_check_always_reports_upstream_results(self):
+        step = self._step('offline', 'Stable required check')
+        self.assertIn('if: always()', step)
+        for needle in ("vars.PBZ_OFFLINE_MODE == 'sharded' && 'sharded' || 'serial'",
+                       'needs.serial.result', 'needs.tmdl-boundary.result',
+                       'needs.rollout-gate.result', 'needs.shard.result',
+                       "throw 'shards failed or incomplete'",
+                       "throw 'serial failed or incomplete'"):
+            self.assertIn(needle, step)
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
