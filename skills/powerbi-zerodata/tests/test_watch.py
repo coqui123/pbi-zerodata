@@ -1,6 +1,7 @@
 """Tests for pbz.watch change-aware validation runner: safe traversal, boundary checks, and zero-data invariants."""
 from __future__ import annotations
 
+import errno
 import getpass
 import hashlib
 import io
@@ -727,48 +728,46 @@ class TestWatch(unittest.TestCase):
         computed_digest = watch.tree_digest(self.ws, self.project)
         self.assertNotIn(computed_digest, out_str)
 
-    def test_dangling_policy_symlink_is_rejected(self):
-        dangling_policy = os.path.join(self.ws.pbz_dir, "policy.json")
-        try:
-            os.symlink(os.path.join(self.tmp, "nonexistent"), dangling_policy)
-        except OSError:
-            norm_policy = os.path.normcase(os.path.abspath(dangling_policy))
-            checked_paths = []
-            real_islink = watch._is_any_link
-            real_guard_link = guard._is_link
+    def test_mocked_dangling_policy_symlink_is_rejected(self):
+        norm_policy = os.path.normcase(os.path.abspath(self.ws.policy_path))
+        checked_paths = []
+        real_islink = watch._is_any_link
+        real_guard_link = guard._is_link
 
-            def mock_islink(p, *a, **k):
-                checked_paths.append(os.path.normcase(os.path.abspath(p)))
-                if os.path.normcase(os.path.abspath(p)) == norm_policy:
-                    return True
-                return real_islink(p, *a, **k)
+        def mock_islink(p, *a, **k):
+            checked_paths.append(os.path.normcase(os.path.abspath(p)))
+            if os.path.normcase(os.path.abspath(p)) == norm_policy:
+                return True
+            return real_islink(p, *a, **k)
 
-            def mock_guard_link(p, *a, **k):
-                checked_paths.append(os.path.normcase(os.path.abspath(p)))
-                if os.path.normcase(os.path.abspath(p)) == norm_policy:
-                    return True
-                return real_guard_link(p, *a, **k)
+        def mock_guard_link(p, *a, **k):
+            checked_paths.append(os.path.normcase(os.path.abspath(p)))
+            if os.path.normcase(os.path.abspath(p)) == norm_policy:
+                return True
+            return real_guard_link(p, *a, **k)
 
-            with patch.object(watch, "_is_any_link", side_effect=mock_islink), \
-                 patch.object(guard, "_is_link", side_effect=mock_guard_link):
-                with self.assertRaises(PbzError) as ctx:
-                    watch.tree_digest(self.ws, self.project)
-                self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
-                self.assertEqual(ctx.exception.detail, "refusing to scan link")
-                self.assertIn(norm_policy, checked_paths)
-                return
-
-        with self.assertRaises(PbzError) as ctx:
-            watch.tree_digest(self.ws, self.project)
-        self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
-        self.assertEqual(ctx.exception.detail, "refusing to scan link")
+        with patch.object(watch, "_is_any_link", side_effect=mock_islink), \
+             patch.object(guard, "_is_link", side_effect=mock_guard_link):
+            with self.assertRaises(PbzError) as ctx:
+                watch.tree_digest(self.ws, self.project)
+            self.assertEqual(ctx.exception.code, "UNSAFE_PATH")
+            self.assertEqual(ctx.exception.detail, "refusing to scan link")
+            self.assertIn(norm_policy, checked_paths)
 
     def test_native_dangling_policy_symlink_is_rejected(self):
         policy_path = self.ws.policy_path
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlink creation unavailable on this platform")
+
+        os.unlink(policy_path)
         try:
             os.symlink(os.path.join(self.tmp, "nonexistent"), policy_path)
-        except FileExistsError:
-            pass
+        except NotImplementedError:
+            self.skipTest("symlink creation unavailable on this platform")
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM) or getattr(exc, "winerror", None) == 1314:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            raise
 
         self.assertTrue(os.path.islink(policy_path), "Policy fixture must be a symlink")
         self.assertFalse(os.path.exists(policy_path), "Policy symlink target must be absent")
