@@ -24,6 +24,13 @@ from ci_manifest import BASELINE, MANIFEST, allocate, controls, load, validate
 import run_offline
 
 
+def _fixture_git_env():
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith('GIT_')}
+    env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
 def _workflow_blocks(lines, pattern):
     starts = [i for i, line in enumerate(lines) if re.match(pattern, line)]
     for start, end in zip(starts, starts[1:] + [len(lines)]):
@@ -23918,7 +23925,9 @@ class CiRegistrationTests(unittest.TestCase):
 
     def test_historical_revision_executes_old_script(self):
         import ci_manifest
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ci_manifest, 'ROOT', Path(tmp)):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ci_manifest, 'ROOT', Path(tmp)), \
+                patch.dict(os.environ, _fixture_git_env(), clear=True):
             root = Path(tmp)
             def git(*args):
                 return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
@@ -25646,6 +25655,9 @@ class EquivalenceTests(unittest.TestCase):
         import ci_manifest
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        git_environment = patch.dict(os.environ, _fixture_git_env(), clear=True)
+        git_environment.start()
+        self.addCleanup(git_environment.stop)
         root = Path(directory.name)
         def git(*args):
             return subprocess.check_output(['git', *args], cwd=root)
