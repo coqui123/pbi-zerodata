@@ -94,7 +94,11 @@ def run(model) -> list[dict]:
                 operator_prev = (prev_tok.kind == "ident"
                                  and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
                                  and not (prev2_tok is not None and prev2_tok.text in ("=", "(", ",")))
-                if (j - 1) not in return_keywords and not operator_prev and (
+                negated_qualifier = (prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT"
+                                     and j + 2 < len(sig) and sig[j + 1].kind == "bracket"
+                                     and sig[j + 2].kind == "ident"
+                                     and sig[j + 2].value.upper() == "RETURN")
+                if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
