@@ -414,6 +414,7 @@ def check_lint_unknown_ref(check):
         ("VAR v = 1 RETURN Return[Nope]", "'Return'[Nope]"),
         ("NOT Return[Nope]", "'Return'[Nope]"),
         ("SUMX(Sales, NOT [Amount])", None),
+        ("VAR t = Not RETURN [Amount]", None),
         ("VAR t = Return RETURN [Amount]", None),
         ("VAR t = VAR u = 1 RETURN Return RETURN [Amount]", None),
         ("SUMX(Sales, VAR v = {1} RETURN [Amount] + COUNTROWS(v))", None),
