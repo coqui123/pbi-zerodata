@@ -308,9 +308,11 @@ def main(argv=None):
     cleanup_error = None
     cleanup_detail = None
     shim = None
-    os.environ["PBZ_FAKE_DPAPI"] = "1"
-    os.environ["PBZ_TEST_HARNESS"] = "1"
+    saved_env = {key: os.environ.get(key)
+                 for key in ("PBZ_FAKE_DPAPI", "PBZ_TEST_HARNESS", "PATH")}
     try:
+        os.environ["PBZ_FAKE_DPAPI"] = "1"
+        os.environ["PBZ_TEST_HARNESS"] = "1"
         shim = tempfile.mkdtemp(prefix="pbz-posix-pwsh-")
         pwsh = Path(shim, "pwsh")
         pwsh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -341,6 +343,16 @@ def main(argv=None):
             except OSError as exc:
                 cleanup_error = f"shim cleanup failed: {exc}"
                 cleanup_detail = _bound(traceback.format_exc())
+        for key, value in saved_env.items():
+            try:
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            except Exception as exc:
+                message = f"environment restore failed for {key}: {exc}"
+                cleanup_error = "; ".join(filter(None, (cleanup_error, message)))
+                cleanup_detail = _bound((cleanup_detail or "") + traceback.format_exc())
     if report is None:
         report = {"schema": 1, "lane": "posix", "python": platform.python_version(),
                   "os": platform.platform(), "seconds": time.monotonic() - started,

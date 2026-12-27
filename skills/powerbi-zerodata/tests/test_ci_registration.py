@@ -25947,9 +25947,15 @@ class EquivalenceTests(unittest.TestCase):
                 rollout(evidence)
 
     def test_hosted_metrics_include_setup_and_final_aggregate(self):
-        run = dict(id='run', run_attempt=2, head_sha='same', status='completed', conclusion='success', created_at='2026-11-19T00:00:00Z')
-        jobs = [dict(status='completed', conclusion='success', started_at='2026-11-19T00:00:10Z', completed_at='2026-11-19T00:01:11Z'),
-                dict(status='completed', conclusion='success', started_at='2026-11-19T00:01:20Z', completed_at='2026-11-19T00:01:30Z')]
+        run = dict(id=42, run_attempt=2, head_sha='same', status='completed',
+                   conclusion='success', created_at='2026-11-19T00:00:00Z',
+                   run_started_at='2026-11-19T00:00:00Z')
+        jobs = [dict(id=1, run_id=42, run_attempt=2, head_sha='same', name='setup',
+                     status='completed', conclusion='success',
+                     started_at='2026-11-19T00:00:10Z', completed_at='2026-11-19T00:01:11Z'),
+                dict(id=2, run_id=42, run_attempt=2, head_sha='same', name='aggregate',
+                     status='completed', conclusion='success',
+                     started_at='2026-11-19T00:01:20Z', completed_at='2026-11-19T00:01:30Z')]
         result = metrics(run, jobs, 3)
         self.assertEqual(result['attempt'], 2)
         self.assertEqual(result['elapsed_seconds'], 90)
@@ -25957,6 +25963,30 @@ class EquivalenceTests(unittest.TestCase):
         self.assertEqual(result['billed_minutes'], 3)
         with self.assertRaisesRegex(ValueError, 'cancelled'):
             metrics(dict(run, conclusion='cancelled'), jobs, 3)
+
+    def test_rollout_uses_hosted_attempt_elapsed_for_both_modes(self):
+        evidence = self.evidence()
+        for index, pair in enumerate(evidence['pairs']):
+            for offset, mode in enumerate(('serial', 'sharded')):
+                run_id = 100 + 2 * index + offset
+                started = '2026-11-19T00:10:00Z'
+                created = started if mode == 'serial' else '2026-11-19T00:00:00Z'
+                completed = ('2026-11-19T00:16:40Z' if mode == 'serial'
+                             else '2026-11-19T00:14:10Z')
+                run = dict(id=run_id, run_attempt=1, head_sha=pair['sha'],
+                           status='completed', conclusion='success',
+                           created_at=created, run_started_at=started)
+                job = dict(id=run_id, run_id=run_id, run_attempt=1, head_sha=pair['sha'],
+                           name=mode, status='completed', conclusion='success',
+                           started_at=started, completed_at=completed)
+                measured = metrics(run, [job], pair[mode + '_billed_minutes'])
+                pair[mode + '_run'] = run_id
+                pair[mode + '_metrics'] = measured
+                pair[mode + '_seconds'] = measured['elapsed_seconds']
+                reports = [pair['reference']] if mode == 'serial' else pair['shards']
+                for report in reports:
+                    report['run']['id'] = run_id
+        self.assertTrue(rollout(evidence))
 
     def test_timing_preserves_real_calls_and_exceptions(self):
         totals = {}
@@ -29158,12 +29188,16 @@ class PkgT207LaneBTests(unittest.TestCase):
     R06-1 equivalence consumer, R07-5, class matrix and two-document scenario."""
 
     # ---- helpers ----
-    def _hosted(self):
-        run = dict(id='run', run_attempt=2, head_sha='same', status='completed',
-                   conclusion='success', created_at='2026-11-19T00:00:00Z')
-        jobs = [dict(status='completed', conclusion='success',
+    @staticmethod
+    def _hosted():
+        run = dict(id=42, run_attempt=2, head_sha='same', status='completed',
+                   conclusion='success', created_at='2026-11-19T00:00:00Z',
+                   run_started_at='2026-11-19T00:00:00Z')
+        jobs = [dict(id=1, run_id=42, run_attempt=2, head_sha='same', name='setup',
+                     status='completed', conclusion='success',
                      started_at='2026-11-19T00:00:10Z', completed_at='2026-11-19T00:01:11Z'),
-                dict(status='completed', conclusion='success',
+                dict(id=2, run_id=42, run_attempt=2, head_sha='same', name='aggregate',
+                     status='completed', conclusion='success',
                      started_at='2026-11-19T00:00:20Z', completed_at='2026-11-19T00:00:30Z')]
         return run, jobs
 
@@ -29226,7 +29260,8 @@ class PkgT207LaneBTests(unittest.TestCase):
                 metrics(run_doc, job_docs, 3)
 
     # ---- R04-3 hosted metrics api/main ----
-    def _run_hosted_main(self, check_output):
+    @staticmethod
+    def _run_hosted_main(check_output):
         import ci_hosted_metrics
         stdout, stderr = io.StringIO(), io.StringIO()
         code = 0
@@ -29244,24 +29279,34 @@ class PkgT207LaneBTests(unittest.TestCase):
     def test_r04_3_hosted_api_failure_names_endpoint_page_and_exit(self):
         run, jobs = self._hosted()
         calls = []
+        base = 'repos/owner/repo/actions/runs/42'
+        attempt = base + '/attempts/2'
 
         def fail_on_jobs(argv, text=True):
-            calls.append(argv[-1])
-            if '/jobs' in argv[-1]:
+            endpoint = argv[-1]
+            calls.append(endpoint)
+            if endpoint.startswith(base + '/attempts/1/jobs?'):
+                return json.dumps(dict(total_count=len(jobs), jobs=[
+                    dict(job, id=job['id'] + 10, run_attempt=1) for job in jobs]))
+            if '/jobs' in endpoint:
                 raise subprocess.CalledProcessError(7, argv)
             return json.dumps(run)
 
         code, stdout, stderr = self._run_hosted_main(fail_on_jobs)
         self.assertNotEqual(code, 0)
         self.assertEqual(stdout, '')
-        self.assertIn('repos/owner/repo/actions/runs/42/jobs', stderr)
+        endpoint = attempt + '/jobs' if attempt in calls else base + '/jobs'
+        self.assertIn(endpoint, stderr)
         self.assertIn('page=1', stderr)
         self.assertIn('7', stderr)
 
     def test_r04_3_hosted_api_malformed_jobs_payload_named(self):
-        run, _jobs = self._hosted()
-        for payload in ('[]', '{}', '{"jobs": {}}', '{not json'):
+        run, jobs = self._hosted()
+        baseline = [dict(job, id=job['id'] + 10, run_attempt=1) for job in jobs]
+        for payload in ('[]', '{}', '{"total_count": 2, "jobs": {}}', '{not json'):
             def respond(argv, text=True, payload=payload):
+                if '/attempts/1/jobs?' in argv[-1]:
+                    return json.dumps(dict(total_count=len(baseline), jobs=baseline))
                 return payload if '/jobs' in argv[-1] else json.dumps(run)
             with self.subTest(payload=payload):
                 code, stdout, stderr = self._run_hosted_main(respond)
@@ -29660,6 +29705,577 @@ class PkgT207LaneBTests(unittest.TestCase):
                 self.assertIn('offline_baseline', message)
                 self.assertIn('98', message)
                 downstream.assert_not_called()
+
+
+class PkgT243R014Tests(unittest.TestCase):
+    def setUp(self):
+        import run_posix
+
+        self.runner = run_posix
+        self.original = {
+            'PBZ_FAKE_DPAPI': 'synthetic-dpapi',
+            'PBZ_TEST_HARNESS': 'synthetic-harness',
+            'PATH': 'synthetic-path',
+        }
+        saved = {key: os.environ.get(key) for key in self.original}
+        self.addCleanup(self._restore_environment, saved)
+        os.environ.update(self.original)
+
+    def _restore_environment(self, saved):
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _run(self, execute=None):
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        tests = root / 'posix_tests.json'
+        report = root / 'report.json'
+        tests.write_text(json.dumps({
+            'tests': list(self.runner.REQUIRED_IDS), 'exceptions': [],
+        }), encoding='utf-8')
+        with patch.object(self.runner, 'execute_declared', side_effect=execute,
+                          return_value={'passed': True, 'recorded': []}) as declared, \
+                patch.object(tempfile, 'tempdir', tmp.name), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = self.runner.main(['--tests', str(tests), '--report', str(report)])
+        return status, json.loads(report.read_text(encoding='utf-8')), declared
+
+    def _assert_original_environment(self):
+        self.assertEqual({key: os.environ.get(key) for key in self.original},
+                         self.original)
+
+    def test_restores_preexisting_environment_after_success(self):
+        def execute(expected):
+            flags = (os.environ['PBZ_FAKE_DPAPI'], os.environ['PBZ_TEST_HARNESS'])
+            shim, _, tail = os.environ['PATH'].partition(os.pathsep)
+            observed.append((flags, Path(shim).is_dir(), Path(shim, 'pwsh').is_file(), tail))
+            return {'passed': True, 'recorded': []}
+
+        observed = []
+        status, report, declared = self._run(execute)
+        self.assertEqual(status, 0, report)
+        self.assertTrue(report['passed'])
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(observed, [(('1', '1'), True, True, self.original['PATH'])])
+        self._assert_original_environment()
+
+    def test_restores_absent_environment_after_success(self):
+        for key in self.original:
+            del os.environ[key]
+        status, report, declared = self._run()
+        self.assertEqual(status, 0, report)
+        self.assertTrue(report['passed'])
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(set(self.original).intersection(os.environ), set())
+
+    def test_restores_environment_after_execution_error(self):
+        message = 'synthetic execution failure'
+        status, report, _ = self._run(RuntimeError(message))
+        self.assertEqual(status, 1)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['error'], message)
+        self._assert_original_environment()
+
+    def test_restores_environment_after_shim_cleanup_error(self):
+        message = 'synthetic shim cleanup failure'
+        with patch.object(self.runner.shutil, 'rmtree', side_effect=OSError(message)):
+            status, report, declared = self._run()
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(status, 1)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['error'], f'shim cleanup failed: {message}')
+        self._assert_original_environment()
+
+    def test_restores_environment_after_partial_setup_failure(self):
+        setup_error = 'synthetic harness setup failure'
+        restore_error = 'synthetic harness restore failure'
+
+        class FailingEnvironment(dict):
+            def __setitem__(self, key, value):
+                if key == 'PBZ_TEST_HARNESS':
+                    if value == '1':
+                        observed.append(self['PBZ_FAKE_DPAPI'])
+                        raise OSError(setup_error)
+                    if fail_restore:
+                        raise OSError(restore_error)
+                super().__setitem__(key, value)
+
+        for fail_restore in (False, True):
+            with self.subTest(fail_restore=fail_restore):
+                observed = []
+                with patch.object(os, 'environ', FailingEnvironment(self.original)):
+                    status, report, declared = self._run()
+                    declared.assert_not_called()
+                    self.assertEqual(observed, ['1'])
+                    self.assertEqual(status, 1)
+                    self.assertFalse(report['passed'])
+                    if fail_restore:
+                        self.assertTrue(report['error'].startswith(setup_error + '; '))
+                        self.assertIn(restore_error, report['error'])
+                    else:
+                        self.assertEqual(report['error'], setup_error)
+                    self._assert_original_environment()
+
+
+class PkgT243R034Tests(unittest.TestCase):
+    @staticmethod
+    def _fake_pbz():
+        pbz = types.ModuleType('pbz')
+        pbz.desktop = types.ModuleType('pbz.desktop')
+        pbz.desktop.processes = lambda: 'discovered'
+        pbz.validate = types.ModuleType('pbz.validate')
+        pbz.validate.engine_call = lambda verb: verb
+        return pbz
+
+    def setUp(self):
+        self.pbz = self._fake_pbz()
+        self.enterContext(patch.dict(sys.modules, pbz=self.pbz))
+        self.register = self.enterContext(patch('ci_timing.atexit.register'))
+        self.unregister = self.enterContext(patch('ci_timing.atexit.unregister'))
+
+    def test_repeat_installation_is_idempotent(self):
+        totals = instrument()
+        processes = self.pbz.desktop.processes
+        engine_call = self.pbz.validate.engine_call
+
+        self.assertIs(instrument(), totals)
+        self.register.assert_called_once()
+        self.unregister.assert_not_called()
+        self.assertIs(self.pbz.desktop.processes, processes)
+        self.assertIs(self.pbz.validate.engine_call, engine_call)
+        self.assertEqual(engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_different_pairs_get_distinct_totals(self):
+        totals = instrument()
+        other = self._fake_pbz()
+        with patch.dict(sys.modules, pbz=other):
+            other_totals = instrument()
+            other.validate.engine_call('tmdl-validate')
+
+        self.assertIsNot(other_totals, totals)
+        self.assertEqual(other_totals['tom']['calls'], 1)
+        self.assertEqual(totals['tom']['calls'], 0)
+
+    def test_replacement_reinstalls_without_nesting(self):
+        totals = instrument()
+        callback = self.register.call_args.args[0]
+        self.pbz.desktop.processes = lambda: 'replacement'
+
+        new_totals = instrument()
+        self.assertIsNot(new_totals, totals)
+        self.assertEqual(self.pbz.desktop.processes(), 'replacement')
+        self.assertEqual(new_totals['discovery']['calls'], 1)
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(new_totals['tom']['calls'], 1)
+        self.assertEqual(totals['tom']['calls'], 0)
+        self.assertEqual(totals['discovery']['calls'], 0)
+        self.unregister.assert_called_once_with(callback)
+        self.assertEqual(self.register.call_count, 2)
+
+    def test_overlapping_pair_is_rejected_without_changes(self):
+        totals = instrument()
+        before = copy.deepcopy(totals)
+        processes = self.pbz.desktop.processes
+        engine_call = self.pbz.validate.engine_call
+
+        for shared in ('desktop', 'validate'):
+            with self.subTest(shared=shared):
+                other = self._fake_pbz()
+                setattr(other, shared, getattr(self.pbz, shared))
+                other_processes = other.desktop.processes
+                other_engine_call = other.validate.engine_call
+                with patch.dict(sys.modules, pbz=other), self.assertRaisesRegex(RuntimeError, shared):
+                    instrument()
+                self.assertIs(other.desktop.processes, other_processes)
+                self.assertIs(other.validate.engine_call, other_engine_call)
+                self.assertIs(self.pbz.desktop.processes, processes)
+                self.assertIs(self.pbz.validate.engine_call, engine_call)
+                self.assertEqual(totals, before)
+                self.assertIs(instrument(), totals)
+                self.register.assert_called_once()
+                self.unregister.assert_not_called()
+
+    def test_restored_stale_wrapper_does_not_nest(self):
+        totals = instrument()
+        with patch.object(self.pbz.validate, 'engine_call', lambda verb: 'replacement'):
+            replacement_totals = instrument()
+        new_totals = instrument()
+
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'tmdl-validate')
+        self.assertEqual(self.pbz.desktop.processes(), 'discovered')
+        self.assertEqual(new_totals['tom']['calls'], 1)
+        self.assertEqual(new_totals['discovery']['calls'], 1)
+        for old_totals in (totals, replacement_totals):
+            self.assertEqual(old_totals['tom']['calls'], 0)
+            self.assertEqual(old_totals['discovery']['calls'], 0)
+
+    def test_external_wraps_decorator_remains_effective(self):
+        from functools import wraps
+
+        instrument()
+        engine_call = self.pbz.validate.engine_call
+
+        @wraps(engine_call)
+        def decorated(verb):
+            return 'decorated ' + engine_call(verb)
+
+        self.pbz.validate.engine_call = decorated
+        totals = instrument()
+
+        self.assertEqual(self.pbz.validate.engine_call('tmdl-validate'), 'decorated tmdl-validate')
+        self.assertEqual(totals['tom']['calls'], 1)
+
+
+class PkgT243R035Tests(unittest.TestCase):
+    def setUp(self):
+        pbz = types.ModuleType('pbz')
+        pbz.desktop = types.ModuleType('pbz.desktop')
+        pbz.desktop.processes = lambda: 'discovered'
+        pbz.validate = types.ModuleType('pbz.validate')
+        pbz.validate.engine_call = lambda verb, request=None: (verb, request)
+        self.validate = pbz.validate
+        self.enterContext(patch.dict(sys.modules, pbz=pbz))
+        self.enterContext(patch('ci_timing.atexit.register'))
+
+    def test_keyword_tmdl_validate_is_counted(self):
+        totals = instrument()
+        request = {'fixture': True}
+
+        self.assertEqual(self.validate.engine_call(verb='tmdl-validate', request=request),
+                         ('tmdl-validate', request))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_keyword_other_is_not_counted(self):
+        totals = instrument()
+
+        self.assertEqual(self.validate.engine_call(verb='other'), ('other', None))
+        self.assertEqual(totals['tom']['calls'], 0)
+
+    def test_positional_verbs_keep_their_classification(self):
+        totals = instrument()
+
+        self.assertEqual(self.validate.engine_call('other'), ('other', None))
+        self.assertEqual(totals['tom']['calls'], 0)
+        self.assertEqual(self.validate.engine_call('tmdl-validate'), ('tmdl-validate', None))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+    def test_measured_passes_args_and_kwargs_to_predicate(self):
+        totals = {}
+
+        def accept(args, kwargs):
+            self.assertEqual(args, ('fixture',))
+            self.assertEqual(kwargs, {'request': True})
+            return True
+
+        call = measured(self.validate.engine_call, 'tom', totals, accept)
+
+        self.assertEqual(call('fixture', request=True), ('fixture', True))
+        self.assertEqual(totals['tom']['calls'], 1)
+
+
+class PkgT243R042Tests(unittest.TestCase):
+    _base = 'repos/owner/repo/actions/runs/42'
+    _invalid_ids = (True, 0, -1, '1', None)
+
+    def setUp(self):
+        self.run_doc, self.jobs = PkgT207LaneBTests._hosted()
+        self.run_doc['run_started_at'] = '2026-11-19T00:00:05Z'
+
+    def test_duplicate_job_id_names_id_and_both_indices(self):
+        jobs = [dict(job, id=17) for job in self.jobs]
+        with self.assertRaises(ValueError) as error:
+            metrics(self.run_doc, jobs, 3)
+        for token in ('17', '0', '1'):
+            self.assertRegex(str(error.exception), rf'\b{token}\b')
+
+    def test_current_job_ownership_and_required_fields(self):
+        for field, mismatch in (('id', None), ('run_id', 43), ('run_attempt', 1),
+                                ('head_sha', 'other'), ('name', None)):
+            for variant in ('missing', 'invalid') if mismatch is not None else ('missing',):
+                jobs = copy.deepcopy(self.jobs)
+                if variant == 'missing':
+                    del jobs[0][field]
+                else:
+                    jobs[0][field] = mismatch
+                with self.subTest(field=field, variant=variant), self.assertRaisesRegex(
+                        ValueError, rf'(?=.*job.*\b0\b)(?=.*\b{field}\b)'):
+                    metrics(self.run_doc, jobs, 3)
+
+    def test_run_and_job_ids_and_attempts_must_be_positive_integers(self):
+        for owner, fields in (('run', ('id', 'run_attempt')),
+                              ('job', ('id', 'run_id', 'run_attempt'))):
+            for field in fields:
+                for value in self._invalid_ids:
+                    run, jobs = dict(self.run_doc), copy.deepcopy(self.jobs)
+                    target = run if owner == 'run' else jobs[0]
+                    target[field] = value
+                    diagnostic = rf'\b{field}\b'
+                    if owner == 'job':
+                        diagnostic = rf'(?=.*job.*\b0\b)(?=.*{diagnostic})'
+                    with self.subTest(owner=owner, field=field, value=value), \
+                            self.assertRaisesRegex(ValueError, diagnostic):
+                        metrics(run, jobs, 3)
+
+    def test_run_and_job_head_sha_and_job_name_must_be_nonempty_strings(self):
+        for owner, field in (('run', 'head_sha'), ('job', 'head_sha'), ('job', 'name')):
+            for variant in ('missing', 'empty', 'non-string'):
+                run, jobs = dict(self.run_doc), copy.deepcopy(self.jobs)
+                target = run if owner == 'run' else jobs[0]
+                if variant == 'missing':
+                    del target[field]
+                else:
+                    target[field] = '' if variant == 'empty' else 17
+                diagnostic = field if owner == 'run' else rf'(?=.*job.*\b0\b)(?=.*{field})'
+                with self.subTest(owner=owner, field=field, variant=variant), \
+                        self.assertRaisesRegex(ValueError, diagnostic):
+                    metrics(run, jobs, 3)
+
+    def test_created_and_attempt_and_job_starts_must_be_aware_timestamps(self):
+        for field in ('created_at', 'run_started_at', 'started_at'):
+            for variant, value in (('missing', None), ('malformed', 'not-a-stamp'),
+                                   ('naive', '2026-11-19T00:00:05')):
+                run, jobs = dict(self.run_doc), copy.deepcopy(self.jobs)
+                target = jobs[0] if field == 'started_at' else run
+                if variant == 'missing':
+                    del target[field]
+                else:
+                    target[field] = value
+                diagnostic = rf'\b{field}\b'
+                if field == 'started_at':
+                    diagnostic = rf'(?=.*job.*\b0\b)(?=.*{diagnostic})'
+                with self.subTest(field=field, variant=variant), \
+                        self.assertRaisesRegex(ValueError, diagnostic):
+                    metrics(run, jobs, 3)
+
+    def test_attempt_start_must_be_between_creation_and_first_job_start(self):
+        for stamp in ('2026-11-18T23:59:59Z', '2026-11-19T00:00:15Z',
+                      '2026-11-19T00:01:12Z'):
+            with self.subTest(run_started_at=stamp), self.assertRaisesRegex(
+                    ValueError, 'run_started_at'):
+                metrics(dict(self.run_doc, run_started_at=stamp), self.jobs, 3)
+
+    def test_elapsed_reports_attempt_and_run_origin_intervals(self):
+        result = metrics(self.run_doc, self.jobs, 3)
+        self.assertEqual(result['elapsed_seconds'], 66)
+        self.assertEqual(result['run_origin_elapsed_seconds'], 71)
+        self.assertEqual(result['elapsed_definition'], 'attempt')
+
+    def test_skipped_job_with_wrong_attempt_is_rejected(self):
+        jobs = [self.jobs[0], dict(self.jobs[1], conclusion='skipped', run_attempt=1)]
+        with self.assertRaisesRegex(ValueError, r'(?=.*job.*\b1\b)(?=.*run_attempt)'):
+            metrics(self.run_doc, jobs, 3)
+
+    def test_carried_job_predating_attempt_is_rejected(self):
+        jobs = [self.jobs[0], dict(self.jobs[1], started_at='2026-11-19T00:00:01Z',
+                                  completed_at='2026-11-19T00:00:04Z')]
+        with self.assertRaisesRegex(ValueError, 'run_started_at'):
+            metrics(self.run_doc, jobs, 3)
+
+    def test_expected_job_names_require_complete_multiset(self):
+        for names, difference in ((['setup', 'aggregate'], 'aggregate'),
+                                  (['setup', 'setup'], 'setup'),
+                                  ([], 'setup')):
+            with self.subTest(expected=names), self.assertRaisesRegex(ValueError, difference):
+                metrics(self.run_doc, self.jobs[:1], 3, expected_job_names=names)
+
+    def _main(self, *, latest=None, attempt_run=None, attempt_pages=None, baseline_pages=None):
+        latest = dict(self.run_doc) if latest is None else latest
+        attempt_run = self.run_doc if attempt_run is None else attempt_run
+        if attempt_pages is None:
+            attempt_pages = [dict(total_count=len(self.jobs), jobs=self.jobs)]
+        if baseline_pages is None:
+            baseline = [dict(job, id=job['id'] + 10, run_attempt=1) for job in self.jobs]
+            baseline_pages = [dict(total_count=len(baseline), jobs=baseline)]
+        attempt = f"{self._base}/attempts/{self.run_doc['run_attempt']}"
+        responses = {self._base: latest, attempt: attempt_run}
+        job_responses = [(attempt + '/jobs', attempt_pages),
+                         (self._base + '/jobs', attempt_pages)]
+        if self.run_doc['run_attempt'] != 1:
+            job_responses.append((self._base + '/attempts/1/jobs', baseline_pages))
+        for endpoint, pages in job_responses:
+            for page, payload in enumerate(pages, 1):
+                responses[f'{endpoint}?per_page=100&page={page}'] = payload
+        calls = []
+
+        def respond(argv, text=True):
+            endpoint = argv[-1]
+            calls.append(endpoint)
+            return json.dumps(responses[endpoint])
+
+        code, stdout, stderr = PkgT207LaneBTests._run_hosted_main(respond)
+        return code, stdout, stderr, calls
+
+    def test_main_uses_attempt_run_and_jobs_and_first_attempt_baseline(self):
+        latest = dict(self.run_doc, run_started_at=self.run_doc['created_at'])
+        code, stdout, stderr, calls = self._main(latest=latest)
+        self.assertEqual(code, 0, stderr)
+        attempt = self._base + '/attempts/2'
+        self.assertEqual(calls[:2], [self._base, attempt])
+        self.assertCountEqual(calls[2:], [attempt + '/jobs?per_page=100&page=1',
+                                         self._base + '/attempts/1/jobs?per_page=100&page=1'])
+        self.assertEqual(json.loads(stdout)['elapsed_seconds'], 66)
+
+    def test_main_does_not_fetch_separate_baseline_for_first_attempt(self):
+        self.run_doc['run_attempt'] = 1
+        for job in self.jobs:
+            job['run_attempt'] = 1
+        code, stdout, stderr, calls = self._main()
+        self.assertEqual(code, 0, stderr)
+        attempt = self._base + '/attempts/1'
+        self.assertEqual(calls, [self._base, attempt, attempt + '/jobs?per_page=100&page=1'])
+        self.assertEqual(json.loads(stdout)['attempt'], 1)
+
+    def test_main_rejects_mismatched_attempt_run_identity(self):
+        for field, value in (('id', 43), ('run_attempt', 1)):
+            attempt = dict(self.run_doc)
+            attempt[field] = value
+            with self.subTest(field=field):
+                code, stdout, stderr, _ = self._main(attempt_run=attempt)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(stdout, '')
+                self.assertRegex(stderr, rf'\b{field}\b')
+
+    def test_main_refuses_invalid_latest_attempt_before_requesting_jobs(self):
+        for variant, value in [('missing', None), *[('invalid', v) for v in self._invalid_ids]]:
+            latest = dict(self.run_doc)
+            if variant == 'missing':
+                del latest['run_attempt']
+            else:
+                latest['run_attempt'] = value
+            with self.subTest(variant=variant, value=value):
+                code, stdout, stderr, calls = self._main(latest=latest)
+                self.assertEqual(calls, [self._base])
+                self.assertNotEqual(code, 0)
+                self.assertEqual(stdout, '')
+                self.assertIn('run_attempt', stderr)
+
+    def test_main_rejects_incomplete_rerun_with_valid_current_jobs(self):
+        code, stdout, stderr, _ = self._main(
+            attempt_pages=[dict(total_count=1, jobs=self.jobs[:1])])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(stdout, '')
+        self.assertIn('aggregate', stderr)
+
+    def test_main_requires_complete_consistent_positive_page_counts(self):
+        full_page = [dict(self.jobs[0], id=i + 100) for i in range(100)]
+        variants = [('missing', [dict(jobs=self.jobs)]),
+                    ('truncated', [dict(total_count=3, jobs=self.jobs)]),
+                    ('inconsistent', [dict(total_count=101, jobs=full_page),
+                                      dict(total_count=102, jobs=self.jobs[:1])])]
+        variants.extend((f'invalid {value!r}', [dict(total_count=value, jobs=self.jobs)])
+                        for value in self._invalid_ids)
+        for collection, attempt in (('attempt_pages', 2), ('baseline_pages', 1)):
+            for variant, pages in variants:
+                if attempt == 1:
+                    pages = [dict(page, jobs=[dict(job, run_attempt=1) for job in page['jobs']])
+                             for page in pages]
+                with self.subTest(collection=collection, variant=variant):
+                    code, stdout, stderr, _ = self._main(**{collection: pages})
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(stdout, '')
+                    self.assertIn(f'{self._base}/attempts/{attempt}/jobs', stderr)
+                    self.assertIn('total_count', stderr)
+
+    def test_main_validates_baseline_ownership_before_using_names(self):
+        variants = [(field, 'missing', None)
+                    for field in ('id', 'run_id', 'run_attempt', 'head_sha', 'name')]
+        variants.extend((field, 'invalid', value) for field, value in
+                        (('run_id', 43), ('run_attempt', 2), ('head_sha', 'other'),
+                         ('name', ''), ('name', 17)))
+        variants.extend((field, 'invalid', value)
+                        for field in ('id', 'run_id', 'run_attempt') for value in self._invalid_ids)
+        variants.append(('id', 'duplicate', 12))
+        for field, variant, value in variants:
+            jobs = [dict(job, id=job['id'] + 10, run_attempt=1) for job in self.jobs]
+            if variant == 'missing':
+                del jobs[0][field]
+            else:
+                jobs[0][field] = value
+            with self.subTest(field=field, variant=variant, value=value):
+                code, stdout, stderr, _ = self._main(
+                    baseline_pages=[dict(total_count=len(jobs), jobs=jobs)])
+                self.assertNotEqual(code, 0)
+                self.assertEqual(stdout, '')
+                self.assertRegex(stderr, r'baseline|/attempts/1/jobs')
+                if variant == 'duplicate':
+                    self.assertRegex(stderr, r'\b12\b')
+                    self.assertRegex(stderr, r'\b1\b')
+                else:
+                    self.assertRegex(stderr, rf'(?=.*job.*\b0\b)(?=.*\b{field}\b)')
+
+
+class PkgT243R072Tests(unittest.TestCase):
+    def test_offline_additions_duplicate_names_both_positions(self):
+        from ci_manifest import validate_inventory_doc
+
+        doc = {'suites': [dict(id=suite_id, argv=['tests/test_fixture.py'])
+                          for suite_id in ('shared', 'other', 'shared')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*suites\[0\])(?=.*suites\[2\])"):
+            validate_inventory_doc(doc, 'offline_additions.json')
+
+    def test_offline_suites_duplicate_names_both_positions(self):
+        from ci_manifest import validate_suites_doc
+
+        rows = [dict(id=suite_id, argv=['tests/test_fixture.py'],
+                     windows=False, engine=False)
+                for suite_id in ('shared', 'other', 'shared')]
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*\brow 0\b)(?=.*\brow 2\b)"):
+            validate_suites_doc(rows)
+
+    def test_posix_test_duplicate_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': ['shared', 'other', 'shared'], 'exceptions': []}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*tests\[0\])(?=.*tests\[2\])"):
+            validate_posix_doc(doc)
+
+    def test_posix_exception_duplicate_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': [], 'exceptions': [
+            dict(id=test_id, owner='CI', rationale='fixture')
+            for test_id in ('shared', 'other', 'shared')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*exceptions\[0\])(?=.*exceptions\[2\])"):
+            validate_posix_doc(doc)
+
+    def test_posix_cross_list_collision_names_both_positions(self):
+        from ci_manifest import validate_posix_doc
+
+        doc = {'tests': ['other', 'shared'], 'exceptions': [
+            dict(id='shared', owner='CI', rationale='fixture')]}
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*'shared')(?=.*tests\[1\])(?=.*exceptions\[0\])"):
+            validate_posix_doc(doc)
+
+    def test_validate_entries_duplicate_names_both_positions(self):
+        from ci_manifest import validate
+
+        entries = [dict(id=suite_id, argv=['tests/test_fixture.py'],
+                        windows=False, engine=False)
+                   for suite_id in ('shared', 'other', 'shared')]
+        with self.assertRaisesRegex(
+                ValueError, r"(?=.*\bshared\b)(?=.*\b0\b)(?=.*\b2\b)"):
+            validate(entries)
+
+    def test_offline_suite_id_can_also_be_a_posix_test_id(self):
+        from ci_manifest import validate_inventory_doc, validate_posix_doc, validate_suites_doc
+
+        row = dict(id='shared', argv=['tests/test_fixture.py'])
+        additions = {'suites': [row]}
+        suites = [dict(row, windows=False, engine=False)]
+        posix = {'tests': ['shared'], 'exceptions': []}
+        self.assertEqual(validate_inventory_doc(additions, 'offline_additions.json'), additions)
+        self.assertEqual(validate_suites_doc(suites), suites)
+        self.assertEqual(validate_posix_doc(posix), posix)
 
 
 if __name__ == '__main__':
