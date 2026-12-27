@@ -2379,6 +2379,12 @@ with ExitStack() as stack:
         for first in ("compare", "save"):
             with self.subTest(first=first):
                 self._seed_pair()
+                self.assertEqual(
+                    (_public_budget(str(self.private_root), self.ws.root),
+                     (self.pending / "different.lock").exists()),
+                    (0, False),
+                    "expected zero snapshot queries and no pending lock at scenario start",
+                )
                 first_process = self._start_public_child(first, "hold-at-engine")
                 try:
                     self.assertEqual(self._child_signal(first_process), "ready")
