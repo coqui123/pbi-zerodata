@@ -5,6 +5,7 @@ Run: python tests/test_followup_author.py
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import ciout, common, dpapi, expand, lexers, rewrite, scripts, sourceline, tmdl  # noqa: E402
+from pbz import ciout, common, dpapi, expand, lexers, rewrite, scripts, sourceline, tmdl, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 LEAK = "DO_NOT_LEAK_EXPR"
@@ -1969,6 +1970,32 @@ class FollowupAuthorTests(unittest.TestCase):
         pct = ciout._ci_lines("github", [literal])[0]
         self.assertEqual(pct.split("::", 2)[2], "PCT %250A")
         self.assertNotIn(LEAK, pct)
+
+
+class HarnessHonestyClassTests(unittest.TestCase):
+    """PKG-T2-14 class-level case: poisoned ambient state restored across suites."""
+
+    def test_poisoned_ambient_state_restored_across_suites(self):
+        outer = mock.patch.dict(os.environ)
+        outer.start()
+        self.addCleanup(outer.stop)
+        sentinel = os.path.join(tempfile.gettempdir(), "pbz-sentinel-private-root")
+        os.environ["PBZ_PRIVATE_ROOT"] = sentinel
+        validator = validate.report_author
+
+        def run_inner(case):
+            stream = io.StringIO()
+            result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+                unittest.TestSuite([case]))
+            self.assertTrue(result.wasSuccessful(), stream.getvalue())
+            self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+            self.assertIs(validate.report_author, validator)
+
+        run_inner(FollowupAuthorTests("test_expand_compact_dax_unit"))
+        import test_recipe_paths
+
+        run_inner(test_recipe_paths.RecipePathTests(
+            "test_forbidden_second_step_refused_before_snapshot"))
 
 
 if __name__ == "__main__":
