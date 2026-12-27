@@ -641,6 +641,9 @@ class SimilarScopeTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(self.ws, self.project, "OtherRows", "HomeCountA", dry_run=True)
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
+        other_key = self._key("OtherRows")
+        self.assertEqual(other_key, similar.canon("COUNTROWS()", "Other", self.resolver).words("hash"))
+        self.assertNotEqual(other_key, self._key("HomeCountA"))
 
     def test_uncertain_dynamic_format_is_refused(self):
         with self.assertRaises(PbzError) as caught:
