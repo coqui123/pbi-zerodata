@@ -14,10 +14,10 @@ _installations = {}
 _owned_wrappers = {}
 
 
-def measured(fn, label, totals, accept=lambda args: True):
+def measured(fn, label, totals, accept=lambda args, kwargs: True):
     @functools.wraps(fn)
     def call(*args, **kwargs):
-        if not accept(args):
+        if not accept(args, kwargs):
             return fn(*args, **kwargs)
         start = time.perf_counter()
         try:
@@ -56,7 +56,12 @@ def instrument():
     call_engine = _unwrap(validate.engine_call)
     totals = {'discovery': {'calls': 0, 'seconds': 0.0}, 'tom': {'calls': 0, 'seconds': 0.0}}
     processes = measured(discover, 'discovery', totals)
-    engine_call = measured(call_engine, 'tom', totals, lambda args: args and args[0] == 'tmdl-validate')
+
+    def is_tmdl_validate(args, kwargs):
+        verb = args[0] if args else kwargs.get('verb')
+        return verb == 'tmdl-validate'
+
+    engine_call = measured(call_engine, 'tom', totals, is_tmdl_validate)
 
     def report():
         print('PBZ_TIMING ' + json.dumps(totals), flush=True)
