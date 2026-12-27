@@ -6,6 +6,7 @@ Run: python tests/test_governance.py
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -41,7 +42,7 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
-def _main_scenario() -> int:
+def main() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -90,7 +91,7 @@ def _main_scenario() -> int:
     project = ws.project()
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"lossy: {res['lossy_files']}")
-    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch)  # schema validator needs a Desktop-made report; TOM still runs
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch); atexit.register(_author_patch.stop)  # schema validator needs a Desktop-made report; TOM still runs
     mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
     cdir = os.path.join(mdef, "cultures")
 
@@ -442,12 +443,6 @@ def _main_scenario() -> int:
 _ACTIVE_PATCHES = []
 
 
-def main() -> int:
-    try:
-        return _main_scenario()
-    finally:
-        while _ACTIVE_PATCHES:
-            _ACTIVE_PATCHES.pop().stop()
 
 
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):
