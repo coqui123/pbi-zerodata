@@ -570,8 +570,10 @@ def _decode_cs_string(raw: str) -> str:
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     enum = set(doc["$defs"]["verb"]["enum"])
     consts = set()
-    referenced = {entry.get("$ref", "").rsplit("/", 1)[-1]
-                  for entry in doc.get("oneOf", []) if isinstance(entry, dict)}
+    referenced = {entry["$ref"][len("#/$defs/"):]
+                  for entry in doc.get("oneOf", []) if isinstance(entry, dict)
+                  and isinstance(entry.get("$ref"), str)
+                  and entry["$ref"].startswith("#/$defs/")}
     for name, branch in doc.get("$defs", {}).items():
         if name not in referenced:
             continue
@@ -1591,6 +1593,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                                   "decoy": {"properties": {"verb": {"const": "check"}}}},
                         "oneOf": [{"$ref": "#/$defs/verb"}]}
         self.assertEqual(schema_verbs(unreferenced), ({"check"}, set()))
+        wrong_path = {"$defs": {"verb": {"enum": ["check"]},
+                                "decoy": {"properties": {"verb": {"const": "check"}}}},
+                      "oneOf": [{"$ref": "#/properties/decoy"}]}
+        self.assertEqual(schema_verbs(wrong_path), ({"check"}, set()))
 
 
 if __name__ == "__main__":
