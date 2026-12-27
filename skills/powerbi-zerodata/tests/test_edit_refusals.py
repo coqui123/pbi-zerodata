@@ -146,6 +146,7 @@ class EditRefusalTests(unittest.TestCase):
                     self._check_fenced_edit(eol, True, action, description_gap="\n")
 
     def _check_fenced_edit(self, eol, fenced, action, fence_style="flat", description_gap=""):
+        self.setUp()  # fresh managed workspace per matrix combination
         path, before, target, after = self._fenced_fixture(eol, fenced, fence_style, description_gap)
         original = common.read_checked(path, root=self.ws.mirror)
         model = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
