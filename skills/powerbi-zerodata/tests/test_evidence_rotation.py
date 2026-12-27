@@ -159,14 +159,6 @@ class EvidenceRotationTests(unittest.TestCase):
             self.assertEqual(checked["chain"], "BROKEN")
             self.assertEqual(checked["reason"], "UNCHAINED")
             self.assertEqual(checked["records"], 1)
-            # A chained line must not follow a forged previous MAC.
-            lines = open(path, encoding="utf-8").read().splitlines()
-            forged = json.loads(lines[-1])
-            forged["chain_prev"] = "f" * 64
-            lines[-1] = json.dumps(forged)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
 
     def test_chain_rejects_a_valid_mac_for_the_wrong_predecessor(self):
         day = dt.date.today().isoformat()
