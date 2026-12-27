@@ -90,9 +90,11 @@ def run(model) -> list[dict]:
             elif tok.kind == "ident" and tok.value.upper() == "RETURN" and var_frames \
                     and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0:
                 prev_tok = sig[j - 1]
-                if (j - 1) not in return_keywords and not (
-                        prev_tok.kind == "ident"
-                        and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")) and (
+                prev2_tok = sig[j - 2] if j > 1 else None
+                operator_prev = (prev_tok.kind == "ident"
+                                 and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
+                                 and not (prev2_tok is not None and prev2_tok.text in ("=", "(", ",")))
+                if (j - 1) not in return_keywords and not operator_prev and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
