@@ -22,6 +22,21 @@ from pbz.checks import LEDGER_DAYS  # noqa: E402
 from pbz import evidence  # noqa: E402
 
 
+REFERENCE_DAY = dt.date(2026, 2, 1)
+
+
+class _FixedDate(dt.date):
+    @classmethod
+    def today(cls):
+        return REFERENCE_DAY
+
+
+class _FixedDatetime(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.combine(REFERENCE_DAY, dt.time(), tzinfo=tz)
+
+
 def _entry(ts: str, n: int) -> dict:
     return {"ts": ts, "project": "Canary", "verb": "validate", "mirror_rev": "m" + "a" * 12,
             "real_rev": "r" + "b" * 12, "stage": "PARSED", "scope": "validate",
@@ -38,6 +53,7 @@ def _tree_bytes(root: str) -> dict:
     return out
 
 
+@patch.object(evidence.dt, "date", _FixedDate)
 def _race_writer(root, private, kind, entered, release, ready, acknowledgements, archived):
     ws = Workspace(root)
     ws.private = private
@@ -74,10 +90,11 @@ def _race_writer(root, private, kind, entered, release, ready, acknowledgements,
                     raise RuntimeError("release timeout")
                 return original(ws)
             with patch.object(evidence, "_rotate", rotate):
-                evidence._append_lines(ws, [_entry(dt.date.today().isoformat() + "T00:00:01", 101)])
+                evidence._append_lines(ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:01", 101)])
             acknowledgements.put(("write", written))
         elif kind == "accept":
-            with patch("pbz.cli._is_human", return_value=True), \
+            with patch.object(evidence.dt, "datetime", _FixedDatetime), \
+                    patch("pbz.cli._is_human", return_value=True), \
                     patch("pbz.evidence.mirror_rev", return_value="m" + "a" * 12), \
                     patch("pbz.evidence.real_rev", return_value="r" + "b" * 12), \
                     patch("pbz.changes.run", return_value={"result": "UNCHANGED"}), \
@@ -97,6 +114,7 @@ def _race_writer(root, private, kind, entered, release, ready, acknowledgements,
         raise
 
 
+@patch.object(evidence.dt, "date", _FixedDate)
 def _hold(root, private, phase, entered, release):
     ws = Workspace(root)
     ws.private = private
@@ -115,16 +133,20 @@ def _hold(root, private, phase, entered, release):
             evidence.prune(ws)
 
 
+@patch.object(evidence.dt, "date", _FixedDate)
 def _waiting_writer(root, private, ready, completed):
     ws = Workspace(root)
     ws.private = private
     ready.set()
-    evidence._append_lines(ws, [_entry(dt.date.today().isoformat() + "T00:00:01", 1)])
+    evidence._append_lines(ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:01", 1)])
     completed.set()
 
 
 class EvidenceRotationTests(unittest.TestCase):
     def setUp(self):
+        clock = patch.object(evidence.dt, "date", _FixedDate)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
@@ -140,7 +162,7 @@ class EvidenceRotationTests(unittest.TestCase):
 
     def test_rotation_keeps_the_chain_and_legacy_lines(self):
         with self._cap(700):
-            day = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+            day = (REFERENCE_DAY - dt.timedelta(days=1)).isoformat()
             evidence._append_lines(self.ws, [_entry(day + "T00:00:01", 1)])
             path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
             with open(path, "a", encoding="utf-8") as handle:
@@ -159,14 +181,30 @@ class EvidenceRotationTests(unittest.TestCase):
             self.assertEqual(checked["chain"], "BROKEN")
             self.assertEqual(checked["reason"], "UNCHAINED")
             self.assertEqual(checked["records"], 1)
-            # A chained line must not follow a forged previous MAC.
-            lines = open(path, encoding="utf-8").read().splitlines()
-            forged = json.loads(lines[-1])
-            forged["chain_prev"] = "f" * 64
-            lines[-1] = json.dumps(forged)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
-            self.assertEqual(evidence.verify_chain(self.ws)["chain"], "BROKEN")
+
+    def test_chain_rejects_a_valid_mac_for_the_wrong_predecessor(self):
+        day = REFERENCE_DAY.isoformat()
+        evidence._append_lines(self.ws, [_entry(day + "T00:00:01", 1),
+                                         _entry(day + "T00:00:02", 2)])
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "OK")
+        self.assertEqual(checked["records"], 2)
+
+        path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
+        with open(path, encoding="utf-8") as handle:
+            first, second = handle.readlines()
+        forged = json.loads(second)
+        wrong_prev = evidence.GENESIS
+        self.assertNotEqual(forged["chain_prev"], wrong_prev)
+        forged["chain_prev"] = wrong_prev
+        forged["chain_mac"] = evidence._mac(evidence._chain_key(self.ws), wrong_prev, forged)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(first + json.dumps(forged) + "\n")
+
+        checked = evidence.verify_chain(self.ws)
+        self.assertEqual(checked["chain"], "BROKEN")
+        self.assertEqual(checked["reason"], "MISMATCH")
+        self.assertEqual(checked["records"], 1)
 
     def test_over_cap_does_not_rotate(self):
         with self._cap(200):
@@ -176,22 +214,13 @@ class EvidenceRotationTests(unittest.TestCase):
                 handle.write(b"x" * 201)
             before = open(path, "rb").read()
             with self.assertRaises(PbzError) as caught:
-                evidence._append_lines(self.ws, [_entry("2026-11-08T00:00:01", 1)])
+                evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:01", 1)])
             self.assertEqual(caught.exception.detail, evidence.OVER_CAP)
             self.assertEqual(open(path, "rb").read(), before)
             self.assertFalse(os.path.lexists(os.path.join(self.ws.pbz_dir, "evidence.d")))
 
-    def test_prune_drops_only_an_old_prefix_and_keeps_the_anchor(self):
-        # 2026-01-02 is outside the live 30-day window, so an append dated that day is pruned
-        # immediately. Hold the clock on a day when that record is still inside the window long
-        # enough to rotate it, and date the segment that must survive as yesterday.
-        yesterday = dt.date.today() - dt.timedelta(days=1)
-        held = dt.date(2026, 1, 2) + dt.timedelta(days=LEDGER_DAYS - 1)
-
-        class _HeldDate(dt.date):
-            @classmethod
-            def today(cls):
-                return cls(held.year, held.month, held.day)
+    def _rotate_retention_fixture(self):
+        old_day = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS - 1)
 
         def near_cap(path):
             slack = evidence.LOG_CAP - os.path.getsize(path) - 30
@@ -199,22 +228,26 @@ class EvidenceRotationTests(unittest.TestCase):
             with open(path, "ab") as handle:
                 handle.write(b"\n" * slack)
 
-        with self._cap(4000), patch("pbz.evidence.dt.date", _HeldDate):
-            evidence._append_lines(self.ws, [_entry("2026-01-02T00:00:01", 1)])
+        with self._cap(4000):
+            evidence._append_lines(self.ws, [_entry(old_day.isoformat() + "T00:00:01", 1)])
             path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
             near_cap(path)
-            evidence._append_lines(self.ws, [_entry(yesterday.isoformat() + "T00:00:03", 2)])
+            evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:03", 2)])
             old_segment = os.path.join(self.ws.pbz_dir, "evidence.d", "0001.jsonl")
             self.assertTrue(os.path.isfile(old_segment))
             near_cap(path)
-            evidence._append_lines(self.ws, [_entry(yesterday.isoformat() + "T00:00:04", 3)])
+            evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:04", 3)])
             keep_segment = os.path.join(self.ws.pbz_dir, "evidence.d", "0002.jsonl")
             self.assertTrue(os.path.isfile(keep_segment))
             with open(old_segment, encoding="utf-8") as handle:
                 old_text = handle.read()
 
-        self.assertIn("2026-01-02", old_text)
-        pruned = evidence.prune(self.ws)
+        self.assertIn(old_day.isoformat(), old_text)
+        return path, old_segment, keep_segment, old_text
+
+    def test_prune_drops_only_an_old_prefix_and_keeps_the_anchor(self):
+        path, old_segment, keep_segment, old_text = self._rotate_retention_fixture()
+        pruned = evidence.prune(self.ws, today=REFERENCE_DAY + dt.timedelta(days=2))
         self.assertGreaterEqual(pruned["pruned_segments"], 1)
         self.assertFalse(os.path.lexists(old_segment))
         self.assertTrue(os.path.isfile(keep_segment))
@@ -228,7 +261,14 @@ class EvidenceRotationTests(unittest.TestCase):
         kept = next(json.loads(line) for line in kept_text.splitlines() if line.startswith("{"))
         self.assertEqual(kept["chain_prev"], anchor["anchor"])
         self.assertEqual(anchor["anchor"], evidence._last_mac(old_text))
-        self.assertIn(yesterday.isoformat(), kept_text)
+        self.assertIn(REFERENCE_DAY.isoformat(), kept_text)
+
+    def test_prune_old_prefix_at_retention_boundary(self):
+        _, old_segment, keep_segment, _ = self._rotate_retention_fixture()
+        boundary = REFERENCE_DAY + dt.timedelta(days=1)
+        self.assertEqual(evidence.prune(self.ws, today=boundary)["pruned_segments"], 0)
+        self.assertEqual(evidence._segment_paths(self.ws), [old_segment, keep_segment])
+        self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 
     def test_forced_process_rotation_prune_and_review_accept(self):
         ctx = mp.get_context("spawn")
@@ -236,7 +276,8 @@ class EvidenceRotationTests(unittest.TestCase):
         ack = ctx.Queue()
         archived = ctx.Queue()
         # A seeded old segment is the only record eligible for pruning.
-        seed = [_entry("2020-01-01T00:00:01", 0)]
+        old_day = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS + 2)
+        seed = [_entry(old_day.isoformat() + "T00:00:01", 0)]
         with patch.object(evidence, "_prune", return_value={}), self._cap(700):
             evidence._append_lines(self.ws, seed)
         processes = []
@@ -272,9 +313,10 @@ class EvidenceRotationTests(unittest.TestCase):
 
     def test_kill_during_prune_recovers_before_read_or_write(self):
         with patch.object(evidence, "_prune", return_value={}), self._cap(700):
-            evidence._append_lines(self.ws, [_entry("2020-01-01T00:00:01", 0)])
-            evidence._append_lines(self.ws, [_entry("2020-01-02T00:00:01", 0)])
-            evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:01", 1)])
+            for age in (LEDGER_DAYS + 2, LEDGER_DAYS + 1):
+                old_day = REFERENCE_DAY - dt.timedelta(days=age)
+                evidence._append_lines(self.ws, [_entry(old_day.isoformat() + "T00:00:01", 0)])
+            evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:01", 1)])
         self.assertEqual(len(evidence._segment_paths(self.ws)), 2)
         ctx = mp.get_context("spawn")
         entered, release = ctx.Event(), ctx.Event()
@@ -287,7 +329,7 @@ class EvidenceRotationTests(unittest.TestCase):
         proc.join(15)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
         self.assertEqual(evidence.prune(self.ws)["pruned_segments"], 0)
-        evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
+        evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:02", 2)])
         self.assertEqual(evidence.verify_chain(self.ws)["records"], 2)
 
     def test_killed_lock_holder_releases_workspace_lock(self):
@@ -311,7 +353,7 @@ class EvidenceRotationTests(unittest.TestCase):
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 
     def test_corrupt_tip_refuses_append_and_io_errors_are_closed(self):
-        evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:01", 1)])
+        evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:01", 1)])
         path = evidence._log_path(self.ws)
         original = open(path, "rb").read()
         obj = json.loads(original)
@@ -321,7 +363,7 @@ class EvidenceRotationTests(unittest.TestCase):
         corrupt = open(path, "rb").read()
         tree = _tree_bytes(self.ws.pbz_dir)
         with self.assertRaises(PbzError):
-            evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
+            evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:02", 2)])
         self.assertEqual(open(path, "rb").read(), corrupt)
         self.assertEqual(_tree_bytes(self.ws.pbz_dir), tree)
         with open(path, "wb") as handle:
@@ -330,10 +372,10 @@ class EvidenceRotationTests(unittest.TestCase):
             tree = _tree_bytes(self.ws.pbz_dir)
             with self._cap(700), patch.object(evidence, target, side_effect=OSError("fixture")):
                 with self.assertRaises(PbzError):
-                    evidence._append_lines(self.ws, [_entry(dt.date.today().isoformat() + "T00:00:02", 2)])
+                    evidence._append_lines(self.ws, [_entry(REFERENCE_DAY.isoformat() + "T00:00:02", 2)])
             self.assertEqual(_tree_bytes(self.ws.pbz_dir), tree)
         records_before = evidence.verify_chain(self.ws)["records"]
-        entry = _entry(dt.date.today().isoformat() + "T00:00:03", 3)
+        entry = _entry(REFERENCE_DAY.isoformat() + "T00:00:03", 3)
         with patch.object(evidence, "_prune", side_effect=OSError("fixture")):
             evidence._append_lines(self.ws, [entry])
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")

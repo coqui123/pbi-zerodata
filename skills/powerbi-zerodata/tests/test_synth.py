@@ -7,14 +7,17 @@ Run: python tests/test_synth.py           (offline: build, TOM validation, keys,
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -38,10 +41,27 @@ def _rows(text: str, table_col_names: list[str]) -> list[list[str]]:
     return out
 
 
+def _offline_query_refusal(ws, project, check) -> None:
+    with (
+        patch.object(synth.desktop, "find_instance", return_value=None) as discovery,
+        patch.object(synth, "engine_call", return_value=None) as engine,
+    ):
+        try:
+            synth.query(ws, project, "EVALUATE ROW(\"x\", 1)")
+            check(False, "query without the synthetic model open must fail")
+        except PbzError as e:
+            check(e.code == "ENGINE_UNAVAILABLE", f"query refusal: {e.code}")
+        check(discovery.called, "offline query refusal skipped Desktop discovery")
+        check(engine.call_count == 0,
+              f"offline query refusal reached the engine ({engine.call_count} call(s))")
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    _check_provenance_deadline(check)
 
     # PKG-T2-03 (E10-1) source pin: Provenance.Run must account explicitly
     # for zero-partition tables and delegate the verdict to the
@@ -110,11 +130,7 @@ def offline(fails: list) -> None:
     check(any(s in real_texts for s in test_parity.SECRETS), "sanity: secrets exist in the real files")
     # status / query refusals without Desktop
     check(synth.status(ws, project)["built"] is True, "status")
-    try:
-        synth.query(ws, project, "EVALUATE ROW(\"x\", 1)")
-        check(False, "query without the synthetic model open must fail")
-    except PbzError as e:
-        check(e.code == "ENGINE_UNAVAILABLE", f"query refusal: {e.code}")
+    _offline_query_refusal(ws, project, check)
     # the marker can never be pushed into a real model
     mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
     mtext = open(mp, encoding="utf-8", newline="").read()
@@ -123,7 +139,10 @@ def offline(fails: list) -> None:
     stage = os.path.join(tmp, "stage")
     shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
     smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
-    open(smp, "w", encoding="utf-8", newline="").write(open(smp, encoding="utf-8").read() + f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n")
+    staged_text = open(smp, encoding="utf-8").read()
+    marker = f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n"
+    open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
+    check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
     validate.report_author = lambda *a, **k: []
     found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
     check(any(f["code"] == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f["severity"] == "error" for f in found), "push stage misses the marker")
@@ -1051,7 +1070,7 @@ class Fixtures
             }
             JsonObject ReadChildResult(string resultFile) => JsonNode.Parse(File.ReadAllText(resultFile))!.AsObject();
             void FinishChild(Process process, string resultFile) {
-                if (!process.WaitForExit(300000)) throw new Exception("child validation did not exit before deadline");
+                if (!process.WaitForExit(120000)) throw new Exception("child validation did not exit before deadline");
                 var result = ReadChildResult(resultFile);
                 if (process.ExitCode != 0 || result.ContainsKey("error") || result["valid"]?.GetValue<bool>() != true)
                     throw new Exception("child validation failed: " + result.ToJsonString());
@@ -1060,10 +1079,10 @@ class Fixtures
                 try
                 {
                     resume?.Set();
-                    if (process != null && !process.WaitForExit(300000))
+                    if (process != null && !process.WaitForExit(60000))
                     {
                         process.Kill();
-                        if (!process.WaitForExit(300000)) throw new Exception("child did not exit after termination");
+                        if (!process.WaitForExit(60000)) throw new Exception("child did not exit after termination");
                         throw new Exception("child required termination after cleanup deadline");
                     }
                 }
@@ -1081,8 +1100,8 @@ class Fixtures
                 var peerResult = Path.Combine(args[0], "two-process-" + gate + "-peer.json");
                 try
                 {
-                    owner = StartChild(gate, 300, ownerResult, out pausedA, out resumeA);
-                    if (!pausedA.WaitOne(TimeSpan.FromSeconds(180))) throw new Exception("owner did not pause at " + gate);
+                    owner = StartChild(gate, 120, ownerResult, out pausedA, out resumeA);
+                    if (!pausedA.WaitOne(TimeSpan.FromSeconds(90))) throw new Exception("owner did not pause at " + gate);
                     var snapshot = Directory.GetDirectories(privateDir, "tmdl-validate-*").Single();
                     if (!File.Exists(snapshot + ".pbz-owner")) throw new Exception("owner did not publish a lease");
                     var before = SnapshotBytes(snapshot);
@@ -1121,14 +1140,14 @@ class Fixtures
             var recoveryResult = Path.Combine(args[0], "two-process-recovery.json");
             try
             {
-                abandoned = StartChild("copy", 300, abandonedResult, out pausedC, out resumeC);
-                if (!pausedC.WaitOne(TimeSpan.FromSeconds(180))) throw new Exception("abandoned owner did not pause during copy");
+                abandoned = StartChild("copy", 120, abandonedResult, out pausedC, out resumeC);
+                if (!pausedC.WaitOne(TimeSpan.FromSeconds(90))) throw new Exception("abandoned owner did not pause during copy");
                 var snapshot = Directory.GetDirectories(privateDir, "tmdl-validate-*").Single();
                 if (!File.Exists(snapshot + ".pbz-owner")) throw new Exception("abandoned owner did not publish a lease");
                 var before = SnapshotBytes(snapshot);
                 if (before.Count == 0) throw new Exception("abandoned owner did not copy any files");
                 abandoned.Kill();
-                if (!abandoned.WaitForExit(300000)) throw new Exception("killed owner did not exit before deadline");
+                if (!abandoned.WaitForExit(120000)) throw new Exception("killed owner did not exit before deadline");
                 if (!Directory.Exists(snapshot) || !File.Exists(snapshot + ".pbz-owner"))
                     throw new Exception("killed owner did not leave its snapshot and marker");
                 recovery = StartChild("none", 120, recoveryResult, out pausedD, out resumeD);
@@ -1461,8 +1480,70 @@ def provenance_fixtures() -> int:
             sys.stdout.write(build.stdout.decode("utf-8", "replace"))
             sys.stdout.write(build.stderr.decode("utf-8", "replace"))
             return build.returncode
-        return subprocess.run(["dotnet", "run", "--project", project,
-                               "--", os.path.join(tmp, "private")], timeout=300).returncode
+        print("Provenance fixtures: running built fixture (900s timeout)", flush=True)
+        windows = os.name == "nt"
+        with tempfile.TemporaryFile(dir=tmp) as log:
+            fixture = subprocess.Popen(
+                ["dotnet", "run", "--no-build", "--project", project,
+                 "--", os.path.join(tmp, "private")],
+                stdout=log, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+                start_new_session=not windows,
+            )
+            try:
+                returncode = fixture.wait(timeout=900)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                print(f"FAIL provenance fixture wait (PID {fixture.pid}): {exc}", flush=True)
+                tree_killed = False
+                try:
+                    if windows:
+                        killed = subprocess.run(
+                            ["taskkill", "/PID", str(fixture.pid), "/T", "/F"],
+                            stdout=log, stderr=subprocess.STDOUT, timeout=60,
+                        )
+                        tree_killed = killed.returncode == 0
+                    else:
+                        os.killpg(fixture.pid, signal.SIGKILL)
+                        tree_killed = True
+                except (subprocess.TimeoutExpired, OSError) as kill_error:
+                    print(f"FAIL provenance fixture tree termination: {kill_error}")
+                for attempt in range(2):
+                    if attempt or not tree_killed:
+                        try:
+                            fixture.kill()
+                        except OSError as kill_error:
+                            print(f"FAIL provenance fixture termination: {kill_error}")
+                    try:
+                        fixture.wait(timeout=60)
+                        break
+                    except (subprocess.TimeoutExpired, OSError) as wait_error:
+                        print(f"FAIL provenance fixture reap: {wait_error}")
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+                sys.stdout.write(log.read(8192).decode("utf-8", "replace"))
+                return 1
+            log.seek(0)
+            for line in log:
+                sys.stdout.write(line.decode("utf-8", "replace"))
+            return returncode
+
+
+def _check_provenance_deadline(check) -> None:
+    wrapper = inspect.getsource(provenance_fixtures)
+    outer_timeout = int(re.search(
+        r'fixture\.wait\(timeout=(\d+)\)',
+        wrapper, re.S,
+    )[1])
+    finish_child = PROVENANCE_FIXTURES.split("void FinishChild(", 1)[1].split("void DisposeChild(", 1)[0]
+    dispose_child = PROVENANCE_FIXTURES.split("void DisposeChild(", 1)[1].split("void AssertNoSnapshots(", 1)[0]
+    live_owner = PROVENANCE_FIXTURES.split("void LiveOwnerPhase(", 1)[1].split('LiveOwnerPhase("copy")', 1)[0]
+    pause_timeout = int(re.search(r"WaitOne\(TimeSpan\.FromSeconds\((\d+)\)\)", live_owner)[1])
+    finish_timeout = int(re.search(r"WaitForExit\((\d+)\)", finish_child)[1]) / 1000
+    dispose_timeout = sum(map(int, re.findall(r"WaitForExit\((\d+)\)", dispose_child))) / 1000
+    # Even one live-owner phase can time out waiting for the peer, then dispose both children.
+    phase_budget = pause_timeout + finish_timeout + 2 * dispose_timeout
+    check(outer_timeout > phase_budget,
+          f"T11-8: provenance fixture timeout {outer_timeout}s must exceed {phase_budget:g}s "
+          "for one live-owner phase and child cleanup")
 
 
 def require_live() -> None:

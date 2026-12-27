@@ -1557,23 +1557,30 @@ class MirrorReaderLinks(unittest.TestCase):
             self.assertNotIn("PBZ_CANARY_LINK", str(caught.exception))
 
     def test_toctou_swap_refused(self):
+        from unittest.mock import patch
         from pbz import common
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "page.json")
+            replacement = os.path.join(tmp, "replacement.json")
+            held = os.path.join(tmp, "page.held")
             with open(path, "wb") as handle:
                 handle.write(b'{"id":"p"}')
+            with open(replacement, "wb") as handle:
+                handle.write(b"PBZ_CANARY_SWAP")
+            original_inode = os.stat(path).st_ino
+            self.assertNotEqual(original_inode, os.stat(replacement).st_ino)
+            swapped = False
 
-            def swap(_path):
-                os.remove(_path)
-                with open(_path, "wb") as handle:
-                    handle.write(b"PBZ_CANARY_SWAP")
+            def swap(checked_path):
+                nonlocal swapped
+                os.rename(checked_path, held)
+                os.rename(replacement, checked_path)
+                swapped = True
 
-            common._read_checked_hook = swap
-            try:
+            with patch.object(common, "_read_checked_hook", swap):
                 with self.assertRaises(PbzError) as caught:
                     open_mirror_file_readonly(path, mirror_root=tmp)
-            finally:
-                common._read_checked_hook = None
+            self.assertTrue(swapped, "swap hook did not complete")
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
             self.assertNotIn("PBZ_CANARY_SWAP", str(caught.exception))
 
@@ -2578,7 +2585,10 @@ class UnrootedLoadCallMatcherTests(unittest.TestCase):
 
 class CurrentMirrorCollectionTests(unittest.TestCase):
     def setUp(self):
-        sys.path.insert(0, os.path.dirname(__file__))
+        from unittest.mock import patch
+        path_patch = patch.object(sys, "path", [os.path.dirname(__file__), *sys.path])
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
         import test_parity
         from pbz import common, mirror
         self.tmp = tempfile.TemporaryDirectory()
@@ -2895,6 +2905,31 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
             found_counts.update((name, fn) for fn in _unrooted_load_calls(text))
         mismatches = _recorded_count_mismatches(found_counts, allowed_counts)
         self.assertEqual(mismatches, {}, mismatches)
+
+
+class MirrorFixtureCleanupTests(unittest.TestCase):
+    def test_collection_fixture_preserves_process_state(self):
+        from unittest.mock import patch
+        from pbz import common, dpapi
+
+        def sentinel_hook(path):
+            pass
+
+        original_path = sys.path.copy()
+        fixture = CurrentMirrorCollectionTests()
+        with (
+            patch.object(common, "_read_checked_hook", sentinel_hook),
+            patch.object(sys, "path", original_path.copy()),
+            patch.object(dpapi, "protect", return_value=b"synthetic token data"),
+        ):
+            try:
+                fixture.setUp()
+                fixture.tearDown()
+            finally:
+                fixture.doCleanups()
+
+            self.assertIs(common._read_checked_hook, sentinel_hook)
+            self.assertTrue(sys.path == original_path, "fixture cleanup changed sys.path")
 
 
 if __name__ == "__main__":

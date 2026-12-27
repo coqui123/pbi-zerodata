@@ -1153,10 +1153,12 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(_tree(self.snaps), before)
         self.assertEqual(self._state_bytes(), state)
 
-    def _reaches_port(self, spec, *, creates_lock=False):
-        before = _tree(self.snaps)
-        if creates_lock:
-            before = _tree_after_first_use(before, "different")
+    def _reaches_port(self, spec):
+        self.assertFalse(
+            (self.snaps / "pending" / "different.lock").exists(),
+            "accepted specs must start without pending/different.lock",
+        )
+        expected = _tree_after_first_use(_tree(self.snaps), "different")
         state = self._state_bytes()
         with patch("pbz.desktop.require_port", side_effect=PbzError("ENGINE_UNAVAILABLE", "desktop down")) as port, \
              patch("pbz.checks.engine_call", return_value=self._ping()) as engine:
@@ -1165,7 +1167,7 @@ class SnapshotStoreTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "ENGINE_UNAVAILABLE")
             port.assert_called_once()
             engine.assert_called_once_with("ping", {})
-        self.assertEqual(_tree(self.snaps), before)
+        self.assertEqual(_tree(self.snaps), expected)
         self.assertEqual(self._state_bytes(), state)
 
     def test_query_shape_is_rejected_before_port_or_spend(self):
@@ -1198,9 +1200,11 @@ class SnapshotStoreTests(unittest.TestCase):
         ):
             with self.subTest(spec=spec):
                 self._refuse_before_port(spec, "keys must be a list of strings")
-        boundary = {"queries": [{"id": "a" * 128, "dax": "EVALUATE {1}"}]}
-        with self.subTest(spec=boundary):
-            self._reaches_port(boundary, creates_lock=True)
+
+    def test_query_id_at_max_length_reaches_port(self):
+        self._reaches_port({"queries": [{"id": "a" * 128, "dax": "EVALUATE {1}"}]})
+
+    def test_accepted_query_shapes_reach_port(self):
         accepted = [
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}"}]},
             {"queries": [{"id": "q1", "dax": "EVALUATE {1}", "keys": None}]},
@@ -1211,6 +1215,7 @@ class SnapshotStoreTests(unittest.TestCase):
         ]
         for spec in accepted:
             with self.subTest(spec=spec):
+                self.setUp()
                 self._reaches_port(spec)
 
     def test_specs_file_does_not_spend_or_call_engine(self):
@@ -2375,37 +2380,61 @@ with ExitStack() as stack:
 
 
     @unittest.skipUnless(os.name == "posix", "POSIX flock observer")
-    def test_case_10_same_name_saves_wait_for_compare_and_other_saves(self):
-        for first in ("compare", "save"):
-            with self.subTest(first=first):
-                self._seed_pair()
-                first_process = self._start_public_child(first, "hold-at-engine")
-                try:
-                    self.assertEqual(self._child_signal(first_process), "ready")
-                    newest = self.new_result_bytes + b" "
-                    second = self._start_public_child("save", "watch-lock", result=newest)
-                    try:
-                        signal = self._child_signal(second)
-                        self.assertEqual(signal, "contended")
-                        self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
-                        self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
-                        out, err = first_process.communicate("\n", timeout=10)
-                        self.assertEqual(first_process.returncode, 0, out + err)
-                        out, err = second.communicate(timeout=10)
-                        self.assertEqual(second.returncode, 0, out + err)
-                        self.assertEqual(self.result.read_bytes(), newest)
-                        self.assertEqual(self.spec.read_bytes(), self.new_spec_bytes)
-                        self.assertFalse(self.journal.exists())
-                    finally:
-                        self._stop_child(second)
-                finally:
-                    self._stop_child(first_process)
+    def test_case_10_same_name_saves_wait_compare_first(self):
+        self._assert_same_name_save_waits("compare")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX flock observer")
+    def test_case_10_same_name_saves_wait_save_first(self):
+        self._assert_same_name_save_waits("save")
+
+    def _assert_same_name_save_waits(self, first):
+        self._seed_pair()
+        self.assertEqual(
+            (_public_budget(str(self.private_root), self.ws.root),
+             (self.pending / "different.lock").exists()),
+            (0, False),
+            "expected zero snapshot queries and no pending lock at scenario start",
+        )
+        first_process = self._start_public_child(first, "hold-at-engine")
+        try:
+            self.assertEqual(self._child_signal(first_process), "ready")
+            newest = self.new_result_bytes + b" "
+            second = self._start_public_child("save", "watch-lock", result=newest)
+            try:
+                signal = self._child_signal(second)
+                self.assertEqual(signal, "contended")
+                self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
+                self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
+                out, err = first_process.communicate("\n", timeout=10)
+                self.assertEqual(first_process.returncode, 0, out + err)
+                out, err = second.communicate(timeout=10)
+                self.assertEqual(second.returncode, 0, out + err)
+                self.assertEqual(self.result.read_bytes(), newest)
+                self.assertEqual(self.spec.read_bytes(), self.new_spec_bytes)
+                self.assertFalse(self.journal.exists())
+            finally:
+                self._stop_child(second)
+        finally:
+            self._stop_child(first_process)
 
     def _start_public_child(self, action, interruption, **options):
         command, env = self._public_child_command(action, interruption, **options)
-        return subprocess.Popen(
+        child = subprocess.Popen(
             command, cwd=self.ws.root, env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(self._stop_child, child)
+        return child
+
+    def test_start_public_child_registers_cleanup(self):
+        with patch.object(subprocess, "Popen") as popen:
+            child = popen.return_value
+            child.poll.return_value = 0
+            self._start_public_child("save", "hold-at-engine")
+
+        self.assertTrue(
+            any(cleanup == (self._stop_child, (child,), {}) for cleanup in self._cleanups),
+            "_start_public_child returned without registering _stop_child for the spawned child",
         )
 
     def _child_signal(self, child):
@@ -4139,9 +4168,7 @@ result.write_bytes(bytes.fromhex(release.read_text()))
 
     def _start_writer_for_denied_reader(self, *, pending):
         if pending:
-            child = self._start_public_child("save", "hold-at-engine")
-            self.addCleanup(self._stop_child, child)
-            return child
+            return self._start_public_child("save", "hold-at-engine")
         return self._start_snapshot_script("""
     def hold_at_port(project):
         print("ready", file=sys.stderr, flush=True)
@@ -4196,7 +4223,6 @@ result.write_bytes(bytes.fromhex(release.read_text()))
 
         self._seed_pair()
         child = self._start_public_child("save", "hold-at-engine")
-        self.addCleanup(self._stop_child, child)
         self.assertEqual(self._child_signal(child), "ready")
         lock = self.pending / "different.lock"
         open_patch, attempts = self._posix_read_only_lock_open()
@@ -4449,7 +4475,6 @@ finally:
             self.assertEqual(self._child_signal(holder), "kill-interrupted")
         self.assertNotEqual(holder.wait(timeout=10), 0)
         contender = self._start_public_child("compare", "watch-lock")
-        self.addCleanup(self._stop_child, contender)
         self.assertEqual(self._child_signal(contender), "contended")
         self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
         self.assertEqual(json.loads(self.journal.read_bytes())["state"], "PREPARED")
@@ -4675,7 +4700,6 @@ hooks = {{"CreateFileW": create_file}}
     def _assert_windows_sharing_retry(self, *, step_two):
         self._seed_pair()
         holder = self._start_public_child("save", "hold-at-engine")
-        self.addCleanup(self._stop_child, holder)
         self.assertEqual(self._child_signal(holder), "ready")
         contender = self._start_windows_lock_reader(step_two=step_two)
         if step_two:

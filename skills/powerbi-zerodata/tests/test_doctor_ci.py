@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,9 +52,8 @@ class DoctorCiTests(unittest.TestCase):
         self.assertEqual(wrapped["outcome"]["status"], "SUCCEEDED")
         self.assertEqual(wrapped["outcome"]["code"], "OK")
 
-    def test_doctor_ci_all_compliant(self):
-        """When all CI evidence is known, clean, and passing, status is SUCCEEDED (exit 0)."""
-        ci_data = {
+    def _compliant_ci(self):
+        return {
             "sha": "a" * 40,
             "sha_reason": None,
             "dirty": False,
@@ -83,6 +83,10 @@ class DoctorCiTests(unittest.TestCase):
             "desktop_evidence_reason": "ABSENT",
             "artifact_provenance": _REPLAY_PROVENANCE,
         }
+
+    def test_doctor_ci_all_compliant(self):
+        """When all CI evidence is known, clean, and passing, status is SUCCEEDED (exit 0)."""
+        ci_data = self._compliant_ci()
         res = doctor.evaluate_ci_outcome(ci_data)
         self.assertEqual(res, "SUCCEEDED")
 
@@ -116,26 +120,14 @@ class DoctorCiTests(unittest.TestCase):
 
     def test_doctor_ci_sha_trailing_newline_refused(self):
         """SHA with trailing newline must be rejected and fail closed to INCOMPLETE."""
-        ci_trailing_newline = {
-            "sha": ("a" * 40) + "\n",
-            "dirty": False,
-            "hook_mode": "full",
-            "hosted_checks": {"status": "success", "checked_sha": "a" * 40},
-            "branch_protection": {"status": "protected"},
-            "skips": {"status": "match"},
-        }
+        ci_trailing_newline = self._compliant_ci()
+        ci_trailing_newline["sha"] += "\n"
         self.assertEqual(doctor.evaluate_ci_outcome(ci_trailing_newline), "INCOMPLETE")
 
     def test_doctor_ci_sha_mismatch_refused(self):
         """Mismatched checked_sha vs head sha must fail closed to INCOMPLETE."""
-        ci_mismatch_sha = {
-            "sha": "a" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "hosted_checks": {"status": "success", "checked_sha": "b" * 40},
-            "branch_protection": {"status": "protected"},
-            "skips": {"status": "match"},
-        }
+        ci_mismatch_sha = self._compliant_ci()
+        ci_mismatch_sha["hosted_checks"]["checked_sha"] = "b" * 40
         self.assertEqual(doctor.evaluate_ci_outcome(ci_mismatch_sha), "INCOMPLETE")
 
     def test_doctor_ci_malformed_nested_categories(self):
@@ -304,14 +296,8 @@ class DoctorCiTests(unittest.TestCase):
 
     def test_doctor_ci_dirty_working_tree(self):
         """Dirty working tree reports dirty=True and maps to INCOMPLETE."""
-        ci_data = {
-            "sha": "e" * 40,
-            "dirty": True,
-            "hook_mode": "full",
-            "hosted_checks": {"status": "success", "checked_sha": "e" * 40},
-            "branch_protection": {"status": "protected"},
-            "skips": {"status": "match"},
-        }
+        ci_data = self._compliant_ci()
+        ci_data["dirty"] = True
         res = doctor.evaluate_ci_outcome(ci_data)
         self.assertEqual(res, "INCOMPLETE")
         wrapped, rc = outcomes.envelope({"verb": "doctor", "target": "ci", "status": res, "ci": ci_data})
@@ -1440,40 +1426,16 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         }
         self.assertEqual(doctor.evaluate_ci_outcome(ci_sec_satisfied), "SUCCEEDED")
 
-    def test_doctor_ci_required_check_app_id_constraint(self):
-        """Required check with designated app_id:
-        A same-named check from the wrong app does not satisfy the requirement (fails to INCOMPLETE).
-        Only the designated app satisfies it (SUCCEEDED).
-        """
-        bp_with_app = {
-            "status": "protected",
-            "required_contexts": ["security"],
-            "required_checks": [{"context": "security", "app_id": 15368}],
-        }
-        # Wrong app (app_id 99999)
-        ci_wrong_app = {
+    def _correct_app_ci(self):
+        return {
             "sha": "b" * 40,
             "dirty": False,
             "hook_mode": "full",
-            "branch_protection": bp_with_app,
-            "hosted_checks": {
-                "checked_sha": "b" * 40,
-                "status": "success",
-                "checks": [
-                    {"name": "tests", "status": "completed", "conclusion": "success", "app_id": 15368},
-                    {"name": "security", "status": "completed", "conclusion": "success", "app_id": 99999},
-                ],
+            "branch_protection": {
+                "status": "protected",
+                "required_contexts": ["security"],
+                "required_checks": [{"context": "security", "app_id": 15368}],
             },
-            "skips": {"status": "match"},
-        }
-        self.assertEqual(doctor.evaluate_ci_outcome(ci_wrong_app), "INCOMPLETE")
-
-        # Correct app (app_id 15368)
-        ci_correct_app = {
-            "sha": "b" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": bp_with_app,
             "hosted_checks": {
                 "checked_sha": "b" * 40,
                 "status": "success",
@@ -1485,7 +1447,27 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             "skips": {"status": "match"},
             "artifact_provenance": _REPLAY_PROVENANCE,
         }
+
+    def _wrong_app_ci(self):
+        ci = self._correct_app_ci()
+        ci["hosted_checks"]["checks"][1]["app_id"] = 99999
+        return ci
+
+    def test_doctor_ci_required_check_app_id_constraint(self):
+        """Required check with designated app_id:
+        A same-named check from the wrong app does not satisfy the requirement (fails to INCOMPLETE).
+        Only the designated app satisfies it (SUCCEEDED).
+        """
+        ci_wrong_app = self._wrong_app_ci()
+        self.assertEqual(doctor.evaluate_ci_outcome(ci_wrong_app), "INCOMPLETE")
+
+        ci_correct_app = self._correct_app_ci()
         self.assertEqual(doctor.evaluate_ci_outcome(ci_correct_app), "SUCCEEDED")
+
+    def test_doctor_ci_correcting_wrong_app_alone_succeeds(self):
+        ci = self._wrong_app_ci()
+        ci["hosted_checks"]["checks"][1]["app_id"] = 15368
+        self.assertEqual(doctor.evaluate_ci_outcome(ci), "SUCCEEDED")
 
     def test_doctor_ci_long_check_name_untruncated(self):
         """Check names longer than 100 characters preserve full name and reconcile cleanly."""
@@ -1572,40 +1554,6 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             app_ids = {c["app_id"] for c in bp["required_checks"]}
             self.assertEqual(app_ids, {100, 200})
 
-        # App 100 alone -> INCOMPLETE
-        ci_app100_only = {
-            "sha": "d" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": bp,
-            "hosted_checks": {
-                "checked_sha": "d" * 40,
-                "status": "success",
-                "checks": [
-                    {"name": "security", "status": "completed", "conclusion": "success", "app_id": 100},
-                ],
-            },
-            "skips": {"status": "match"},
-        }
-        self.assertEqual(doctor.evaluate_ci_outcome(ci_app100_only), "INCOMPLETE")
-
-        # App 200 alone -> INCOMPLETE
-        ci_app200_only = {
-            "sha": "d" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": bp,
-            "hosted_checks": {
-                "checked_sha": "d" * 40,
-                "status": "success",
-                "checks": [
-                    {"name": "security", "status": "completed", "conclusion": "success", "app_id": 200},
-                ],
-            },
-            "skips": {"status": "match"},
-        }
-        self.assertEqual(doctor.evaluate_ci_outcome(ci_app200_only), "INCOMPLETE")
-
         # Both App 100 and App 200 together -> SUCCEEDED
         ci_both_apps = {
             "sha": "d" * 40,
@@ -1625,73 +1573,53 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         }
         self.assertEqual(doctor.evaluate_ci_outcome(ci_both_apps), "SUCCEEDED")
 
+        # App 100 alone -> INCOMPLETE
+        ci_app100_only = deepcopy(ci_both_apps)
+        del ci_app100_only["hosted_checks"]["checks"][1]
+        self.assertEqual(doctor.evaluate_ci_outcome(ci_app100_only), "INCOMPLETE")
+
+        # App 200 alone -> INCOMPLETE
+        ci_app200_only = deepcopy(ci_both_apps)
+        del ci_app200_only["hosted_checks"]["checks"][0]
+        self.assertEqual(doctor.evaluate_ci_outcome(ci_app200_only), "INCOMPLETE")
+
+    def _none_checks_ci(self):
+        ci = self._compliant_ci()
+        ci["branch_protection"]["required_contexts"] = []
+        ci["hosted_checks"]["checks"] = None
+        return ci
+
+    def test_doctor_ci_correcting_none_checks_alone_succeeds(self):
+        ci = self._none_checks_ci()
+        ci["hosted_checks"]["checks"] = [
+            {"name": "tests", "status": "completed", "conclusion": "success"},
+        ]
+        self.assertEqual(doctor.evaluate_ci_outcome(ci), "SUCCEEDED")
+
     def test_doctor_ci_evaluator_shape_hardening(self):
         """Malformed or empty check collections fail closed to INCOMPLETE without raising."""
         # checks=None with PR-only policy -> INCOMPLETE
-        ci_none_checks = {
-            "sha": "e" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": {"status": "protected", "ruleset": "classic", "required_contexts": []},
-            "hosted_checks": {"checked_sha": "e" * 40, "status": "success", "checks": None},
-            "skips": {"status": "match"},
-        }
+        ci_none_checks = self._none_checks_ci()
         self.assertEqual(doctor.evaluate_ci_outcome(ci_none_checks), "INCOMPLETE")
 
         # checks=[] with PR-only policy -> INCOMPLETE (requires at least one completed success)
-        ci_empty_checks = {
-            "sha": "e" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": {"status": "protected", "ruleset": "classic", "required_contexts": []},
-            "hosted_checks": {"checked_sha": "e" * 40, "status": "success", "checks": []},
-            "skips": {"status": "match"},
-        }
+        ci_empty_checks = self._none_checks_ci()
+        ci_empty_checks["hosted_checks"]["checks"] = []
         self.assertEqual(doctor.evaluate_ci_outcome(ci_empty_checks), "INCOMPLETE")
 
         # Non-dict item in required_checks -> INCOMPLETE
-        ci_bad_req = {
-            "sha": "e" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": {"status": "protected", "required_checks": [123, "not_dict"]},
-            "hosted_checks": {
-                "checked_sha": "e" * 40,
-                "status": "success",
-                "checks": [{"name": "tests", "status": "completed", "conclusion": "success"}],
-            },
-            "skips": {"status": "match"},
-        }
+        ci_bad_req = self._compliant_ci()
+        ci_bad_req["branch_protection"]["required_checks"] = [123, "not_dict"]
         self.assertEqual(doctor.evaluate_ci_outcome(ci_bad_req), "INCOMPLETE")
 
         # required_contexts containing unhashable item (e.g. [{}]) fails closed to INCOMPLETE without raising TypeError
-        ci_unhashable_ctx = {
-            "sha": "e" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": {"status": "protected", "required_contexts": [{}]},
-            "hosted_checks": {
-                "checked_sha": "e" * 40,
-                "status": "success",
-                "checks": [{"name": "tests", "status": "completed", "conclusion": "success"}],
-            },
-            "skips": {"status": "match"},
-        }
+        ci_unhashable_ctx = self._compliant_ci()
+        ci_unhashable_ctx["branch_protection"]["required_contexts"] = [{}]
         self.assertEqual(doctor.evaluate_ci_outcome(ci_unhashable_ctx), "INCOMPLETE")
 
         # required_contexts containing non-list (e.g. string or dict) fails closed to INCOMPLETE
-        ci_nonlist_ctx = {
-            "sha": "e" * 40,
-            "dirty": False,
-            "hook_mode": "full",
-            "branch_protection": {"status": "protected", "required_contexts": "not_a_list"},
-            "hosted_checks": {
-                "checked_sha": "e" * 40,
-                "status": "success",
-                "checks": [{"name": "tests", "status": "completed", "conclusion": "success"}],
-            },
-            "skips": {"status": "match"},
-        }
+        ci_nonlist_ctx = self._compliant_ci()
+        ci_nonlist_ctx["branch_protection"]["required_contexts"] = "not_a_list"
         self.assertEqual(doctor.evaluate_ci_outcome(ci_nonlist_ctx), "INCOMPLETE")
 
     def test_doctor_ci_classic_protection_empty_rsc_rejected(self):
@@ -4248,7 +4176,8 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         sk = result["ci"]["skips"]
         self.assertEqual(sk["status"], "match")
         self.assertIsNone(sk["reason"])
-        self.assertEqual(sk["approved_count"], 52)
+        self.assertEqual(sk["approved_count"],
+                         sum(len(v) for v in manifest_data["windows"].values()))
 
     def test_windows_serial_report_posix_only_match_is_content_mismatch(self):
         """Public CLI: a Windows serial report matching only the empty POSIX baseline mismatches on Windows content."""

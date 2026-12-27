@@ -106,26 +106,33 @@ class RevertAtomicTests(unittest.TestCase):
                                   "files": [self.project.name + ".SemanticModel/definition/tables/Sales.tmdl"]})
         self.assertEqual(common.read_text(path), (text, bom))
 
-    def test_object_target_swap_refuses_stale_replacement(self):
-        for seam in ("apply_block", "commit_bytes"):
-            with self.subTest(seam=seam):
-                path = os.path.join(self.project.mirror_model, "definition", "tables", "Sales.tmdl")
-                before = file_map(self.ws.mirror)
-                external = before[os.path.relpath(path, self.ws.mirror).replace("\\", "/")] + b"// external save\n"
-                real = getattr(mirror, seam)
+    def test_object_target_swap_during_apply_block_refuses_stale_replacement(self):
+        self._assert_object_target_swap_refuses_stale_replacement("apply_block")
 
-                def swapped(*args, **kwargs):
-                    with open(path, "wb") as handle:
-                        handle.write(external)
-                    return real(*args, **kwargs)
+    def test_object_target_swap_during_commit_bytes_refuses_stale_replacement(self):
+        self._assert_object_target_swap_refuses_stale_replacement("commit_bytes")
 
-                with patch("pbz.mirror." + seam, swapped):
-                    with self.assertRaises(common.PbzError) as caught:
-                        mirror.revert(self.ws, self.project, obj="measure Sales[Total Sales]")
-                self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
-                before[os.path.relpath(path, self.ws.mirror).replace("\\", "/")] = external
-                self.assertEqual(file_map(self.ws.mirror), before)
-                self.assertEqual(mirror.pending_recovery(self.ws, self.project), [])
+    def _assert_object_target_swap_refuses_stale_replacement(self, seam):
+        path = os.path.join(self.project.mirror_model, "definition", "tables", "Sales.tmdl")
+        before = file_map(self.ws.mirror)
+        rel = os.path.relpath(path, self.ws.mirror).replace("\\", "/")
+        marker = b"// external save"
+        self.assertNotIn(marker, before[rel])
+        external = before[rel] + marker + b"\n"
+        real = getattr(mirror, seam)
+
+        def swapped(*args, **kwargs):
+            with open(path, "wb") as handle:
+                handle.write(external)
+            return real(*args, **kwargs)
+
+        with patch("pbz.mirror." + seam, swapped):
+            with self.assertRaises(common.PbzError) as caught:
+                mirror.revert(self.ws, self.project, obj="measure Sales[Total Sales]")
+        self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
+        before[rel] = external
+        self.assertEqual(file_map(self.ws.mirror), before)
+        self.assertEqual(mirror.pending_recovery(self.ws, self.project), [])
 
     def test_deleted_target_recreated_before_commit_refuses_whole_edit(self):
         path = self.paths[0]

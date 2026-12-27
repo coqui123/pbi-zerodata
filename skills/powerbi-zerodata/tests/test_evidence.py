@@ -8,14 +8,24 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_evidence_rotation import EvidenceRotationTests
+from test_evidence_rotation import EvidenceRotationTests, REFERENCE_DAY, _FixedDate
 from test_evidence_honesty import EvidenceHonestyTests
 from test_followup_graph import EvidenceTipTests
 from pbz import evidence
+from pbz.checks import LEDGER_DAYS
 from pbz.common import PbzError
 
 
+EXPIRED_TS = (REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS + 1)).isoformat() + "T00:00:00"
+
+
 class RecoveryTests(EvidenceTipTests):
+    def setUp(self):
+        super().setUp()
+        clock = patch.object(evidence.dt, "date", _FixedDate)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def pending(self, texts, anchor):
         names = []
         for i, text in enumerate(texts, 1):
@@ -25,7 +35,7 @@ class RecoveryTests(EvidenceTipTests):
         self._write(self.anchor, json.dumps({"anchor": anchor, "pending": names}))
         return [os.path.join(self.segs, n) for n in names]
 
-    def expired_record(self, name, prev=evidence.GENESIS, ts="2000-01-01T00:00:00"):
+    def expired_record(self, name, prev=evidence.GENESIS, ts=EXPIRED_TS):
         entry = {"fixture": name, "chain_prev": prev}
         if ts is not None:
             entry["ts"] = ts
@@ -61,7 +71,7 @@ class RecoveryTests(EvidenceTipTests):
         self.assertNotIn("pending", json.loads(Path(self.anchor).read_text()))
 
     def test_authentic_but_ineligible_pending_is_preserved(self):
-        for ts in (dt.date.today().isoformat() + "T00:00:00", None):
+        for ts in (REFERENCE_DAY.isoformat() + "T00:00:00", None):
             with self.subTest(ts=ts):
                 path = self.pending([self.expired_record("a", ts=ts)], self._mac("a"))[0]
                 before = Path(path).read_bytes(), Path(self.anchor).read_bytes()
@@ -79,11 +89,9 @@ class RecoveryTests(EvidenceTipTests):
                 self.assertEqual(json.loads(Path(self.anchor).read_text()), {"anchor": self._mac("b")})
 
     def test_interrupted_future_prune_recovers_using_supplied_cutoff(self):
-        from pbz.checks import LEDGER_DAYS
-        today = dt.date.today()
-        future = today + dt.timedelta(days=LEDGER_DAYS + 30)
+        future = REFERENCE_DAY + dt.timedelta(days=LEDGER_DAYS + 30)
         path = os.path.join(self.segs, "0001.jsonl")
-        self._write(path, self.expired_record("a", ts=today.isoformat() + "T00:00:00"))
+        self._write(path, self.expired_record("a", ts=REFERENCE_DAY.isoformat() + "T00:00:00"))
         with patch.object(evidence.os, "remove", side_effect=PermissionError("interrupted")):
             with self.assertRaises(PbzError):
                 evidence._prune(self.ws, today=future)
@@ -94,9 +102,8 @@ class RecoveryTests(EvidenceTipTests):
         self.assertEqual(json.loads(Path(self.anchor).read_text()), {"anchor": self._mac("a")})
 
     def test_interrupted_earlier_prune_preserves_retained_segment(self):
-        from pbz.checks import LEDGER_DAYS
-        wall_cutoff = dt.date.today() - dt.timedelta(days=LEDGER_DAYS)
-        earlier = dt.date.today() - dt.timedelta(days=30)
+        wall_cutoff = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
+        earlier = REFERENCE_DAY - dt.timedelta(days=30)
         cutoff = earlier - dt.timedelta(days=LEDGER_DAYS)
         old = os.path.join(self.segs, "0001.jsonl")
         retained = os.path.join(self.segs, "0002.jsonl")
@@ -116,8 +123,7 @@ class RecoveryTests(EvidenceTipTests):
         self.assertEqual(pending.get("cutoff"), cutoff.isoformat())
 
     def test_recorded_earlier_cutoff_refuses_wall_clock_expired_pending(self):
-        from pbz.checks import LEDGER_DAYS
-        cutoff = dt.date.today() - dt.timedelta(days=LEDGER_DAYS)
+        cutoff = REFERENCE_DAY - dt.timedelta(days=LEDGER_DAYS)
         path = self.pending([self.expired_record("a", ts=(cutoff - dt.timedelta(days=1)).isoformat() + "T00:00:00")],
                             self._mac("a"))[0]
         index = json.loads(Path(self.anchor).read_text())
