@@ -113,11 +113,12 @@ class RevertAtomicTests(unittest.TestCase):
         self._assert_object_target_swap_refuses_stale_replacement("commit_bytes")
 
     def _assert_object_target_swap_refuses_stale_replacement(self, seam):
-        pristine = file_map(self.ws.mirror)
         path = os.path.join(self.project.mirror_model, "definition", "tables", "Sales.tmdl")
         before = file_map(self.ws.mirror)
-        self.assertEqual(before, pristine)
-        external = before[os.path.relpath(path, self.ws.mirror).replace("\\", "/")] + b"// external save\n"
+        rel = os.path.relpath(path, self.ws.mirror).replace("\\", "/")
+        marker = b"// external save"
+        self.assertNotIn(marker, before[rel])
+        external = before[rel] + marker + b"\n"
         real = getattr(mirror, seam)
 
         def swapped(*args, **kwargs):
@@ -129,7 +130,7 @@ class RevertAtomicTests(unittest.TestCase):
             with self.assertRaises(common.PbzError) as caught:
                 mirror.revert(self.ws, self.project, obj="measure Sales[Total Sales]")
         self.assertEqual(caught.exception.code, "RECOVERY_REQUIRED")
-        before[os.path.relpath(path, self.ws.mirror).replace("\\", "/")] = external
+        before[rel] = external
         self.assertEqual(file_map(self.ws.mirror), before)
         self.assertEqual(mirror.pending_recovery(self.ws, self.project), [])
 

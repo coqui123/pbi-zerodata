@@ -1874,4 +1874,5 @@ def test_guard_launches_use_fixture_private_root():
 
 
 if __name__ == "__main__":
+    test_guard_launches_use_fixture_private_root()
     sys.exit(main())

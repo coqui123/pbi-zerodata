@@ -43,7 +43,15 @@ class _ReadCountingHandle:
         self.reads = reads
 
     def __getattr__(self, name):
-        return getattr(self.handle, name)
+        attr = getattr(self.handle, name)
+        if name == "readable" or not (name.startswith("read") or name == "peek"):
+            return attr
+
+        def counted(*args, **kwargs):
+            self.reads["n"] += 1
+            return attr(*args, **kwargs)
+
+        return counted
 
     def __enter__(self):
         self.handle.__enter__()
@@ -51,18 +59,6 @@ class _ReadCountingHandle:
 
     def __exit__(self, *exc):
         return self.handle.__exit__(*exc)
-
-    def read(self, *args, **kwargs):
-        self.reads["n"] += 1
-        return self.handle.read(*args, **kwargs)
-
-    def readinto(self, *args, **kwargs):
-        self.reads["n"] += 1
-        return self.handle.readinto(*args, **kwargs)
-
-    def readline(self, *args, **kwargs):
-        self.reads["n"] += 1
-        return self.handle.readline(*args, **kwargs)
 
     def __iter__(self):
         return self
@@ -396,21 +392,24 @@ class MemscrubAtomicTests(unittest.TestCase):
         with open(path, "wb") as handle:
             handle.write(content)
 
-        for operation in ("read", "readinto", "readline", "iteration"):
+        for operation in ("read", "readinto", "readline", "readlines",
+                          "read1", "readinto1", "peek", "iteration"):
             with self.subTest(operation=operation):
                 reads = {"n": 0}
                 with open(path, "rb") as handle:
                     guarded = _ReadCountingHandle(handle, reads)
-                    if operation == "read":
-                        self.assertEqual(guarded.read(), content)
-                    elif operation == "readinto":
-                        buffer = bytearray(len(content))
-                        self.assertEqual(guarded.readinto(buffer), len(content))
-                        self.assertEqual(buffer, content)
-                    elif operation == "readline":
-                        self.assertEqual(guarded.readline(), content)
-                    else:
+                    if operation == "iteration":
                         self.assertEqual(next(iter(guarded)), content)
+                    elif not hasattr(handle, operation):
+                        continue
+                    elif operation in ("readinto", "readinto1"):
+                        buffer = bytearray(len(content))
+                        self.assertEqual(getattr(guarded, operation)(buffer), len(content))
+                        self.assertEqual(buffer, content)
+                    elif operation == "readlines":
+                        self.assertEqual(guarded.readlines(), [content])
+                    else:
+                        self.assertEqual(getattr(guarded, operation)(), content)
                 self.assertEqual(reads["n"], 1)
 
     def test_intermediate_junction_refuses_before_enumeration(self):

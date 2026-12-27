@@ -1483,34 +1483,44 @@ def provenance_fixtures() -> int:
         print("Provenance fixtures: running built fixture (900s timeout)", flush=True)
         windows = os.name == "nt"
         with tempfile.TemporaryFile(dir=tmp) as log:
-            with subprocess.Popen(
+            fixture = subprocess.Popen(
                 ["dotnet", "run", "--no-build", "--project", project,
                  "--", os.path.join(tmp, "private")],
                 stdout=log, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
                 start_new_session=not windows,
-            ) as fixture:
+            )
+            try:
+                returncode = fixture.wait(timeout=900)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                print(f"FAIL provenance fixture wait (PID {fixture.pid}): {exc}", flush=True)
+                tree_killed = False
                 try:
-                    returncode = fixture.wait(timeout=900)
-                except subprocess.TimeoutExpired as exc:
-                    print(f"FAIL provenance fixtures exceeded {exc.timeout}s (PID {fixture.pid})",
-                          flush=True)
                     if windows:
                         killed = subprocess.run(
                             ["taskkill", "/PID", str(fixture.pid), "/T", "/F"],
                             stdout=log, stderr=subprocess.STDOUT, timeout=60,
                         )
-                        if killed.returncode != 0 and fixture.poll() is None:
-                            fixture.kill()
+                        tree_killed = killed.returncode == 0
                     else:
+                        os.killpg(fixture.pid, signal.SIGKILL)
+                        tree_killed = True
+                except (subprocess.TimeoutExpired, OSError) as kill_error:
+                    print(f"FAIL provenance fixture tree termination: {kill_error}")
+                for attempt in range(2):
+                    if attempt or not tree_killed:
                         try:
-                            os.killpg(fixture.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    fixture.wait()
-                    log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
-                    sys.stdout.write(log.read(8192).decode("utf-8", "replace"))
-                    return 1
+                            fixture.kill()
+                        except OSError as kill_error:
+                            print(f"FAIL provenance fixture termination: {kill_error}")
+                    try:
+                        fixture.wait(timeout=60)
+                        break
+                    except (subprocess.TimeoutExpired, OSError) as wait_error:
+                        print(f"FAIL provenance fixture reap: {wait_error}")
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+                sys.stdout.write(log.read(8192).decode("utf-8", "replace"))
+                return 1
             log.seek(0)
             for line in log:
                 sys.stdout.write(line.decode("utf-8", "replace"))

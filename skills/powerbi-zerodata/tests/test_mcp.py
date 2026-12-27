@@ -1916,6 +1916,8 @@ class HarnessHonestyClassTests(unittest.TestCase):
         def run_hook_test(name):
             stream = io.StringIO()
             result = unittest.TextTestRunner(stream=stream).run(GitHookTests(name))
+            self.assertEqual(result.testsRun, 1, stream.getvalue())
+            self.assertEqual(result.skipped, [], stream.getvalue())
             self.assertTrue(result.wasSuccessful(), stream.getvalue())
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1932,22 +1934,28 @@ class HarnessHonestyClassTests(unittest.TestCase):
             ), patch.object(
                 subprocess, "check_output", side_effect=record(subprocess.check_output)
             ):
-                run_hook_test("test_split_hooks_behavior_and_staged_content")
-                for argv, timeout, env in calls:
-                    if Path(argv[0]).name not in {"git", "sh", "pre-commit", "pre-push"}:
-                        continue
-                    self.assertTrue(timeout is not None and timeout > 0,
-                                    f"{argv!r} must have a positive timeout")
-                    effective_env = os.environ if env is None else env
-                    for key, value in inherited.items():
-                        self.assertNotEqual(effective_env.get(key), value,
-                                            f"{argv!r} inherited {key}")
-                for path, content in sentinels.values():
-                    self.assertEqual(path.read_bytes(), content)
-
-                run_hook_test("test_preflight_second_foreign_hook")
-                for path, content in sentinels.values():
-                    self.assertEqual(path.read_bytes(), content)
+                for name, expected_commands in (
+                    ("test_split_hooks_behavior_and_staged_content", {"git", "sh"}),
+                    ("test_preflight_second_foreign_hook", {"git"}),
+                ):
+                    with self.subTest(scenario=name):
+                        start = len(calls)
+                        run_hook_test(name)
+                        observed = set()
+                        for argv, timeout, env in calls[start:]:
+                            command = Path(argv[0]).name.removesuffix(".exe")
+                            if command not in {"git", "sh", "pre-commit", "pre-push"}:
+                                continue
+                            observed.add(command)
+                            self.assertTrue(timeout is not None and timeout > 0,
+                                            f"{argv!r} must have a positive timeout")
+                            effective_env = os.environ if env is None else env
+                            for key, value in inherited.items():
+                                self.assertNotEqual(effective_env.get(key), value,
+                                                    f"{argv!r} inherited {key}")
+                        self.assertTrue(expected_commands <= observed, observed)
+                        for path, content in sentinels.values():
+                            self.assertEqual(path.read_bytes(), content)
 
 
 def load_catalog():
