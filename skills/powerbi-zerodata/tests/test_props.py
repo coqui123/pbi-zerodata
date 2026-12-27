@@ -27,11 +27,11 @@ def block_and_cap_checks(check) -> None:
     """A-props-4: get() reads back the block-type properties run() writes, and discloses its 500 cap.
 
     Uses its own workspace so the main flow (and its TOM push) is untouched."""
-    tmp = tempfile.mkdtemp(prefix="pbzprops-cap-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-cap-"); tmp = tmp_obj.name
     try:
         _block_and_cap_body(check, tmp)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp_obj.cleanup()
 
 
 def _block_and_cap_body(check, tmp) -> None:
@@ -120,13 +120,13 @@ def props_contract_checks(check) -> None:
     any length are refused, sortByColumn unsets, and one request is all-or-nothing.
 
     Uses its own workspace so the main flow (and its TOM push) is untouched."""
-    tmp = tempfile.mkdtemp(prefix="pbzprops-contract-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-contract-"); tmp = tmp_obj.name
     try:
         _props_contract_body(check, tmp)
     except Exception as e:  # noqa: BLE001 - one arm's crash must not mask the suite's other checks
         check(False, f"T53-5 contract checks raised {type(e).__name__}: {e}")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp_obj.cleanup()
 
 
 def _props_contract_body(check, tmp) -> None:
@@ -223,7 +223,7 @@ def consent_list_persistence_checks(check) -> None:
     from types import SimpleNamespace
     from unittest.mock import patch
     from pbz import consent
-    tmp = tempfile.mkdtemp(prefix="pbzprops-consent-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-consent-"); tmp = tmp_obj.name
     patches = [patch("pbz.consent.dpapi.load_key", return_value=b"synthetic-key" * 3),
                patch("pbz.consent.dpapi.protect", side_effect=lambda b: b),
                patch("pbz.consent.dpapi.unprotect", side_effect=lambda b: b)]
@@ -276,7 +276,7 @@ def consent_list_persistence_checks(check) -> None:
     finally:
         for p in reversed(patches):
             p.stop()
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp_obj.cleanup()
 
 
 def layout_num_checks(check) -> None:
@@ -394,7 +394,7 @@ def layout_canvas_checks(check) -> None:
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
 
-    tmp = tempfile.mkdtemp(prefix="pbzprops-canvas-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-canvas-"); tmp = tmp_obj.name
     try:
         schema = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
         rd = os.path.join(tmp, "Stub.Report")
@@ -424,7 +424,7 @@ def layout_canvas_checks(check) -> None:
         except Exception as e:  # noqa: BLE001
             check(False, f"A-layout-1 (2e) run level: raised {type(e).__name__}, want map and box")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp_obj.cleanup()
     lint_is("(2e) _lint x 1e308 width 1e308 y 24 height 300", vis(1e308, 24, 1e308, 300), ["OFF_CANVAS"])
     lint_is("(2e) _lint (2b) x overflow", vis(1e308, 0, 1e308, 100), ["OFF_CANVAS"])
     lint_is("(2e) _lint (2b) y overflow", vis(0, 1e308, 100, 1e308), ["OFF_CANVAS"])
@@ -553,7 +553,7 @@ def class_level_fail_closed(check) -> None:
     from types import SimpleNamespace
     from pbz import layout, pbircheck
     failures: list[str] = []
-    tmp = tempfile.mkdtemp(prefix="pbzprops-class-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-class-"); tmp = tmp_obj.name
     page1 = "definition/pages/p1"
     tooltip_at = "definition/pages/p2/visuals/b1/visual.json"
 
@@ -614,7 +614,7 @@ def class_level_fail_closed(check) -> None:
         if _tree_bytes(rd) != before:
             failures.append("valid arm mutated the report tree")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        tmp_obj.cleanup()
     check(not failures, "class-level fail-closed: " + "; ".join(failures))
 
 
@@ -696,14 +696,14 @@ def _run_checks(check) -> None:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzprops-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzprops-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
     mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start()
     mdef = os.path.join(project.mirror_model, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
@@ -777,6 +777,8 @@ def _run_checks(check) -> None:
     _integration_checks(check)
 
     block_and_cap_checks(check)
+    _author_patch.stop()
+    tmp_obj.cleanup()
 
 
 
