@@ -359,6 +359,41 @@ def check_lint_casing(check):
           f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
 
 
+def check_lint_short_substring(check):
+    from pbz import lint
+
+    cases = [
+        ('CONTAINSSTRING(col, "ab")', 2),
+        ('SEARCH("ab", col)', 2),
+        ('FIND("ab", col)', 2),
+        ('containsstring(IF(x, y, z), " abcd ")', 4),
+        ('SEARCH("ab" /* needle */, col, 1, 0)', 2),
+        ('SEARCH(col, "ab")', 0),
+        ('CONTAINSSTRING("ab", col)', 0),
+        ('SEARCH("ab" & x, col)', 0),
+        ('SEARCH(("ab"), col)', 0),
+        ('SEARCH(UPPER("ab"), col)', 0),
+        ('SEARCH("longer", col)', 0),
+        ('SEARCH("abcde", col)', 0),
+        ('SEARCH("  ", col)', 0),
+        ('SEARCH(col, x) & "ab"', 0),
+        ('SEARCH + x & "ab"', 0),
+        ('SEARCH("ab")', 0),
+        ('FIND("ab")', 0),
+        ('SEARCH("ab", col', 0),
+    ]
+    for expression, length in cases:
+        model = tmdl.load_model("", {"tables/Sample.tmdl": f"table Sample\n\tmeasure M = {expression}\n"})
+        hits = [f for f in lint.run(model) if f["code"] == "SHORT_SUBSTRING"]
+        expected = []
+        if length:
+            function = expression.split("(", 1)[0].upper()
+            expected.append({"severity": "info", "code": "SHORT_SUBSTRING", "where": "Sample[M]",
+                             "message": f"{function} with a {length}-character literal "
+                                        "matches inside longer values (case-insensitive). Prefer exact match."})
+        check(hits == expected, f"short substring for {expression}: {hits}")
+
+
 def main() -> int:
     fails: list[str] = []
 
@@ -384,6 +419,7 @@ def main() -> int:
     check_unknown_equals_prop(check)
     check_unstated_compat(check)
     check_lint_casing(check)
+    check_lint_short_substring(check)
 
     def pushed(label):
         res = mirror.push(ws, project)
