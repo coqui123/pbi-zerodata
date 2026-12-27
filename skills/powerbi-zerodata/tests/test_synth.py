@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1069,7 +1070,7 @@ class Fixtures
             }
             JsonObject ReadChildResult(string resultFile) => JsonNode.Parse(File.ReadAllText(resultFile))!.AsObject();
             void FinishChild(Process process, string resultFile) {
-                if (!process.WaitForExit(300000)) throw new Exception("child validation did not exit before deadline");
+                if (!process.WaitForExit(120000)) throw new Exception("child validation did not exit before deadline");
                 var result = ReadChildResult(resultFile);
                 if (process.ExitCode != 0 || result.ContainsKey("error") || result["valid"]?.GetValue<bool>() != true)
                     throw new Exception("child validation failed: " + result.ToJsonString());
@@ -1078,10 +1079,10 @@ class Fixtures
                 try
                 {
                     resume?.Set();
-                    if (process != null && !process.WaitForExit(300000))
+                    if (process != null && !process.WaitForExit(60000))
                     {
                         process.Kill();
-                        if (!process.WaitForExit(300000)) throw new Exception("child did not exit after termination");
+                        if (!process.WaitForExit(60000)) throw new Exception("child did not exit after termination");
                         throw new Exception("child required termination after cleanup deadline");
                     }
                 }
@@ -1099,8 +1100,8 @@ class Fixtures
                 var peerResult = Path.Combine(args[0], "two-process-" + gate + "-peer.json");
                 try
                 {
-                    owner = StartChild(gate, 300, ownerResult, out pausedA, out resumeA);
-                    if (!pausedA.WaitOne(TimeSpan.FromSeconds(180))) throw new Exception("owner did not pause at " + gate);
+                    owner = StartChild(gate, 120, ownerResult, out pausedA, out resumeA);
+                    if (!pausedA.WaitOne(TimeSpan.FromSeconds(90))) throw new Exception("owner did not pause at " + gate);
                     var snapshot = Directory.GetDirectories(privateDir, "tmdl-validate-*").Single();
                     if (!File.Exists(snapshot + ".pbz-owner")) throw new Exception("owner did not publish a lease");
                     var before = SnapshotBytes(snapshot);
@@ -1139,14 +1140,14 @@ class Fixtures
             var recoveryResult = Path.Combine(args[0], "two-process-recovery.json");
             try
             {
-                abandoned = StartChild("copy", 300, abandonedResult, out pausedC, out resumeC);
-                if (!pausedC.WaitOne(TimeSpan.FromSeconds(180))) throw new Exception("abandoned owner did not pause during copy");
+                abandoned = StartChild("copy", 120, abandonedResult, out pausedC, out resumeC);
+                if (!pausedC.WaitOne(TimeSpan.FromSeconds(90))) throw new Exception("abandoned owner did not pause during copy");
                 var snapshot = Directory.GetDirectories(privateDir, "tmdl-validate-*").Single();
                 if (!File.Exists(snapshot + ".pbz-owner")) throw new Exception("abandoned owner did not publish a lease");
                 var before = SnapshotBytes(snapshot);
                 if (before.Count == 0) throw new Exception("abandoned owner did not copy any files");
                 abandoned.Kill();
-                if (!abandoned.WaitForExit(300000)) throw new Exception("killed owner did not exit before deadline");
+                if (!abandoned.WaitForExit(120000)) throw new Exception("killed owner did not exit before deadline");
                 if (!Directory.Exists(snapshot) || !File.Exists(snapshot + ".pbz-owner"))
                     throw new Exception("killed owner did not leave its snapshot and marker");
                 recovery = StartChild("none", 120, recoveryResult, out pausedD, out resumeD);
@@ -1479,14 +1480,47 @@ def provenance_fixtures() -> int:
             sys.stdout.write(build.stdout.decode("utf-8", "replace"))
             sys.stdout.write(build.stderr.decode("utf-8", "replace"))
             return build.returncode
-        return subprocess.run(["dotnet", "run", "--project", project,
-                               "--", os.path.join(tmp, "private")], timeout=300).returncode
+        print("Provenance fixtures: running built fixture (900s timeout)", flush=True)
+        windows = os.name == "nt"
+        with tempfile.TemporaryFile(dir=tmp) as log:
+            with subprocess.Popen(
+                ["dotnet", "run", "--no-build", "--project", project,
+                 "--", os.path.join(tmp, "private")],
+                stdout=log, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+                start_new_session=not windows,
+            ) as fixture:
+                try:
+                    returncode = fixture.wait(timeout=900)
+                except subprocess.TimeoutExpired as exc:
+                    print(f"FAIL provenance fixtures exceeded {exc.timeout}s (PID {fixture.pid})",
+                          flush=True)
+                    if windows:
+                        killed = subprocess.run(
+                            ["taskkill", "/PID", str(fixture.pid), "/T", "/F"],
+                            stdout=log, stderr=subprocess.STDOUT, timeout=60,
+                        )
+                        if killed.returncode != 0 and fixture.poll() is None:
+                            fixture.kill()
+                    else:
+                        try:
+                            os.killpg(fixture.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    fixture.wait()
+                    log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+                    sys.stdout.write(log.read(8192).decode("utf-8", "replace"))
+                    return 1
+            log.seek(0)
+            for line in log:
+                sys.stdout.write(line.decode("utf-8", "replace"))
+            return returncode
 
 
 def _check_provenance_deadline(check) -> None:
     wrapper = inspect.getsource(provenance_fixtures)
     outer_timeout = int(re.search(
-        r'return subprocess\.run\(\["dotnet", "run",.*?timeout=(\d+)\)',
+        r'fixture\.wait\(timeout=(\d+)\)',
         wrapper, re.S,
     )[1])
     finish_child = PROVENANCE_FIXTURES.split("void FinishChild(", 1)[1].split("void DisposeChild(", 1)[0]
