@@ -413,5 +413,19 @@ class ParityAccessibilityTests(unittest.TestCase):
         self.assertTrue(os.path.exists(real), "mobile.json not pushed to the real report")
 
 
+
+class AuthorStubScopeProbeTests(unittest.TestCase):
+    """T50-4 red probe: push runs under a recording validator, audit read closed."""
+
+    def test_push_validator_is_recording_and_audit_read_closed(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertTrue("recording_author" in src, "push validator not recording")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_audit.py"),
+                  encoding="utf-8") as handle:
+            audit_src = handle.read()
+        self.assertFalse('saved = open(' in audit_src, "audit bare read remains")
+
+
 if __name__ == "__main__":
     unittest.main()
