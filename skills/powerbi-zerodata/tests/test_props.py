@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 from contextlib import redirect_stdout
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
