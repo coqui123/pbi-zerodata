@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(os.path.dirname(HERE), "pbz", "guard.py")
@@ -1817,6 +1818,47 @@ def _new_item_link_outside() -> tuple[int, int, int]:
         shutil.rmtree(private, ignore_errors=True)
         shutil.rmtree(cwd, ignore_errors=True)
     return _tally_since(_entry)
+
+
+def test_guard_launches_use_fixture_private_root():
+    """Both launch paths must replace the ambient private root explicitly."""
+    class EmptyStdinSeen(Exception):
+        pass
+
+    with tempfile.TemporaryDirectory(prefix="pbzguard-env-") as tmp:
+        fixture_root = os.path.join(tmp, "private")
+        os.makedirs(fixture_root)
+        roots = {"run()": set(), "empty stdin": set()}
+
+        def spy(args, *, input, **kwargs):
+            env = kwargs.get("env")
+            launch = "empty stdin" if input == b"" else "run()"
+            roots[launch].add(
+                "<no explicit env>" if env is None else env.get("PBZ_PRIVATE_ROOT")
+            )
+            if input == b"":
+                raise EmptyStdinSeen
+            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+        with (
+            patch.dict(os.environ, {
+                "HOME": os.path.join(tmp, "home"),
+                "USERPROFILE": os.path.join(tmp, "home"),
+                "PBZ_PRIVATE_ROOT": os.path.join(tmp, "ambient-sentinel"),
+            }),
+            patch.object(sys.modules[__name__], "_RECORDS", []),
+            patch.object(sys.modules[__name__], "_accounting_self_checks", return_value=True),
+            patch.object(tempfile, "mkdtemp", return_value=tmp),
+            patch.object(subprocess, "run", side_effect=spy),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            try:
+                main()
+            except EmptyStdinSeen:
+                pass
+
+        expected = {launch: {fixture_root} for launch in roots}
+        assert roots == expected, f"Expected explicit fixture PBZ_PRIVATE_ROOT for both launches, got {roots}"
 
 
 if __name__ == "__main__":
