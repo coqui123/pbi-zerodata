@@ -117,7 +117,9 @@ def run(ws, project, target: str) -> dict:
     lines = ["DEFINE"]
     for measure in order:
         expr = _compact_dax(measure.expression)
-        lines.append(f"MEASURE '{measure.table}'[{measure.name}] = {expr}")
+        table = measure.table.replace("'", "''")
+        name = measure.name.replace("]", "]]")
+        lines.append(f"MEASURE '{table}'[{name}] = {expr}")
     for name in functions:
         lines.append(f"FUNCTION {name} = {bodies[name]}")
     return {"verb": "expand", "project": project.name, "measure": root.name,
