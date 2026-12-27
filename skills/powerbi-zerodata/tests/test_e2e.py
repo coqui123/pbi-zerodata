@@ -746,7 +746,8 @@ class Runner:
     def __init__(self, ws: str, private_root: str):
         self.ws = ws
         self.synth_root = os.path.join(os.path.dirname(private_root), "synth")  # keep `pbz synth` inside the temp dir
-        self.env = {**os.environ, "PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root}
+        self.env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+        self.env.update({"PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root})
         self.records: list[tuple[str, str, str]] = []  # (kind, verb or "verb:target", text)
         self.log: list[str] = []
 

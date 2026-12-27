@@ -428,7 +428,8 @@ class AuthorStubScopeProbeTests(unittest.TestCase):
     def test_push_validator_is_recording_and_audit_read_closed(self):
         with open(os.path.abspath(__file__), encoding="utf-8") as handle:
             src = handle.read()
-        self.assertTrue("recording_author" in src, "push validator not recording")
+        body = src[src.index("def test_place_push_mobile_layout"):src.index("class AuthorStubScopeProbeTests")]
+        self.assertTrue("recording" + "_author" in body, "push validator not recording")
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_audit.py"),
                   encoding="utf-8") as handle:
             audit_src = handle.read()

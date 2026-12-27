@@ -42,6 +42,17 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
+def _unwind_patches(fn):
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            while _ACTIVE_PATCHES:
+                _ACTIVE_PATCHES.pop().stop()
+    return wrapper
+
+
+@_unwind_patches
 def main() -> int:
     fails: list[str] = []
 
