@@ -10,10 +10,12 @@ import contextlib
 import io
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -92,14 +94,14 @@ _INFRA_ERRORS = (subprocess.TimeoutExpired, AssertionError, UnicodeDecodeError,
                  json.JSONDecodeError, KeyError, TypeError, AttributeError, OSError)
 
 
-def _eval_case(name, event, expect, agent) -> bool:
+def _eval_case(name, event, expect, agent, *, env) -> bool:
     """One decision-table evaluation, contained: subprocess errors, decode/parse
     errors, and malformed response shapes record an infrastructure failure for
     the case and the evaluation continues with the next case. The outcome is
     computed inside the containment block; the record is appended exactly once,
     afterwards, so a reporting error cannot change the tally."""
     try:
-        out = run(event, agent)
+        out = run(event, agent, env=env)
         if not _shape_ok(out):
             status, diag, passed = "fail", f"FAIL [{agent}] {name}: infrastructure error malformed response", False
         else:
@@ -115,12 +117,12 @@ def _eval_case(name, event, expect, agent) -> bool:
     return passed
 
 
-def _eval_session_start(record_name, label, event, expect_context) -> bool:
+def _eval_session_start(record_name, label, event, expect_context, *, env) -> bool:
     """One SessionStart evaluation, contained the same way. Verdict failures print
     the existing FAIL sessionstart lines; malformed shapes and subprocess errors
     record an infrastructure failure."""
     try:
-        out = run(event)
+        out = run(event, env=env)
         hso_present = isinstance(out, dict) and "hookSpecificOutput" in out
         hso = out["hookSpecificOutput"] if hso_present else None
         malformed = out is _JSON_NULL \
@@ -204,9 +206,9 @@ def _reject_constant(value):
     raise json.JSONDecodeError(f"invalid JSON constant {value}", value, 0)
 
 
-def run(event: dict, agent: str = "claude") -> dict | None:
+def run(event: dict, agent: str = "claude", *, env: dict[str, str]) -> dict | None:
     p = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", agent],
-                       input=json.dumps(event).encode(), capture_output=True, timeout=60)
+                       input=json.dumps(event).encode(), capture_output=True, timeout=60, env=env)
     if p.returncode != 0:
         raise AssertionError(p.stderr.decode(errors="replace"))
     out = p.stdout.decode()
@@ -305,6 +307,10 @@ def _probe_containment() -> bool:
     module = sys.modules[__name__]
     eval_case = getattr(module, "_eval_case", None)
     eval_ss = getattr(module, "_eval_session_start", None)
+    if eval_case is not None:
+        eval_case = partial(eval_case, env={})
+    if eval_ss is not None:
+        eval_ss = partial(eval_ss, env={})
     import types
     real_run = subprocess.run
 
@@ -535,7 +541,13 @@ def main() -> int:
     d = build(tmp)
     ws, syn, other = d["ws"], d["syn"], d["other"]
     j = os.path.join
-    home = os.path.expanduser("~")
+    home = j(tmp, "home")
+    appdata = j(home, "AppData", "Roaming")
+    env = dict(os.environ, PBZ_PRIVATE_ROOT=j(tmp, "private"), HOME=home,
+               USERPROFILE=home, APPDATA=appdata,
+               LOCALAPPDATA=j(home, "AppData", "Local"))
+    for root in (env["PBZ_PRIVATE_ROOT"], appdata, env["LOCALAPPDATA"]):
+        os.makedirs(root, exist_ok=True)
     mem = j(home, ".claude", "projects", "X-test", "memory", "note.md")
     enc = base64.b64encode("Get-Content .\\data.xlsx".encode("utf-16-le")).decode()
 
@@ -564,7 +576,7 @@ def main() -> int:
         ("read abf anywhere", pre("Read", {"file_path": j(other, "x.abf")}, other), "caches"),
         ("read measurekiller anywhere", pre("Read", {"file_path": j(tmp, "mk", "m.measurekiller")}, other), "caches"),
         ("grep measurekiller folder", pre("Grep", {"pattern": "x", "path": j(tmp, "mk")}, other), "Content search"),
-        ("read measure killer app data", pre("Read", {"file_path": j(os.environ.get("APPDATA") or j(home, "AppData", "Roaming"), "Measure Killer", "log.db")}, other), "caches"),
+        ("read measure killer app data", pre("Read", {"file_path": j(appdata, "Measure Killer", "log.db")}, other), "caches"),
         ("gc measurekiller", pre("PowerShell", {"command": "Get-Content .\\audit.measurekiller"}, ws), "caches"),
         ("policy deny glob", pre("Read", {"file_path": j(ws, "secret-report.md")}, ws), "Data-bearing"),
         ("read notes", pre("Read", {"file_path": j(ws, "notes.md")}, ws), None),
@@ -654,11 +666,11 @@ def main() -> int:
     _loop_mark = len(_RECORDS)
     for name, event, expect in cases:
         for agent in ("claude", "codex"):
-            _eval_case(name, event, expect, agent)
+            _eval_case(name, event, expect, agent, env=env)
     loop_records = list(_RECORDS[_loop_mark:])
 
     empty_stdin = subprocess.run([sys.executable, "-I", "-S", GUARD, "--agent", "claude"],
-                                 input=b"", capture_output=True, timeout=60)
+                                 input=b"", capture_output=True, timeout=60, env=env)
     try:
         empty_out = json.loads(empty_stdin.stdout.decode()) if empty_stdin.stdout.strip() else None
         empty_ok = (empty_stdin.returncode == 1 and _shape_ok(empty_out)
@@ -668,9 +680,9 @@ def main() -> int:
         empty_ok = False
     _collect("standalone empty stdin fails closed", empty_ok)
 
-    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "install"))
-    import install as pbz_install
-    linked = {os.path.normcase(p) for p in pbz_install.LINKS}
+    with patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
+        installer = runpy.run_path(j(os.path.dirname(HERE), "install", "install.py"))
+    linked = {os.path.normcase(p) for p in installer["LINKS"]}
     expected_links = {os.path.normcase(j(home, rel, "powerbi-zerodata"))
                       for rel in (os.path.join(".agents", "skills"),
                                   os.path.join(".claude", "skills"),
@@ -679,17 +691,17 @@ def main() -> int:
     if not _links_ok:
         print(f"FAIL skill junctions: {sorted(linked)}")
     _record("standalone skill junctions", "pass" if _links_ok else "fail")
-    _canon_ok = os.path.normcase(pbz_install.CANON) == os.path.normcase(j(home, ".agents", "skills", "powerbi-zerodata"))
+    _canon_ok = os.path.normcase(installer["CANON"]) == os.path.normcase(j(home, ".agents", "skills", "powerbi-zerodata"))
     if not _canon_ok:
         print("FAIL hook canon is not the agents skill junction")
     _record("standalone hook canon", "pass" if _canon_ok else "fail")
 
     _eval_session_start("standalone sessionstart ws", "ws",
-                        {"hook_event_name": "SessionStart", "cwd": ws, "source": "startup"}, True)
+                        {"hook_event_name": "SessionStart", "cwd": ws, "source": "startup"}, True, env=env)
     _eval_session_start("standalone sessionstart other", "other",
-                        {"hook_event_name": "SessionStart", "cwd": other, "source": "startup"}, False)
+                        {"hook_event_name": "SessionStart", "cwd": other, "source": "startup"}, False, env=env)
     _eval_session_start("standalone sessionstart synthetic", "synthetic",
-                        {"hook_event_name": "SessionStart", "cwd": syn, "source": "startup"}, False)
+                        {"hook_event_name": "SessionStart", "cwd": syn, "source": "startup"}, False, env=env)
 
     _mark = len(_RECORDS)
     memo_result = _private_root_memo()
