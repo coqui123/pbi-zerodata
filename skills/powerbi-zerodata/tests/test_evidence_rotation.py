@@ -246,6 +246,17 @@ class EvidenceRotationTests(unittest.TestCase):
         self.assertEqual(anchor["anchor"], evidence._last_mac(old_text))
         self.assertIn(yesterday.isoformat(), kept_text)
 
+    def test_prune_old_prefix_at_retention_boundary(self):
+        boundary = dt.date(2026, 1, 2) + dt.timedelta(days=LEDGER_DAYS)
+
+        class _BoundaryDate(dt.date):
+            @classmethod
+            def today(cls):
+                return boundary
+
+        with patch("pbz.evidence.dt.date", _BoundaryDate):
+            self.test_prune_drops_only_an_old_prefix_and_keeps_the_anchor()
+
     def test_forced_process_rotation_prune_and_review_accept(self):
         ctx = mp.get_context("spawn")
         entered, release = ctx.Event(), ctx.Event()
