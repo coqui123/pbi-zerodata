@@ -401,5 +401,15 @@ class OutcomeMappingTests(unittest.TestCase):
                          ["FAIL", "FAIL"])
 
 
+
+class McpLauncherProbeTests(unittest.TestCase):
+    """T43-16 red probe: fake_bounded rejects a wrong launcher prefix."""
+
+    def test_wrong_launcher_prefix_is_rejected(self):
+        fake_bounded = _mcp()
+        with self.assertRaises(AssertionError):
+            fake_bounded(["wrong-python", "-I", "wrong-cli.py", "--help"])
+
+
 if __name__ == "__main__":
     unittest.main()
