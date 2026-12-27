@@ -77,6 +77,7 @@ def run(model) -> list[dict]:
             if (t.kind == "ident" and t.text.upper() in ("CONTAINSSTRING", "SEARCH", "FIND")
                     and i + 1 < len(sig) and sig[i + 1].text == "("):
                 depth = 1
+                braces = 0
                 arg_start = i + 2
                 args = []
                 for k in range(arg_start, len(sig)):
@@ -84,7 +85,11 @@ def run(model) -> list[dict]:
                         depth += 1
                     elif sig[k].text == ")":
                         depth -= 1
-                    if depth == 0 or (depth == 1 and sig[k].text == ","):
+                    elif sig[k].text == "{":
+                        braces += 1
+                    elif sig[k].text == "}":
+                        braces -= 1
+                    if depth == 0 or (depth == 1 and braces == 0 and sig[k].text == ","):
                         args.append(sig[arg_start:k])
                         arg_start = k + 1
                     if depth == 0:
