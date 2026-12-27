@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -36,6 +37,21 @@ def _rows(text: str, table_col_names: list[str]) -> list[list[str]]:
         cells = re.findall(r'"(?:[^"]|"")*"|[^,\s][^,]*', r)
         out.append([c.strip() for c in cells])
     return out
+
+
+def _offline_query_refusal(ws, project, check) -> None:
+    with (
+        patch.object(synth.desktop, "find_instance", return_value={"pid": 12345}),
+        patch.object(synth.desktop, "engine_port", return_value=54321),
+        patch.object(synth, "engine_call", return_value=None) as engine,
+    ):
+        try:
+            synth.query(ws, project, "EVALUATE ROW(\"x\", 1)")
+            check(False, "query without the synthetic model open must fail")
+        except PbzError as e:
+            check(e.code == "ENGINE_UNAVAILABLE", f"query refusal: {e.code}")
+        check(engine.call_count == 0,
+              f"offline query refusal reached the engine ({engine.call_count} call(s))")
 
 
 def offline(fails: list) -> None:
@@ -110,11 +126,7 @@ def offline(fails: list) -> None:
     check(any(s in real_texts for s in test_parity.SECRETS), "sanity: secrets exist in the real files")
     # status / query refusals without Desktop
     check(synth.status(ws, project)["built"] is True, "status")
-    try:
-        synth.query(ws, project, "EVALUATE ROW(\"x\", 1)")
-        check(False, "query without the synthetic model open must fail")
-    except PbzError as e:
-        check(e.code == "ENGINE_UNAVAILABLE", f"query refusal: {e.code}")
+    _offline_query_refusal(ws, project, check)
     # the marker can never be pushed into a real model
     mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
     mtext = open(mp, encoding="utf-8", newline="").read()
