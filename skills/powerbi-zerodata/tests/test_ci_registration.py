@@ -29662,6 +29662,120 @@ class PkgT207LaneBTests(unittest.TestCase):
                 downstream.assert_not_called()
 
 
+class PkgT243R014Tests(unittest.TestCase):
+    def setUp(self):
+        import run_posix
+
+        self.runner = run_posix
+        self.original = {
+            'PBZ_FAKE_DPAPI': 'synthetic-dpapi',
+            'PBZ_TEST_HARNESS': 'synthetic-harness',
+            'PATH': 'synthetic-path',
+        }
+        saved = {key: os.environ.get(key) for key in self.original}
+        self.addCleanup(self._restore_environment, saved)
+        os.environ.update(self.original)
+
+    def _restore_environment(self, saved):
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _run(self, execute=None):
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        tests = root / 'posix_tests.json'
+        report = root / 'report.json'
+        tests.write_text(json.dumps({
+            'tests': list(self.runner.REQUIRED_IDS), 'exceptions': [],
+        }), encoding='utf-8')
+        with patch.object(self.runner, 'execute_declared', side_effect=execute,
+                          return_value={'passed': True, 'recorded': []}) as declared, \
+                patch.object(tempfile, 'tempdir', tmp.name), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = self.runner.main(['--tests', str(tests), '--report', str(report)])
+        return status, json.loads(report.read_text(encoding='utf-8')), declared
+
+    def _assert_original_environment(self):
+        self.assertEqual({key: os.environ.get(key) for key in self.original},
+                         self.original)
+
+    def test_restores_preexisting_environment_after_success(self):
+        def execute(expected):
+            flags = (os.environ['PBZ_FAKE_DPAPI'], os.environ['PBZ_TEST_HARNESS'])
+            shim, _, tail = os.environ['PATH'].partition(os.pathsep)
+            observed.append((flags, Path(shim).is_dir(), Path(shim, 'pwsh').is_file(), tail))
+            return {'passed': True, 'recorded': []}
+
+        observed = []
+        status, report, declared = self._run(execute)
+        self.assertEqual(status, 0, report)
+        self.assertTrue(report['passed'])
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(observed, [(('1', '1'), True, True, self.original['PATH'])])
+        self._assert_original_environment()
+
+    def test_restores_absent_environment_after_success(self):
+        for key in self.original:
+            del os.environ[key]
+        status, report, declared = self._run()
+        self.assertEqual(status, 0, report)
+        self.assertTrue(report['passed'])
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(set(self.original).intersection(os.environ), set())
+
+    def test_restores_environment_after_execution_error(self):
+        message = 'synthetic execution failure'
+        status, report, _ = self._run(RuntimeError(message))
+        self.assertEqual(status, 1)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['error'], message)
+        self._assert_original_environment()
+
+    def test_restores_environment_after_shim_cleanup_error(self):
+        message = 'synthetic shim cleanup failure'
+        with patch.object(self.runner.shutil, 'rmtree', side_effect=OSError(message)):
+            status, report, declared = self._run()
+        declared.assert_called_once_with(list(self.runner.REQUIRED_IDS))
+        self.assertEqual(status, 1)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['error'], f'shim cleanup failed: {message}')
+        self._assert_original_environment()
+
+    def test_restores_environment_after_partial_setup_failure(self):
+        setup_error = 'synthetic harness setup failure'
+        restore_error = 'synthetic harness restore failure'
+
+        class FailingEnvironment(dict):
+            def __setitem__(self, key, value):
+                if key == 'PBZ_TEST_HARNESS':
+                    if value == '1':
+                        observed.append(self['PBZ_FAKE_DPAPI'])
+                        raise OSError(setup_error)
+                    if fail_restore:
+                        raise OSError(restore_error)
+                super().__setitem__(key, value)
+
+        for fail_restore in (False, True):
+            with self.subTest(fail_restore=fail_restore):
+                observed = []
+                with patch.object(os, 'environ', FailingEnvironment(self.original)):
+                    status, report, declared = self._run()
+                    declared.assert_not_called()
+                    self.assertEqual(observed, ['1'])
+                    self.assertEqual(status, 1)
+                    self.assertFalse(report['passed'])
+                    if fail_restore:
+                        self.assertTrue(report['error'].startswith(setup_error + '; '))
+                        self.assertIn(restore_error, report['error'])
+                    else:
+                        self.assertEqual(report['error'], setup_error)
+                    self._assert_original_environment()
+
+
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:
         print('PBZ_INJECTED_FAILURE')
