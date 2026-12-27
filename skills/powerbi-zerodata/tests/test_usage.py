@@ -293,5 +293,18 @@ class RecomputeStateTests(unittest.TestCase):
         self.assertSameAsFresh(graph, fresh)
 
 
+class UsageFixtureDecouplingProbeTests(unittest.TestCase):
+    """T44-5 red probe: no borrowed private helpers, explicit UTF-8."""
+
+    def test_usage_fixture_is_decoupled(self):
+        src = Path(__file__).read_text(encoding="utf-8")
+        self.assertFalse("test_unused" + "_atomic" in src, "borrowed fixture module")
+        self.assertFalse("UnusedAtomic" + "Tests" in src, "borrowed private helpers")
+        self.assertIn('read_text(encoding="utf-8")', src)
+        self.assertIn('encoding="utf-8")', src.split("write_text", 1)[1][:120])
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
