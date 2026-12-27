@@ -580,7 +580,7 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
         from urllib.parse import unquote
         pointer = unquote(ref[1:])
         parts = pointer.split("/")
-        if len(parts) != 3 or parts[1] != "$defs":
+        if len(parts) != 3 or parts[0] != "" or parts[1] != "$defs":
             continue
         referenced.add(parts[2].replace("~1", "/").replace("~0", "~"))
     for name, branch in doc.get("$defs", {}).items():
@@ -1622,6 +1622,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                              "check": {"properties": {"verb": {"const": "check"}}}},
                    "oneOf": [{"$ref": "#%2F$defs%2Fcheck"}]}
         self.assertEqual(schema_verbs(encoded), ({"check"}, {"check"}))
+        nonpointer = {"$defs": {"verb": {"enum": ["check"]},
+                                "check": {"properties": {"verb": {"const": "check"}}}},
+                      "oneOf": [{"$ref": "#decoy/$defs/check"}]}
+        self.assertEqual(schema_verbs(nonpointer), ({"check"}, set()))
 
 
 if __name__ == "__main__":
