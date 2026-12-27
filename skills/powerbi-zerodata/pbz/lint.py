@@ -126,8 +126,9 @@ def run(model) -> list[dict]:
                                      or sig[k - 1].text in (")", "}"))
                                     and (groups == 1 or not known
                                          or (k + 1 < len(sig)
-                                             and sig[k + 1].kind == "ident"
-                                             and sig[k + 1].value == var_frames[-1][3]))):
+                                             and (sig[k + 1].text == "("
+                                                  or (sig[k + 1].kind == "ident"
+                                                      and sig[k + 1].value == var_frames[-1][3]))))):
                                 negated_qualifier = True
                                 break
                 if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
