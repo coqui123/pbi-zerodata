@@ -232,7 +232,7 @@ OVERVIEW = [
     visual("v_pie", "pieChart", {"Category": [cref("Customer", "City")], "Y": [mref("Sales", "Total Amount")]}, **fconf(topn("t1"))),
     visual("v_table", "tableEx", {"Values": [cref("Customer", "City"), cref("Customer", "Name"), cref("Product", "Category"),
                                              mref("Sales", "Total Amount"), mref("Sales", "Total Qty"), mref("Sales", "Amount Pct"),
-                                             mref("Sales", "Half Amount"), mref("Sales", "Margin Total")]}, **fconf(mfilter("mf2"))),
+                                             mref("Sales", "Half Amount"), mref("Measures", "Margin Total")]}, **fconf(mfilter("mf2"))),
     visual("v_col", "clusteredColumnChart", {"Category": [cref("Product", "Category")],
                                              "Y": [mref("Sales", m) for m in ("Total Amount", "Total Qty", "Amount Pct",
                                                                                "Half Amount", "Safe Amount", "Log Amount")]},
@@ -930,6 +930,7 @@ def main() -> int:
     no("AVOID_IMPLICIT_MEASURES", id="v_card")
     check(any("Ghost Measure" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "invalid reference not found")
     check(not any("Report Measure" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "report measure flagged invalid")
+    check(not any("Margin Total" in f["object"] for f in hits(out, "FIX_INVALID_REFERENCES")), "Margin Total flagged invalid")
     yes("AVOID_REPORT_LEVEL_MEASURES", id="Report Measure")
     yes("REMOVE_INVALID_BOOKMARKS", id="bm_dead")
     yes("REMOVE_INVALID_BOOKMARKS", id="bm_badvis")
