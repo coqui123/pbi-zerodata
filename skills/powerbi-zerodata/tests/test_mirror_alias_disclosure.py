@@ -35,8 +35,10 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.private_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.private_tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = self.private_tmp.name
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(os.environ, PBZ_PRIVATE_ROOT=self.private_tmp.name)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.addCleanup(_reset)
         self.ws = Workspace(self.tmp.name)
         open(os.path.join(self.tmp.name, "X.pbip"), "w", encoding="utf-8").close()
         self.project = Project(self.ws, "X")

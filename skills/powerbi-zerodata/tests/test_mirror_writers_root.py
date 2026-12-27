@@ -26,7 +26,10 @@ class MirrorWriterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = self.tmp.name
+        self.root = os.path.join(self.tmp.name, "ws")
+        env_patch = patch.dict(os.environ, PBZ_PRIVATE_ROOT=os.path.join(self.tmp.name, "private"))
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         _tiny(self.root)
         self.ws = Workspace(self.root)
         self.project = self.ws.project()
