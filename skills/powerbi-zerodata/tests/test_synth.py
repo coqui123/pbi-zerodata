@@ -123,7 +123,10 @@ def offline(fails: list) -> None:
     stage = os.path.join(tmp, "stage")
     shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
     smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
-    open(smp, "w", encoding="utf-8", newline="").write(open(smp, encoding="utf-8").read() + f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n")
+    staged_text = open(smp, encoding="utf-8").read()
+    marker = f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n"
+    open(smp, "w", encoding="utf-8", newline="").write(open(smp, encoding="utf-8").read() + marker)
+    check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
     validate.report_author = lambda *a, **k: []
     found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
     check(any(f["code"] == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f["severity"] == "error" for f in found), "push stage misses the marker")
