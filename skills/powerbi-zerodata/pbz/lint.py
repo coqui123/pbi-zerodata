@@ -118,13 +118,14 @@ def run(model) -> list[dict]:
                         arg_start = k + 1
                     if depth == 0:
                         break
-                if depth == 0 and len(args) >= 2:
+                if depth == 0 and len(args) >= 2 and args[0] and args[1]:
                     needle = args[1 if t.text.upper() == "CONTAINSSTRING" else 0]
                     if len(needle) == 1 and needle[0].kind == "str" and 0 < len(needle[0].value.strip()) <= 4:
                         out.append({"severity": "info", "code": "SHORT_SUBSTRING", "where": f"{m.table}[{m.name}]",
                                     "message": f"{t.text.upper()} with a {len(needle[0].value.strip())}-character literal "
                                                "matches inside longer values (case-insensitive). Prefer exact match."})
-            keyword_return = i in return_keywords
+            keyword_return = i in return_keywords or (
+                t.kind == "ident" and t.value.upper() in ("NOT", "AND", "OR", "IN"))
             if not keyword_return and t.kind in ("table", "ident") and i + 1 < len(sig) and sig[i + 1].kind == "bracket":
                 tab, col = t.value, sig[i + 1].value
                 if tab.lower() in names and not model.column(tab, col) and not model.measure(col):
