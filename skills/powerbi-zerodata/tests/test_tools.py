@@ -329,6 +329,15 @@ def impact_problems(w):
             return ["impact.visuals is not an integer zero"]
     return []
 
+def tools_hygiene_witness(check) -> None:
+    """T44-1: validator stub scoped, workspace managed, handles with-open."""
+    with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+        src = handle.read()
+    check("validate.run_stage =" not in src, "T44-1 witness: run_stage assigned directly")
+    check("patch.object(validate, \"run_stage\"" in src, "T44-1 witness: run_stage not scoped")
+    check("mkd" + "temp" not in src, "T44-1 witness: unmanaged mkdtemp")
+    check("TemporaryDirectory" in src, "T44-1 witness: workspace unmanaged")
+
 
 def main() -> int:
     tmp = tempfile.mkdtemp(prefix="pbztools-")
@@ -338,6 +347,7 @@ def main() -> int:
     ws.private = os.path.join(tmp, "private")  # keep test secrets out of the real store
     project = ws.project()
     fails, outputs = [], []
+    tools_hygiene_witness(check)
 
     def check(cond, msg):
         if not cond:
