@@ -88,6 +88,46 @@ class ImageAtomicTests(unittest.TestCase):
         return _bytes(ws.mirror), _bytes(images._pending_dir(ws, project))
 
     def test_malformed_report_and_visual_refuse_before_staging(self):
+        self._malformed_report_refuses()
+        self._malformed_visual_refuses()
+
+    def _assert_refusal_rejects_rollback(self, refusal, operation):
+        original = getattr(images, operation)
+        restored = []
+
+        def mutate_then_refuse(ws, project, *args, **kwargs):
+            target = Path(images._report_json(project.mirror_report))
+            before = target.read_bytes()
+            changed = b"T20-1 temporary mutation"
+            images.commit_bytes([("write_bytes", str(target), changed)], root=ws.mirror)
+            try:
+                self.assertEqual(target.read_bytes(), changed)
+            finally:
+                images.commit_bytes([("write_bytes", str(target), before)], root=ws.mirror)
+            self.assertEqual(target.read_bytes(), before)
+            restored.append(True)
+            return original(ws, project, *args, **kwargs)
+
+        with patch.object(images, operation, side_effect=mutate_then_refuse):
+            try:
+                with self.assertRaisesRegex(AssertionError, "T20-1 mutation before refusal"):
+                    refusal()
+            finally:
+                self.assertEqual(restored, [True])
+
+    def test_mutation_spy_records_successful_commit(self):
+        ws, project, png = self._project()
+        with patch.object(images, "commit_bytes", wraps=images.commit_bytes) as commit:
+            images.add(ws, project, png)
+        self.assertGreater(commit.call_count, 0)
+
+    def test_rollback_witness_malformed_report_refuses(self):
+        self._assert_refusal_rejects_rollback(self._malformed_report_refuses, "add")
+
+    def test_rollback_witness_malformed_visual_refuses(self):
+        self._assert_refusal_rejects_rollback(self._malformed_visual_refuses, "remove")
+
+    def _malformed_report_refuses(self):
         ws, project, png = self._project(report="{")
         orphan = os.path.join(images._pending_dir(ws, project), "orphan.png")
         _write(orphan, b"ORPHAN-BYTES")
@@ -100,6 +140,7 @@ class ImageAtomicTests(unittest.TestCase):
         self.assertNotIn(PNG.decode("latin1"), caught.exception.detail)
         self.assertEqual(self._maps(ws, project), before)
 
+    def _malformed_visual_refuses(self):
         ws, project, png = self._project(report='{"resourcePackages":[]}\n', visual="{")
         images.add(ws, project, png)
         item = images.registered(common.read_text(images._report_json(project.mirror_report))[0])

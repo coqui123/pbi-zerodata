@@ -121,6 +121,43 @@ class StyleAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    def _assert_refusal_rejects_rollback(self, refusal, operation):
+        original = getattr(style, operation)
+        restored = []
+
+        def mutate_then_refuse(ws, project, *args, **kwargs):
+            target = Path(project.mirror_report, "definition", "pages", "p1",
+                          "visuals", "v_ok", "visual.json")
+            before = target.read_bytes()
+            changed = b"T20-1 temporary mutation"
+            style.commit_bytes([("write_bytes", str(target), changed)], root=ws.mirror)
+            try:
+                self.assertEqual(target.read_bytes(), changed)
+            finally:
+                style.commit_bytes([("write_bytes", str(target), before)], root=ws.mirror)
+            self.assertEqual(target.read_bytes(), before)
+            restored.append(True)
+            return original(ws, project, *args, **kwargs)
+
+        with patch.object(style, operation, side_effect=mutate_then_refuse):
+            try:
+                with self.assertRaisesRegex(AssertionError, "T20-1 mutation before refusal"):
+                    refusal()
+            finally:
+                self.assertEqual(restored, [True])
+
+    def test_mutation_spy_records_successful_commit(self):
+        ws, project = self._project()
+        with patch.object(style, "commit_bytes", wraps=style.commit_bytes) as commit:
+            style.run(ws, project, page="Page", visual="v_ok", sets=["title.show=true"])
+        self.assertGreater(commit.call_count, 0)
+
+    def test_rollback_witness_malformed_visual_refuses(self):
+        self._assert_refusal_rejects_rollback(self.test_malformed_visual_refuses, "run")
+
+    def test_rollback_witness_malformed_page_canvas_refuses(self):
+        self._assert_refusal_rejects_rollback(self.test_malformed_page_canvas_refuses, "run_canvas")
+
     def test_malformed_visual_refuses(self):
         ws, project = self._project(broken_visual=True)
         before = _bytes(ws.mirror)
