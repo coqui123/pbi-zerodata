@@ -21,23 +21,29 @@ from pbz.common import PbzError  # noqa: E402
 
 
 def _snapshot(root: str):
-    out = {}
+    """(exists, entries): entries maps rel paths to bytes, directories
+    as "rel/" -> b"", so absent, empty, and subdir roots all differ."""
     if not os.path.isdir(root):
-        return out
-    for cur, _dirs, files in os.walk(root):
+        return (False, {})
+    out = {}
+    for cur, dirs, files in os.walk(root):
+        for name in dirs:
+            rel = os.path.relpath(os.path.join(cur, name), root).replace("\\", "/")
+            out[rel + "/"] = b""
         for name in files:
             path = os.path.join(cur, name)
             with open(path, "rb") as f:
                 out[os.path.relpath(path, root).replace("\\", "/")] = f.read()
-    return out
+    return (True, out)
 
 
 _files = _snapshot
 
 
 def _assert_no_expressions(snapshot) -> None:
-    if "expressions.tmdl" in snapshot:
-        raise AssertionError("expressions.tmdl published")
+    bad = [rel for rel in snapshot[1] if os.path.basename(rel.rstrip("/")) == "expressions.tmdl"]
+    if bad:
+        raise AssertionError(f"expressions.tmdl published: {bad}")
 
 
 def _ok(verb, request, timeout=120):
@@ -274,7 +280,7 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertTrue(retried["valid"])
         after = _files(self.dest)
         self.assertNotEqual(after, before)
-        synth_json = next(data for rel, data in after.items() if rel.endswith(".pbz/synth.json"))
+        synth_json = next(data for rel, data in after[1].items() if rel.endswith(".pbz/synth.json"))
         self.assertIn(b'"seed": 2', synth_json)
 
     def test_unavailable_then_success_can_retry(self):
@@ -458,7 +464,7 @@ class SynthAtomicTests(unittest.TestCase):
         with patch("pbz.synth.engine_call", _ok):
             synth.build(self.ws, self.project, rows=20, seed=1)
         published = _files(self.dest)
-        self.assertFalse(any("CANARY-CACHE" in rel or b"CANARY-CACHE" in data for rel, data in published.items()))
+        self.assertFalse(any("CANARY-CACHE" in rel or b"CANARY-CACHE" in data for rel, data in published[1].items()))
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
 
     def test_malformed_validation_envelope_is_closed(self):
@@ -476,6 +482,7 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertNotIn("classes=", text)
         self.assertEqual(_files(self.dest), before)
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
+        self.assertFalse(os.path.exists(self.dest))
         self.assertEqual(self._tmps(), [])
 
     def test_null_collections_do_not_publish(self):
@@ -610,7 +617,7 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertTrue(out.get("valid"))
         self.assertTrue(synth._is_synthetic_root(self.dest) or os.path.isdir(out["root"]))
         published = _files(out["root"])
-        self.assertFalse(any(b"CANARY" in blob for blob in published.values()))
+        self.assertFalse(any(b"CANARY" in blob for blob in published[1].values()))
 
 
 
