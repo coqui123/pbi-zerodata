@@ -73,6 +73,27 @@ def run(model) -> list[dict]:
                             "message": f"{fn}('{resolved}') also clears filters on {', '.join(hit)} through the expanded "
                                        f"table. Scope it to columns or use ALLSELECTED for the selected window."})
         sig = lexers.significant(lexers.lex_dax(m.expression))
+
+        def bounded_returns(start, base_nest):
+            depth = base_nest
+            count = 0
+            for n in range(start, len(sig)):
+                t = sig[n]
+                if t.text in ("(", "{"):
+                    depth += 1
+                elif t.text in (")", "}"):
+                    if depth == base_nest:
+                        break
+                    depth -= 1
+                elif depth == base_nest and t.text == ",":
+                    break
+                elif depth == base_nest and t.kind == "ident" \
+                        and t.value.upper() == "RETURN" and not (
+                            n + 1 < len(sig) and sig[n + 1].kind == "bracket"
+                            and sig[n + 1].start == t.end):
+                    count += 1
+            return count
+
         return_keywords = set()
         var_frames = []
         nest = 0
@@ -96,14 +117,9 @@ def run(model) -> list[dict]:
                                                      and sig[j - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
                                              and not (sig[j - 2].text == "="
-                                                      and (len({f[2] for f in var_frames
-                                                                if f[0] == nest}) >= 2
-                                                           or sum(1 for n, t in enumerate(sig[j + 1:], j + 1)
-                                                                  if t.kind == "ident"
-                                                                  and t.value.upper() == "RETURN"
-                                                                  and not (n + 1 < len(sig)
-                                                                           and sig[n + 1].kind == "bracket"
-                                                                           and sig[n + 1].start == t.end)) == 1)))))
+                                                      and bounded_returns(j + 1, nest) <= len(
+                                                          {f[2] for f in var_frames
+                                                           if f[0] == nest})))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
                                 or sig[j - 1].text in (")", "}")))
                 var_frames.append([nest, False, var_frames[-1][2] if sibling else j,
@@ -150,13 +166,7 @@ def run(model) -> list[dict]:
                                                      and sig[k - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
                                              and not (sig[k - 2].text == "="
-                                                      and (groups >= 2
-                                                           or sum(1 for n, t in enumerate(sig[k + 1:], k + 1)
-                                                                  if t.kind == "ident"
-                                                                  and t.value.upper() == "RETURN"
-                                                                  and not (n + 1 < len(sig)
-                                                                           and sig[n + 1].kind == "bracket"
-                                                                           and sig[n + 1].start == t.end)) == 1))))) and (
+                                                      and bounded_returns(k + 1, nest) <= groups)))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0:
@@ -182,8 +192,13 @@ def run(model) -> list[dict]:
                                          or (sig[k - 2].text not in ("=", "(", ",")
                                              and not (sig[k - 2].kind == "ident"
                                                       and sig[k - 2].value.upper() == "RETURN"))
-                                         or (sig[k - 1].text == sig[k - 1].text.upper()
-                                             or sig[k - 1].text == sig[k - 1].text.lower()))) and (
+                                         or ((sig[k - 1].text == sig[k - 1].text.upper()
+                                              or sig[k - 1].text == sig[k - 1].text.lower())
+                                             and (sig[k + 1].start == sig[k].end
+                                                  or sig[k - 2].text not in ("=", "(", ",")
+                                                  or not (model.measure(sig[k + 1].value)
+                                                          or any(c.name.lower() == sig[k + 1].value.lower()
+                                                                 for c in model.all_columns())))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
