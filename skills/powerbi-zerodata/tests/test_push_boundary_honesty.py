@@ -19,6 +19,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
+from test_pull_refusal import assert_t27_2_junction_cleanup  # noqa: E402
 from pbz import cli, common, mcp, mirror, outcomes, tokens  # noqa: E402
 
 
@@ -466,6 +467,16 @@ class PushBoundaryTests(unittest.TestCase):
         self.assertEqual(mcp_body["outcome"]["exit_code"], 5)
         self.assertEqual(mcp_body["result"], "PUSHED")
         self.assertNotIn("reload secret", buf.getvalue() + mcp_out["content"][0]["text"])
+
+    def test_t27_2_definition_junction_cleanup_on_preflight_failure(self):
+        assert_t27_2_junction_cleanup(
+            self, "test_definition_junction_is_not_walked", "preflight",
+        )
+
+    def test_t27_2_cross_project_junction_cleanup_on_push_failure(self):
+        assert_t27_2_junction_cleanup(
+            self, "test_cross_project_directory_junction_is_not_walked", "push",
+        )
 
     def test_definition_junction_is_not_walked(self):
         outside = os.path.join(self.tmp.name, "outside-def")
