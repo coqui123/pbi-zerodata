@@ -232,10 +232,20 @@ class BookmarkAtomicTests(unittest.TestCase):
 
     def test_files_match_touched_paths(self):
         ws, project = self._project()
+        before = _bytes(ws.mirror)
         out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        after = _bytes(ws.mirror)
+        changed = {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+        files = [os.path.normpath(rel) for rel in out["files"]]
         self.assertEqual(len(out["files"]), 2)
-        for rel in out["files"]:
-            self.assertTrue(os.path.isfile(os.path.join(ws.mirror, *rel.split("/"))))
+        for rel in files:
+            self.assertTrue(os.path.isfile(os.path.join(ws.mirror, rel)))
+        self.assertEqual(len(set(files)), len(files))
+        self.assertEqual(set(files), changed)
+
+    def test_add_suppresses_data_capture(self):
+        ws, project = self._project()
+        out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
         text = Path(os.path.join(project.mirror_report, "definition", "bookmarks", out["name"] + ".bookmark.json")).read_text(encoding="utf-8")
         self.assertIn('"suppressData": true', text)
 
