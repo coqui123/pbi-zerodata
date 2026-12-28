@@ -814,6 +814,62 @@ with patch("pbz.checks.policy_mod.load", return_value={}), patch("pbz.checks.des
         self.assertIsNone(index_store.load(self.ws.private, "B"))
 
 
+class IndexPortabilityTests(unittest.TestCase):
+    def test_t05_1_index_guarantees_run_without_link_creation(self):
+        def discover(case, pattern):
+            names = unittest.defaultTestLoader.getTestCaseNames(case)
+            targets = [case(name) for name in names if re.search(pattern, name)]
+            self.assertTrue(targets, f"No {case.__name__} tests match {pattern}")
+            return targets
+
+        classifier_init = Classifier.__init__
+        publish = index_store.publish
+        observed = set()
+
+        def track_classifier(self, model, private_dir, policy, *args, **kwargs):
+            missing_index = private_dir and os.path.isdir(private_dir) and not any(
+                os.path.lexists(os.path.join(private_dir, name))
+                for name in ("index.json", "index-current.json")
+            )
+            classifier_init(self, model, private_dir, policy, *args, **kwargs)
+            if missing_index and self.mode == "heuristic" and self.index is None:
+                observed.add("missing-index heuristic construction")
+
+        def track_publish(private_dir, *args, **kwargs):
+            manifest = Path(private_dir) / "index-current.json"
+            previous = None
+            if manifest.is_file():
+                previous = manifest.parent / json.loads(manifest.read_text())["generation"]
+            had_previous = previous is not None and previous.is_dir()
+            result = publish(private_dir, *args, **kwargs)
+            if had_previous and not os.path.lexists(previous):
+                observed.add("old-generation pruning")
+            return result
+
+        groups = (
+            (IndexLinkTests, r"index_junction|missing.*heuristic", "missing-index heuristic construction"),
+            (IndexGenerationTests, r"publish_prunes|pruning", "old-generation pruning"),
+        )
+        missing = []
+        for case, pattern, guarantee in groups:
+            completed = False
+            skipped = []
+            for target in discover(case, pattern):
+                observed.clear()
+                with patch(f"{__name__}.make_junction", return_value=False), \
+                        patch.object(os, "symlink", side_effect=OSError("symlink creation unavailable")), \
+                        patch.object(Classifier, "__init__", track_classifier), \
+                        patch.object(index_store, "publish", side_effect=track_publish):
+                    result = target.run(unittest.TestResult())
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                skipped.extend(f"{test.id()}: {reason}" for test, reason in result.skipped)
+                if not result.skipped and not result.expectedFailures and guarantee in observed:
+                    completed = True
+            if not completed:
+                missing.append(f"{guarantee} did not execute in a passing target. Skips: {skipped}")
+        self.assertFalse(missing, "\n".join(missing))
+
+
 class TypedSensitivityTests(unittest.TestCase):
     _m2_page_path = Path("Mini.Report/definition/pages/p1/page.json")
     _m2_visual_path = _m2_page_path.parent / "visuals/v1/visual.json"
