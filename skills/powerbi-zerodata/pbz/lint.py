@@ -94,8 +94,10 @@ def run(model) -> list[dict]:
                             n > 0 and (sig[n - 1].kind in ("num", "str", "bracket", "table")
                                        or sig[n - 1].text in (")", "}")
                                        or (sig[n - 1].kind == "ident"
-                                           and sig[n - 1].value.upper() not in
-                                           ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))):
+                                           and (sig[n - 1].value.upper() not in
+                                                ("VAR", "RETURN", "NOT", "AND", "OR", "IN")
+                                                or (n > 1 and sig[n - 2].text == "="
+                                                    and sig[n - 1].value.upper() != "NOT"))))):
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
@@ -103,8 +105,10 @@ def run(model) -> list[dict]:
                             sig[n - 1].kind in ("num", "str", "bracket", "table")
                             or sig[n - 1].text in (")", "}")
                             or (sig[n - 1].kind == "ident"
-                                and sig[n - 1].value.upper() not in
-                                ("VAR", "RETURN", "AND", "OR", "IN"))) and not (
+                                and (sig[n - 1].value.upper() not in
+                                     ("VAR", "RETURN", "AND", "OR", "IN")
+                                     or (n - 2) == last_counted
+                                     or (n > 1 and sig[n - 2].text in ("=", "(", ","))))) and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket"
                             and (sig[n - 1].kind == "ident"
                                  and sig[n - 1].value.upper() == "NOT"
@@ -156,7 +160,12 @@ def run(model) -> list[dict]:
                 operator_prev = (prev_tok.kind == "ident"
                                  and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
                                  and (j - 2) not in return_keywords
-                                 and not (prev2_tok is not None and prev2_tok.text in ("=", "(", ",")))
+                                 and not (prev2_tok is not None and (
+                                     prev2_tok.text in ("=", "(", ",")
+                                     or (prev2_tok.kind == "ident"
+                                         and prev2_tok.value.upper() in ("AND", "OR", "IN")
+                                         and prev_tok.text != prev_tok.text.upper()
+                                         and prev_tok.text != prev_tok.text.lower()))))
                 negated_qualifier = False
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
@@ -211,7 +220,14 @@ def run(model) -> list[dict]:
                                           and sig[k].text != sig[k].text.lower()
                                           and ((sig[k - 1].text == sig[k - 1].text.upper()
                                                 or sig[k - 1].text == sig[k - 1].text.lower())
-                                               or sig[k - 2].text not in ("=", "(", ",")))
+                                               or sig[k - 2].text not in ("=", "(", ",")
+                                               or not (model.measure(sig[k + 1].value)
+                                                       or any(c.name.lower() == sig[k + 1].value.lower()
+                                                              for c in model.all_columns()))
+                                               or any(tname.lower() == "return" and any(
+                                                   c.name.lower() == sig[k + 1].value.lower()
+                                                   for c in tbl.columns.values())
+                                                   for tname, tbl in model.tables.items())))
                                          or (sig[k - 2].text not in ("=", "(", ",")
                                              and not (sig[k - 2].kind == "ident"
                                                       and sig[k - 2].value.upper() == "RETURN"))
