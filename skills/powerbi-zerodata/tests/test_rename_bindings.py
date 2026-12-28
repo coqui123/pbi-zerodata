@@ -3168,38 +3168,43 @@ class RenameBindingsTests(unittest.TestCase):
                 rename.rename(ws, project, 'table', 'Sales', 'Revenue')
                 self.assertIn('source = ' + expected, Path(mdef, 'tables', 'Revenue.tmdl').read_text())
 
+    _M_SHARED_SELECTOR_CASES = (
+        ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]'),
+        ('#shared[ /* before */ Sales /* after */ ]', 'Revenue',
+         '#shared[ /* before */ Revenue /* after */ ]'),
+        ('#shared[// note\n Sales // end\n]', 'Revenue', '#shared[// note\n Revenue // end\n]'),
+        ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]'),
+    )
+
+    def _check_m_shared_selector_case(self, expr, target, expected):
+        ws, project, mdef = self._project()
+        path = Path(mdef, 'tables', 'Sales.tmdl')
+        source = '\n'.join('\t\t\t\t' + line for line in expr.splitlines())
+        path.write_text('table Sales\n\tpartition Sales = m\n\t\tsource =\n' + source + '\n')
+        res = deps.Resolver(tmdl.load_model(mdef))
+        res.expressions.update({name: name for name in res.model.tables})
+        bindings = deps.m_bindings(expr, res, base=7)
+        self.assertEqual([b.ref for b in bindings], [deps.Ref('m_query', '', 'Sales', 'm')])
+        self.assertFalse(bindings[0].uncertain)
+        token = '#"Sales"' if '#"Sales"' in expr else 'Sales'
+        start = 7 + expr.index(token)
+        self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len(token)))
+        before = path.read_bytes()
+        rename.rename(ws, project, 'table', 'Sales', target)
+        renamed = Path(mdef, 'tables', target + '.tmdl').read_bytes()
+        # All non-name bytes, including comments, survive the real rename.
+        decl_name = rename.lexers.tmdl_name(target).encode()
+        expected_bytes = before.replace(b'table Sales', b'table ' + decl_name).replace(
+            b'partition Sales', b'partition ' + decl_name).replace(
+            b'#"Sales"' if token.startswith('#') else b'Sales',
+            rename._m_ident(target).encode())
+        self.assertEqual(renamed, expected_bytes, "selector rename bytes differ")
+        self.assertIn(expected.splitlines()[0], renamed.decode())
+
     def test_m_shared_selector_trivia_and_quoted_name(self):
-        for expr, target, expected in (
-            ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]'),
-            ('#shared[ /* before */ Sales /* after */ ]', 'Revenue',
-             '#shared[ /* before */ Revenue /* after */ ]'),
-            ('#shared[// note\n Sales // end\n]', 'Revenue', '#shared[// note\n Revenue // end\n]'),
-            ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]'),
-        ):
-            with self.subTest(expr=expr):
-                ws, project, mdef = self._project()
-                path = Path(mdef, 'tables', 'Sales.tmdl')
-                source = '\n'.join('\t\t\t\t' + line for line in expr.splitlines())
-                path.write_text('table Sales\n\tpartition Sales = m\n\t\tsource =\n' + source + '\n')
-                res = deps.Resolver(tmdl.load_model(mdef))
-                res.expressions.update({name: name for name in res.model.tables})
-                bindings = deps.m_bindings(expr, res, base=7)
-                self.assertEqual([b.ref for b in bindings], [deps.Ref('m_query', '', 'Sales', 'm')])
-                self.assertFalse(bindings[0].uncertain)
-                token = '#"Sales"' if '#"Sales"' in expr else 'Sales'
-                start = 7 + expr.index(token)
-                self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len(token)))
-                before = path.read_bytes()
-                rename.rename(ws, project, 'table', 'Sales', target)
-                renamed = Path(mdef, 'tables', target + '.tmdl').read_bytes()
-                # All non-name bytes, including comments, survive the real rename.
-                decl_name = rename.lexers.tmdl_name(target).encode()
-                expected_bytes = before.replace(b'table Sales', b'table ' + decl_name).replace(
-                    b'partition Sales', b'partition ' + decl_name).replace(
-                    b'#"Sales"' if token.startswith('#') else b'Sales',
-                    rename._m_ident(target).encode())
-                self.assertEqual(renamed, expected_bytes)
-                self.assertIn(expected.splitlines()[0], renamed.decode())
+        for case in self._M_SHARED_SELECTOR_CASES:
+            with self.subTest(expr=case[0]):
+                self._check_m_shared_selector_case(*case)
 
         ws, project, mdef = self._project()
         path = Path(mdef, 'tables', 'Sales.tmdl')
@@ -3216,6 +3221,27 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len('Sales Total')))
         rename.rename(ws, project, 'table', 'Sales Total', 'Revenue')
         self.assertIn('source = #shared[Revenue]', path.read_text())
+
+    def test_m_shared_selector_oracle_rejects_quoting_drift(self):
+        case, = (case for case in self._M_SHARED_SELECTOR_CASES if case[0].startswith("#shared[//"))
+        written = []
+        real_rename = rename.rename
+
+        def record_success(ws, project, kind, old, new):
+            result = real_rename(ws, project, kind, old, new)
+            model = Path(project.mirror_model, "definition", "tables")
+            written.append((model / "Revenue.tmdl").read_bytes())
+            return result
+
+        with patch.object(rename, "_m_ident", return_value='#"Revenue"') as spelling, \
+                patch.object(rename, "rename", side_effect=record_success):
+            try:
+                with self.assertRaisesRegex(AssertionError, "selector rename bytes differ"):
+                    self._check_m_shared_selector_case(*case)
+            finally:
+                spelling.assert_called_with("Revenue")
+                self.assertEqual(len(written), 1)
+                self.assertIn(b'#"Revenue" // end', written[0])
 
     def test_m_shared_selector_only_dependency_is_used(self):
         from test_unused_atomic import UnusedAtomicTests, SALES
