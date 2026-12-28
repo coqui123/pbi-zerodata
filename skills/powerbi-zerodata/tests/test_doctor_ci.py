@@ -4604,6 +4604,7 @@ from pathlib import Path as _OriginPath
 
 @_origin_atexit.register
 def _record_launcher_origin():
+  try:
     _OriginPath({str(record)!r}).write_text(_origin_json.dumps({{
         "argv": _origin_sys.orig_argv,
         "isolated": _origin_sys.flags.isolated,
@@ -4616,6 +4617,8 @@ def _record_launcher_origin():
             and getattr(module, "__file__", None)
         }},
     }}), encoding="utf-8")
+  except BaseException as _origin_exc:
+    _OriginPath({str(record)!r} + ".err").write_text(repr(_origin_exc), encoding="utf-8")
 """
         cli.write_text(source.replace(future_import, future_import + recorder, 1), encoding="utf-8")
 
@@ -4644,7 +4647,8 @@ def _record_launcher_origin():
             proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
             self.assertEqual(json.loads(proc.stdout)["outcome"]["exit_code"], 3)
-            self.assertTrue(record.is_file(), "launcher did not record its origin")
+            err = Path(str(record) + ".err")
+            self.assertTrue(record.is_file(), "launcher did not record its origin: " + proc.stderr + (err.read_text(encoding="utf-8") if err.is_file() else ""))
             origin = json.loads(record.read_text(encoding="utf-8"))
             self.assertIn("-I", origin["argv"])
             self.assertIn("-B", origin["argv"])
