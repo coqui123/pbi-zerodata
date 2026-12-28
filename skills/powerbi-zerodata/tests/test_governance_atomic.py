@@ -218,7 +218,7 @@ path = Path(sys.argv[2])
 text = path.read_bytes().decode("utf-8")
 doc = tmdl.parse(str(path), text)
 state = {key: {} for key in (
-    "perms", "filters", "parents", "annotations", "described", "fenced",
+    "perms", "filters", "filters_raw", "parents", "annotations", "described", "fenced",
     "counts", "child_counts",
 )}
 for node in doc.nodes:
@@ -235,6 +235,9 @@ for node in doc.nodes:
             state["child_counts"][key] = state["child_counts"].get(key, 0) + 1
     state["filters"][name] = (
         " ".join(text[node.expr.start:node.expr.end].split()) if node.expr else None
+    )
+    state["filters_raw"][name] = (
+        text[node.expr.start:node.expr.end] if node.expr else None
     )
     state["parents"][name] = (
         node.parent.name if node.parent and node.parent.kind == "role" else None
@@ -349,15 +352,33 @@ class RoleFilterPermissionTests(unittest.TestCase):
         ws, project, _path = fixture
         governance.role_filter(ws, project, "Limited", table, dax)
 
-    def _assert_state(self, path, perms, dax):
+    def _assert_state(self, path, perms, dax, exact_dax=None):
         state = _role_state(path)
         self.assertEqual(state["perms"], perms)
         self.assertEqual(state["filters"], {"Customer": dax})
+        if exact_dax is not None:
+            self.assertEqual(state["filters_raw"], {"Customer": exact_dax})
         self.assertEqual(state["parents"], {"Customer": "Limited"})
         self.assertEqual(state["counts"], {"Customer": 1})
         for count in state["child_counts"].values():
             self.assertEqual(count, 1)
         return state
+
+    def test_exact_filter_preserves_quoted_whitespace(self):
+        fixture = self._project()
+        dax = '[Segment] = "Retail  East"'
+        self._filter(fixture, dax)
+        self._assert_state(fixture[2], {}, '[Segment] = "Retail East"',
+                           exact_dax=dax)
+        text = fixture[2].read_text(encoding="utf-8")
+        fixture[2].write_text(text.replace("Retail  East", "Retail East"),
+                              encoding="utf-8")
+        # Normalized comparison still equates them; exact comparison rejects.
+        state = _role_state(fixture[2])
+        self.assertEqual(state["filters"], {"Customer": '[Segment] = "Retail East"'})
+        with self.assertRaises(AssertionError):
+            self._assert_state(fixture[2], {},
+                               '[Segment] = "Retail East"', exact_dax=dax)
 
     def _assert_bare(self, path, declaration=None):
         self.assertIn((declaration or self.BARE).encode(), path.read_bytes().splitlines())
@@ -394,7 +415,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
     def test_01_table_restriction_update(self):
         fixture = self._project(self.ROLE + self.COMBINED)
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], self.COMBINED_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.COMBINED_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
 
     def test_02_table_restriction_removal(self):
         fixture = self._project(self.ROLE + self.COMBINED)
@@ -405,7 +426,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
     def test_03_column_restriction_update(self):
         fixture = self._project(self.ROLE + self.FILTER + self.COLUMN)
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], self.COLUMN_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.COLUMN_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
 
     def test_04_column_restriction_removal(self):
         fixture = self._project(self.ROLE + self.FILTER + self.COLUMN)
@@ -442,7 +463,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         self.assertEqual((column.kind, column.name), ("columnPermission", "Name"))
         self.assertEqual(column.props, {"metadataPermission": "none"})
         self._filter(fixture, self.RETAIL)
-        self._assert_state(path, self.COMBINED_PERMS, self.RETAIL)
+        self._assert_state(path, self.COMBINED_PERMS, self.RETAIL, exact_dax=self.RETAIL)
         self.assertIn(self.FILTER.rstrip("\n").encode(), path.read_bytes().splitlines())
 
     def test_08_filter_only_matches_base(self):
@@ -572,7 +593,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         self._filter(fixture, self.WHOLESALE)
         declaration, = (line for line in fixture[2].read_bytes().splitlines() if b"tablePermission" in line)
         self.assertEqual(declaration.partition(b"=")[0], (self.QUOTED + "  ").encode())
-        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
         self._quoted_removal(fixture)
 
     def test_15b_prefix_preservation_removal_only(self):
@@ -582,7 +603,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         block = self.BARE + " =\n\n\t\t\t" + self.RETAIL + "\n" + self.TABLE
         fixture = self._project(self.ROLE + block)
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
 
     def _multiline_removal(self, fixture):
         self._filter(fixture, None)
@@ -600,7 +621,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
     def test_16c_deep_note_inside_region_update(self):
         fixture = self._project(self.ROLE + self.FILTER + "\t\t\t/// deep note\n" + self.TABLE)
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.TABLE_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
 
     def test_16d_multiline_removal_only(self):
         self._multiline_removal(self._project(self.ROLE + self.MULTILINE))
@@ -674,7 +695,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
                 authored = self.ROLE + member
                 fixture = self._project(authored)
                 self._filter(fixture, self.RETAIL)
-                self._assert_state(fixture[2], {}, self.RETAIL)
+                self._assert_state(fixture[2], {}, self.RETAIL, exact_dax=self.RETAIL)
                 expected = authored.rstrip("\r\n") + "\n\n" + self.FILTER
                 self.assertEqual(fixture[2].read_bytes(), expected.encode())
 
@@ -685,7 +706,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         member, = (node for node in doc.nodes if node.kind == "member")
         self.assertTrue(any(r.prop == "description" for r in doc.regions_for(member)))
         self._filter(fixture, self.RETAIL)
-        self._assert_state(fixture[2], {}, self.RETAIL)
+        self._assert_state(fixture[2], {}, self.RETAIL, exact_dax=self.RETAIL)
         self.assertTrue(fixture[2].read_bytes().startswith(authored.encode()))
 
     def test_20h_zero_tab_property_append_refused(self):
@@ -698,7 +719,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         flag = "\t\tisHidden\n"
         fixture = self._project(self.ROLE + self.FILTER + flag)
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], {}, self.WHOLESALE)
+        self._assert_state(fixture[2], {}, self.WHOLESALE, exact_dax=self.WHOLESALE)
         self.assertIn(flag.encode(), fixture[2].read_bytes().splitlines(keepends=True))
 
     def test_22a_duplicate_metadata_permission_refused(self):
@@ -780,7 +801,7 @@ class RoleFilterPermissionTests(unittest.TestCase):
         fixture = self._project((self.ROLE + self.COMBINED).replace("\n", "\r\n"))
         before = fixture[2].read_bytes()
         self._filter(fixture, self.WHOLESALE)
-        self._assert_state(fixture[2], self.COMBINED_PERMS, self.WHOLESALE)
+        self._assert_state(fixture[2], self.COMBINED_PERMS, self.WHOLESALE, exact_dax=self.WHOLESALE)
         after = fixture[2].read_bytes()
         self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
         self.assertEqual(after, before.replace(self.RETAIL.encode(), self.WHOLESALE.encode(), 1))
