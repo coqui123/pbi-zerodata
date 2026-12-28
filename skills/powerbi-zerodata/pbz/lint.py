@@ -120,12 +120,20 @@ def run(model) -> list[dict]:
                                 and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                          and sig[k].value.upper() == "VAR"):
                             if sig[k].value.upper() == "VAR":
-                                if returns_after == 0 and (
-                                        sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
-                                        or sig[k - 1].text in (")", "}")):
-                                    negated_qualifier = True
-                                    break
-                                groups += 1
+                                sibling_var = (k - 1) != last_counted and (
+                                    sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                    or sig[k - 1].text in (")", "}"))
+                                if sibling_var and returns_after == 0:
+                                    bracket_name = sig[j + 1].value
+                                    known = model.measure(bracket_name) or any(
+                                        c.name.lower() == bracket_name.lower()
+                                        for c in model.all_columns())
+                                    if groups == 1 or not known:
+                                        negated_qualifier = True
+                                        break
+                                    groups += 1
+                                elif not sibling_var:
+                                    groups += 1
                                 continue
                             if (k - 1) != last_counted and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
