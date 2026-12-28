@@ -89,14 +89,20 @@ def run(model) -> list[dict]:
                     break
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "VAR" and not (
-                            n + 1 < len(sig) and sig[n + 1].kind == "bracket"):
+                            n + 1 < len(sig) and sig[n + 1].kind == "bracket") and not (
+                            n > 0 and (sig[n - 1].kind in ("num", "str", "bracket", "table")
+                                       or sig[n - 1].text in (")", "}")
+                                       or (sig[n - 1].kind == "ident"
+                                           and sig[n - 1].value.upper() not in
+                                           ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))):
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket"
-                            and (sig[n + 1].start == t.end and n > 0
-                                 and sig[n - 1].kind == "ident"
+                            and (n > 0 and sig[n - 1].kind == "ident"
                                  and sig[n - 1].value.upper() == "NOT"
+                                 and (sig[n - 1].text == sig[n - 1].text.upper()
+                                      or sig[n - 1].text == sig[n - 1].text.lower())
                                  or not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns())))):
