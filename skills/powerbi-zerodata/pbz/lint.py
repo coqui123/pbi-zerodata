@@ -110,10 +110,10 @@ def run(model) -> list[dict]:
                                      or (n - 2) == last_counted
                                      or (n > 1 and sig[n - 2].text in ("=", "(", ","))))) and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket"
-                            and (sig[n - 1].kind == "ident"
-                                 and sig[n - 1].value.upper() == "NOT"
-                                 and (sig[n - 1].text == sig[n - 1].text.upper()
-                                      or sig[n - 1].text == sig[n - 1].text.lower())
+                            and sig[n - 1].kind == "ident"
+                            and sig[n - 1].value.upper() == "NOT"
+                            and (sig[n - 1].text == sig[n - 1].text.upper()
+                                 or sig[n - 1].text == sig[n - 1].text.lower()
                                  or not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns())))):
@@ -163,9 +163,10 @@ def run(model) -> list[dict]:
                                  and not (prev2_tok is not None and (
                                      prev2_tok.text in ("=", "(", ",")
                                      or (prev2_tok.kind == "ident"
-                                         and prev2_tok.value.upper() in ("AND", "OR", "IN")
-                                         and prev_tok.text != prev_tok.text.upper()
-                                         and prev_tok.text != prev_tok.text.lower()))))
+                                         and (prev2_tok.value.upper() == "IN"
+                                              or (prev2_tok.value.upper() in ("AND", "OR")
+                                                  and prev_tok.text != prev_tok.text.upper()
+                                                  and prev_tok.text != prev_tok.text.lower()))))))
                 negated_qualifier = False
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
