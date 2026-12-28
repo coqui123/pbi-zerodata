@@ -88,7 +88,8 @@ def run(model) -> list[dict]:
                            and j > 0 and (j - 1) not in return_keywords
                            and not (sig[j - 1].kind == "ident"
                                     and sig[j - 1].value.upper() in ("NOT", "AND", "OR", "IN")
-                                    and sig[j - 1].text == sig[j - 1].text.upper())
+                                    and (sig[j - 1].text == sig[j - 1].text.upper()
+                                         or sig[j - 1].text == sig[j - 1].text.lower()))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
                                 or sig[j - 1].text in (")", "}")))
                 var_frames.append([nest, False, var_frames[-1][2] if sibling else j,
@@ -127,7 +128,8 @@ def run(model) -> list[dict]:
                                 sibling_var = (k - 1) != last_counted and not (
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
-                                    and sig[k - 1].text == sig[k - 1].text.upper()) and (
+                                    and (sig[k - 1].text == sig[k - 1].text.upper()
+                                         or sig[k - 1].text == sig[k - 1].text.lower())) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0:
@@ -145,10 +147,10 @@ def run(model) -> list[dict]:
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
                                     and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
-                                    and sig[k - 2].text not in ("=", "(", ",")
-                                    and not (sig[k - 2].kind == "ident"
-                                             and sig[k - 2].value.upper() == "RETURN"
-                                             and sig[k - 1].text != sig[k - 1].text.upper())) and (
+                                    and (sig[k - 1].text == sig[k - 1].text.upper()
+                                         or sig[k - 1].text == sig[k - 1].text.lower())
+                                    and sig[k].text != sig[k].text.upper()
+                                    and sig[k].text != sig[k].text.lower()) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
