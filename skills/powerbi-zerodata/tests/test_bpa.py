@@ -6,6 +6,7 @@ Run: python tests/test_bpa.py
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -47,7 +48,8 @@ def m_part(table):
 
 
 def table(name, body, part=None):
-    return f"table {name}\n\tlineageTag: 00000000-0000-0000-0000-{abs(hash(name)) % 10**12:012d}\n\n" + body + \
+    suffix = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    return f"table {name}\n\tlineageTag: 00000000-0000-0000-0000-{suffix}\n\n" + body + \
         (part if part is not None else m_part(name))
 
 
