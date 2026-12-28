@@ -42,6 +42,67 @@ def handoff_problems(root):
             if "OUTSIDE" in path.read_text(encoding="utf-8")]
 
 
+class HandoffAtomicT22_4Tests(unittest.TestCase):
+    def _assert_t22_4_detection(self, target, mutation, operation, run_target, mutate, call):
+        fired = []
+        invocations = 0
+        real = getattr(*operation)
+
+        def sabotaged(ws, *args, **kwargs):
+            nonlocal invocations
+            invocations += 1
+            selected = invocations == call
+            try:
+                return real(ws, *args, **kwargs)
+            finally:
+                if selected:
+                    fired.append(mutate(ws, *args, **kwargs))
+
+        failure = None
+        with patch.object(*operation, sabotaged):
+            try:
+                run_target()
+            except AssertionError as exc:
+                failure = exc
+
+        self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
+        self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
+        # An unrelated assertion failure does not detect this mutation.
+        self.assertRegex(str(failure), f"T22-4 {mutation}")
+
+    @patch.dict(os.environ, {"PBZ_TEST_HARNESS": "1", "PBZ_FAKE_DPAPI": "1"})
+    def test_t22_4_handoff_assertions_detect_mutations(self):
+        for target, entry, call, io_fixture in (
+            ("test_bad_state_and_log_refuse_before_write", "build", 1, "state"),
+            ("test_bad_state_and_log_refuse_before_write", "build", 2, "log"),
+            ("test_mid_commit_restores", "build", 1, "log"),
+            ("test_accept_failure_keeps_cursor", "accept_generated", 1, "state"),
+        ):
+            for mutation in ("private snapshot", "I/O spy"):
+                with self.subTest(target=target, call=call, mutation=mutation):
+                    case = HandoffAtomicTests(target)
+                    try:
+                        case.setUp()
+                        def mutate(ws, *args, **kwargs):
+                            if mutation == "private snapshot":
+                                path = Path(ws.private, "t22_4-extra")
+                                with path.open("xb") as handle:
+                                    handle.write(b"synthetic")
+                                return path.read_bytes() == b"synthetic"
+                            path = getattr(case, io_fixture)
+                            with open(path, "r+b") as handle:
+                                before = handle.read()
+                                handle.seek(0)
+                                written = handle.write(before)
+                            return (bool(before) and written == len(before)
+                                    and Path(path).read_bytes() == before)
+
+                        self._assert_t22_4_detection(
+                            target, mutation, (handoff, entry), getattr(case, target), mutate, call)
+                    finally:
+                        case.doCleanups()
+
+
 class HandoffAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

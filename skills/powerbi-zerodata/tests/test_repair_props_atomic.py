@@ -77,6 +77,73 @@ def _boom():
     return calls, wrapped
 
 
+class RepairPropsAtomicT22_4Tests(unittest.TestCase):
+    def _assert_t22_4_detection(self, target, mutation, operation, run_target, mutate, call):
+        fired = []
+        invocations = 0
+        real = getattr(*operation)
+
+        def sabotaged(ws, *args, **kwargs):
+            nonlocal invocations
+            invocations += 1
+            selected = invocations == call
+            try:
+                return real(ws, *args, **kwargs)
+            finally:
+                if selected:
+                    fired.append(mutate(ws, *args, **kwargs))
+
+        failure = None
+        with patch.object(*operation, sabotaged):
+            try:
+                run_target()
+            except AssertionError as exc:
+                failure = exc
+
+        self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
+        self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
+        # An unrelated assertion failure does not detect this mutation.
+        self.assertRegex(str(failure), f"T22-4 {mutation}")
+
+    def test_t22_4_repair_assertions_detect_mutations(self):
+        for target, call in (
+            ("test_repair_dry_run_writes_nothing", 1),
+            ("test_malformed_page_refuses_apply_and_dry_run", 1),
+            ("test_malformed_page_refuses_apply_and_dry_run", 2),
+        ):
+            for mutation in ("private snapshot", "I/O spy"):
+                with self.subTest(target=target, call=call, mutation=mutation):
+                    case = RepairPropsAtomicTests(target)
+                    project_fixture = case._project
+
+                    def isolated_project(**kwargs):
+                        ws, project = project_fixture(**kwargs)
+                        ws.private = os.path.join(ws.root, "synthetic-private")
+                        os.makedirs(ws.private)
+                        return ws, project
+
+                    def mutate(ws, project, **kwargs):
+                        if mutation == "private snapshot":
+                            path = Path(ws.private, "t22_4-extra")
+                            with path.open("xb") as handle:
+                                handle.write(b"synthetic")
+                            return path.read_bytes() == b"synthetic"
+                        path = Path(project.mirror_model, "definition", "tables", "Sales.tmdl")
+                        with open(path, "r+b") as handle:
+                            before = handle.read()
+                            handle.seek(0)
+                            written = handle.write(before)
+                        return (before == SALES.encode("utf-8") and written == len(before)
+                                and path.read_bytes() == before)
+
+                    try:
+                        with patch.object(case, "_project", isolated_project):
+                            self._assert_t22_4_detection(
+                                target, mutation, (repair, "run"), getattr(case, target), mutate, call)
+                    finally:
+                        case.doCleanups()
+
+
 class RepairPropsAtomicTests(unittest.TestCase):
     def _assert_causal(self, calls, before, mirror, eligible):
         self.assertTrue(calls["failed"], "the injected write fault never fired")

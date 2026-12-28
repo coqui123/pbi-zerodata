@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +113,132 @@ class _FakeClassifier:
 
     def free_text(self, text, numbers=False):
         return list(self.spans)
+
+
+class MemscrubAtomicT22_4Tests(unittest.TestCase):
+    def _assert_t22_4_detection(self, target, mutation, run_target, mutate, call, expected_code):
+        fired = []
+        refusals = []
+        real = memscrub.run
+        invocations = 0
+
+        def sabotaged(ws, *args, **kwargs):
+            nonlocal invocations
+            invocations += 1
+            selected = invocations == call
+            try:
+                return real(ws, *args, **kwargs)
+            except PbzError as exc:
+                if selected:
+                    refusals.append(exc.code)
+                raise
+            finally:
+                if selected:
+                    fired.append(mutate(ws, *args, **kwargs))
+
+        failure = None
+        with patch.object(memscrub, "run", sabotaged):
+            try:
+                run_target()
+            except AssertionError as exc:
+                failure = exc
+
+        self.assertEqual(refusals, [expected_code])
+        self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
+        self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
+        # An unrelated assertion failure does not detect this mutation.
+        self.assertRegex(str(failure), f"T22-4 {mutation}")
+
+    def _t22_4_plain_swap(self, stack, case):
+        private = os.path.join(case.ws.private, "secret.md")
+        swapped = None
+        real_islink = os.path.islink
+        real_samefile = os.path.samefile
+        real_fstat = os.fstat
+
+        def copy_in_place(src, dst, *, symlink):
+            nonlocal swapped
+            self.assertEqual((src, dst), (private, case.a))
+            Path(dst).write_bytes(Path(src).read_bytes())
+            swapped = (os.stat(dst), symlink)
+
+        def islink(path):
+            if path == case.a and swapped:
+                return swapped[1]
+            return real_islink(path)
+
+        def samefile(left, right):
+            if swapped and (left, right) == (case.a, private):
+                return True
+            return real_samefile(left, right)
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if swapped and os.path.samestat(info, swapped[0]):
+                # The opened plain fixture represents a handle to the private file.
+                return os.stat(private)
+            return info
+
+        stack.enter_context(patch("os.link", lambda src, dst: copy_in_place(src, dst, symlink=False)))
+        stack.enter_context(patch("os.symlink", lambda src, dst: copy_in_place(src, dst, symlink=True)))
+        stack.enter_context(patch("os.path.islink", islink))
+        stack.enter_context(patch("os.path.samefile", samefile))
+        stack.enter_context(patch("os.fstat", fstat))
+
+    def _t22_4_plain_junction(self, stack, case):
+        import _junction
+
+        link = os.path.join(case.notes, "link")
+        real_reparse_link = memscrub._reparse_link
+
+        def make_plain_directory(tc, path, target):
+            self.assertEqual(path, link)
+            inner = Path(path, "inner")
+            inner.mkdir(parents=True)
+            (inner / "secret.md").write_bytes(Path(target, "inner", "secret.md").read_bytes())
+
+        def reparse_link(path):
+            return path == link or real_reparse_link(path)
+
+        stack.enter_context(patch.object(_junction, "make_junction", make_plain_directory))
+        stack.enter_context(patch.object(memscrub, "_reparse_link", reparse_link))
+
+    def test_t22_4_memscrub_assertions_detect_mutations(self):
+        for target, fixture, call, expected_code in (
+            ("test_nonhuman_apply_writes_nothing", None, 1, "HUMAN_ONLY"),
+            ("test_mid_write_restores_notes", None, 1, "FAILED"),
+            ("test_swap_to_private_link_refuses_before_read", self._t22_4_plain_swap, 1, "UNSAFE_PATH"),
+            ("test_swap_to_private_link_refuses_before_read", self._t22_4_plain_swap, 2, "UNSAFE_PATH"),
+            ("test_intermediate_junction_refuses_before_enumeration", self._t22_4_plain_junction, 1, "UNSAFE_PATH"),
+        ):
+            for mutation in ("private snapshot", "I/O spy"):
+                with self.subTest(target=target, call=call, mutation=mutation), ExitStack() as stack:
+                    case = MemscrubAtomicTests(target)
+                    stack.callback(case.doCleanups)
+                    case.setUp()
+                    if fixture:
+                        fixture(stack, case)
+
+                    def mutate(ws, project, memory, **kwargs):
+                        if mutation == "private snapshot":
+                            path = Path(ws.private, "t22_4-extra")
+                            with path.open("xb") as handle:
+                                handle.write(b"synthetic")
+                            return path.read_bytes() == b"synthetic"
+                        if fixture == self._t22_4_plain_junction:
+                            # The existing watcher misses bytes paths to the same directory.
+                            with os.scandir(os.fsencode(memory)) as entries:
+                                return [entry.name for entry in entries] == [b"secret.md"]
+                        if fixture == self._t22_4_plain_swap:
+                            with open(case.a, "rb") as handle:
+                                return handle.read() == b"CANARY-PRIVATE"
+                        before = b"spent 1000 hours\n"
+                        with open(case.a, "r+b") as handle:
+                            written = handle.write(before)
+                        return written == len(before) and Path(case.a).read_bytes() == before
+
+                    self._assert_t22_4_detection(
+                        target, mutation, getattr(case, target), mutate, call, expected_code)
 
 
 class MemscrubAtomicTests(unittest.TestCase):
