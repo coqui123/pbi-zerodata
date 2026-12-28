@@ -47,6 +47,7 @@ class RevertAtomicTests(unittest.TestCase):
                     self.paths.append(os.path.join(dirpath, name))
         self.paths = sorted(self.paths)[:2]
         self.assertGreaterEqual(len(self.paths), 2)
+        self.baseline = file_map(self.ws.mirror)
         for path in self.paths:
             with open(path, "a", encoding="utf-8") as f:
                 f.write("\n")
@@ -92,6 +93,9 @@ class RevertAtomicTests(unittest.TestCase):
         files = sorted(os.path.relpath(p, self.ws.mirror).replace("\\", "/") for p in self.paths)
         self.assertEqual(result, {"verb": "revert", "project": self.project.name,
                                   "files": files, "result": "REVERTED"})
+        self.assertEqual(file_map(self.ws.mirror), self.baseline,
+                         "T23-5 revert postcondition: restored bytes differ "
+                         "from the pre-edit baseline")
         self.assertEqual(mirror.revert(self.ws, self.project),
                          {"verb": "revert", "project": self.project.name,
                           "files": [], "result": "NOTHING_TO_REVERT"})

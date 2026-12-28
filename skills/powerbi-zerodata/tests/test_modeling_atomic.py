@@ -195,9 +195,25 @@ class ModelingAtomicTests(unittest.TestCase):
 
     def test_format_files_include_database(self):
         ws, project, _mdef = self._project()
+        before = _bytes(ws.mirror)
         out = modeling.format_expression(ws, project, "[Keep]", '"0"', upgrade=True)
         self.assertTrue(any(f.endswith("database.tmdl") for f in out["files"]))
         self.assertTrue(any(f.endswith("Sales.tmdl") for f in out["files"]))
+        after = _bytes(ws.mirror)
+        prefix = "T23-5 modeling postcondition: "
+        self.assertEqual(set(after), set(before),
+                         prefix + "file set changed beyond the two edited files")
+        database = next(rel for rel in after if rel.endswith("definition/database.tmdl"))
+        sales = next(rel for rel in after if rel.endswith("tables/Sales.tmdl"))
+        self.assertIn(b"compatibilityLevel: 1400", before[database], prefix + "fixture level")
+        self.assertIn(b"compatibilityLevel: 1601", after[database],
+                      prefix + "compatibilityLevel was not raised to 1601")
+        self.assertIn(b'formatStringDefinition = "0"', after[sales],
+                      prefix + "Keep formatStringDefinition was not written")
+        for rel in before:
+            if rel not in (database, sales):
+                self.assertEqual(after[rel], before[rel],
+                                 prefix + f"unrelated file changed: {rel}")
 
     def test_cross_file_rename_rolls_back(self):
         ws, project, mdef = self._project()
