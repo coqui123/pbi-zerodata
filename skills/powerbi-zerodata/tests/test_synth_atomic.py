@@ -20,7 +20,7 @@ from pbz import common, mirror, synth  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
-def _files(root: str) -> dict[str, bytes]:
+def _snapshot(root: str):
     out = {}
     if not os.path.isdir(root):
         return out
@@ -30,6 +30,14 @@ def _files(root: str) -> dict[str, bytes]:
             with open(path, "rb") as f:
                 out[os.path.relpath(path, root).replace("\\", "/")] = f.read()
     return out
+
+
+_files = _snapshot
+
+
+def _assert_no_expressions(snapshot) -> None:
+    if "expressions.tmdl" in snapshot:
+        raise AssertionError("expressions.tmdl published")
 
 
 def _ok(verb, request, timeout=120):
@@ -283,7 +291,7 @@ class SynthAtomicTests(unittest.TestCase):
             built = synth.build(self.ws, self.project, rows=20, seed=1)
         self.assertTrue(built["valid"])
         self.assertTrue(synth._is_synthetic_root(self.dest))
-        self.assertNotIn("expressions.tmdl", _files(self.dest))
+        _assert_no_expressions(_files(self.dest))
 
     def test_unrelated_destination_is_untouched(self):
         os.makedirs(self.dest)
@@ -604,6 +612,41 @@ class SynthAtomicTests(unittest.TestCase):
         published = _files(out["root"])
         self.assertFalse(any(b"CANARY" in blob for blob in published.values()))
 
+
+
+class SynthSnapshotWitnessTests(unittest.TestCase):
+    """T24-2: snapshot must distinguish absent/empty roots and nested files."""
+
+    def _tree(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for rel, data in files.items():
+            path = os.path.join(tmp.name, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return tmp.name
+
+    def test_nested_expressions_rejected(self):
+        root = self._tree({"model/expressions.tmdl": b"x", "model/a.tmdl": b"y"})
+        with self.assertRaises(AssertionError):
+            _assert_no_expressions(_snapshot(root))
+        # Control: top-level expressions.tmdl is rejected under both semantics.
+        top = self._tree({"expressions.tmdl": b"x"})
+        with self.assertRaises(AssertionError):
+            _assert_no_expressions(_snapshot(top))
+
+    def test_absent_empty_and_subdir_distinct(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        absent = os.path.join(tmp.name, "absent")
+        empty = os.path.join(tmp.name, "empty")
+        os.makedirs(empty)
+        with_sub = os.path.join(tmp.name, "with_sub")
+        os.makedirs(os.path.join(with_sub, "sub"))
+        snaps = [_snapshot(absent), _snapshot(empty), _snapshot(with_sub)]
+        self.assertEqual(len({repr(s) for s in snaps}), 3,
+                         f"snapshots must distinguish absent/empty/subdir: {snaps!r}")
 
 
 class SynthEnvRestoreWitnessTests(unittest.TestCase):
