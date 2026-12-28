@@ -289,15 +289,22 @@ class FormatPostconditionWitnessTests(unittest.TestCase):
             sales = os.path.join(mdef, "tables", "Sales.tmdl")
             with open(database, "rb") as f:
                 data = f.read()
+            assert data.count(b"compatibilityLevel: 1400") == 1
             with open(database, "wb") as f:
                 f.write(data.replace(b"compatibilityLevel: 1400",
                                      b"compatibilityLevel: 1601"))
             with open(sales, "rb") as f:
                 data = f.read()
+            assert data.count(b"\tmeasure Other = 1\n") == 1
+            mutated = data.replace(
+                b"\tmeasure Other = 1\n",
+                b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"\n')
+            assert b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"' in mutated
+            assert b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition' not in mutated
             with open(sales, "wb") as f:
-                f.write(data.replace(
-                    b"\tmeasure Other = 1\n",
-                    b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"\n'))
+                f.write(mutated)
+            with open(database, "rb") as f:
+                assert b"compatibilityLevel: 1601" in f.read()
             rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
             return {"verb": "format-expr", "measure": "Keep", "result": "SET",
                     "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
@@ -315,6 +322,7 @@ class FormatPostconditionWitnessTests(unittest.TestCase):
             self.assertEqual(len(calls), 1, "wrong-target stub was not invoked")
             self.assertIsNotNone(error, "wrong-measure format was accepted")
             self.assertIn("T23-5 modeling postcondition", str(error))
+            self.assertIn("Keep-scoped", str(error))
         finally:
             case.doCleanups()
 
