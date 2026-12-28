@@ -274,6 +274,46 @@ class FormatPostconditionWitnessTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
+    def test_wrong_measure_format_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+
+        def wrong_target(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            database = os.path.join(mdef, "database.tmdl")
+            sales = os.path.join(mdef, "tables", "Sales.tmdl")
+            with open(database, "rb") as f:
+                data = f.read()
+            with open(database, "wb") as f:
+                f.write(data.replace(b"compatibilityLevel: 1400",
+                                     b"compatibilityLevel: 1601"))
+            with open(sales, "rb") as f:
+                data = f.read()
+            with open(sales, "wb") as f:
+                f.write(data.replace(
+                    b"\tmeasure Other = 1\n",
+                    b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"\n'))
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", wrong_target):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "wrong-target stub was not invoked")
+            self.assertIsNotNone(error, "wrong-measure format was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+        finally:
+            case.doCleanups()
+
 
 if __name__ == "__main__":
     unittest.main()
