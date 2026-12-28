@@ -42,6 +42,9 @@ class SynthAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         os.environ["PBZ_SYNTH_ROOT"] = os.path.join(self.tmp.name, "synth")
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
