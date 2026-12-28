@@ -104,6 +104,7 @@ def run(model) -> list[dict]:
                         and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
                     scan_nest = nest
                     returns_after = 0
+                    last_counted = -1
                     groups = len({f[2] for f in var_frames if f[0] == nest})
                     for k in range(j + 2, len(sig)):
                         if sig[k].text in ("(", "{"):
@@ -119,11 +120,18 @@ def run(model) -> list[dict]:
                                 and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                          and sig[k].value.upper() == "VAR"):
                             if sig[k].value.upper() == "VAR":
-                                negated_qualifier = True
-                                break
-                            if sig[k - 1].kind in ("num", "str", "bracket", "ident", "table") \
-                                    or sig[k - 1].text in (")", "}"):
+                                if returns_after == 0 and (
+                                        sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                        or sig[k - 1].text in (")", "}")):
+                                    negated_qualifier = True
+                                    break
+                                groups += 1
+                                continue
+                            if (k - 1) != last_counted and (
+                                    sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
+                                    or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
+                                last_counted = k
                                 if returns_after >= groups:
                                     negated_qualifier = True
                                     break
