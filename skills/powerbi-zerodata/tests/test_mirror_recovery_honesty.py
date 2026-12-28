@@ -52,6 +52,13 @@ def _rename_with_recreate_hook(real_rename, target, recreated):
     return rename_with_recreate
 
 
+_RECOVER_CHILD_CODE = """
+import json, os, sys
+from pbz import common, mirror
+ws = common.Workspace(sys.argv[1]); ws.private = sys.argv[2]
+print(json.dumps(mirror.recover(ws, ws.project())))
+"""
+
 class RecoveryHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1183,12 +1190,7 @@ mirror_txn.transaction(ws.mirror, edit, ws=ws, project=project)
         self.assertNotEqual(common.read_checked(self.path, root=self.ws.mirror), self.before)
         hold = os.path.join(self.tmp.name, "recover-hold")
         os.makedirs(hold)
-        code = """
-import json, os, sys
-from pbz import common, mirror
-ws = common.Workspace(sys.argv[1]); ws.private = sys.argv[2]
-print(json.dumps(mirror.recover(ws, ws.project())))
-"""
+        code = _RECOVER_CHILD_CODE
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
         env["PBZ_RECOVER_HOLD"] = hold
@@ -3021,6 +3023,64 @@ class RenameHookWitnessTests(unittest.TestCase):
         self.assertEqual(calls, [(src, dst)])
         with open(dst, "rb") as handle:
             self.assertEqual(handle.read(), b"original bytes")
+
+
+
+class DesktopIsolationWitnessTests(unittest.TestCase):
+    """T10-10: MirrorEditJournalTests recovery must not consult Desktop."""
+
+    def _sentinel(self):
+        calls = []
+
+        def sentinel(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"unsaved": True}
+
+        return sentinel, calls
+
+    def test_in_process_recovery_isolated(self):
+        sentinel, calls = self._sentinel()
+        case = MirrorEditJournalTests("setUp")
+        with patch.object(mirror.desktop, "find_instance", sentinel):
+            try:
+                case.setUp()
+                case._killed_child(write=True)
+                out = mirror.recover(case.ws, case.project)
+                self.assertEqual(
+                    (out.get("result"), len(calls)), ("RECOVERED", 0),
+                    f"result={out.get('result')!r} discovery_calls={len(calls)}")
+                self.assertEqual(common.read_checked(case.path, root=case.ws.mirror), case.before)
+                self.assertFalse(mirror.pending_recovery(case.ws, case.project))
+            finally:
+                case.doCleanups()
+            self.assertIs(mirror.desktop.find_instance, sentinel)
+
+    def test_child_code_recovery_isolated(self):
+        import contextlib
+        import io
+
+        sentinel, calls = self._sentinel()
+        case = MirrorEditJournalTests("setUp")
+        try:
+            case.setUp()
+            case._killed_child(write=True)
+            self.assertIs(sys.modules["pbz.mirror"].desktop, mirror.desktop)
+            argv = sys.argv
+            buf = io.StringIO()
+            try:
+                sys.argv = ["recover-child", case.ws.root, case.ws.private]
+                with patch.object(mirror.desktop, "find_instance", sentinel):
+                    with contextlib.redirect_stdout(buf):
+                        exec(_RECOVER_CHILD_CODE, {"__name__": "__main__"})
+            finally:
+                sys.argv = argv
+            result = json.loads(buf.getvalue())["result"]
+            self.assertEqual(
+                (result, len(calls)), ("RECOVERED", 0),
+                f"result={result!r} discovery_calls={len(calls)}")
+            self.assertEqual(common.read_checked(case.path, root=case.ws.mirror), case.before)
+        finally:
+            case.doCleanups()
 
 
 if __name__ == "__main__":
