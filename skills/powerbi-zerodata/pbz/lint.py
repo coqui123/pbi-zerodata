@@ -103,6 +103,8 @@ def run(model) -> list[dict]:
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
                     scan_nest = nest
+                    returns_after = 0
+                    groups = len({f[2] for f in var_frames if f[0] == nest})
                     for k in range(j + 2, len(sig)):
                         if sig[k].text in ("(", "{"):
                             scan_nest += 1
@@ -116,21 +118,15 @@ def run(model) -> list[dict]:
                                 and sig[k].value.upper() in ("RETURN", "VAR") \
                                 and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                          and sig[k].value.upper() == "VAR"):
-                            groups = len({f[2] for f in var_frames if f[0] == nest})
-                            bracket_name = sig[j + 1].value
-                            known = model.measure(bracket_name) or any(
-                                c.name.lower() == bracket_name.lower()
-                                for c in model.all_columns())
-                            if sig[k].value.upper() == "VAR" or (
-                                    (sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
-                                     or sig[k - 1].text in (")", "}"))
-                                    and (groups == 1 or not known
-                                         or (k + 1 < len(sig)
-                                             and (sig[k + 1].text == "("
-                                                  or (sig[k + 1].kind == "ident"
-                                                      and sig[k + 1].value == var_frames[-1][3]))))):
+                            if sig[k].value.upper() == "VAR":
                                 negated_qualifier = True
                                 break
+                            if sig[k - 1].kind in ("num", "str", "bracket", "ident", "table") \
+                                    or sig[k - 1].text in (")", "}"):
+                                returns_after += 1
+                                if returns_after >= groups:
+                                    negated_qualifier = True
+                                    break
                 if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
