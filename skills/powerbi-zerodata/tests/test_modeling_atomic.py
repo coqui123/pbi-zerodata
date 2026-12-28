@@ -208,8 +208,12 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertIn(b"compatibilityLevel: 1400", before[database], prefix + "fixture level")
         self.assertIn(b"compatibilityLevel: 1601", after[database],
                       prefix + "compatibilityLevel was not raised to 1601")
-        self.assertIn(b'formatStringDefinition = "0"', after[sales],
-                      prefix + "Keep formatStringDefinition was not written")
+        expected_sales = before[sales].replace(
+            b"\tmeasure Keep = AddOne(1)\n",
+            b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition = "0"\n', 1)
+        self.assertEqual(after[sales], expected_sales,
+                         prefix + "Sales.tmdl is not the exact Keep-scoped "
+                                  "formatStringDefinition transformation")
         for rel in before:
             if rel not in (database, sales):
                 self.assertEqual(after[rel], before[rel],
