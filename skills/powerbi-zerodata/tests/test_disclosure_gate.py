@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import subprocess
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -384,10 +385,15 @@ class IndexLinkTests(unittest.TestCase):
         self.addCleanup(private.cleanup)
         self.addCleanup(outside.cleanup)
         link = os.path.join(private.name, "index.json")
-        if not make_junction(None, link, outside.name):
-            self.skipTest("creating a junction is unavailable")
-        self.addCleanup(os.rmdir, link)
-        with self.assertRaises(PbzError) as caught:
+        link_detection = nullcontext()
+        if make_junction(None, link, outside.name):
+            self.addCleanup(os.rmdir, link)
+        else:
+            Path(link).mkdir()
+            real_reparse = common._reparse_link
+            link_detection = patch("pbz.classify._reparse_link",
+                                   side_effect=lambda path: Path(path) == Path(link) or real_reparse(path))
+        with link_detection, self.assertRaises(PbzError) as caught:
             Classifier(None, private.name, {})
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
 
@@ -730,13 +736,19 @@ class IndexGenerationTests(unittest.TestCase):
         target.mkdir()
         (target / "marker").write_text("keep")
         link = Path(self.ws.private) / ("index-" + "f" * 32)
+        link_detection = nullcontext()
         try:
             link.symlink_to(target, target_is_directory=True)
         except (OSError, NotImplementedError):
             if not make_junction(None, str(link), str(target)):
-                self.skipTest("directory symlink and junction creation are unavailable")
+                # A file stands in for the link so only the unlink branch removes it.
+                link.touch()
+                real_reparse = index_store._reparse_link
+                link_detection = patch.object(index_store, "_reparse_link",
+                                              side_effect=lambda path: Path(path) == link or real_reparse(path))
         self.cls = "high"
-        self.run_index(self.a)
+        with link_detection:
+            self.run_index(self.a)
         self.assertFalse(link.is_symlink())
         self.assertFalse(os.path.lexists(link))
         self.assertEqual((target / "marker").read_text(), "keep")
