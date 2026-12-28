@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,11 +58,163 @@ def _offline_query_refusal(ws, project, check) -> None:
               f"offline query refusal reached the engine ({engine.call_count} call(s))")
 
 
+T11_3_FAULTS = {
+    "invalid-build": (60, r"TOM.valid|invalid build"),
+    "missing-artifact": (60, r"model\.tmdl|generated artifact"),
+    "missing-marker": (60, r"marker"),
+    "missing-table-column": (60, r"CustomerKey|missing (?:table|column)"),
+    "missing-response-field": (60, r"tables_faked|response field"),
+}
+
+
+def _check_t11_3_witnesses(check) -> None:
+    for fault, (timeout, diagnostic) in T11_3_FAULTS.items():
+        label = f"T11-3 {fault}"
+        with tempfile.TemporaryDirectory(prefix="pbz-witness-") as sandbox:
+            env = dict(os.environ, PBZ_T11_3_WITNESS="1", TMPDIR=sandbox, TEMP=sandbox, TMP=sandbox)
+            try:
+                child = subprocess.run(
+                    [sys.executable, __file__, f"--t11-3-fault={fault}"],
+                    env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                check(False, f"{label}: subprocess failed: {exc}")
+                continue
+            output = child.stdout + child.stderr
+            check(child.returncode == 0 and "Traceback (most recent call last)" not in output,
+                  f"{label}: offline raised or child failed (exit {child.returncode}): {output.strip()}")
+            try:
+                receipt = json.loads(child.stdout.splitlines()[-1])
+            except (IndexError, ValueError):
+                check(False, f"{label}: missing witness receipt: {output.strip()}")
+                continue
+            check(receipt["injected"], f"{label}: fault injection was not reached")
+            check(any(re.search(diagnostic, msg, re.I) for msg in receipt["diagnostics"]),
+                  f"{label}: expected prerequisite diagnostic, got {receipt['diagnostics']}")
+            check(not receipt["dependents"], f"{label}: dependent checks ran: {receipt['dependents']}")
+            check(receipt["independent_ran"], f"{label}: independent unmarked-folder refusal check did not run after injection")
+            check(receipt["env_restored"], f"{label}: PBZ_SYNTH_ROOT was not restored")
+            check(receipt["tmp_removed"], f"{label}: offline temporary directory was not removed")
+
+
+def _run_t11_3_fault(fault: str) -> int:
+    if fault not in T11_3_FAULTS:
+        raise ValueError(f"unknown T11-3 fault: {fault}")
+    fails: list[str] = []
+    tmp_dirs: list[str] = []
+    dependents: list[str] = []
+    injected = False
+    independent_ran = False
+    build = synth.build
+    load_model = tmdl.load_model
+    mkdtemp = tempfile.mkdtemp
+    original_root = os.path.join(tempfile.gettempdir(), "prior-synth-root")
+
+    def track_tmp(*args, **kwargs):
+        path = mkdtemp(*args, **kwargs)
+        if kwargs.get("prefix") == "pbzsynth-":
+            tmp_dirs.append(path)
+        return path
+
+    def fault_build(ws, project, *args, **kwargs):
+        nonlocal injected
+        response = build(ws, project, *args, **kwargs)
+        if fault == "invalid-build":
+            response["valid"] = False
+        elif fault == "missing-response-field":
+            del response["tables_faked"]
+        elif fault in {"missing-artifact", "missing-marker"}:
+            model_file = Path(synth.synth_project(ws, project).model_dir) / "definition" / "model.tmdl"
+            if fault == "missing-artifact":
+                model_file.unlink()
+            else:
+                source = model_file.read_text(encoding="utf-8")
+                source, removed = re.subn(r"(?m)^annotation PBZ_SYNTHETIC = \w+\n", "", source)
+                if removed != 1:
+                    raise RuntimeError("expected one synthetic annotation to remove")
+                model_file.write_text(source, encoding="utf-8")
+        if fault != "missing-table-column":
+            injected = True
+        return response
+
+    def fault_load(definition_dir, *args, **kwargs):
+        nonlocal injected
+        synth_root = os.environ.get("PBZ_SYNTH_ROOT")
+        synthetic = synth_root and definition_dir and Path(synth_root) in Path(definition_dir).parents
+        if synthetic and fault in {"invalid-build", "missing-artifact"}:
+            dependents.append("tmdl.load_model(synthetic definition)")
+        model = load_model(definition_dir, *args, **kwargs)
+        if synthetic and fault == "missing-table-column":
+            del model.tables["Customer"].columns["CustomerKey"]
+            injected = True
+        return model
+
+    independent_check = _check_unmarked_remove
+
+    def track_independent(*args, **kwargs):
+        nonlocal independent_ran
+        after_injection = injected
+        independent_check(*args, **kwargs)
+        independent_ran = after_injection
+
+    # Keep the actual fixture and build path. Replace only the external TOM boundary.
+    with (
+        patch.dict(os.environ, PBZ_T11_3_WITNESS="1", PBZ_SYNTH_ROOT=original_root),
+        patch.object(tempfile, "mkdtemp", side_effect=track_tmp),
+        patch.object(synth, "engine_call", return_value={"ok": True}),
+        patch.object(validate, "engine_call", return_value={"ok": True}),
+        patch.object(synth.desktop, "status", return_value={}),
+        patch.object(synth.desktop, "find_instance", return_value=None),
+        patch.object(synth, "build", side_effect=fault_build),
+        patch.object(tmdl, "load_model", side_effect=fault_load),
+        patch.object(validate, "run_mirror", wraps=validate.run_mirror) as mirror_check,
+        patch.object(synth, "status", wraps=synth.status) as status_check,
+        patch.object(sys.modules[__name__], "_rows", wraps=_rows) as rows_check,
+        patch.object(sys.modules[__name__], "_offline_query_refusal", wraps=_offline_query_refusal) as query_check,
+        patch.object(sys.modules[__name__], "_check_unmarked_remove", side_effect=track_independent),
+    ):
+        exit_code = 0
+        try:
+            offline(fails)
+        except Exception:
+            traceback.print_exc()
+            exit_code = 1
+        for selected_fault, spy, name in (
+            ("missing-marker", mirror_check, "validate.run_mirror marker scenario"),
+            ("missing-table-column", rows_check, "_rows key checks"),
+            ("missing-response-field", status_check, "status checks"),
+            ("missing-response-field", query_check, "query checks"),
+        ):
+            if fault == selected_fault and spy.called:
+                dependents.append(name)
+        print(json.dumps({
+            "injected": injected,
+            "diagnostics": fails,
+            "dependents": dependents,
+            "independent_ran": independent_ran,
+            "env_restored": os.environ.get("PBZ_SYNTH_ROOT") == original_root,
+            "tmp_removed": bool(tmp_dirs) and all(not os.path.exists(path) for path in tmp_dirs),
+        }))
+    return exit_code
+
+
+def _check_unmarked_remove(ws, project, tmp, check):
+    with patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "unmarked")):
+        os.makedirs(os.path.join(synth.synth_project(ws, project).ws.root, "something"))
+        try:
+            synth.remove(ws, project)
+            check(False, "remove must refuse an unmarked folder")
+        except PbzError as exc:
+            check(exc.code == "UNSAFE", f"remove refusal: {exc.code}")
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
+    if not os.environ.get("PBZ_T11_3_WITNESS"):
+        _check_t11_3_witnesses(check)
     _check_provenance_deadline(check)
 
     # PKG-T2-03 (E10-1) source pin: Provenance.Run must account explicitly
@@ -78,84 +232,181 @@ def offline(fails: list) -> None:
     check("ProvenanceVerdict.Verdict" in prov_run,
           "engine (E10-1): Provenance.Run does not delegate to ProvenanceVerdict.Verdict")
 
+    def read_artifact(path):
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            check(False, f"cannot read generated artifact {path}: {exc}")
+            return None
+
+    def parse_artifact_json(source, name):
+        if source is not None:
+            try:
+                data = json.loads(source)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                return data
+            check(False, f"invalid generated artifact: {name}")
+        return None
+
+    previous_root = os.environ.get("PBZ_SYNTH_ROOT")
     tmp = tempfile.mkdtemp(prefix="pbzsynth-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
-    root = os.path.join(tmp, "ws")
-    test_parity.build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    real_texts = "\n".join(open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()
-                           for base in (project.model_dir, project.report_dir)
-                           for cur, _d, fs in os.walk(base) for f in fs)
-    res = synth.build(ws, project, rows=40, seed=3)
-    check(res["valid"] is True, f"synthetic TMDL is not TOM-valid: {res}")
-    check(set(res["tables_faked"]) == {"Sales", "Customer", "Orphan"}, f"faked tables: {res['tables_faked']}")
-    sp = synth.synth_project(ws, project)
-    sdef = os.path.join(sp.model_dir, "definition")
-    smodel = tmdl.load_model(sdef)
-    kinds = {t.name: sorted({k for _n, k, _e in t.partitions}) for t in smodel.tables.values()}
-    check(all(set(k) <= {"calculated", "calculationgroup"} for k in kinds.values()), f"non-calculated partition: {kinds}")
-    for c in smodel.tables["Sales"].columns.values():
-        if not c.calculated:
-            check(c.source_column == f"[{c.name}]", f"sourceColumn not rewritten: Sales[{c.name}] {c.source_column}")
-    mtags = {n.props.get("lineageTag", "").strip() for d in tmdl.load_model(os.path.join(project.mirror_model, "definition")).docs.values()
-             for n in d.nodes if n.props.get("lineageTag")}
-    stags = {n.props.get("lineageTag", "").strip() for d in smodel.docs.values() for n in d.nodes if n.props.get("lineageTag")}
-    check(stags and not (stags & mtags), "lineage tags were not regenerated")
-    mt = open(os.path.join(sdef, "model.tmdl"), encoding="utf-8").read()
-    m = re.search(r"(?m)^annotation PBZ_SYNTHETIC = (\w+)", mt)
-    tags = [t.node.props["lineageTag"].strip() for t in smodel.tables.values() if not t.private and t.node is not None]
-    check(m and m.group(1) == synth.marker_value(dpapi.load_key(ws.private), tags), "marker HMAC does not match")
-    check(not os.path.exists(os.path.join(sdef, "expressions.tmdl")), "shared M expressions kept")
-    check(json.load(open(os.path.join(sp.ws.root, ".pbz", "policy.json")))["synthetic"] is True, "synthetic policy missing")
-    # keys: fact customer keys come from the customer dimension, with deliberate orphans at the end
-    sales = open(os.path.join(sdef, "tables", "Sales.tmdl"), encoding="utf-8").read()
-    cust = open(os.path.join(sdef, "tables", "Customer.tmdl"), encoding="utf-8").read()
-    sales_cols = [c.name for c in smodel.tables["Sales"].columns.values() if not c.calculated]
-    cust_cols = [c.name for c in smodel.tables["Customer"].columns.values() if not c.calculated]
-    pk = {r[cust_cols.index("CustomerKey")] for r in _rows(cust, cust_cols)}
-    fk = [r[sales_cols.index("CustomerKey")] for r in _rows(sales, sales_cols)]
-    check(len(fk) == 40 and sum(v in pk for v in fk) == 38 and len(pk) == len(_rows(cust, cust_cols)),
-          f"key integrity: {sum(v in pk for v in fk)}/{len(fk)} match, {len(pk)} keys")
-    # literals and tokens the DAX compares a column with appear in its fake values
-    tok = re.search(r"Customer\[Name\] = \"(«[^»]+»)\"", open(os.path.join(project.mirror_model, "definition", "tables",
-                                                                    "Sales.tmdl"), encoding="utf-8").read())
-    check(tok and tok.group(1) in cust, "the token a measure filters on is missing from the fake data")
-    # nothing from the real files: their secrets never reach the synthetic copy
-    blob = "\n".join(open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()
-                     for cur, _d, fs in os.walk(sp.ws.root) for f in fs)
-    check(not any(s in blob for s in test_parity.SECRETS), "a real secret reached the synthetic copy")
-    check(any(s in real_texts for s in test_parity.SECRETS), "sanity: secrets exist in the real files")
-    # status / query refusals without Desktop
-    check(synth.status(ws, project)["built"] is True, "status")
-    _offline_query_refusal(ws, project, check)
-    # the marker can never be pushed into a real model
-    mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
-    mtext = open(mp, encoding="utf-8", newline="").read()
-    open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {m.group(1)}\n\nref table Sales", 1))
-    check(any(f["code"] == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
-    stage = os.path.join(tmp, "stage")
-    shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
-    smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
-    staged_text = open(smp, encoding="utf-8").read()
-    marker = f"\nannotation PBZ_SYNTHETIC = {m.group(1)}\n"
-    open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
-    check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
-    validate.report_author = lambda *a, **k: []
-    found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
-    check(any(f["code"] == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f["severity"] == "error" for f in found), "push stage misses the marker")
-    open(mp, "w", encoding="utf-8", newline="").write(mtext)
-    # remove: only a marked synthetic folder
-    check(synth.remove(ws, project)["result"] == "REMOVED" and not os.path.exists(sp.ws.root), "remove")
-    os.makedirs(os.path.join(sp.ws.root, "something"))
+    fixture_ready = False
     try:
-        synth.remove(ws, project)
-        check(False, "remove must refuse an unmarked folder")
-    except PbzError as e:
-        check(e.code == "UNSAFE", f"remove refusal: {e.code}")
-    shutil.rmtree(tmp, ignore_errors=True)
+        os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        real_texts = "\n".join(open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()
+                               for base in (project.model_dir, project.report_dir)
+                               for cur, _d, fs in os.walk(base) for f in fs)
+        check(any(s in real_texts for s in test_parity.SECRETS), "sanity: secrets exist in the real files")
+
+        fixture_ready = True
+        try:
+            res = synth.build(ws, project, rows=40, seed=3)
+        except PbzError as exc:
+            check(False, f"invalid build: {exc.code}: {exc}")
+            return
+        if not isinstance(res, dict) or "valid" not in res:
+            check(False, "build response field missing: valid")
+            return
+        check(res["valid"] is True, f"synthetic TMDL is not TOM-valid: {res}")
+        if res["valid"] is not True:
+            return
+        tables_faked = res.get("tables_faked")
+        if not isinstance(tables_faked, dict):
+            check(False, "build response field missing or invalid: tables_faked")
+        else:
+            check(set(tables_faked) == {"Sales", "Customer", "Orphan"}, f"faked tables: {tables_faked}")
+
+        sp = synth.synth_project(ws, project)
+        sdef = Path(sp.model_dir) / "definition"
+        mt = read_artifact(sdef / "model.tmdl")
+        if mt is None:
+            return
+        sales = read_artifact(sdef / "tables" / "Sales.tmdl")
+        cust = read_artifact(sdef / "tables" / "Customer.tmdl")
+        policy_text = read_artifact(Path(sp.ws.root) / ".pbz" / "policy.json")
+        info_text = read_artifact(Path(sp.ws.root) / ".pbz" / "synth.json")
+        try:
+            smodel = tmdl.load_model(str(sdef))
+        except (OSError, UnicodeError) as exc:
+            check(False, f"cannot load generated artifacts: {exc}")
+            return
+        kinds = {t.name: sorted({k for _n, k, _e in t.partitions}) for t in smodel.tables.values()}
+        check(all(set(k) <= {"calculated", "calculationgroup"} for k in kinds.values()), f"non-calculated partition: {kinds}")
+        for table_name in ("Sales", "Customer", "Orphan"):
+            if table_name not in smodel.tables:
+                check(False, f"missing table: {table_name}")
+        sales_table = smodel.tables.get("Sales")
+        if sales_table is not None:
+            for c in sales_table.columns.values():
+                if not c.calculated:
+                    check(c.source_column == f"[{c.name}]", f"sourceColumn not rewritten: Sales[{c.name}] {c.source_column}")
+        mtags = {n.props.get("lineageTag", "").strip() for d in tmdl.load_model(os.path.join(project.mirror_model, "definition")).docs.values()
+                 for n in d.nodes if n.props.get("lineageTag")}
+        stags = {n.props.get("lineageTag", "").strip() for d in smodel.docs.values() for n in d.nodes if n.props.get("lineageTag")}
+        check(stags and not (stags & mtags), "lineage tags were not regenerated")
+        marker_match = re.search(r"(?m)^annotation PBZ_SYNTHETIC = (\w+)", mt)
+        marker_ok = False
+        if marker_match is None:
+            check(False, "generated model.tmdl is missing the synthetic marker")
+        else:
+            tagged_tables = [t for t in smodel.tables.values() if not t.private and t.node is not None]
+            tags = [t.node.props.get("lineageTag", "").strip() for t in tagged_tables]
+            marker_ok = all(tags) and marker_match.group(1) == synth.marker_value(dpapi.load_key(ws.private), tags)
+            check(marker_ok, "marker HMAC does not match")
+
+        check(not (sdef / "expressions.tmdl").exists(), "shared M expressions kept")
+        policy = parse_artifact_json(policy_text, "policy.json")
+        info = parse_artifact_json(info_text, "synth.json")
+        policy_ok = policy is not None and policy.get("synthetic") is True
+        if policy is not None:
+            check(policy_ok, "synthetic policy missing")
+
+        # Keys depend on both generated tables and their non-calculated CustomerKey columns.
+        key_columns = {}
+        for table_name in ("Sales", "Customer"):
+            table = smodel.tables.get(table_name)
+            if table is not None:
+                cols = [c.name for c in table.columns.values() if not c.calculated]
+                if "CustomerKey" in cols:
+                    key_columns[table_name] = cols
+                else:
+                    check(False, f"missing column: {table_name}[CustomerKey]")
+        if len(key_columns) == 2 and sales is not None and cust is not None:
+            if "DATATABLE(" not in sales or "DATATABLE(" not in cust:
+                check(False, "generated table is missing DATATABLE rows")
+            else:
+                sales_cols = key_columns["Sales"]
+                cust_cols = key_columns["Customer"]
+                sales_rows = _rows(sales, sales_cols)
+                cust_rows = _rows(cust, cust_cols)
+                if any(len(row) != len(sales_cols) for row in sales_rows) or any(
+                        len(row) != len(cust_cols) for row in cust_rows):
+                    check(False, "generated DATATABLE row does not match its columns")
+                else:
+                    pk = {r[cust_cols.index("CustomerKey")] for r in cust_rows}
+                    fk = [r[sales_cols.index("CustomerKey")] for r in sales_rows]
+                    check(len(fk) == 40 and sum(v in pk for v in fk) == 38 and len(pk) == len(cust_rows),
+                          f"key integrity: {sum(v in pk for v in fk)}/{len(fk)} match, {len(pk)} keys")
+        if cust is not None:
+            # Literals and tokens the DAX compares a column with appear in its fake values.
+            mirror_sales = Path(project.mirror_model) / "definition" / "tables" / "Sales.tmdl"
+            tok = re.search(r'Customer\[Name\] = "(«[^»]+»)"', mirror_sales.read_text(encoding="utf-8"))
+            check(tok and tok.group(1) in cust, "the token a measure filters on is missing from the fake data")
+        # nothing from the real files: their secrets never reach the synthetic copy
+        blob = "\n".join(open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()
+                         for cur, _d, fs in os.walk(sp.ws.root) for f in fs)
+        check(not any(s in blob for s in test_parity.SECRETS), "a real secret reached the synthetic copy")
+        if isinstance(tables_faked, dict) and policy_ok and info is not None:
+            status = synth.status(ws, project)
+            if not isinstance(status, dict) or "built" not in status:
+                check(False, "status response field missing: built")
+            else:
+                check(status["built"] is True, "status")
+                if status["built"] is True:
+                    _offline_query_refusal(ws, project, check)
+
+        if marker_match is not None:
+            # the marker can never be pushed into a real model
+            mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
+            mtext = open(mp, encoding="utf-8", newline="").read()
+            open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {marker_match.group(1)}\n\nref table Sales", 1))
+            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
+            stage = os.path.join(tmp, "stage")
+            shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
+            smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
+            staged_text = open(smp, encoding="utf-8").read()
+            marker = f"\nannotation PBZ_SYNTHETIC = {marker_match.group(1)}\n"
+            open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
+            check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
+            with patch.object(validate, "report_author", return_value=[]):
+                found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
+            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f.get("severity") == "error" for f in found), "push stage misses the marker")
+            open(mp, "w", encoding="utf-8", newline="").write(mtext)
+
+        if marker_ok and policy_ok and info is not None:
+            removed = synth.remove(ws, project)
+            if not isinstance(removed, dict) or "result" not in removed:
+                check(False, "remove response field missing: result")
+            else:
+                check(removed["result"] == "REMOVED" and not os.path.exists(sp.ws.root), "remove")
+    finally:
+        try:
+            if fixture_ready:
+                _check_unmarked_remove(ws, project, tmp, check)
+        finally:
+            if previous_root is None:
+                os.environ.pop("PBZ_SYNTH_ROOT", None)
+            else:
+                os.environ["PBZ_SYNTH_ROOT"] = previous_root
+            shutil.rmtree(tmp)
 
 
 def _kill(path_fragment: str) -> None:
@@ -1553,6 +1804,9 @@ def require_live() -> None:
 
 
 def main() -> int:
+    for arg in sys.argv[1:]:
+        if arg.startswith("--t11-3-fault="):
+            return _run_t11_3_fault(arg.split("=", 1)[1])
     if "--provenance" in sys.argv:
         return provenance_fixtures()
     if "--live" in sys.argv:

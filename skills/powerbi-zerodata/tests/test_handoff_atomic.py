@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,9 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
+from test_repair_props_atomic import (  # noqa: E402
+    _OpenSpy, _assert_snapshot, _assert_t22_6_write_forwarding, _snapshot,
+)
 from pbz import common, handoff, mirror  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -42,7 +46,72 @@ def handoff_problems(root):
             if "OUTSIDE" in path.read_text(encoding="utf-8")]
 
 
+class HandoffAtomicT22_4Tests(unittest.TestCase):
+    def _assert_t22_4_detection(self, target, mutation, operation, run_target, mutate, call):
+        fired = []
+        invocations = 0
+        real = getattr(*operation)
+
+        def sabotaged(ws, *args, **kwargs):
+            nonlocal invocations
+            invocations += 1
+            selected = invocations == call
+            try:
+                return real(ws, *args, **kwargs)
+            finally:
+                if selected:
+                    fired.append(mutate(ws, *args, **kwargs))
+
+        failure = None
+        with patch.object(*operation, sabotaged):
+            try:
+                run_target()
+            except AssertionError as exc:
+                failure = exc
+
+        self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
+        self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
+        # An unrelated assertion failure does not detect this mutation.
+        self.assertRegex(str(failure), f"T22-4 {mutation}")
+
+    @patch.dict(os.environ, {"PBZ_TEST_HARNESS": "1", "PBZ_FAKE_DPAPI": "1"})
+    def test_t22_4_handoff_assertions_detect_mutations(self):
+        for target, entry, call, io_fixture in (
+            ("test_bad_state_and_log_refuse_before_write", "build", 1, "state"),
+            ("test_bad_state_and_log_refuse_before_write", "build", 2, "log"),
+            ("test_mid_commit_restores", "build", 1, "log"),
+            ("test_accept_failure_keeps_cursor", "accept_generated", 1, "state"),
+        ):
+            for mutation in ("private snapshot", "I/O spy"):
+                with self.subTest(target=target, call=call, mutation=mutation):
+                    case = HandoffAtomicTests(target)
+                    try:
+                        case.setUp()
+                        def mutate(ws, *args, **kwargs):
+                            if mutation == "private snapshot":
+                                path = Path(ws.private, "t22_4-extra")
+                                with path.open("xb") as handle:
+                                    handle.write(b"synthetic")
+                                return path.read_bytes() == b"synthetic"
+                            path = getattr(case, io_fixture)
+                            with open(path, "r+b") as handle:
+                                before = handle.read()
+                                handle.seek(0)
+                                written = handle.write(before)
+                            return (bool(before) and written == len(before)
+                                    and Path(path).read_bytes() == before)
+
+                        self._assert_t22_4_detection(
+                            target, mutation, (handoff, entry), getattr(case, target), mutate, call)
+                    finally:
+                        case.doCleanups()
+
+
 class HandoffAtomicTests(unittest.TestCase):
+    def test_t22_6_handoff_write_stub_forwards_kwargs(self):
+        _assert_t22_6_write_forwarding(
+            self, handoff, "build", self.test_mid_commit_restores)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -66,15 +135,22 @@ class HandoffAtomicTests(unittest.TestCase):
         with open(self.state, "w", encoding="utf-8") as f:
             f.write("{")
         before = _files(self.ws.mirror)
-        with self.assertRaises(PbzError) as caught:
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "REFUSED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertEqual(_files(self.ws.mirror), before)
         os.remove(self.state)
         self._log("not-json")
-        with self.assertRaises(PbzError) as caught:
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "REFUSED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertFalse(os.path.exists(os.path.join(self.ws.mirror, "HANDOFF.md")))
 
     def test_mid_commit_restores(self):
@@ -88,18 +164,20 @@ class HandoffAtomicTests(unittest.TestCase):
         real = common.write_text
         calls = {"attempted": [], "completed": [], "failed": []}
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
+        def boom(path, *args, **kwargs):
             calls["attempted"].append(path)
             if len(calls["attempted"]) > 1:
                 calls["failed"].append(path)
                 raise OSError("mid")
-            result = real(path, text, bom, root=root)
+            result = real(path, *args, **kwargs)
             with open(path, "rb") as f:
                 calls["completed"].append((path, f.read()))
             return result
 
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
         with patch("pbz.evidence.mirror_rev", return_value="m"), patch("pbz.evidence.real_rev", return_value="r"), \
-                patch("pbz.common.write_text", boom):
+                patch("pbz.common.write_text", boom), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "FAILED")
@@ -109,6 +187,14 @@ class HandoffAtomicTests(unittest.TestCase):
                          calls["attempted"][:1],
                          "the first write did not complete first")
         completed_path, completed_bytes = calls["completed"][0]
+        # The first packet write creates its parent. Rollback removes the packet
+        # but leaves the directory. Any files or subdirectories still fail the snapshot.
+        _assert_snapshot(self, snapshot, *roots,
+                         allowed_additions={Path(self.ws.mirror, "handoffs"): stat.S_IFDIR})
+        atomic_dirs = [os.path.dirname(completed_path)]
+        if Path(completed_path) in snapshot:
+            atomic_dirs.append(os.path.dirname(completed_path))
+        spy.assert_writes(self, *atomic_dirs)
         completed_rel = os.path.relpath(completed_path, self.ws.root).replace("\\", "/")
         self.assertTrue(
             completed_rel in eligible
@@ -137,10 +223,14 @@ class HandoffAtomicTests(unittest.TestCase):
         raw = json.dumps(cursor)
         with open(self.state, "w", encoding="utf-8") as f:
             f.write(raw)
-        with patch("pbz.common.write_text", side_effect=OSError("accept")):
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
+        with patch("pbz.common.write_text", side_effect=OSError("accept")), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 handoff.accept_generated(self.ws, self.project, "m", "r")
         self.assertEqual(caught.exception.code, "FAILED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertEqual(open(self.state, encoding="utf-8").read(), raw)
 
     def test_non_string_accepted_cursor_refused_byte_identical(self):

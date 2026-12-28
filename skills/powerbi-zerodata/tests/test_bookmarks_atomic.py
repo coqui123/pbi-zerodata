@@ -232,12 +232,53 @@ class BookmarkAtomicTests(unittest.TestCase):
 
     def test_files_match_touched_paths(self):
         ws, project = self._project()
+        before = _bytes(ws.mirror)
         out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
+        after = _bytes(ws.mirror)
+        changed = {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+        files = [os.path.normpath(rel) for rel in out["files"]]
         self.assertEqual(len(out["files"]), 2)
-        for rel in out["files"]:
-            self.assertTrue(os.path.isfile(os.path.join(ws.mirror, *rel.split("/"))))
+        for rel in files:
+            self.assertTrue(os.path.isfile(os.path.join(ws.mirror, rel)))
+        self.assertEqual(len(set(files)), len(files))
+        self.assertEqual(set(files), changed)
+
+    def test_add_suppresses_data_capture(self):
+        ws, project = self._project()
+        out = bookmarks.add(ws, project, "Shown", "Page", hide=["v1"])
         text = Path(os.path.join(project.mirror_report, "definition", "bookmarks", out["name"] + ".bookmark.json")).read_text(encoding="utf-8")
         self.assertIn('"suppressData": true', text)
+
+
+class BookmarkTouchedPathsWitness(unittest.TestCase):
+    def test_t18_3_target_rejects_inexact_touched_paths(self):
+        real_add = bookmarks.add
+
+        for replacement in ("duplicate", "unrelated"):
+            with self.subTest(replacement=replacement):
+                injected = []
+
+                def add_with_inexact_files(ws, project, *args, **kwargs):
+                    out = real_add(ws, project, *args, **kwargs)
+                    bookmark, metadata = out["files"]
+                    pages = Path(project.mirror_report, "definition", "pages", "pages.json")
+                    other = bookmark if replacement == "duplicate" else pages.relative_to(ws.mirror).as_posix()
+                    injected.append((other, metadata, Path(ws.mirror, other).is_file()))
+                    return dict(out, files=[bookmark, other])
+
+                target = BookmarkAtomicTests("test_files_match_touched_paths")
+                result = unittest.TestResult()
+                with patch.object(bookmarks, "add", side_effect=add_with_inexact_files) as sabotaged:
+                    target.run(result)
+
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.skipped, [])
+                sabotaged.assert_called_once()
+                self.assertEqual(len(injected), 1, "sabotage did not return a replacement")
+                other, metadata, exists = injected[0]
+                self.assertNotEqual(other, metadata)
+                self.assertTrue(exists, "replacement path did not exist during the target test")
+                self.assertEqual(len(result.failures), 1, "target accepted inexact touched paths")
 
 
 class BookmarkResolutionTests(unittest.TestCase):

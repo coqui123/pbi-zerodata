@@ -209,6 +209,166 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertIn(result.get("result"), ("DRY_RUN_OK", "CONFLICT", "INVALID", "NOTHING_TO_PUSH"))
         self.assertGreaterEqual(validated["n"], 1)
 
+    def _write_exact_baseline(self, files):
+        manifest_files = {}
+        for rel, content in files.items():
+            digest = hashlib.sha256(content).hexdigest()
+            manifest_files[rel] = {"real": digest, "mirror": digest}
+            for root in (self.ws.root, self.ws.mirror, mirror.base_dir(self.ws, self.project)):
+                path = Path(root) / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+        mirror.save_manifest(self.ws, self.project, {
+            "version": 1, "project": "X", "files": manifest_files,
+        })
+
+    def _assert_stage_files(self, stage, expected):
+        root = Path(stage)
+        self.assertEqual({path.relative_to(root).as_posix(): path.read_bytes()
+                          for path in root.rglob("*") if path.is_file()}, expected)
+        return []
+
+    def test_addition_only_stages_and_creates_extra_table(self):
+        model = b"model Model\n\tculture: en-US\n"
+        extra = b"table Extra\n"
+        extra_rel = "X.SemanticModel/definition/extra.tmdl"
+        self._write_exact_baseline({self.rel: model})
+        (Path(self.ws.mirror) / extra_rel).write_bytes(extra)
+        real_extra = Path(self.ws.root) / extra_rel
+        manifest = Path(mirror.manifest_path(self.ws, self.project))
+        manifest_before = manifest.read_bytes()
+        pbip_before = Path(self.project.pbip).read_bytes()
+
+        changes = mirror.diff(self.ws, self.project, patch=True)
+        self.assertEqual(changes["added"], [extra_rel])
+        self.assertEqual(changes["changed"], [])
+        self.assertEqual(changes["deleted"], [])
+
+        def validate_stage(ws, project, stage, tm):
+            return self._assert_stage_files(stage, {self.rel: model, extra_rel: extra, "X.pbip": pbip_before})
+
+        with patch.object(validate, "run_stage", side_effect=validate_stage) as validator, \
+                patch.object(mirror.desktop, "find_instance", return_value=None):
+            dry = mirror._push(self.ws, self.project, dry_run=True)
+            validator.assert_called_once()
+            self.assertEqual(dry["result"], "DRY_RUN_OK")
+            self.assertEqual(dry["objects"], ["+ table Extra"])
+            self.assertFalse(os.path.lexists(real_extra))
+            self.assertEqual(Path(self.real).read_bytes(), model)
+            self.assertEqual(Path(self.project.pbip).read_bytes(), pbip_before)
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+
+            pushed = mirror._push(self.ws, self.project)
+        self.assertEqual(validator.call_count, 2)
+        self.assertEqual(pushed["result"], "PUSHED")
+        self.assertEqual(real_extra.read_bytes(), extra)
+
+    def test_deletion_only_stages_and_removes_extra_table(self):
+        model = b"model Model\n\tculture: en-US\n"
+        extra = b"table Extra\n"
+        extra_rel = "X.SemanticModel/definition/tables/Extra.tmdl"
+        self._write_exact_baseline({self.rel: model, extra_rel: extra})
+        (Path(self.ws.mirror) / extra_rel).unlink()
+        real_extra = Path(self.ws.root) / extra_rel
+        manifest = Path(mirror.manifest_path(self.ws, self.project))
+        manifest_before = manifest.read_bytes()
+        pbip_before = Path(self.project.pbip).read_bytes()
+
+        changes = mirror.diff(self.ws, self.project, patch=True)
+        self.assertEqual(changes["deleted"], [extra_rel])
+        self.assertEqual(changes["changed"], [])
+        self.assertEqual(changes["added"], [])
+
+        def validate_stage(ws, project, stage, tm):
+            self.assertFalse(os.path.lexists(Path(stage) / extra_rel))
+            return self._assert_stage_files(stage, {self.rel: model, "X.pbip": pbip_before})
+
+        with patch.object(validate, "run_stage", side_effect=validate_stage) as validator, \
+                patch.object(mirror.desktop, "find_instance", return_value=None):
+            dry = mirror._push(self.ws, self.project, dry_run=True)
+            validator.assert_called_once()
+            self.assertEqual(dry["result"], "DRY_RUN_OK")
+            self.assertEqual(real_extra.read_bytes(), extra)
+            self.assertEqual(Path(self.real).read_bytes(), model)
+            self.assertEqual(Path(self.project.pbip).read_bytes(), pbip_before)
+            self.assertEqual(manifest.read_bytes(), manifest_before)
+
+            pushed = mirror._push(self.ws, self.project)
+        self.assertEqual(validator.call_count, 2)
+        self.assertEqual(pushed["result"], "PUSHED")
+        self.assertFalse(os.path.lexists(real_extra))
+
+    def test_t25_4_independent_addition_and_deletion_detect_sabotage(self):
+        legacy = "test_deleted_and_added_are_not_refused"
+        mutations = ("CONFLICT", "NOTHING_TO_PUSH", "wrong staged set")
+        push = mirror._push
+
+        def run_target(name, mutation=None):
+            delivered = []
+            validated = []
+
+            def push_with_mutation(ws, project, *args, **kwargs):
+                validator = validate.run_stage
+                calls_before = len(validated)
+
+                def inspect_stage(stage_ws, stage_project, stage, tm):
+                    real = mirror._staged_inventory(ws.root, project)
+                    staged = mirror._staged_inventory(stage, project)
+                    added = staged.keys() - real.keys()
+                    deleted = real.keys() - staged.keys()
+                    validated.append((bool(added), bool(deleted)))
+                    if mutation == "wrong staged set" and (added or deleted):
+                        for rel in added:
+                            (Path(stage) / rel).unlink()
+                        for rel in deleted:
+                            path = Path(stage) / rel
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_bytes((Path(ws.root) / rel).read_bytes())
+                        delivered.append(mutation)
+                    return validator(stage_ws, stage_project, stage, tm)
+
+                with patch.object(validate, "run_stage", inspect_stage):
+                    result = push(ws, project, *args, **kwargs)
+                if (mutation in ("CONFLICT", "NOTHING_TO_PUSH")
+                        and len(validated) > calls_before and result.get("result") == "DRY_RUN_OK"):
+                    delivered.append(mutation)
+                    return {**result, "result": mutation}
+                return result
+
+            result = unittest.TestResult()
+            with patch.object(mirror, "_push", push_with_mutation), \
+                    patch.multiple(guard, _ROOT={}, _SYN={}, _POL={}):
+                type(self)(name).run(result)
+            details = result.failures + result.errors + result.skipped
+            self.assertEqual(result.testsRun, 1, name)
+            self.assertFalse(result.errors or result.skipped, (name, mutation, details))
+            self.assertTrue(validated, (name, mutation, "validation did not run"))
+            if mutation is not None:
+                self.assertIn(mutation, delivered, (name, "mutation did not reach the target"))
+            return result, validated
+
+        for mutation in (None, *mutations):
+            result, _ = run_target(legacy, mutation)
+            self.assertTrue(result.wasSuccessful(), (legacy, mutation, result.failures))
+
+        diagnostic = f"{legacy} accepts CONFLICT, NOTHING_TO_PUSH, and the wrong staged set"
+        names = unittest.defaultTestLoader.getTestCaseNames(type(self))
+        for pattern, expected in (("addition_only", (True, False)), ("deletion_only", (False, True))):
+            with self.subTest(pattern=pattern):
+                targets = [name for name in names
+                           if pattern in name and "t25_4" not in name and name != legacy]
+                self.assertTrue(targets, f"no independent {pattern} targets found; {diagnostic}")
+                for name in targets:
+                    with self.subTest(target=name):
+                        clean, validated = run_target(name)
+                        self.assertTrue(clean.wasSuccessful(), clean.failures)
+                        self.assertEqual(set(validated), {expected}, name)
+                        for mutation in mutations:
+                            with self.subTest(mutation=mutation):
+                                result, validated = run_target(name, mutation)
+                                self.assertEqual(set(validated), {expected}, name)
+                                self.assertTrue(result.failures, f"{name} accepts {mutation}")
+
     def test_post_validation_delete_is_conflict(self):
         text = "table T\n"
         with open(self.mirror_file, "w", encoding="utf-8") as handle:

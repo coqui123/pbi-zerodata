@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import ast
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -352,6 +355,103 @@ class TokenizeBoundaryTests(unittest.TestCase):
                 self.assertTrue(_tokenize_boundary_problems({"mirror.py": source}))
 
 
+
+def register_junction_cleanup(case, junction, held=None):
+    def cleanup():
+        # Once restored, the original directory must survive repeated cleanup.
+        if held is not None and not os.path.lexists(held):
+            return
+        try:
+            os.rmdir(junction)
+        except FileNotFoundError:
+            pass
+        if held is not None:
+            os.rename(held, junction)
+
+    case.addCleanup(cleanup)
+
+
+def assert_t27_2_junction_cleanup(
+    witness, method_name, operation, *, replaces_directory=False, rebase_probe=False,
+    before_rebase_pull=False,
+):
+    target_test = type(witness)(method_name)
+    operation_owner = target_test if before_rebase_pull else mirror
+    original_operation = getattr(operation_owner, operation)
+    original_cleanup = tempfile.TemporaryDirectory.cleanup
+    original_open = open
+    created = []
+    at_destruction = []
+    failure_message = "T27-2 injected failure after junction creation"
+
+    def directory_identity(path):
+        if not path.exists():
+            return None
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    def make_directory(command, *, capture_output):
+        *prefix, link_name, target_name = command
+        witness.assertEqual(prefix, ["cmd", "/c", "mklink", "/J"])
+        link, target = Path(link_name), Path(target_name)
+        held = link.with_name(link.name + ".held")
+        original_identity = directory_identity(held)
+        witness.assertEqual(original_identity is not None, replaces_directory)
+        canary = next(target.iterdir(), target / "CANARY-T27-2.bin")
+        if not canary.exists():
+            canary.write_bytes(b"CANARY-T27-2")
+        link.mkdir()
+        witness.assertEqual(list(link.iterdir()), [])
+        created.append((link, held, canary, original_identity, canary.read_bytes()))
+        return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+    def open_rebase_probe(path, *args, **kwargs):
+        # Preserve the target test's canary probe while leaving the stand-in empty.
+        if rebase_probe and created:
+            link, _, canary, _, _ = created[0]
+            if path == os.fspath(link / canary.name):
+                path = canary
+        return original_open(path, *args, **kwargs)
+
+    def fail_after_creation(*args, **kwargs):
+        if not created:
+            return original_operation(*args, **kwargs)
+        raise AssertionError(failure_message)
+
+    def snapshot_then_cleanup(directory):
+        try:
+            if directory is getattr(target_test, "tmp", None) and created:
+                link, held, canary, _, _ = created[0]
+                at_destruction.append({
+                    "junction path exists": os.path.lexists(link),
+                    "original directory identity": directory_identity(link),
+                    ".held exists": os.path.lexists(held),
+                    "target canary": canary.read_bytes() if canary.exists() else None,
+                })
+        finally:
+            original_cleanup(directory)
+
+    with (
+        patch("subprocess.run", side_effect=make_directory),
+        patch("builtins.open", side_effect=open_rebase_probe),
+        patch.object(operation_owner, operation, side_effect=fail_after_creation),
+        patch.object(tempfile.TemporaryDirectory, "cleanup", snapshot_then_cleanup),
+    ):
+        result = target_test.run()
+
+    witness.assertEqual(len(created), 1, result.errors + result.failures + result.skipped)
+    witness.assertEqual(result.errors + result.skipped, [])
+    witness.assertEqual(len(result.failures), 1, result.failures)
+    witness.assertIn(f"AssertionError: {failure_message}", result.failures[0][1])
+    _, _, _, original_identity, canary_contents = created[0]
+    witness.assertEqual(at_destruction, [{
+        "junction path exists": replaces_directory,
+        "original directory identity": original_identity,
+        ".held exists": False,
+        "target canary": canary_contents,
+    }])
+
+
 class PullRefusalTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -609,6 +709,24 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
         self._assert_refusal_unchanged(before)
 
+    def test_t27_2_parent_junction_cleanup_on_pull_failure(self):
+        assert_t27_2_junction_cleanup(
+            self, "test_parent_junction_under_mirror_refuses_publish", "pull",
+            replaces_directory=True,
+        )
+
+    def test_t27_2_rebase_junction_cleanup_on_pull_failure(self):
+        method = "test_rebase_input_under_junction_is_refused_before_read"
+        with self.subTest(window="during pull"):
+            assert_t27_2_junction_cleanup(
+                self, method, "pull", replaces_directory=True, rebase_probe=True,
+            )
+        with self.subTest(window="before pull"):
+            assert_t27_2_junction_cleanup(
+                self, method, "_refusal_snapshot",
+                replaces_directory=True, rebase_probe=True, before_rebase_pull=True,
+            )
+
     def test_parent_junction_under_mirror_refuses_publish(self):
         import subprocess
         outside = os.path.join(self.tmp.name, "pull-outside")
@@ -627,6 +745,7 @@ class PullRefusalTests(unittest.TestCase):
         if made.returncode != 0:
             os.rename(held, definition)
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, definition, held)
         before_m = file_map(self.ws.mirror)
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
@@ -641,9 +760,6 @@ class PullRefusalTests(unittest.TestCase):
         self.assertTrue(no_tmp(outside))
         self.assertTrue(no_tmp(self.ws.mirror))
         self._assert_refusal_unchanged(before)
-        # cleanup junction so TemporaryDirectory can remove the tree
-        os.rmdir(definition)
-        os.rename(held, definition)
 
     def test_stale_symlink_delete_preflight_keeps_maps(self):
         files = mirror.project_files(self.project)
@@ -713,6 +829,7 @@ class PullRefusalTests(unittest.TestCase):
         if made.returncode != 0:
             os.rename(held, parent)
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, parent, held)
         external_opens = []
         external_reads = []
         real_open = open
@@ -748,24 +865,20 @@ class PullRefusalTests(unittest.TestCase):
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_out = file_map(outside)
         before = self._refusal_snapshot()
-        try:
-            with patch("builtins.open", watch):
-                with self.assertRaises(common.PbzError) as caught:
-                    mirror.pull(self.ws, self.project, rebase=True)
-            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-            self.assertEqual(external_opens, [])
-            self.assertEqual(external_reads, [])
-            self.assertNotIn("CANARY-REBASE", str(caught.exception))
-            self.assertEqual(file_map(self.ws.mirror), before_m)
-            self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
-            self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
-            self.assertEqual(file_map(outside), before_out)
-            self.assertTrue(no_tmp(self.ws.mirror))
-            self.assertTrue(no_tmp(outside))
-            self._assert_refusal_unchanged(before)
-        finally:
-            os.rmdir(parent)
-            os.rename(held, parent)
+        with patch("builtins.open", watch):
+            with self.assertRaises(common.PbzError) as caught:
+                mirror.pull(self.ws, self.project, rebase=True)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(external_opens, [])
+        self.assertEqual(external_reads, [])
+        self.assertNotIn("CANARY-REBASE", str(caught.exception))
+        self.assertEqual(file_map(self.ws.mirror), before_m)
+        self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
+        self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
+        self.assertEqual(file_map(outside), before_out)
+        self.assertTrue(no_tmp(self.ws.mirror))
+        self.assertTrue(no_tmp(outside))
+        self._assert_refusal_unchanged(before)
 
     def test_aliased_source_report_root_is_refused(self):
         import subprocess
