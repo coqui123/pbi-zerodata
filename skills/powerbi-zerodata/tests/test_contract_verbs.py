@@ -570,24 +570,54 @@ def _decode_cs_string(raw: str) -> str:
 def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
     enum = set(doc["$defs"]["verb"]["enum"])
     consts = set()
-
-    def walk(node):
-        if isinstance(node, dict):
-            verb = node.get("verb")
+    referenced = set()
+    for entry in doc.get("oneOf", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("$ref"), str):
+            continue
+        ref = entry["$ref"]
+        if not ref.startswith("#"):
+            continue
+        import re as _re2
+        if _re2.search(r"%(?![0-9A-Fa-f]{2})", ref):
+            continue
+        from urllib.parse import unquote
+        try:
+            pointer = unquote(ref[1:], errors="strict")
+        except UnicodeDecodeError:
+            continue
+        parts = pointer.split("/")
+        if len(parts) != 3 or parts[0] != "" or parts[1] != "$defs":
+            continue
+        import re as _re
+        if _re.search(r"~(?![01])", parts[2]):
+            continue
+        referenced.add(parts[2].replace("~1", "/").replace("~0", "~"))
+    for name, branch in doc.get("$defs", {}).items():
+        if name not in referenced:
+            continue
+        if isinstance(branch, dict):
+            verb = branch.get("properties", {}).get("verb", {})
             if isinstance(verb, dict) and isinstance(verb.get("const"), str):
                 consts.add(verb["const"])
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(doc)
     return enum, consts
 
 
 def headings(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.startswith("### ")]
+
+def heading_verbs(text: str) -> set[str]:
+    """Verbs among the leading backtick tokens of a ### heading."""
+    import re
+    verbs = set()
+    for line in headings(text):
+        rest = line[4:].lstrip()
+        while rest.startswith("`"):
+            match = re.match(r"`([^`]+)`\s*(?:/\s*)?", rest)
+            if not match:
+                break
+            verbs.add(match.group(1))
+            rest = rest[match.end():].lstrip()
+    return verbs
 
 
 def _contract_problems(program, schema, contract):
@@ -605,7 +635,7 @@ def _contract_problems(program, schema, contract):
     for verb in dispatch:
         if verb not in enum or verb not in consts:
             missing.append(f"schema:{verb}")
-        if not any(f"`{verb}`" in line for line in headings(contract)):
+        if verb not in heading_verbs(contract):
             missing.append(f"contract:{verb}")
     return missing
 
@@ -673,9 +703,12 @@ class ContractVerbTests(unittest.TestCase):
                          {"ok": False, "verb": "check", "class": "ENGINE_UNAVAILABLE"})
 
     def test_every_dispatch_verb_is_in_the_schema_and_the_contract(self):
-        program = open(os.path.join(ENGINE, "Program.cs"), encoding="utf-8").read()
-        schema = json.load(open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8"))
-        contract = open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8").read()
+        with open(os.path.join(ENGINE, "Program.cs"), encoding="utf-8") as handle:
+            program = handle.read()
+        with open(os.path.join(ENGINE, "contract.schema.json"), encoding="utf-8") as handle:
+            schema = json.load(handle)
+        with open(os.path.join(ENGINE, "CONTRACT.md"), encoding="utf-8") as handle:
+            contract = handle.read()
         self.assertEqual(_contract_problems(program, schema, contract), [])
         dispatch = dispatch_verbs(program)
         self.assertTrue(dispatch)
@@ -1556,6 +1589,64 @@ class E18_5ContractConsolidationTests(unittest.TestCase):
             ' and clarifications"',
             "implementation clarifications that callers must know",
         ], "contract tail pointer")
+
+
+
+class OracleDecoyProbeTests(unittest.TestCase):
+    """T39-15 red probe: decoy verb consts and heading mentions earn no credit."""
+
+    def test_decoy_const_and_heading_mention_are_not_credited(self):
+        schema = {"$defs": {"verb": {"enum": ["probe", "health", "synth-query", "deps", "check"]},
+                            "unrelated": {"properties": {"other": {"properties": {"verb": {"const": "check"}}}}}}}
+        contract = "### `probe`\n### `health`\n### `synth-query`\n### `deps`\n### Notes about `check` later\n"
+        program = (
+            "static JsonObject Dispatch(string verb) => verb switch {"
+            ' "probe" => P(), "health" => H(), "synth-query" => S(),'
+            ' "deps" => D(), "check" => C(), _ => throw new Exception() };'
+            " static readonly JsonSerializerOptions Out = new();")
+        problems = _contract_problems(program, schema, contract)
+        self.assertIn("schema:check", problems)
+        self.assertIn("contract:check", problems)
+        unreferenced = {"$defs": {"verb": {"enum": ["check"]},
+                                  "decoy": {"properties": {"verb": {"const": "check"}}}},
+                        "oneOf": [{"$ref": "#/$defs/verb"}]}
+        self.assertEqual(schema_verbs(unreferenced), ({"check"}, set()))
+        wrong_path = {"$defs": {"verb": {"enum": ["check"]},
+                                "decoy": {"properties": {"verb": {"const": "check"}}}},
+                      "oneOf": [{"$ref": "#/properties/decoy"}]}
+        self.assertEqual(schema_verbs(wrong_path), ({"check"}, set()))
+        nested = {"$defs": {"verb": {"enum": ["check"]},
+                            "foo/bar": {"properties": {"verb": {"const": "check"}}}},
+                  "oneOf": [{"$ref": "#/$defs/foo/bar"}]}
+        self.assertEqual(schema_verbs(nested), ({"check"}, set()))
+        escaped = {"$defs": {"verb": {"enum": ["check"]},
+                             "foo/bar": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#/$defs/foo~1bar"}]}
+        self.assertEqual(schema_verbs(escaped), ({"check"}, {"check"}))
+        percent = {"$defs": {"verb": {"enum": ["check"]},
+                             "foo%2Fbar": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#/$defs/foo%2Fbar"}]}
+        self.assertEqual(schema_verbs(percent), ({"check"}, set()))
+        encoded = {"$defs": {"verb": {"enum": ["check"]},
+                             "check": {"properties": {"verb": {"const": "check"}}}},
+                   "oneOf": [{"$ref": "#%2F$defs%2Fcheck"}]}
+        self.assertEqual(schema_verbs(encoded), ({"check"}, {"check"}))
+        nonpointer = {"$defs": {"verb": {"enum": ["check"]},
+                                "check": {"properties": {"verb": {"const": "check"}}}},
+                      "oneOf": [{"$ref": "#decoy/$defs/check"}]}
+        self.assertEqual(schema_verbs(nonpointer), ({"check"}, set()))
+        malformed = {"$defs": {"verb": {"enum": ["check"]},
+                               "foo~2bar": {"properties": {"verb": {"const": "check"}}}},
+                     "oneOf": [{"$ref": "#/$defs/foo~2bar"}]}
+        self.assertEqual(schema_verbs(malformed), ({"check"}, set()))
+        bad_percent = {"$defs": {"verb": {"enum": ["check"]},
+                                 "foo%ZZbar": {"properties": {"verb": {"const": "check"}}}},
+                       "oneOf": [{"$ref": "#/$defs/foo%ZZbar"}]}
+        self.assertEqual(schema_verbs(bad_percent), ({"check"}, set()))
+        bad_utf8 = {"$defs": {"verb": {"enum": ["check"]},
+                              "foo\ufffdbar": {"properties": {"verb": {"const": "check"}}}},
+                    "oneOf": [{"$ref": "#/$defs/foo%FFbar"}]}
+        self.assertEqual(schema_verbs(bad_utf8), ({"check"}, set()))
 
 
 if __name__ == "__main__":

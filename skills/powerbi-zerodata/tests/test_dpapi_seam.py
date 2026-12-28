@@ -97,6 +97,7 @@ class DpapiSeamTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop('PBZ_FAKE_DPAPI', None)
         env.pop('PBZ_TEST_HARNESS', None)
+        env.pop('PYTHONOPTIMIZE', None)
         env.update(env_overlay)
         env['PYTHONPATH'] = SKILL
         return subprocess.run(
@@ -109,11 +110,33 @@ class DpapiSeamTests(unittest.TestCase):
             boom = _Boom()
             ctypes.windll = boom
             import pbz.dpapi
-            assert not boom.accesses, boom.accesses
+            if not (not boom.accesses):
+                raise SystemExit("check failed: " + repr(boom.accesses))
             print("import ok")
         '''), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('import ok', child.stdout)
+
+
+    def test_optimized_child_checks_survive(self):
+        # T56-1: explicit checks must survive PYTHONOPTIMIZE=1; boom accesses
+        # are nonempty here, so a surviving check exits nonzero.
+        child = self._child(_BOOM + textwrap.dedent('''
+            import ctypes, sys
+            if sys.flags.optimize < 1:
+                raise SystemExit("probe child is not optimized")
+            boom = _Boom()
+            ctypes.windll = boom
+            try:
+                boom.crypt32
+            except AttributeError:
+                pass
+            if not (not boom.accesses):
+                raise SystemExit("check failed: " + repr("boom accessed"))
+            print("import ok")
+        '''), {'PYTHONOPTIMIZE': '1'})
+        self.assertNotEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertIn('boom accessed', child.stderr + child.stdout)
 
     def test_fake_var_without_harness_marker_is_refused(self):
         child = self._child('''
@@ -139,7 +162,8 @@ class DpapiSeamTests(unittest.TestCase):
                 import sys
                 from pbz import dpapi
                 data = dpapi.protect(b"seam-probe")
-                assert dpapi.unprotect(data) == b"seam-probe"
+                if not (dpapi.unprotect(data) == b"seam-probe"):
+                    raise SystemExit("check failed")
                 with open(sys.argv[1], "wb") as handle:
                     handle.write(data)
                 print("fake ok")
@@ -160,8 +184,12 @@ class DpapiSeamTests(unittest.TestCase):
     def test_real_dpapi_interop_fresh_process(self):
         child = self._child(_WIN32_DPAPI + textwrap.dedent("""
             from pbz import dpapi
-            assert raw(unprotect, dpapi.protect(b"seam-probe")) == b"seam-probe"
-            assert dpapi.unprotect(raw(protect, b"seam-probe")) == b"seam-probe"
+            _round1 = raw(unprotect, dpapi.protect(b"seam-probe"))
+            if _round1 != b"seam-probe":
+                raise SystemExit("check failed: " + repr(_round1))
+            _round2 = dpapi.unprotect(raw(protect, b"seam-probe"))
+            if _round2 != b"seam-probe":
+                raise SystemExit("check failed: " + repr(_round2))
             print("interop ok")
         """), {})
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -180,10 +208,12 @@ class DpapiSeamTests(unittest.TestCase):
                     try:
                         dpapi.load_key(sys.argv[1])
                     except OSError as exc:
-                        assert str(exc) == 'workspace key is invalid', exc
+                        if not (str(exc) == 'workspace key is invalid'):
+                            raise SystemExit("check failed: " + repr(exc))
                     else:
                         raise AssertionError('invalid key accepted')
-                    assert path.read_bytes() == blob
+                    if not (path.read_bytes() == blob):
+                        raise SystemExit("check failed")
                 ''', {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp, str(size))
                 self.assertEqual(child.returncode, 0, child.stderr)
 
@@ -197,10 +227,12 @@ class DpapiSeamTests(unittest.TestCase):
                 private = os.path.join(sys.argv[1], "private")
                 key1 = dpapi.load_key(private)
                 key2 = dpapi.load_key(private)
-                assert key1 == key2 and len(key1) == 32
+                if not (key1 == key2 and len(key1) == 32):
+                    raise SystemExit("check failed")
                 path = os.path.join(sys.argv[1], "blob.bin")
                 dpapi.write_protected(path, b"payload")
-                assert dpapi.read_protected(path) == b"payload"
+                if not (dpapi.read_protected(path) == b"payload"):
+                    raise SystemExit("check failed")
                 print("callsites ok")
             '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -229,7 +261,8 @@ class DpapiSeamTests(unittest.TestCase):
         try:
             fake.unprotect({expr})
         except ValueError as e:
-            assert str(e) == "data was not protected by the test fake DPAPI provider", str(e)
+            if not (str(e) == "data was not protected by the test fake DPAPI provider"):
+                raise SystemExit("check failed: " + repr(str(e)))
             print("rejected")
         else:
             print("accepted")
@@ -240,10 +273,14 @@ class DpapiSeamTests(unittest.TestCase):
 
     def test_fake_provider_bare_magic_is_empty_payload(self):
         child = self._child(self._FAKE_LOADER + '''
-        assert fake.MAGIC == b"PBZFAKE1\\x00", fake.MAGIC
-        assert fake.unprotect(fake.MAGIC) == b"", fake.unprotect(fake.MAGIC)
-        assert fake.protect(b"") == fake.MAGIC
-        assert fake.protect(b"payload") == fake.MAGIC + b"payload"
+        if not (fake.MAGIC == b"PBZFAKE1\\x00"):
+            raise SystemExit("check failed: " + repr(fake.MAGIC))
+        if not (fake.unprotect(fake.MAGIC) == b""):
+            raise SystemExit("check failed: " + repr(fake.unprotect(fake.MAGIC)))
+        if not (fake.protect(b"") == fake.MAGIC):
+            raise SystemExit("check failed")
+        if not (fake.protect(b"payload") == fake.MAGIC + b"payload"):
+            raise SystemExit("check failed")
         print("bare magic ok")
     ''', {})
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -257,9 +294,12 @@ class DpapiSeamTests(unittest.TestCase):
                 import os, sys
                 from pbz import dpapi
                 MAGIC = b"PBZFAKE1\\x00"
-                assert dpapi.protect(b"payload") == MAGIC + b"payload"
-                assert dpapi.unprotect(MAGIC + b"payload") == b"payload"
-                assert dpapi.unprotect(MAGIC) == b""
+                if not (dpapi.protect(b"payload") == MAGIC + b"payload"):
+                    raise SystemExit("check failed")
+                if not (dpapi.unprotect(MAGIC + b"payload") == b"payload"):
+                    raise SystemExit("check failed")
+                if not (dpapi.unprotect(MAGIC) == b""):
+                    raise SystemExit("check failed")
                 for bad in (b"payload", MAGIC[:-1] + b"payload", MAGIC[:-1]):
                     try:
                         dpapi.unprotect(bad)
@@ -271,9 +311,12 @@ class DpapiSeamTests(unittest.TestCase):
                 returned = dpapi.write_protected(path, b"payload")
                 with open(path, "rb") as handle:
                     stored = handle.read()
-                assert stored == MAGIC + b"payload", stored
-                assert returned == stored, returned
-                assert dpapi.read_protected(path) == b"payload"
+                if not (stored == MAGIC + b"payload"):
+                    raise SystemExit("check failed: " + repr(stored))
+                if not (returned == stored):
+                    raise SystemExit("check failed: " + repr(returned))
+                if not (dpapi.read_protected(path) == b"payload"):
+                    raise SystemExit("check failed")
                 with open(path, "wb") as handle:
                     handle.write(b"payload")
                 try:

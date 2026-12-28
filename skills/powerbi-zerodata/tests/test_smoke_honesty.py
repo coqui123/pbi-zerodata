@@ -29,6 +29,28 @@ def _agg(table, name, function):
                             "Function": function}}
 
 
+def build_smoke_fixture(testcase, *, page_meta=None, visual_text=None):
+    """Synthetic Fix project with one page/visual; explicit metadata and raw visual."""
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    ws = common.Workspace(str(root))
+    ws.private = str(root / "private")
+    (root / "Fix.pbip").write_text("{}", encoding="utf-8")
+    project = common.Project(ws, "Fix")
+    page = Path(project.mirror_report) / "definition" / "pages" / "p1"
+    (page / "visuals" / "v1").mkdir(parents=True)
+    meta = {"name": "p1", "displayName": "Synthetic"} if page_meta is None else page_meta
+    (page / "page.json").write_text(json.dumps(meta), encoding="utf-8")
+    if visual_text is None:
+        visual = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}]}}}}}
+        visual_text = json.dumps(visual)
+    (page / "visuals" / "v1" / "visual.json").write_text(visual_text, encoding="utf-8")
+    os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
+    return ws, project
+
+
 class SmokeHonestyTests(unittest.TestCase):
     def setUp(self):
         self.model = tmdl.Model()
@@ -68,20 +90,7 @@ class SmokeHonestyTests(unittest.TestCase):
         self.assertNotIn("DATETIME(", dax)
 
     def test_protocol_error_on_malformed_engine_status(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        ws = common.Workspace(str(root))
-        ws.private = str(root / "private")
-        (root / "Fix.pbip").write_text("{}")
-        project = common.Project(ws, "Fix")
-        page = Path(project.mirror_report) / "definition" / "pages" / "p1"
-        (page / "visuals" / "v1").mkdir(parents=True)
-        (page / "page.json").write_text(json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        visual = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
-            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}]}}}}}
-        (page / "visuals" / "v1" / "visual.json").write_text(json.dumps(visual))
-        os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
+        ws, project = build_smoke_fixture(self)
         with patch("pbz.checks.spend", return_value=True), \
              patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.smoke.engine_call", return_value={"ok": True, "visuals": [{"id": "p1/v1", "status": "SUCCESS"}]}):
@@ -94,25 +103,8 @@ class SmokeHonestyTests(unittest.TestCase):
         self.assertEqual(out["outcome"]["status"], "FAILED")
         self.assertNotIn("SUCCESS", json.dumps(out))
 
-    def _smoke_fixture(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        ws = common.Workspace(str(root))
-        ws.private = str(root / "private")
-        (root / "Fix.pbip").write_text("{}")
-        project = common.Project(ws, "Fix")
-        page = Path(project.mirror_report) / "definition" / "pages" / "p1"
-        (page / "visuals" / "v1").mkdir(parents=True)
-        (page / "page.json").write_text(json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        visual = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"projections": [
-            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}]}}}}}
-        (page / "visuals" / "v1" / "visual.json").write_text(json.dumps(visual))
-        os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
-        return ws, project
-
     def test_missing_engine_row_is_protocol_error(self):
-        ws, project = self._smoke_fixture()
+        ws, project = build_smoke_fixture(self)
         with patch("pbz.checks.spend", return_value=True), \
              patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.smoke.engine_call", return_value={"ok": True, "visuals": []}):
@@ -120,7 +112,7 @@ class SmokeHonestyTests(unittest.TestCase):
         self.assertEqual(out["visuals"][0]["status"], "PROTOCOL_ERROR")
 
     def test_list_status_is_protocol_error(self):
-        ws, project = self._smoke_fixture()
+        ws, project = build_smoke_fixture(self)
         with patch("pbz.checks.spend", return_value=True), \
              patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.smoke.engine_call",
@@ -129,7 +121,7 @@ class SmokeHonestyTests(unittest.TestCase):
         self.assertEqual(out["visuals"][0]["status"], "PROTOCOL_ERROR")
 
     def test_top_level_failure_class_is_closed(self):
-        ws, project = self._smoke_fixture()
+        ws, project = build_smoke_fixture(self)
         with patch("pbz.checks.spend", return_value=True), \
              patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.smoke.engine_call",
@@ -140,7 +132,7 @@ class SmokeHonestyTests(unittest.TestCase):
         self.assertNotIn("SECRET", caught.exception.detail)
 
     def test_duplicate_visual_id_is_protocol_error(self):
-        ws, project = self._smoke_fixture()
+        ws, project = build_smoke_fixture(self)
         with patch("pbz.checks.spend", return_value=True), \
              patch("pbz.desktop.require_port", return_value=1), \
              patch("pbz.smoke.engine_call", return_value={"ok": True, "visuals": [
@@ -206,7 +198,7 @@ class SmokeFidelityTests(unittest.TestCase):
         self.assertIn("SUMMARIZECOLUMNS", dax)
 
     def test_run_loads_report_json_filter(self):
-        ws, project = SmokeHonestyTests._smoke_fixture(self)
+        ws, project = build_smoke_fixture(self)
         report = {"filterConfig": {"filters": [_where({"In": {
             "Expressions": [_col("s", "Region")],
             "Values": [[{"Literal": {"Value": "'East'"}}]]}})]}}
@@ -431,18 +423,7 @@ class ParseBeforeSpendTests(unittest.TestCase):
         self.assertNotEqual(coverage, "FULL")
 
     def test_broken_visual_refuses_before_spend(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        ws = common.Workspace(str(root))
-        ws.private = str(root / "private")
-        (root / "Fix.pbip").write_text("{}")
-        project = common.Project(ws, "Fix")
-        page = Path(project.mirror_report) / "definition" / "pages" / "p1"
-        (page / "visuals" / "v1").mkdir(parents=True)
-        (page / "page.json").write_text(json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        (page / "visuals" / "v1" / "visual.json").write_text("{")
-        os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
+        ws, project = build_smoke_fixture(self, visual_text="{")
         with patch("pbz.checks.spend", side_effect=AssertionError("spent")):
             with self.assertRaises(common.PbzError) as caught:
                 smoke.run(ws, project)
@@ -450,18 +431,7 @@ class ParseBeforeSpendTests(unittest.TestCase):
         self.assertIn("visual.json", caught.exception.detail.replace("\\", "/"))
 
     def test_unknown_page_is_not_found_before_spend(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        ws = common.Workspace(str(root))
-        ws.private = str(root / "private")
-        (root / "Fix.pbip").write_text("{}")
-        project = common.Project(ws, "Fix")
-        page = Path(project.mirror_report) / "definition" / "pages" / "p1"
-        (page / "visuals" / "v1").mkdir(parents=True)
-        (page / "page.json").write_text(json.dumps({"name": "p1", "displayName": "Synthetic"}))
-        (page / "visuals" / "v1" / "visual.json").write_text("{}")
-        os.makedirs(os.path.join(project.mirror_model, "definition"), exist_ok=True)
+        ws, project = build_smoke_fixture(self, visual_text="{}")
         with patch("pbz.checks.spend", side_effect=AssertionError("spent")):
             with self.assertRaises(common.PbzError) as caught:
                 smoke.run(ws, project, page="Nope")
@@ -881,6 +851,15 @@ class SmokeOutcomeDiagnosticsTests(unittest.TestCase):
         out, _s, _b, _p, _e = self._run(ws, project)
         diagnostics = json.dumps({"reason": out["visuals"][0]["reason"], "budget": out["budget"]})
         self.assertNotIn(sentinel, diagnostics)
+
+
+class SmokeFixtureBuilderProbeTests(unittest.TestCase):
+    """T33-8 red probe: module-level builder, no cross-class borrowing."""
+
+    def test_smoke_fixture_is_module_level(self):
+        src = Path(__file__).read_text(encoding="utf-8")
+        self.assertFalse("SmokeHonestyTests._smoke" + "_fixture" in src, "cross-class borrowing")
+        self.assertTrue("def build_smoke_fixture" in src, "module-level builder missing")
 
 
 if __name__ == "__main__":

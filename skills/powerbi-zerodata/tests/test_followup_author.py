@@ -5,6 +5,7 @@ Run: python tests/test_followup_author.py
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from unittest.mock import patch
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import ciout, common, dpapi, expand, lexers, rewrite, scripts, sourceline, tmdl  # noqa: E402
+from pbz import ciout, common, dpapi, expand, lexers, rewrite, scripts, sourceline, tmdl, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 LEAK = "DO_NOT_LEAK_EXPR"
@@ -47,8 +48,9 @@ class FollowupAuthorTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzfollow-")
         self.addCleanup(self.tmp.cleanup)
         private = os.path.join(self.tmp.name, "private")
-        os.environ["PBZ_PRIVATE_ROOT"] = private
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = mock.patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         self.ws = common.Workspace(self.root)
@@ -1969,6 +1971,47 @@ class FollowupAuthorTests(unittest.TestCase):
         pct = ciout._ci_lines("github", [literal])[0]
         self.assertEqual(pct.split("::", 2)[2], "PCT %250A")
         self.assertNotIn(LEAK, pct)
+
+
+class HarnessHonestyClassTests(unittest.TestCase):
+    """PKG-T2-14 class-level case: poisoned ambient state restored across suites."""
+
+    def test_poisoned_ambient_state_restored_across_suites(self):
+        outer = mock.patch.dict(os.environ)
+        outer.start()
+        self.addCleanup(outer.stop)
+        sentinel = os.path.join(tempfile.gettempdir(), "pbz-sentinel-private-root")
+        os.environ["PBZ_PRIVATE_ROOT"] = sentinel
+        validator = validate.report_author
+
+        def run_inner(case):
+            stream = io.StringIO()
+            result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+                unittest.TestSuite([case]))
+            self.assertTrue(result.wasSuccessful(), stream.getvalue())
+            self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+            self.assertIs(validate.report_author, validator)
+
+        run_inner(FollowupAuthorTests("test_expand_compact_dax_unit"))
+        import test_recipe_paths
+
+        run_inner(test_recipe_paths.RecipePathTests(
+            "test_forbidden_second_step_refused_before_snapshot"))
+
+
+class FollowupEnvRestoreProbeTests(unittest.TestCase):
+    """T34-1 red probe: caller PBZ_PRIVATE_ROOT (including empty) survives cleanup."""
+
+    def test_empty_caller_private_root_survives_author_cleanup(self):
+        outer = mock.patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ""})
+        outer.start()
+        self.addCleanup(outer.stop)
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+            unittest.TestSuite([FollowupAuthorTests("test_expand_compact_dax_unit")]))
+        self.assertTrue(result.wasSuccessful(), stream.getvalue())
+        self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
+        self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
 
 
 if __name__ == "__main__":

@@ -6,11 +6,13 @@ Run: python tests/test_governance.py
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -40,6 +42,17 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
+def _unwind_patches(fn):
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            while _ACTIVE_PATCHES:
+                _ACTIVE_PATCHES.pop().stop()
+    return wrapper
+
+
+@_unwind_patches
 def main() -> int:
     fails: list[str] = []
 
@@ -75,7 +88,7 @@ def main() -> int:
             fails.append(problem.replace("{label}", label, 1))
         return res
 
-    tmp = tempfile.mkdtemp(prefix="pbzgov-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzgov-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     real_def = os.path.join(root, "Parity.SemanticModel", "definition")
@@ -89,7 +102,7 @@ def main() -> int:
     project = ws.project()
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"lossy: {res['lossy_files']}")
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch); atexit.register(_author_patch.stop)  # schema validator needs a Desktop-made report; TOM still runs
     mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
     cdir = os.path.join(mdef, "cultures")
 
@@ -428,11 +441,34 @@ def main() -> int:
                                 root, None)
     check(argv[-2:] == ["Customer", "[Segment] = 1"], f"MCP role args: {argv}")
 
-    shutil.rmtree(tmp, ignore_errors=True)
+    _author_patch.stop()
+    tmp_obj.cleanup()
     for f in fails:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
+
+
+
+
+_ACTIVE_PATCHES = []
+
+
+
+
+class MonolithHygieneProbeTests(__import__("unittest").TestCase):
+    """T36-3 red probe: managed workspace, scoped validator, TestCase entry."""
+
+    _harness_probe = True
+
+    def test_monolith_hygiene(self):
+        with open(__import__("os").path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class MonolithHygieneProbeTests")[0]
+        self.assertFalse("mkd" + "temp(prefix=" in body, "unmanaged mkdtemp workspace")
+        self.assertFalse("validate.report_author" + " = lambda" in body,
+                         "validator assigned directly")
+        self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
 
 
 if __name__ == "__main__":

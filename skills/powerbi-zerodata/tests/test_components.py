@@ -77,7 +77,7 @@ def main() -> int:
         check(not changed, f"refused {fn.__name__} {args[2:]} {kw} changed files: {changed}")
         check(page_order() == order, f"refused {fn.__name__} {args[2:]} {kw} changed the page order")
 
-    tmp = tempfile.mkdtemp(prefix="pbzcomp-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzcomp-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -823,6 +823,22 @@ def schema_availability_checks(check):
         [warning, {"severity": "error", "code": failed, "where": "report",
                    "message": "could not run"}] + pair, "control"),
         "N04 case12: terminal failure rejects despite qualifying pair")
+
+
+
+class MonolithHygieneProbeTests(__import__("unittest").TestCase):
+    """T40-6 red probe: managed workspace, scoped validator, TestCase entry."""
+
+    _harness_probe = True
+
+    def test_monolith_hygiene(self):
+        with open(__import__("os").path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class MonolithHygieneProbeTests")[0]
+        self.assertFalse("mkd" + "temp(prefix=" in body, "unmanaged mkdtemp workspace")
+        self.assertFalse("validate.report_author" + " = lambda" in body,
+                         "validator assigned directly")
+        self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
 
 
 if __name__ == "__main__":

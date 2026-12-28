@@ -10,7 +10,6 @@ import unittest
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
-sys.path.insert(0, os.path.dirname(__file__))
 
 from pbz import rewrite, suggest  # noqa: E402
 from pbz.common import PbzError  # noqa: E402

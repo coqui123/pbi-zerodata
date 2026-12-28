@@ -135,8 +135,9 @@ class RequirementsHonestyTests(unittest.TestCase):
         from contextlib import redirect_stdout
         from pbz import cli
         before = dict(self.store)
-        samples = (1, True, None, "checks", {"id": "c1"})
-        for bad in samples:
+        samples = (("int", 1), ("bool", True), ("none", None), ("str", "checks"), ("dict", {"id": "c1"}))
+        for label, bad in samples:
+          with self.subTest(container=label):
             with self.assertRaises(PbzError) as caught:
                 requirements.import_spec(self.ws, self.project, {
                     "tasks": [{"id": "R1", "description": "CANARY-PRIVATE-TEXT", "source": dict(SRC),
@@ -144,6 +145,7 @@ class RequirementsHonestyTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "BAD_REQUEST")
             self.assertEqual(caught.exception.detail, "invalid registered acceptance checks")
             self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(self.store, before)
         self.assertEqual(self.store, before)
         path = os.path.join(self.tmp.name, "bad-checks.json")
         with open(path, "w", encoding="utf-8") as handle:
@@ -188,16 +190,17 @@ class RequirementsHonestyTests(unittest.TestCase):
         self._import([self._task(checks=[CHECK])])
         before = self._ledger_text()
         samples = [
-            {"results": []},
-            {"results": [{"id": "c1", "status": "PASS"}, {"id": "extra", "status": "PASS"}]},
-            {"results": [{"id": "c1", "status": "MAYBE"}]},
-            {"results": [{"id": "c1"}]},
-            {"results": [{"id": ["c1"], "status": "PASS"}]},
-            {"results": [{"id": "c1", "status": {"ok": True}}]},
-            {"results": ["not-a-row"]},
-            "not-a-dict",
+            ("empty", {"results": []}),
+            ("extra", {"results": [{"id": "c1", "status": "PASS"}, {"id": "extra", "status": "PASS"}]}),
+            ("bad-status", {"results": [{"id": "c1", "status": "MAYBE"}]}),
+            ("missing-status", {"results": [{"id": "c1"}]}),
+            ("list-id", {"results": [{"id": ["c1"], "status": "PASS"}]}),
+            ("dict-status", {"results": [{"id": "c1", "status": {"ok": True}}]}),
+            ("row-not-dict", {"results": ["not-a-row"]}),
+            ("not-a-dict", "not-a-dict"),
         ]
-        for sample in samples:
+        for label, sample in samples:
+          with self.subTest(sample=label):
             def run(_ws, _project, _spec, sample=sample):
                 return sample
             with patch("pbz.checks.run_checks", run):
@@ -205,6 +208,7 @@ class RequirementsHonestyTests(unittest.TestCase):
                     requirements.verify(self.ws, self.project, "R1")
             self.assertEqual(caught.exception.code, "BAD_REQUEST")
             self.assertNotIn("CANARY", str(caught.exception))
+            self.assertEqual(self._ledger_text(), before)
         self.assertEqual(self._ledger_text(), before)
 
     def test_missing_sync_blocks_before_checks(self):

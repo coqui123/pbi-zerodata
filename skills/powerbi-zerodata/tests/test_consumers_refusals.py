@@ -16,6 +16,8 @@ sys.path.insert(0, SKILL)
 
 from pbz import common, consumers, unused  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness_support import file_map as _bytes, write_fixture_file as _write  # noqa: E402
 
 SALES = "table Sales\n\n\tmeasure Keep = 1\n\n"
 ORPHAN = "table Orphan\n\n\tmeasure Gone = 1\n\n"
@@ -26,24 +28,8 @@ VISUAL = {"visual": {"visualType": "card", "query": {"queryState": {"Values": {"
 ]}}}}}
 
 
-def _bytes(root: str) -> dict[str, bytes]:
-    out = {}
-    for cur, _dirs, files in os.walk(root):
-        for name in files:
-            path = os.path.join(cur, name)
-            with open(path, "rb") as f:
-                out[os.path.relpath(path, root)] = f.read()
-    return out
 
 
-def _write(path: str, data: str | bytes) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if isinstance(data, bytes):
-        with open(path, "wb") as f:
-            f.write(data)
-        return
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(data)
 
 
 class ConsumerRefusalTests(unittest.TestCase):

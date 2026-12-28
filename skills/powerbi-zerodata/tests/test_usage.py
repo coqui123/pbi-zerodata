@@ -14,12 +14,15 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.dirname(__file__))
 
 from pbz import deps, tmdl, usage
-import test_unused_atomic as fixtures
+from _harness_support import mini_project, mini_sales_path  # noqa: E402
 
 
 class UsageBindingsTests(unittest.TestCase):
-    _project = fixtures.UnusedAtomicTests._project
-    _sales = fixtures.UnusedAtomicTests._sales
+    def _project(self, **kwargs):
+        return mini_project(self, **kwargs)
+
+    def _sales(self, ws, project):
+        return mini_sales_path(ws, project)
 
     def graph(self, texts):
         model = tmdl.load_model('', texts=texts)
@@ -31,7 +34,7 @@ class UsageBindingsTests(unittest.TestCase):
     def test_return_adjacent_measure_edge(self):
         ws, project = self._project()
         path = Path(self._sales(ws, project))
-        path.write_text(path.read_text() + '\tmeasure Total = 1\n\tmeasure Use = VAR x = 1 RETURN[Total]\n')
+        path.write_text(path.read_text(encoding='utf-8') + '\tmeasure Total = 1\n\tmeasure Use = VAR x = 1 RETURN[Total]\n', encoding='utf-8')
         graph = usage.build(ws, project)
         src = usage.key('measure', 'Sales', 'Use')
         self.assertIn(usage.key('measure', 'Sales', 'Total'), [e.dst for e in graph.out[src]])
@@ -293,5 +296,18 @@ class RecomputeStateTests(unittest.TestCase):
         self.assertSameAsFresh(graph, fresh)
 
 
+class UsageFixtureDecouplingProbeTests(unittest.TestCase):
+    """T44-5 red probe: no borrowed private helpers, explicit UTF-8."""
+
+    def test_usage_fixture_is_decoupled(self):
+        src = Path(__file__).read_text(encoding="utf-8")
+        self.assertFalse("test_unused" + "_atomic" in src, "borrowed fixture module")
+        self.assertFalse("UnusedAtomic" + "Tests" in src, "borrowed private helpers")
+        self.assertTrue("read_text(encoding=" in src, "explicit read encoding")
+        self.assertTrue("encoding=" in src.split("write_text", 1)[1][:160], "explicit write encoding")
+
+
 if __name__ == '__main__':
     unittest.main()
+
+

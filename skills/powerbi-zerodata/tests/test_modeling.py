@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -233,7 +234,7 @@ def check_unstated_compat(check):
             check(e.code == "COMPAT_LEVEL" and e.detail == want,
                   f"{fn.__name__}: {e.code} {e.detail} (want COMPAT_LEVEL {want!r})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzmodel-unstated-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzmodel-unstated-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -359,7 +360,7 @@ def check_lint_casing(check):
           f"lint casing (5): ambiguous 'sales' keeps the caller's spelling: {hits(texts)}")
 
 
-def main() -> int:
+def _main_scenario() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
@@ -391,14 +392,14 @@ def main() -> int:
         check(res["result"] == "PUSHED" and not errs and not any(f["code"].startswith("TOM_") and f["code"] != "TOM_PASSED" for f in res.get("findings", [])),
               f"push after {label}: {res.get('result')} {errs}")
 
-    tmp = tempfile.mkdtemp(prefix="pbzmodel-")
+    tmp_obj = tempfile.TemporaryDirectory(prefix="pbzmodel-"); tmp = tmp_obj.name
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
     ws.private = os.path.join(tmp, "private")
     project = ws.project()
     mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []
+    _author_patch = patch.object(validate, "report_author", return_value=[]); _author_patch.start(); _ACTIVE_PATCHES.append(_author_patch)
     mdef = os.path.join(project.mirror_model, "definition")
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
@@ -761,11 +762,41 @@ def main() -> int:
     refused(md.role_ols, ws, project, "Limited", "Orphan", "hidden", code="BAD_REQUEST")
     pushed("ols removal")
 
+    _author_patch.stop()
+    tmp_obj.cleanup()
     if fails:
         print("\n".join("FAIL " + f for f in fails))
         return 1
     print("ok")
     return 0
+
+
+
+
+_ACTIVE_PATCHES = []
+
+
+def main() -> int:
+    try:
+        return _main_scenario()
+    finally:
+        while _ACTIVE_PATCHES:
+            _ACTIVE_PATCHES.pop().stop()
+
+
+class MonolithHygieneProbeTests(__import__("unittest").TestCase):
+    """T46-1 red probe: managed workspace, scoped validator, TestCase entry."""
+
+    _harness_probe = True
+
+    def test_monolith_hygiene(self):
+        with open(__import__("os").path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class MonolithHygieneProbeTests")[0]
+        self.assertFalse("mkd" + "temp(prefix=" in body, "unmanaged mkdtemp workspace")
+        self.assertFalse("validate.report_author" + " = lambda" in body,
+                         "validator assigned directly")
+        self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
 
 
 if __name__ == "__main__":
