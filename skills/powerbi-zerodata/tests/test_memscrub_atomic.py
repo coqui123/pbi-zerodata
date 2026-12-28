@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,6 +20,9 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, memscrub, policy  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+from test_repair_props_atomic import (  # noqa: E402
+    _OpenSpy, _assert_snapshot, _assert_t22_6_write_forwarding, _snapshot,
+)
 
 _HARDLINK_CAPABILITY_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, errno.EOPNOTSUPP}
 
@@ -85,7 +91,7 @@ class _EnumerationWatch:
         self._walk = os.walk
 
     def _record(self, path):
-        if os.path.abspath(str(path)) == os.path.abspath(self.target):
+        if not isinstance(path, int) and os.path.abspath(os.fsdecode(path)) == os.path.abspath(self.target):
             self.count += 1
 
     def listdir(self, path="."):
@@ -113,7 +119,156 @@ class _FakeClassifier:
         return list(self.spans)
 
 
+class MemscrubAtomicT22_4Tests(unittest.TestCase):
+    def _assert_t22_4_detection(self, target, mutation, run_target, mutate, call, expected_code, *, before_run=False):
+        fired = []
+        refusals = []
+        real = memscrub.run
+        invocations = 0
+
+        def sabotaged(ws, *args, **kwargs):
+            nonlocal invocations
+            invocations += 1
+            selected = invocations == call
+            if selected and before_run:
+                fired.append(mutate(ws, *args, **kwargs))
+            try:
+                return real(ws, *args, **kwargs)
+            except PbzError as exc:
+                if selected:
+                    refusals.append(exc.code)
+                raise
+            finally:
+                if selected and not before_run:
+                    fired.append(mutate(ws, *args, **kwargs))
+
+        failure = None
+        with patch.object(memscrub, "run", sabotaged):
+            try:
+                run_target()
+            except AssertionError as exc:
+                failure = exc
+
+        self.assertEqual(refusals, [expected_code])
+        self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
+        self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
+        # An unrelated assertion failure does not detect this mutation.
+        self.assertRegex(str(failure), f"T22-4 {mutation}")
+
+    def _t22_4_plain_swap(self, stack, case):
+        private = os.path.join(case.ws.private, "secret.md")
+        swapped = None
+        real_islink = os.path.islink
+        real_samefile = os.path.samefile
+        real_fstat = os.fstat
+
+        def copy_in_place(src, dst, *, symlink):
+            nonlocal swapped
+            self.assertEqual((src, dst), (private, case.a))
+            Path(dst).write_bytes(Path(src).read_bytes())
+            swapped = (os.stat(dst), symlink)
+
+        def islink(path):
+            if path == case.a and swapped:
+                return swapped[1]
+            return real_islink(path)
+
+        def samefile(left, right):
+            if swapped and (left, right) == (case.a, private):
+                return True
+            return real_samefile(left, right)
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if swapped and os.path.samestat(info, swapped[0]):
+                # The opened plain fixture represents a handle to the private file.
+                return os.stat(private)
+            return info
+
+        stack.enter_context(patch("os.link", lambda src, dst: copy_in_place(src, dst, symlink=False)))
+        stack.enter_context(patch("os.symlink", lambda src, dst: copy_in_place(src, dst, symlink=True)))
+        stack.enter_context(patch("os.path.islink", islink))
+        stack.enter_context(patch("os.path.samefile", samefile))
+        stack.enter_context(patch("os.fstat", fstat))
+
+    def _t22_4_plain_junction(self, stack, case):
+        import _junction
+
+        link = os.path.join(case.notes, "link")
+        real_reparse_link = memscrub._reparse_link
+        real_realpath = os.path.realpath
+        junction_target = None
+
+        def make_plain_directory(tc, path, target):
+            nonlocal junction_target
+            self.assertEqual(path, link)
+            junction_target = real_realpath(target)
+            inner = Path(path, "inner")
+            inner.mkdir(parents=True)
+            (inner / "secret.md").write_bytes(Path(target, "inner", "secret.md").read_bytes())
+
+        def reparse_link(path):
+            return path == link or real_reparse_link(path)
+
+        def realpath(path, *args, **kwargs):
+            # A short Windows temp path can bypass the lexical child check.
+            # Model the junction's resolved target for the boundary check too.
+            if junction_target is not None and path == link:
+                return junction_target
+            return real_realpath(path, *args, **kwargs)
+
+        stack.enter_context(patch.object(_junction, "make_junction", make_plain_directory))
+        stack.enter_context(patch.object(memscrub, "_reparse_link", reparse_link))
+        stack.enter_context(patch("os.path.realpath", realpath))
+
+    def test_t22_4_memscrub_assertions_detect_mutations(self):
+        for target, fixture, call, expected_code in (
+            ("test_nonhuman_apply_writes_nothing", None, 1, "HUMAN_ONLY"),
+            ("test_mid_write_restores_notes", None, 1, "FAILED"),
+            ("test_swap_to_private_link_refuses_before_read", self._t22_4_plain_swap, 1, "UNSAFE_PATH"),
+            ("test_swap_to_private_link_refuses_before_read", self._t22_4_plain_swap, 2, "UNSAFE_PATH"),
+            ("test_intermediate_junction_refuses_before_enumeration", self._t22_4_plain_junction, 1, "UNSAFE_PATH"),
+        ):
+            mutations = ["private snapshot", "I/O spy"]
+            if fixture == self._t22_4_plain_swap:
+                mutations.append("pre-swap snapshot")
+            for mutation in mutations:
+                with self.subTest(target=target, call=call, mutation=mutation), ExitStack() as stack:
+                    case = MemscrubAtomicTests(target)
+                    stack.callback(case.doCleanups)
+                    case.setUp()
+                    if fixture:
+                        fixture(stack, case)
+
+                    def mutate(ws, project, memory, **kwargs):
+                        if mutation in ("private snapshot", "pre-swap snapshot"):
+                            path = Path(ws.private, "t22_4-extra")
+                            with path.open("xb") as handle:
+                                handle.write(b"synthetic")
+                            return path.read_bytes() == b"synthetic"
+                        if fixture == self._t22_4_plain_junction:
+                            # The existing watcher misses bytes paths to the same directory.
+                            with os.scandir(os.fsencode(memory)) as entries:
+                                return [entry.name for entry in entries] == [b"secret.md"]
+                        if fixture == self._t22_4_plain_swap:
+                            with open(case.a, "rb") as handle:
+                                return handle.read() == b"CANARY-PRIVATE"
+                        before = b"spent 1000 hours\n"
+                        with open(case.a, "r+b") as handle:
+                            written = handle.write(before)
+                        return written == len(before) and Path(case.a).read_bytes() == before
+
+                    self._assert_t22_4_detection(
+                        target, "private snapshot" if mutation == "pre-swap snapshot" else mutation,
+                        getattr(case, target), mutate, call, expected_code,
+                        before_run=mutation == "pre-swap snapshot")
+
+
 class MemscrubAtomicTests(unittest.TestCase):
+    def test_t22_6_memscrub_write_stub_forwards_kwargs(self):
+        _assert_t22_6_write_forwarding(
+            self, memscrub, "run", self.test_mid_write_restores_notes)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -161,9 +316,15 @@ class MemscrubAtomicTests(unittest.TestCase):
 
     def test_nonhuman_apply_writes_nothing(self):
         before = {p: open(p, "rb").read() for p in (self.a, self.b)}
-        with self.assertRaises(PbzError) as caught:
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             memscrub.run(self.ws, None, self.notes, apply=True, human=False)
         self.assertEqual(caught.exception.code, "HUMAN_ONLY")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
+        self.assertFalse([path for path in spy.reads if Path(self.notes) in path.parents],
+                         "T22-4 I/O spy: note opened before the human gate")
         self.assertEqual({p: open(p, "rb").read() for p in before}, before)
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
 
@@ -173,7 +334,7 @@ class MemscrubAtomicTests(unittest.TestCase):
         real = common.write_text
         calls = {"attempted": [], "completed": [], "failed": []}
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
+        def boom(path, *args, **kwargs):
             selected = (path.replace("\\", "/").endswith(".md")
                         and "memory-backup" not in path.replace("\\", "/"))
             if selected:
@@ -181,16 +342,26 @@ class MemscrubAtomicTests(unittest.TestCase):
                 if len(calls["attempted"]) > 1:
                     calls["failed"].append(path)
                     raise OSError("mid")
-            result = real(path, text, bom, root=root)
+            result = real(path, *args, **kwargs)
             if selected:
                 with open(path, "rb") as f:
                     calls["completed"].append((path, f.read()))
             return result
 
-        with patch("pbz.common.write_text", boom):
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        backup = Path(self.ws.private, "memory-backup")
+        with patch("pbz.common.write_text", boom), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, self.notes, apply=True, human=True)
         self.assertEqual(caught.exception.code, "FAILED")
+        backup_dirs = [path for path in backup.iterdir() if path.is_dir()]
+        self.assertEqual(len(backup_dirs), 1)
+        backup_dir = backup_dirs[0]
+        allowed = {backup_dir / Path(path).name: data for path, data in before.items()}
+        allowed.update({backup: stat.S_IFDIR, backup_dir: stat.S_IFDIR})
+        _assert_snapshot(self, snapshot, *roots, allowed_additions=allowed)
+        spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
         self.assertTrue(calls["failed"], "the injected write fault never fired")
         self.assertEqual(calls["failed"][0], calls["attempted"][1])
         self.assertEqual([path for path, _data in calls["completed"]],
@@ -327,16 +498,21 @@ class MemscrubAtomicTests(unittest.TestCase):
             original = handle.read()
         real_open = open
 
+        roots = (self.ws.root, self.ws.private, self.notes)
+
         def run_kind(kind: str) -> None:
             done = {"n": 0}
             reads = {"n": 0}
             swapped_link = None
+            snapshot = _snapshot(*roots)
+            spy = _OpenSpy()
 
             def watch(path, *args, **kwargs):
                 nonlocal swapped_link
                 mode = args[0] if args else kwargs.get("mode", "r")
                 if not done["n"] and os.path.abspath(str(path)) == os.path.abspath(self.a) and "rb" in str(mode):
                     done["n"] = 1
+                    spy.close()
                     os.remove(path)
                     try:
                         if kind == "hardlink":
@@ -348,6 +524,12 @@ class MemscrubAtomicTests(unittest.TestCase):
                             restored.write(original)
                         raise
                     swapped_link = os.lstat(path)
+                    if stat.S_ISLNK(swapped_link.st_mode):
+                        snapshot[Path(self.a)] = os.readlink(path)
+                    else:
+                        snapshot[Path(self.a)] = (
+                            swapped_link.st_dev, swapped_link.st_ino, swapped_link.st_nlink)
+                    stack.enter_context(spy)
                     return _ReadCountingHandle(real_open(path, "rb"), reads)
                 return real_open(path, *args, **kwargs)
 
@@ -355,7 +537,9 @@ class MemscrubAtomicTests(unittest.TestCase):
                 before_private = handle.read()
             try:
                 try:
-                    with patch("builtins.open", watch):
+                    with ExitStack() as stack:
+                        stack.enter_context(patch("builtins.open", watch))
+                        stack.enter_context(spy)
                         with self.assertRaises(PbzError) as caught:
                             memscrub.run(self.ws, None, self.notes, apply=True, human=True)
                 except OSError:
@@ -364,7 +548,12 @@ class MemscrubAtomicTests(unittest.TestCase):
                     raise
 
                 self.assertTrue(done["n"])
-                self.assertEqual(reads["n"], 0)
+                self.assertEqual(reads["n"], 0, "T22-4 I/O spy: swapped handle read")
+                _assert_snapshot(self, snapshot, *roots, swapped_note=Path(self.a))
+                spy.assert_writes(self)
+                protected = {Path(self.a), Path(private)}
+                self.assertEqual([path for path in spy.reads if path in protected], [Path(self.a)],
+                                 "T22-4 I/O spy: unexpected open of swapped note or private target")
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
                 self.assertNotIn("CANARY-PRIVATE", str(caught.exception))
                 self.assertTrue(os.path.samestat(os.lstat(self.a), swapped_link))
@@ -425,11 +614,18 @@ class MemscrubAtomicTests(unittest.TestCase):
         make_junction(self, link, outside)
         memory = os.path.join(link, "inner")
         watch = _EnumerationWatch(memory)
-        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, memory, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(watch.count, 0)
+        _assert_snapshot(self, snapshot, *roots)
+        self.assertEqual(watch.count, 0, "T22-4 I/O spy: junction was enumerated")
+        spy.assert_writes(self)
+        self.assertFalse([path for path in spy.reads
+                          if Path(link) in path.parents or Path(outside) in path.parents],
+                         "T22-4 I/O spy: junction contents opened")
         self.assertEqual(open(secret, "rb").read(), b"CANARY-JUNCTION")
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
 

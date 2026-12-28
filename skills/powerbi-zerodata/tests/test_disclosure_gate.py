@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 import subprocess
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
@@ -206,8 +208,19 @@ class IndexMatchTests(unittest.TestCase):
         token = "12345-ABC"
         self._index(token)
         text = "-" + token
-        hidden = [text[s:e] for s, e, _lab in self.clf.free_text(text, numbers=True)]
-        self.assertTrue(any("ABC" in piece for piece in hidden), hidden)
+        spans = self.clf.free_text(text, numbers=True)
+        covered = {position for start, end, _lab in spans for position in range(start, end)}
+        token_start = text.index(token)
+        missing = set(range(token_start, token_start + len(token))) - covered
+        self.assertFalse(missing, f"Uncovered token positions: {sorted(missing)}")
+
+    def test_t05_3_rejects_tail_only_coverage_of_indexed_token(self):
+        with patch.object(self.clf, "free_text", return_value=[(7, 10, "pii")]) as mutant:
+            try:
+                with self.assertRaises(AssertionError, msg="target accepted ABC-only coverage"):
+                    self.test_overlapping_number_does_not_uncover_indexed_tail()
+            finally:
+                mutant.assert_called_once_with("-12345-ABC", numbers=True)
 
 
 _VISUAL_SCHEMA = (
@@ -367,20 +380,29 @@ class Round15ClassifierTests(unittest.TestCase):
 
 
 class IndexLinkTests(unittest.TestCase):
-    def test_index_junction_is_unsafe_and_missing_stays_heuristic(self):
+    def test_index_junction_is_unsafe(self):
         private = tempfile.TemporaryDirectory()
         outside = tempfile.TemporaryDirectory()
-        bare = tempfile.TemporaryDirectory()
         self.addCleanup(private.cleanup)
         self.addCleanup(outside.cleanup)
-        self.addCleanup(bare.cleanup)
         link = os.path.join(private.name, "index.json")
-        if not make_junction(None, link, outside.name):
-            self.skipTest("creating a junction is unavailable")
-        self.addCleanup(os.rmdir, link)
-        with self.assertRaises(PbzError) as caught:
+        link_detection = nullcontext()
+        native = make_junction(None, link, outside.name)
+        if native:
+            self.addCleanup(os.rmdir, link)
+        else:
+            Path(link).mkdir()
+            real_reparse = common._reparse_link
+            link_detection = patch("pbz.classify._reparse_link",
+                                   side_effect=lambda path: Path(path) == Path(link) or real_reparse(path))
+        with link_detection, self.assertRaises(PbzError) as caught:
             Classifier(None, private.name, {})
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        print(f"PBZ_LINK_BRANCH={'native' if native else 'synthetic'}")
+
+    def test_missing_index_stays_heuristic(self):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
         heuristic = Classifier(None, bare.name, {})
         self.assertEqual(heuristic.mode, "heuristic")
         self.assertIsNone(heuristic.index)
@@ -699,27 +721,43 @@ class IndexGenerationTests(unittest.TestCase):
         self.assertEqual(summary["t"]["cols"], {})
         self.assertEqual(summary["u"]["cols"], {"status": "1-9"})
 
-    def test_publish_prunes_old_generations_and_unlinks_symlinks(self):
+    def test_publish_old_generation_pruning(self):
         self.run_index(self.a)
         first = json.loads((Path(self.ws.private) / "index-current.json").read_text())["generation"]
-        target = Path(self.tmp.name) / "keep"
-        target.mkdir()
-        (target / "marker").write_text("keep")
-        link = Path(self.ws.private) / ("index-" + "f" * 32)
-        try:
-            link.symlink_to(target, target_is_directory=True)
-        except OSError:
-            self.skipTest("file symlink is unavailable")
         self.cls = "high"
         self.run_index(self.a)
         directories = [p for p in Path(self.ws.private).glob("index-*") if p.is_dir()]
         self.assertEqual(len(directories), 1)
         self.assertNotEqual(directories[0].name, first)
-        self.assertFalse(link.is_symlink())
-        self.assertEqual((target / "marker").read_text(), "keep")
         stored = index_store.load(self.ws.private, "A")
         self.assertIsNotNone(stored)
         self.assertEqual(json.loads(stored["index.json"])["columns"]["T[Status]"]["class"], "high")
+
+    def test_publish_prunes_symlinks_safely(self):
+        self.run_index(self.a)
+        target = Path(self.tmp.name) / "keep"
+        target.mkdir()
+        (target / "marker").write_text("keep")
+        link = Path(self.ws.private) / ("index-" + "f" * 32)
+        link_detection = nullcontext()
+        native = True
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            native = make_junction(None, str(link), str(target))
+            if not native:
+                # A file stands in for the link so only the unlink branch removes it.
+                link.touch()
+                real_reparse = index_store._reparse_link
+                link_detection = patch.object(index_store, "_reparse_link",
+                                              side_effect=lambda path: Path(path) == link or real_reparse(path))
+        self.cls = "high"
+        with link_detection:
+            self.run_index(self.a)
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual((target / "marker").read_text(), "keep")
+        print(f"PBZ_LINK_BRANCH={'native' if native else 'synthetic'}")
 
     def test_strict_load_refuses_missing_generation_files(self):
         self.assertIsNone(index_store.load_strict(self.ws.private, "A"))
@@ -812,6 +850,56 @@ with patch("pbz.checks.policy_mod.load", return_value={}), patch("pbz.checks.des
                 self.run_index(self.b)
         self.assertEqual(index_store.load(self.ws.private, "A"), before)
         self.assertIsNone(index_store.load(self.ws.private, "B"))
+
+
+class IndexPortabilityTests(unittest.TestCase):
+    def test_t05_1_index_guarantees_run_without_link_creation(self):
+        classifier_init = Classifier.__init__
+        publish = index_store.publish
+        observed = set()
+
+        def track_classifier(self, model, private_dir, policy, *args, **kwargs):
+            missing_index = private_dir and os.path.isdir(private_dir) and not any(
+                os.path.lexists(os.path.join(private_dir, name))
+                for name in ("index.json", "index-current.json")
+            )
+            classifier_init(self, model, private_dir, policy, *args, **kwargs)
+            if missing_index and self.mode == "heuristic" and self.index is None:
+                observed.add("missing-index heuristic construction")
+
+        def track_publish(private_dir, *args, **kwargs):
+            manifest = Path(private_dir) / "index-current.json"
+            previous = None
+            if manifest.is_file():
+                previous = manifest.parent / json.loads(manifest.read_text())["generation"]
+            had_previous = previous is not None and previous.is_dir()
+            result = publish(private_dir, *args, **kwargs)
+            if had_previous and not os.path.lexists(previous):
+                observed.add("old-generation pruning")
+            return result
+
+        targets = (
+            (IndexLinkTests("test_index_junction_is_unsafe"), "PBZ_LINK_BRANCH=synthetic"),
+            (IndexLinkTests("test_missing_index_stays_heuristic"), "missing-index heuristic construction"),
+            (IndexGenerationTests("test_publish_prunes_symlinks_safely"), "PBZ_LINK_BRANCH=synthetic"),
+        )
+        for target, guarantee in targets:
+            with self.subTest(target=target.id()):
+                observed.clear()
+                output = StringIO()
+                with patch(f"{__name__}.make_junction", return_value=False), \
+                        patch.object(os, "symlink", side_effect=OSError("symlink creation unavailable")), \
+                        patch.object(Classifier, "__init__", track_classifier), \
+                        patch.object(index_store, "publish", side_effect=track_publish), \
+                        redirect_stdout(output):
+                    result = target.run(unittest.TestResult())
+                self.assertEqual(result.testsRun, 1)
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures + result.unexpectedSuccesses)
+                self.assertFalse(result.skipped, result.skipped)
+                self.assertFalse(result.expectedFailures, result.expectedFailures)
+                self.assertIn(guarantee, observed | set(output.getvalue().splitlines()))
+                if isinstance(target, IndexGenerationTests):
+                    self.assertIn("old-generation pruning", observed)
 
 
 class TypedSensitivityTests(unittest.TestCase):

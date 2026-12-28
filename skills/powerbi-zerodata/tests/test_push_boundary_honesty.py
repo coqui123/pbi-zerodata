@@ -19,6 +19,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
+from test_pull_refusal import assert_t27_2_junction_cleanup, register_junction_cleanup  # noqa: E402
 from pbz import cli, common, mcp, mirror, outcomes, tokens  # noqa: E402
 
 
@@ -35,14 +36,41 @@ def file_map(root):
     return out
 
 
+class PushBoundaryFixtureTests(unittest.TestCase):
+    def test_t27_1_private_root_restored(self):
+        key = "PBZ_PRIVATE_ROOT"
+        sentinel = "synthetic-t27-1-private-root"
+        for previous in (sentinel, None):
+            with self.subTest(previous=previous), patch.dict(os.environ):
+                if previous is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = previous
+
+                fixture = PushBoundaryTests()
+                try:
+                    with patch.object(mirror, "pull"):
+                        fixture.setUp()
+                finally:
+                    fixture.doCleanups()
+
+                self.assertEqual(os.environ.get(key), previous)
+
+
 class PushBoundaryTests(unittest.TestCase):
     def setUp(self):
+        key = "PBZ_PRIVATE_ROOT"
+        previous = os.environ.get(key)
+        if previous is None:
+            self.addCleanup(os.environ.pop, key, None)
+        else:
+            self.addCleanup(os.environ.__setitem__, key, previous)
+
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        os.environ[key] = os.path.join(self.tmp.name, "private")
         self.ws = common.Workspace(root)
         self.project = self.ws.project()
         mirror.pull(self.ws, self.project)
@@ -440,6 +468,16 @@ class PushBoundaryTests(unittest.TestCase):
         self.assertEqual(mcp_body["result"], "PUSHED")
         self.assertNotIn("reload secret", buf.getvalue() + mcp_out["content"][0]["text"])
 
+    def test_t27_2_definition_junction_cleanup_on_preflight_failure(self):
+        assert_t27_2_junction_cleanup(
+            self, "test_definition_junction_is_not_walked", "preflight",
+        )
+
+    def test_t27_2_cross_project_junction_cleanup_on_push_failure(self):
+        assert_t27_2_junction_cleanup(
+            self, "test_cross_project_directory_junction_is_not_walked", "push",
+        )
+
     def test_definition_junction_is_not_walked(self):
         outside = os.path.join(self.tmp.name, "outside-def")
         os.makedirs(outside)
@@ -453,6 +491,7 @@ class PushBoundaryTests(unittest.TestCase):
             self.skipTest("creating a junction is unavailable")
         if made.returncode != 0:
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, link)
         with patch("pbz.mirror.desktop.find_instance", lambda p: None):
             out = mirror.preflight(self.ws, self.project)
         rel = self.project.name + ".Report/definition/outside/"
@@ -501,6 +540,7 @@ class PushBoundaryTests(unittest.TestCase):
             self.skipTest("creating a junction is unavailable")
         if made.returncode != 0:
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, link)
         with patch("pbz.mirror.desktop.find_instance", lambda p: None):
             pre = mirror.preflight(self.ws, self.project)
             dry = mirror.push(self.ws, self.project, dry_run=True)
