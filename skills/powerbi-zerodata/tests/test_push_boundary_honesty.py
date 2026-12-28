@@ -35,6 +35,27 @@ def file_map(root):
     return out
 
 
+class PushBoundaryFixtureTests(unittest.TestCase):
+    def test_t27_1_private_root_restored(self):
+        key = "PBZ_PRIVATE_ROOT"
+        sentinel = "synthetic-t27-1-private-root"
+        for previous in (sentinel, None):
+            with self.subTest(previous=previous), patch.dict(os.environ):
+                if previous is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = previous
+
+                fixture = PushBoundaryTests()
+                try:
+                    with patch.object(mirror, "pull"):
+                        fixture.setUp()
+                finally:
+                    fixture.doCleanups()
+
+                self.assertEqual(os.environ.get(key), previous)
+
+
 class PushBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
