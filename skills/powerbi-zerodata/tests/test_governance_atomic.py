@@ -2598,5 +2598,25 @@ class RoleMemberFailureTests(_RoleMemberBase):
 
 
 
+
+class RoleStateExactWitnessTests(unittest.TestCase):
+    """T21-2: role-state oracle must distinguish quoted-string whitespace."""
+
+    def test_quoted_double_space_distinguished(self):
+        case = RoleFilterPermissionTests("setUp")
+        double = case._project(
+            case.BARE + ' = [Region] = "Retail  East"\n' + case.TABLE)
+        single = case._project(
+            case.BARE + ' = [Region] = "Retail East"\n' + case.TABLE)
+        state_double = _role_state(double[2])
+        state_single = _role_state(single[2])
+        # Control: normalized filters equate the two (the original blindness).
+        try:
+            self.assertEqual(state_double["filters"], state_single["filters"])
+            self.assertNotEqual(state_double, state_single)
+        finally:
+            case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
