@@ -193,9 +193,13 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
 
         link = os.path.join(case.notes, "link")
         real_reparse_link = memscrub._reparse_link
+        real_realpath = os.path.realpath
+        junction_target = None
 
         def make_plain_directory(tc, path, target):
+            nonlocal junction_target
             self.assertEqual(path, link)
+            junction_target = real_realpath(target)
             inner = Path(path, "inner")
             inner.mkdir(parents=True)
             (inner / "secret.md").write_bytes(Path(target, "inner", "secret.md").read_bytes())
@@ -203,8 +207,16 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
         def reparse_link(path):
             return path == link or real_reparse_link(path)
 
+        def realpath(path, *args, **kwargs):
+            # A short Windows temp path can bypass the lexical child check.
+            # Model the junction's resolved target for the boundary check too.
+            if junction_target is not None and path == link:
+                return junction_target
+            return real_realpath(path, *args, **kwargs)
+
         stack.enter_context(patch.object(_junction, "make_junction", make_plain_directory))
         stack.enter_context(patch.object(memscrub, "_reparse_link", reparse_link))
+        stack.enter_context(patch("os.path.realpath", realpath))
 
     def test_t22_4_memscrub_assertions_detect_mutations(self):
         for target, fixture, call, expected_code in (
