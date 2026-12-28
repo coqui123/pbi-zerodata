@@ -633,6 +633,9 @@ class RenameBindingsTests(unittest.TestCase):
             bookmark.write_text(json.dumps({"queryRef": text}))
             rename.rename(ws, project, "column", "Order", "Ord", table="Sales")
             self.assertEqual(json.loads(bookmark.read_text())["queryRef"], text)
+            declarations = Path(mdef, "tables", "Sales.tmdl").read_text(encoding="utf-8-sig").splitlines()
+            self.assertIn('\tcolumn Ord', declarations, "rename destination missing")
+            self.assertNotIn('\tcolumn Order', declarations)
 
     def test_column_rename_selector_aggregation_landing_refused(self):
         # The selector naming the plain column would follow the rename
@@ -1313,6 +1316,9 @@ class RenameBindingsTests(unittest.TestCase):
         before = path.read_bytes()
         rename.rename(ws, project, "column", "Region.Amount", "Value", table="Sales")
         self.assertEqual(path.read_bytes(), before)
+        declarations = Path(mdef, "tables", "Sales.tmdl").read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn('\tcolumn Value', declarations, "rename destination missing")
+        self.assertNotIn("\tcolumn 'Region.Amount'", declarations)
 
     def test_table_rename_casefold_length_mismatch(self):
         from types import SimpleNamespace as NS
@@ -1384,6 +1390,12 @@ class RenameBindingsTests(unittest.TestCase):
         before = path.read_bytes()
         rename.rename(ws, project, "table", "Sales", "Revenue")
         self.assertEqual(path.read_bytes(), before)
+        destination = Path(mdef, "tables", "Revenue.tmdl")
+        self.assertTrue(destination.is_file(), "rename destination missing")
+        self.assertFalse(Path(mdef, "tables", "Sales.tmdl").exists())
+        declarations = destination.read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("table Revenue", declarations)
+        self.assertNotIn('table Sales', declarations)
 
     def test_column_rename_bare_native_query_ref_extension_measure_of_other(self):
         ws, project, mdef, path = self._report_project({"refs": [{"nativeQueryRef": "Other.Ext.Share"}]})
@@ -1782,6 +1794,9 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales", "measures": [{"name": "Region.Fee", "expression": "1"}]}]}))
         rename.rename(ws, project, "column", "Amount", "Fee.Share", table="Sales.Region")
+        declarations = Path(mdef, "tables", "Sales.Region.tmdl").read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("\tcolumn 'Fee.Share'", declarations, "rename destination missing")
+        self.assertNotIn('\tcolumn Amount', declarations)
 
     def test_column_rename_bare_destination_owned_by_other_table_refused(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"},
@@ -1888,6 +1903,12 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales.Region", "measures": [{"name": "Total", "expression": "1"}]}]}))
         rename.rename(ws, project, "table", "Sales.Region", "Sales")
+        destination = Path(mdef, "tables", "Sales.tmdl")
+        self.assertTrue(destination.is_file(), "rename destination missing")
+        self.assertFalse(Path(mdef, "tables", "Sales.Region.tmdl").exists())
+        declarations = destination.read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("table Sales", declarations)
+        self.assertNotIn("table 'Sales.Region'", declarations)
 
     def test_table_rename_shorter_source_not_blocked_by_destination_set(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.B.C.X"}]})
