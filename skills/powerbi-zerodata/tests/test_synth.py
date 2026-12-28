@@ -92,7 +92,7 @@ def _check_t11_3_witnesses(check) -> None:
             check(any(re.search(diagnostic, msg, re.I) for msg in receipt["diagnostics"]),
                   f"{label}: expected prerequisite diagnostic, got {receipt['diagnostics']}")
             check(not receipt["dependents"], f"{label}: dependent checks ran: {receipt['dependents']}")
-            check(receipt["independent_ran"], f"{label}: independent provenance check did not run")
+            check(receipt["independent_ran"], f"{label}: independent unmarked-folder refusal check did not run after injection")
             check(receipt["env_restored"], f"{label}: PBZ_SYNTH_ROOT was not restored")
             check(receipt["tmp_removed"], f"{label}: offline temporary directory was not removed")
 
@@ -104,6 +104,7 @@ def _run_t11_3_fault(fault: str) -> int:
     tmp_dirs: list[str] = []
     dependents: list[str] = []
     injected = False
+    independent_ran = False
     build = synth.build
     load_model = tmdl.load_model
     mkdtemp = tempfile.mkdtemp
@@ -148,6 +149,14 @@ def _run_t11_3_fault(fault: str) -> int:
             injected = True
         return model
 
+    independent_check = _check_unmarked_remove
+
+    def track_independent(*args, **kwargs):
+        nonlocal independent_ran
+        after_injection = injected
+        independent_check(*args, **kwargs)
+        independent_ran = after_injection
+
     # Keep the actual fixture and build path. Replace only the external TOM boundary.
     with (
         patch.dict(os.environ, PBZ_T11_3_WITNESS="1", PBZ_SYNTH_ROOT=original_root),
@@ -162,8 +171,7 @@ def _run_t11_3_fault(fault: str) -> int:
         patch.object(synth, "status", wraps=synth.status) as status_check,
         patch.object(sys.modules[__name__], "_rows", wraps=_rows) as rows_check,
         patch.object(sys.modules[__name__], "_offline_query_refusal", wraps=_offline_query_refusal) as query_check,
-        patch.object(sys.modules[__name__], "_check_provenance_deadline",
-                     wraps=_check_provenance_deadline) as independent,
+        patch.object(sys.modules[__name__], "_check_unmarked_remove", side_effect=track_independent),
     ):
         exit_code = 0
         try:
@@ -183,11 +191,21 @@ def _run_t11_3_fault(fault: str) -> int:
             "injected": injected,
             "diagnostics": fails,
             "dependents": dependents,
-            "independent_ran": independent.called,
+            "independent_ran": independent_ran,
             "env_restored": os.environ.get("PBZ_SYNTH_ROOT") == original_root,
             "tmp_removed": bool(tmp_dirs) and all(not os.path.exists(path) for path in tmp_dirs),
         }))
     return exit_code
+
+
+def _check_unmarked_remove(ws, project, tmp, check):
+    with patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "unmarked")):
+        os.makedirs(os.path.join(synth.synth_project(ws, project).ws.root, "something"))
+        try:
+            synth.remove(ws, project)
+            check(False, "remove must refuse an unmarked folder")
+        except PbzError as exc:
+            check(exc.code == "UNSAFE", f"remove refusal: {exc.code}")
 
 
 def offline(fails: list) -> None:
@@ -234,6 +252,7 @@ def offline(fails: list) -> None:
 
     previous_root = os.environ.get("PBZ_SYNTH_ROOT")
     tmp = tempfile.mkdtemp(prefix="pbzsynth-")
+    fixture_ready = False
     try:
         os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
         root = os.path.join(tmp, "ws")
@@ -247,15 +266,7 @@ def offline(fails: list) -> None:
                                for cur, _d, fs in os.walk(base) for f in fs)
         check(any(s in real_texts for s in test_parity.SECRETS), "sanity: secrets exist in the real files")
 
-        # An unmarked folder can be tested independently of the build.
-        with patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "unmarked")):
-            os.makedirs(os.path.join(synth.synth_project(ws, project).ws.root, "something"))
-            try:
-                synth.remove(ws, project)
-                check(False, "remove must refuse an unmarked folder")
-            except PbzError as e:
-                check(e.code == "UNSAFE", f"remove refusal: {e.code}")
-
+        fixture_ready = True
         try:
             res = synth.build(ws, project, rows=40, seed=3)
         except PbzError as exc:
@@ -387,11 +398,15 @@ def offline(fails: list) -> None:
             else:
                 check(removed["result"] == "REMOVED" and not os.path.exists(sp.ws.root), "remove")
     finally:
-        if previous_root is None:
-            os.environ.pop("PBZ_SYNTH_ROOT", None)
-        else:
-            os.environ["PBZ_SYNTH_ROOT"] = previous_root
-        shutil.rmtree(tmp)
+        try:
+            if fixture_ready:
+                _check_unmarked_remove(ws, project, tmp, check)
+        finally:
+            if previous_root is None:
+                os.environ.pop("PBZ_SYNTH_ROOT", None)
+            else:
+                os.environ["PBZ_SYNTH_ROOT"] = previous_root
+            shutil.rmtree(tmp)
 
 
 def _kill(path_fragment: str) -> None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -119,7 +120,7 @@ class _FakeClassifier:
 
 
 class MemscrubAtomicT22_4Tests(unittest.TestCase):
-    def _assert_t22_4_detection(self, target, mutation, run_target, mutate, call, expected_code):
+    def _assert_t22_4_detection(self, target, mutation, run_target, mutate, call, expected_code, *, before_run=False):
         fired = []
         refusals = []
         real = memscrub.run
@@ -129,6 +130,8 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
             nonlocal invocations
             invocations += 1
             selected = invocations == call
+            if selected and before_run:
+                fired.append(mutate(ws, *args, **kwargs))
             try:
                 return real(ws, *args, **kwargs)
             except PbzError as exc:
@@ -136,7 +139,7 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
                     refusals.append(exc.code)
                 raise
             finally:
-                if selected:
+                if selected and not before_run:
                     fired.append(mutate(ws, *args, **kwargs))
 
         failure = None
@@ -226,7 +229,10 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
             ("test_swap_to_private_link_refuses_before_read", self._t22_4_plain_swap, 2, "UNSAFE_PATH"),
             ("test_intermediate_junction_refuses_before_enumeration", self._t22_4_plain_junction, 1, "UNSAFE_PATH"),
         ):
-            for mutation in ("private snapshot", "I/O spy"):
+            mutations = ["private snapshot", "I/O spy"]
+            if fixture == self._t22_4_plain_swap:
+                mutations.append("pre-swap snapshot")
+            for mutation in mutations:
                 with self.subTest(target=target, call=call, mutation=mutation), ExitStack() as stack:
                     case = MemscrubAtomicTests(target)
                     stack.callback(case.doCleanups)
@@ -235,7 +241,7 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
                         fixture(stack, case)
 
                     def mutate(ws, project, memory, **kwargs):
-                        if mutation == "private snapshot":
+                        if mutation in ("private snapshot", "pre-swap snapshot"):
                             path = Path(ws.private, "t22_4-extra")
                             with path.open("xb") as handle:
                                 handle.write(b"synthetic")
@@ -253,7 +259,9 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
                         return written == len(before) and Path(case.a).read_bytes() == before
 
                     self._assert_t22_4_detection(
-                        target, mutation, getattr(case, target), mutate, call, expected_code)
+                        target, "private snapshot" if mutation == "pre-swap snapshot" else mutation,
+                        getattr(case, target), mutate, call, expected_code,
+                        before_run=mutation == "pre-swap snapshot")
 
 
 class MemscrubAtomicTests(unittest.TestCase):
@@ -351,6 +359,7 @@ class MemscrubAtomicTests(unittest.TestCase):
         self.assertEqual(len(backup_dirs), 1)
         backup_dir = backup_dirs[0]
         allowed = {backup_dir / Path(path).name: data for path, data in before.items()}
+        allowed.update({backup: stat.S_IFDIR, backup_dir: stat.S_IFDIR})
         _assert_snapshot(self, snapshot, *roots, allowed_additions=allowed)
         spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
         self.assertTrue(calls["failed"], "the injected write fault never fired")
@@ -495,11 +504,11 @@ class MemscrubAtomicTests(unittest.TestCase):
             done = {"n": 0}
             reads = {"n": 0}
             swapped_link = None
-            snapshot = None
+            snapshot = _snapshot(*roots)
             spy = _OpenSpy()
 
             def watch(path, *args, **kwargs):
-                nonlocal swapped_link, snapshot
+                nonlocal swapped_link
                 mode = args[0] if args else kwargs.get("mode", "r")
                 if not done["n"] and os.path.abspath(str(path)) == os.path.abspath(self.a) and "rb" in str(mode):
                     done["n"] = 1
@@ -515,7 +524,11 @@ class MemscrubAtomicTests(unittest.TestCase):
                             restored.write(original)
                         raise
                     swapped_link = os.lstat(path)
-                    snapshot = _snapshot(*roots, swapped_note=Path(self.a))
+                    if stat.S_ISLNK(swapped_link.st_mode):
+                        snapshot[Path(self.a)] = os.readlink(path)
+                    else:
+                        snapshot[Path(self.a)] = (
+                            swapped_link.st_dev, swapped_link.st_ino, swapped_link.st_nlink)
                     stack.enter_context(spy)
                     return _ReadCountingHandle(real_open(path, "rb"), reads)
                 return real_open(path, *args, **kwargs)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -186,7 +187,10 @@ class HandoffAtomicTests(unittest.TestCase):
                          calls["attempted"][:1],
                          "the first write did not complete first")
         completed_path, completed_bytes = calls["completed"][0]
-        _assert_snapshot(self, snapshot, *roots)
+        # The first packet write creates its parent. Rollback removes the packet
+        # but leaves the directory. Any files or subdirectories still fail the snapshot.
+        _assert_snapshot(self, snapshot, *roots,
+                         allowed_additions={Path(self.ws.mirror, "handoffs"): stat.S_IFDIR})
         atomic_dirs = [os.path.dirname(completed_path)]
         if Path(completed_path) in snapshot:
             atomic_dirs.append(os.path.dirname(completed_path))

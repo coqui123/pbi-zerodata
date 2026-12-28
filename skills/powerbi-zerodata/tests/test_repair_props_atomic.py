@@ -56,23 +56,29 @@ def _bytes(root: str) -> dict[str, bytes]:
 
 def _snapshot(*roots, swapped_note=None):
     entries = {}
+    def record(path):
+        if path in entries:
+            return
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            entries[path] = os.readlink(path)
+        elif stat.S_ISREG(info.st_mode):
+            if path == swapped_note:
+                entries[path] = (info.st_dev, info.st_ino, info.st_nlink)
+            else:
+                entries[path] = path.read_bytes()
+        else:
+            entries[path] = stat.S_IFMT(info.st_mode)
+            if stat.S_ISDIR(info.st_mode):
+                for child in path.iterdir():
+                    record(child)
+
     for root in roots:
-        for directory, dirs, files in os.walk(root):
-            for name in dirs + files:
-                path = Path(directory, name)
-                info = path.lstat()
-                if (stat.S_ISLNK(info.st_mode)
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    entries[path] = os.readlink(path)
-                    if name in dirs:
-                        dirs.remove(name)
-                elif stat.S_ISREG(info.st_mode):
-                    if path == swapped_note:
-                        entries[path] = (info.st_dev, info.st_ino, info.st_nlink)
-                    else:
-                        entries[path] = path.read_bytes()
-                elif name.endswith(".pbz-tmp"):
-                    entries[path] = info.st_mode
+        record(Path(root))
     return entries
 
 
@@ -80,7 +86,7 @@ def _assert_snapshot(case, before, *roots, swapped_note=None, allowed_additions=
     after = _snapshot(*roots, swapped_note=swapped_note)
     for path, data in (allowed_additions or {}).items():
         if path not in before and path in after:
-            case.assertEqual(after.pop(path), data, "T22-4 private snapshot: backup bytes")
+            case.assertEqual(after.pop(path), data, "T22-4 private snapshot: unexpected backup entry")
     case.assertEqual(after, before, "T22-4 private snapshot: workspace contents changed")
     case.assertEqual([path for path in after if path.name.endswith(".pbz-tmp")], [],
                      "T22-4 private snapshot: temporary artifacts")
@@ -237,7 +243,7 @@ class RepairPropsAtomicT22_4Tests(unittest.TestCase):
         self.assertEqual(fired, [True], "T22-4 sabotage did not complete")
         self.assertIsNotNone(failure, f"{target} missed T22-4 {mutation}")
         # An unrelated assertion failure does not detect this mutation.
-        self.assertRegex(str(failure), f"T22-4 {mutation}")
+        self.assertRegex(str(failure), f"T22-4 {mutation.removesuffix(' empty directory')}")
 
     def test_t22_4_repair_assertions_detect_mutations(self):
         for target, call in (
@@ -245,7 +251,7 @@ class RepairPropsAtomicT22_4Tests(unittest.TestCase):
             ("test_malformed_page_refuses_apply_and_dry_run", 1),
             ("test_malformed_page_refuses_apply_and_dry_run", 2),
         ):
-            for mutation in ("private snapshot", "I/O spy"):
+            for mutation in ("private snapshot", "private snapshot empty directory", "I/O spy"):
                 with self.subTest(target=target, call=call, mutation=mutation):
                     case = RepairPropsAtomicTests(target)
                     project_fixture = case._project
@@ -262,6 +268,10 @@ class RepairPropsAtomicT22_4Tests(unittest.TestCase):
                             with path.open("xb") as handle:
                                 handle.write(b"synthetic")
                             return path.read_bytes() == b"synthetic"
+                        if mutation == "private snapshot empty directory":
+                            path = Path(ws.private, "t22_4-empty")
+                            path.mkdir()
+                            return path.is_dir() and not any(path.iterdir())
                         path = Path(project.mirror_model, "definition", "tables", "Sales.tmdl")
                         with open(path, "r+b") as handle:
                             before = handle.read()
