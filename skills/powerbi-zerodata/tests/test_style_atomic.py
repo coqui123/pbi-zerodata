@@ -161,21 +161,25 @@ class StyleAtomicTests(unittest.TestCase):
     def test_malformed_visual_refuses(self):
         ws, project = self._project(broken_visual=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            style.run(ws, project, page="Page", visual="v_ok", sets=["title.show=true"])
+        with patch.object(style, "commit_bytes", wraps=style.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                style.run(ws, project, page="Page", visual="v_ok", sets=["title.show=true"])
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("v_next/visual.json", caught.exception.detail.replace("\\", "/"))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_malformed_page_canvas_refuses(self):
         ws, project = self._project(broken_page=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            style.run_canvas(ws, project, all_=True, sets=["background.color=#112233"])
+        with patch.object(style, "commit_bytes", wraps=style.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                style.run_canvas(ws, project, all_=True, sets=["background.color=#112233"])
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("page.json", caught.exception.detail.replace("\\", "/"))
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_show_only_is_read_only(self):
         ws, project = self._project()

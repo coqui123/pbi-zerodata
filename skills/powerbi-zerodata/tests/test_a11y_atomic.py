@@ -162,29 +162,35 @@ class A11yAtomicTests(unittest.TestCase):
     def test_malformed_candidate_refuses(self):
         ws, project = self._project(broken=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.fix_tab_order(ws, project, "Page")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.fix_tab_order(ws, project, "Page")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("v_next/visual.json", caught.exception.detail.replace("\\", "/"))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_malformed_mobile_refuses(self):
         ws, project = self._project(mobile={"v_ok": "{"})
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.mobile(ws, project, "Page", "v_ok", pos="0,0,100,40")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.mobile(ws, project, "Page", "v_ok", pos="0,0,100,40")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("mobile.json", caught.exception.detail.replace("\\", "/"))
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_nonfinite_pos_refuses_before_write(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.mobile(ws, project, "Page", "v_ok", pos="nan,0,100,40")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.mobile(ws, project, "Page", "v_ok", pos="nan,0,100,40")
         self.assertEqual(caught.exception.code, "BAD_REQUEST")
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_remove_failure_restores_deletes(self):
         doc = '{"position": {"x": 0, "y": 0, "width": 10, "height": 10}}\n'

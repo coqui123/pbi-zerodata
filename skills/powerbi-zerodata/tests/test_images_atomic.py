@@ -132,13 +132,19 @@ class ImageAtomicTests(unittest.TestCase):
         orphan = os.path.join(images._pending_dir(ws, project), "orphan.png")
         _write(orphan, b"ORPHAN-BYTES")
         before = self._maps(ws, project)
-        with self.assertRaises(PbzError) as caught:
-            images.add(ws, project, png)
+        with patch.object(images, "commit_bytes", wraps=images.commit_bytes) as commit, \
+                patch.object(images, "replace_bytes", wraps=images.replace_bytes) as replace, \
+                patch.object(images, "remove_file", wraps=images.remove_file) as remove, \
+                patch.object(images, "write_text", wraps=images.write_text) as write:
+            with self.assertRaises(PbzError) as caught:
+                images.add(ws, project, png)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("report.json", caught.exception.detail)
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertNotIn(PNG.decode("latin1"), caught.exception.detail)
         self.assertEqual(self._maps(ws, project), before)
+        self.assertEqual((commit.call_count, replace.call_count, remove.call_count, write.call_count),
+                         (0, 0, 0, 0), "T20-1 mutation before refusal")
 
     def _malformed_visual_refuses(self):
         ws, project, png = self._project(report='{"resourcePackages":[]}\n', visual="{")
@@ -149,13 +155,19 @@ class ImageAtomicTests(unittest.TestCase):
         # Taken after the successful add: the refused remove must leave the pending image's
         # bytes, the report registration and every other pending file exactly as they are.
         before = self._maps(ws, project)
-        with self.assertRaises(PbzError) as caught:
-            images.remove(ws, project, name)
+        with patch.object(images, "commit_bytes", wraps=images.commit_bytes) as commit, \
+                patch.object(images, "replace_bytes", wraps=images.replace_bytes) as replace, \
+                patch.object(images, "remove_file", wraps=images.remove_file) as remove, \
+                patch.object(images, "write_text", wraps=images.write_text) as write:
+            with self.assertRaises(PbzError) as caught:
+                images.remove(ws, project, name)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("visual.json", caught.exception.detail.replace("\\", "/"))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertTrue(os.path.isfile(os.path.join(images._pending_dir(ws, project), name)))
         self.assertEqual(self._maps(ws, project), before)
+        self.assertEqual((commit.call_count, replace.call_count, remove.call_count, write.call_count),
+                         (0, 0, 0, 0), "T20-1 mutation before refusal")
 
     def test_mid_commit_restores_mirror_and_pending_including_orphan(self):
         ws, project, png = self._project()
