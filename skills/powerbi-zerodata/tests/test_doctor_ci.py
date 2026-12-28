@@ -4601,6 +4601,7 @@ import atexit as _origin_atexit
 import json as _origin_json
 import sys as _origin_sys
 from pathlib import Path as _OriginPath
+_origin_script = str(_OriginPath(__file__).resolve())
 
 @_origin_atexit.register
 def _record_launcher_origin():
@@ -4609,7 +4610,7 @@ def _record_launcher_origin():
         "argv": _origin_sys.orig_argv,
         "isolated": _origin_sys.flags.isolated,
         "dont_write_bytecode": _origin_sys.dont_write_bytecode,
-        "script": str(_OriginPath(__file__).resolve()),
+        "script": _origin_script,
         "modules": {{
             name: str(_OriginPath(module.__file__).resolve())
             for name, module in _origin_sys.modules.items()
