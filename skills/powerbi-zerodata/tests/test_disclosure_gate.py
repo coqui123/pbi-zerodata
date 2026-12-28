@@ -209,6 +209,14 @@ class IndexMatchTests(unittest.TestCase):
         hidden = [text[s:e] for s, e, _lab in self.clf.free_text(text, numbers=True)]
         self.assertTrue(any("ABC" in piece for piece in hidden), hidden)
 
+    def test_t05_3_rejects_tail_only_coverage_of_indexed_token(self):
+        with patch.object(self.clf, "free_text", return_value=[(7, 10, "pii")]) as mutant:
+            try:
+                with self.assertRaises(AssertionError, msg="target accepted ABC-only coverage"):
+                    self.test_overlapping_number_does_not_uncover_indexed_tail()
+            finally:
+                mutant.assert_called_once_with("-12345-ABC", numbers=True)
+
 
 _VISUAL_SCHEMA = (
     "https://developer.microsoft.com/json-schemas/fabric/item/report/definition/"
