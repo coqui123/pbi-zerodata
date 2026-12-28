@@ -62,6 +62,10 @@ def _contention_patch(target_thread_name: str, event: threading.Event, contentio
 def _join_workers(threads, events, timeout=5.0) -> None:
     for th in threads:
         th.join(timeout=timeout)
+    survivors = [th.name for th in threads if th.is_alive()]
+    if survivors:
+        raise AssertionError(
+            f"worker thread(s) still alive after join: {survivors}; events: {events!r}")
 
 
 def scenario_tighten_race_unlocked(root: str, private: str) -> None:
@@ -468,6 +472,7 @@ class PolicyAtomicTests(unittest.TestCase):
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
+            self.assertIsNotNone(proc.poll(), "supervised scenario process not reaped")
             self.assertEqual(proc.returncode, 0, f"Supervised scenario {scenario_name} failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
         finally:
             if proc.poll() is None:
@@ -582,14 +587,13 @@ policy.tighten(ws, sensitive_hosts=[sys.argv[5]])
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
         env["PBZ_TIGHTEN_HOLD"] = hold
-        children = [
-            subprocess.Popen(
-                [sys.executable, "-c", code, self.ws.root, self.ws.private, hold, str(i), f"proc-{i}.example.com"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            for i in range(2)
-        ]
+        children = []
         try:
+            for i in range(2):
+                children.append(subprocess.Popen(
+                    [sys.executable, "-c", code, self.ws.root, self.ws.private, hold, str(i), f"proc-{i}.example.com"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
             deadline = time.monotonic() + 20
             collided = False
             while time.monotonic() < deadline:
