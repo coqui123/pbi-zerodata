@@ -326,6 +326,52 @@ class FormatPostconditionWitnessTests(unittest.TestCase):
         finally:
             case.doCleanups()
 
+    def test_wrong_compatibility_level_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+
+        def wrong_level(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            database = os.path.join(mdef, "database.tmdl")
+            sales = os.path.join(mdef, "tables", "Sales.tmdl")
+            with open(database, "rb") as f:
+                data = f.read()
+            assert data.count(b"compatibilityLevel: 1400") == 1
+            with open(database, "wb") as f:
+                f.write(data.replace(b"compatibilityLevel: 1400",
+                                     b"compatibilityLevel: 16010"))
+            with open(sales, "rb") as f:
+                data = f.read()
+            assert data.count(b"\tmeasure Keep = AddOne(1)\n") == 1
+            with open(sales, "wb") as f:
+                f.write(data.replace(
+                    b"\tmeasure Keep = AddOne(1)\n",
+                    b'\tmeasure Keep = AddOne(1)\n'
+                    b'\t\tformatStringDefinition = "0"\n', 1))
+            with open(database, "rb") as f:
+                assert b"compatibilityLevel: 16010" in f.read()
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", wrong_level):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "wrong-level stub was not invoked")
+            self.assertIsNotNone(error, "wrong compatibility level was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+            self.assertIn("database", str(error))
+        finally:
+            case.doCleanups()
+
 
 if __name__ == "__main__":
     unittest.main()
