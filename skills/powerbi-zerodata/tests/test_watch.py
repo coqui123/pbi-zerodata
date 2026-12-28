@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import getpass
 import hashlib
 import io
 import json
@@ -21,6 +20,9 @@ sys.path.insert(0, SKILL)
 
 from pbz import bpa, cli, common, guard, validate, watch
 from pbz.common import PbzError
+
+
+_PROFILE_SENTINEL = "pbz_private_profile_q8z4"
 
 
 class DummyWorkspace:
@@ -643,7 +645,9 @@ class TestWatch(unittest.TestCase):
             f.write(b"model Model\n")
 
         # 1. Force SCAN_FAILED via read error
-        with patch.object(common, "read_checked", side_effect=OSError("private/secret_path/leak.txt: Permission denied")) as mock_rc:
+        error = OSError("private/secret_path/leak.txt: Permission denied"
+                        f" (C:/Users/{_PROFILE_SENTINEL}/profile)")
+        with patch.object(common, "read_checked", side_effect=error) as mock_rc:
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = cli.main(["--workspace", self.root, "watch", "--once"])
@@ -658,9 +662,7 @@ class TestWatch(unittest.TestCase):
             self.assertNotIn("Permission denied", out_str)
             self.assertNotIn(self.root, out_str)
             self.assertNotIn(os.path.basename(self.tmp), out_str)
-            current_user = getpass.getuser()
-            if current_user and len(current_user) > 2:
-                self.assertNotIn(current_user, out_str)
+            self.assertNotIn(_PROFILE_SENTINEL, out_str, "T09-7 profile username leaked")
 
         # 2. Force UNSAFE_PATH via link on specific mirror target
         real_islink = watch._is_any_link
@@ -679,8 +681,26 @@ class TestWatch(unittest.TestCase):
             self.assertIn('"detail": "refusing to scan link"', out_str)
             self.assertNotIn(self.root, out_str)
             self.assertNotIn(os.path.basename(self.tmp), out_str)
-            if current_user and len(current_user) > 2:
-                self.assertNotIn(current_user, out_str)
+            self.assertNotIn(_PROFILE_SENTINEL, out_str, "T09-7 profile username leaked")
+
+    def test_zero_data_error_tokens_reject_profile_sentinel(self):
+        real_main = cli.main
+
+        def leak_profile(argv):
+            read_checked = common.read_checked
+            rc = real_main(argv)
+            if isinstance(getattr(read_checked, "side_effect", None), OSError):
+                for token in ("secret_path", "Permission denied", f"/Users/{_PROFILE_SENTINEL}/"):
+                    self.assertIn(token, str(read_checked.side_effect))
+                read_checked.assert_called()
+                print(_PROFILE_SENTINEL)
+                self.assertIn(_PROFILE_SENTINEL, sys.stdout.getvalue().splitlines())
+            return rc
+
+        with patch("getpass.getuser", return_value="fixture_ambient_user"), \
+                patch.object(cli, "main", side_effect=leak_profile):
+            with self.assertRaisesRegex(AssertionError, "T09-7 profile username leaked"):
+                self.test_zero_data_error_tokens_never_leak_paths_or_raw_errors()
 
     def test_zero_data_contract_digest_and_contents_not_leaked_or_persisted(self):
         secret_sentinel = b"CONFIDENTIAL_ROW_DATA_SENTINEL_xyz123"

@@ -23952,6 +23952,11 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(report['executed'][0]['failure_reason'], 'HISTORICAL_FAILURE')
             self.assertFalse(report['ok'])
             self.assertEqual(report['executed'][0]['argv'], ['suite.py'])
+            historical_bytes = subprocess.check_output(
+                ['git', 'show', f'{revision}:suite.py'], cwd=root)
+            expected_sha256 = hashlib.sha256(historical_bytes).hexdigest()
+            self.assertEqual(report['executed'][0]['source']['sha256'], expected_sha256,
+                             'T12-4 historical digest mismatch')
             def child(argv, **kwargs):
                 if Path(argv[2]).name == 'suite.py':
                     return subprocess.run(argv, **kwargs)
@@ -23970,7 +23975,7 @@ class CiRegistrationTests(unittest.TestCase):
             source = next(row for row in reference['executed'] if row['id'] == 'guard')['source']
             self.assertEqual(source['revision'], revision)
             self.assertEqual(source['path'], 'suite.py')
-            self.assertEqual(len(source['sha256']), 64)
+            self.assertEqual(source['sha256'], expected_sha256)
             wrong_record = dict(record, sha256='0' * 64)
             agreeing = copy.deepcopy([reference, *shards])
             for report in agreeing:
@@ -23984,6 +23989,25 @@ class CiRegistrationTests(unittest.TestCase):
             next(row for row in shards[0]['executed'] + shards[1]['executed'] if row['id'] == 'guard')['source']['sha256'] = '0' * 64
             with self.assertRaisesRegex(ValueError, 'source identity'):
                 compare(reference, shards, control_path=[record])
+
+    def test_historical_revision_rejects_wrong_initial_digest(self):
+        execute = run_offline.execute
+        injected = []
+
+        def wrong_initial_digest(*args, **kwargs):
+            report = execute(*args, **kwargs)
+            if not injected:
+                source = report['executed'][0]['source']
+                wrong = '0' * 64
+                self.assertNotEqual(source['sha256'], wrong)
+                report['executed'][0]['source'] = dict(source, sha256=wrong)
+                injected.append(wrong)
+            return report
+
+        with patch.object(run_offline, 'execute', side_effect=wrong_initial_digest):
+            with self.assertRaisesRegex(AssertionError, 'T12-4 historical digest mismatch'):
+                self.test_historical_revision_executes_old_script()
+        self.assertEqual(injected, ['0' * 64])
 
     def test_real_fresh_process_reports_exit_skip_and_scan(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(run_offline, 'identity', return_value={}), contextlib.redirect_stdout(io.StringIO()), patch.object(run_offline.subprocess, 'check_output', return_value='fixture'):
