@@ -4,11 +4,14 @@ Run: python tests/test_repair_props_atomic.py
 """
 from __future__ import annotations
 
+import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +52,90 @@ def _bytes(root: str) -> dict[str, bytes]:
             with open(path, "rb") as f:
                 out[os.path.relpath(path, root)] = f.read()
     return out
+
+
+def _snapshot(*roots, swapped_note=None):
+    entries = {}
+    for root in roots:
+        for directory, dirs, files in os.walk(root):
+            for name in dirs + files:
+                path = Path(directory, name)
+                info = path.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    entries[path] = os.readlink(path)
+                    if name in dirs:
+                        dirs.remove(name)
+                elif stat.S_ISREG(info.st_mode):
+                    if path == swapped_note:
+                        entries[path] = (info.st_dev, info.st_ino, info.st_nlink)
+                    else:
+                        entries[path] = path.read_bytes()
+                elif name.endswith(".pbz-tmp"):
+                    entries[path] = info.st_mode
+    return entries
+
+
+def _assert_snapshot(case, before, *roots, swapped_note=None, allowed_additions=None):
+    after = _snapshot(*roots, swapped_note=swapped_note)
+    for path, data in (allowed_additions or {}).items():
+        if path not in before and path in after:
+            case.assertEqual(after.pop(path), data, "T22-4 private snapshot: backup bytes")
+    case.assertEqual(after, before, "T22-4 private snapshot: workspace contents changed")
+    case.assertEqual([path for path in after if path.name.endswith(".pbz-tmp")], [],
+                     "T22-4 private snapshot: temporary artifacts")
+
+
+class _OpenSpy(ExitStack):
+    # Witness patches may exclude an exact path. Normal tests use an empty set.
+    excluded_paths = frozenset()
+
+    def __init__(self):
+        super().__init__()
+        self.reads = []
+        self.writes = []
+        self.fd_writes = []
+
+    def _record(self, path, writes, reads, *, fd=False):
+        if isinstance(path, int):
+            return
+        path = Path(os.path.abspath(os.fsdecode(path)))
+        if path in self.excluded_paths:
+            return
+        if writes:
+            (self.fd_writes if fd else self.writes).append(path)
+        if reads:
+            self.reads.append(path)
+
+    def _wrap_open(self, real):
+        def watched(file, mode="r", *args, **kwargs):
+            self._record(file, any(flag in mode for flag in "wax+"),
+                         "r" in mode or "+" in mode)
+            return real(file, mode, *args, **kwargs)
+        return watched
+
+    def __enter__(self):
+        real_os_open = os.open
+
+        def watched(path, flags, *args, **kwargs):
+            self._record(path, flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND),
+                         not flags & os.O_WRONLY, fd=True)
+            return real_os_open(path, flags, *args, **kwargs)
+
+        self.enter_context(patch("builtins.open", self._wrap_open(open)))
+        self.enter_context(patch("io.open", self._wrap_open(io.open)))
+        self.enter_context(patch("os.open", watched))
+        return self
+
+    def assert_writes(self, case, *atomic_dirs):
+        case.assertFalse(self.excluded_paths, "T22-4 spy exclusions must be empty")
+        case.assertEqual(self.writes, [], "T22-4 I/O spy: unexpected writable open")
+        case.assertEqual([path.parent for path in self.fd_writes],
+                         [Path(directory) for directory in atomic_dirs],
+                         "T22-4 I/O spy: unexpected descriptor writes")
+        case.assertTrue(all(path.name.startswith(".pbz-") and path.name.endswith(".pbz-tmp")
+                            for path in self.fd_writes),
+                        "T22-4 I/O spy: expected atomic temporary files")
 
 
 def _write(path: str, text: str) -> None:
@@ -163,6 +250,8 @@ class RepairPropsAtomicTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = tmp.name
         ws = common.Workspace(root)
+        ws.private = os.path.join(root, "private")
+        os.makedirs(ws.private)
         _write(os.path.join(root, "Mini.pbip"), "{}")
         project = common.Project(ws, "Mini")
         mdef = os.path.join(project.mirror_model, "definition")
@@ -211,7 +300,12 @@ class RepairPropsAtomicTests(unittest.TestCase):
     def test_repair_dry_run_writes_nothing(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        out = repair.run(ws, project, dry_run=True, lineage=True)
+        roots = (ws.root, ws.private)
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy:
+            out = repair.run(ws, project, dry_run=True, lineage=True)
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertEqual(out["result"], "DRY_RUN")
         self.assertEqual(_bytes(ws.mirror), before)
 
@@ -231,9 +325,13 @@ class RepairPropsAtomicTests(unittest.TestCase):
     def test_malformed_page_refuses_apply_and_dry_run(self):
         ws, project = self._project(broken_page=True)
         before = _bytes(ws.mirror)
+        roots = (ws.root, ws.private)
         for dry in (False, True):
-            with self.assertRaises(PbzError) as caught:
+            snapshot = _snapshot(*roots)
+            with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
                 repair.run(ws, project, dry_run=dry, lineage=True)
+            _assert_snapshot(self, snapshot, *roots)
+            spy.assert_writes(self)
             self.assertEqual(caught.exception.code, "REFUSED")
             self.assertIn("page.json", caught.exception.detail)
             self.assertNotIn("Expecting", caught.exception.detail)

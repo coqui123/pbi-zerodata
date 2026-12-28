@@ -18,6 +18,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
+from test_repair_props_atomic import _OpenSpy, _assert_snapshot, _snapshot  # noqa: E402
 from pbz import common, handoff, mirror  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -127,15 +128,22 @@ class HandoffAtomicTests(unittest.TestCase):
         with open(self.state, "w", encoding="utf-8") as f:
             f.write("{")
         before = _files(self.ws.mirror)
-        with self.assertRaises(PbzError) as caught:
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "REFUSED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertEqual(_files(self.ws.mirror), before)
         os.remove(self.state)
         self._log("not-json")
-        with self.assertRaises(PbzError) as caught:
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "REFUSED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertFalse(os.path.exists(os.path.join(self.ws.mirror, "HANDOFF.md")))
 
     def test_mid_commit_restores(self):
@@ -159,8 +167,10 @@ class HandoffAtomicTests(unittest.TestCase):
                 calls["completed"].append((path, f.read()))
             return result
 
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
         with patch("pbz.evidence.mirror_rev", return_value="m"), patch("pbz.evidence.real_rev", return_value="r"), \
-                patch("pbz.common.write_text", boom):
+                patch("pbz.common.write_text", boom), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 handoff.build(self.ws, self.project)
         self.assertEqual(caught.exception.code, "FAILED")
@@ -170,6 +180,11 @@ class HandoffAtomicTests(unittest.TestCase):
                          calls["attempted"][:1],
                          "the first write did not complete first")
         completed_path, completed_bytes = calls["completed"][0]
+        _assert_snapshot(self, snapshot, *roots)
+        atomic_dirs = [os.path.dirname(completed_path)]
+        if Path(completed_path) in snapshot:
+            atomic_dirs.append(os.path.dirname(completed_path))
+        spy.assert_writes(self, *atomic_dirs)
         completed_rel = os.path.relpath(completed_path, self.ws.root).replace("\\", "/")
         self.assertTrue(
             completed_rel in eligible
@@ -198,10 +213,14 @@ class HandoffAtomicTests(unittest.TestCase):
         raw = json.dumps(cursor)
         with open(self.state, "w", encoding="utf-8") as f:
             f.write(raw)
-        with patch("pbz.common.write_text", side_effect=OSError("accept")):
+        roots = (self.ws.root, self.ws.private)
+        snapshot = _snapshot(*roots)
+        with patch("pbz.common.write_text", side_effect=OSError("accept")), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 handoff.accept_generated(self.ws, self.project, "m", "r")
         self.assertEqual(caught.exception.code, "FAILED")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
         self.assertEqual(open(self.state, encoding="utf-8").read(), raw)
 
     def test_non_string_accepted_cursor_refused_byte_identical(self):

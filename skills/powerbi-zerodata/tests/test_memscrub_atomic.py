@@ -19,6 +19,7 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, memscrub, policy  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+from test_repair_props_atomic import _OpenSpy, _assert_snapshot, _snapshot  # noqa: E402
 
 _HARDLINK_CAPABILITY_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, errno.EOPNOTSUPP}
 
@@ -87,7 +88,7 @@ class _EnumerationWatch:
         self._walk = os.walk
 
     def _record(self, path):
-        if os.path.abspath(str(path)) == os.path.abspath(self.target):
+        if not isinstance(path, int) and os.path.abspath(os.fsdecode(path)) == os.path.abspath(self.target):
             self.count += 1
 
     def listdir(self, path="."):
@@ -289,9 +290,15 @@ class MemscrubAtomicTests(unittest.TestCase):
 
     def test_nonhuman_apply_writes_nothing(self):
         before = {p: open(p, "rb").read() for p in (self.a, self.b)}
-        with self.assertRaises(PbzError) as caught:
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        with _OpenSpy() as spy, self.assertRaises(PbzError) as caught:
             memscrub.run(self.ws, None, self.notes, apply=True, human=False)
         self.assertEqual(caught.exception.code, "HUMAN_ONLY")
+        _assert_snapshot(self, snapshot, *roots)
+        spy.assert_writes(self)
+        self.assertFalse([path for path in spy.reads if Path(self.notes) in path.parents],
+                         "T22-4 I/O spy: note opened before the human gate")
         self.assertEqual({p: open(p, "rb").read() for p in before}, before)
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
 
@@ -315,10 +322,19 @@ class MemscrubAtomicTests(unittest.TestCase):
                     calls["completed"].append((path, f.read()))
             return result
 
-        with patch("pbz.common.write_text", boom):
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        backup = Path(self.ws.private, "memory-backup")
+        with patch("pbz.common.write_text", boom), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, self.notes, apply=True, human=True)
         self.assertEqual(caught.exception.code, "FAILED")
+        backup_dirs = [path for path in backup.iterdir() if path.is_dir()]
+        self.assertEqual(len(backup_dirs), 1)
+        backup_dir = backup_dirs[0]
+        allowed = {backup_dir / Path(path).name: data for path, data in before.items()}
+        _assert_snapshot(self, snapshot, *roots, allowed_additions=allowed)
+        spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
         self.assertTrue(calls["failed"], "the injected write fault never fired")
         self.assertEqual(calls["failed"][0], calls["attempted"][1])
         self.assertEqual([path for path, _data in calls["completed"]],
@@ -455,16 +471,21 @@ class MemscrubAtomicTests(unittest.TestCase):
             original = handle.read()
         real_open = open
 
+        roots = (self.ws.root, self.ws.private, self.notes)
+
         def run_kind(kind: str) -> None:
             done = {"n": 0}
             reads = {"n": 0}
             swapped_link = None
+            snapshot = None
+            spy = _OpenSpy()
 
             def watch(path, *args, **kwargs):
-                nonlocal swapped_link
+                nonlocal swapped_link, snapshot
                 mode = args[0] if args else kwargs.get("mode", "r")
                 if not done["n"] and os.path.abspath(str(path)) == os.path.abspath(self.a) and "rb" in str(mode):
                     done["n"] = 1
+                    spy.close()
                     os.remove(path)
                     try:
                         if kind == "hardlink":
@@ -476,6 +497,8 @@ class MemscrubAtomicTests(unittest.TestCase):
                             restored.write(original)
                         raise
                     swapped_link = os.lstat(path)
+                    snapshot = _snapshot(*roots, swapped_note=Path(self.a))
+                    stack.enter_context(spy)
                     return _ReadCountingHandle(real_open(path, "rb"), reads)
                 return real_open(path, *args, **kwargs)
 
@@ -483,7 +506,9 @@ class MemscrubAtomicTests(unittest.TestCase):
                 before_private = handle.read()
             try:
                 try:
-                    with patch("builtins.open", watch):
+                    with ExitStack() as stack:
+                        stack.enter_context(patch("builtins.open", watch))
+                        stack.enter_context(spy)
                         with self.assertRaises(PbzError) as caught:
                             memscrub.run(self.ws, None, self.notes, apply=True, human=True)
                 except OSError:
@@ -492,7 +517,12 @@ class MemscrubAtomicTests(unittest.TestCase):
                     raise
 
                 self.assertTrue(done["n"])
-                self.assertEqual(reads["n"], 0)
+                self.assertEqual(reads["n"], 0, "T22-4 I/O spy: swapped handle read")
+                _assert_snapshot(self, snapshot, *roots, swapped_note=Path(self.a))
+                spy.assert_writes(self)
+                protected = {Path(self.a), Path(private)}
+                self.assertEqual([path for path in spy.reads if path in protected], [Path(self.a)],
+                                 "T22-4 I/O spy: unexpected open of swapped note or private target")
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
                 self.assertNotIn("CANARY-PRIVATE", str(caught.exception))
                 self.assertTrue(os.path.samestat(os.lstat(self.a), swapped_link))
@@ -553,11 +583,18 @@ class MemscrubAtomicTests(unittest.TestCase):
         make_junction(self, link, outside)
         memory = os.path.join(link, "inner")
         watch = _EnumerationWatch(memory)
-        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir):
+        roots = (self.ws.root, self.ws.private, self.notes)
+        snapshot = _snapshot(*roots)
+        with patch("os.listdir", watch.listdir), patch("os.scandir", watch.scandir), _OpenSpy() as spy:
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, memory, apply=True, human=False)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(watch.count, 0)
+        _assert_snapshot(self, snapshot, *roots)
+        self.assertEqual(watch.count, 0, "T22-4 I/O spy: junction was enumerated")
+        spy.assert_writes(self)
+        self.assertFalse([path for path in spy.reads
+                          if Path(link) in path.parents or Path(outside) in path.parents],
+                         "T22-4 I/O spy: junction contents opened")
         self.assertEqual(open(secret, "rb").read(), b"CANARY-JUNCTION")
         self.assertFalse(os.path.isdir(os.path.join(self.ws.private, "memory-backup")))
 
