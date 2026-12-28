@@ -367,13 +367,11 @@ class Round15ClassifierTests(unittest.TestCase):
 
 
 class IndexLinkTests(unittest.TestCase):
-    def test_index_junction_is_unsafe_and_missing_stays_heuristic(self):
+    def test_index_junction_is_unsafe(self):
         private = tempfile.TemporaryDirectory()
         outside = tempfile.TemporaryDirectory()
-        bare = tempfile.TemporaryDirectory()
         self.addCleanup(private.cleanup)
         self.addCleanup(outside.cleanup)
-        self.addCleanup(bare.cleanup)
         link = os.path.join(private.name, "index.json")
         if not make_junction(None, link, outside.name):
             self.skipTest("creating a junction is unavailable")
@@ -381,6 +379,10 @@ class IndexLinkTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             Classifier(None, private.name, {})
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+
+    def test_missing_index_stays_heuristic(self):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
         heuristic = Classifier(None, bare.name, {})
         self.assertEqual(heuristic.mode, "heuristic")
         self.assertIsNone(heuristic.index)
@@ -699,27 +701,34 @@ class IndexGenerationTests(unittest.TestCase):
         self.assertEqual(summary["t"]["cols"], {})
         self.assertEqual(summary["u"]["cols"], {"status": "1-9"})
 
-    def test_publish_prunes_old_generations_and_unlinks_symlinks(self):
+    def test_publish_old_generation_pruning(self):
         self.run_index(self.a)
         first = json.loads((Path(self.ws.private) / "index-current.json").read_text())["generation"]
+        self.cls = "high"
+        self.run_index(self.a)
+        directories = [p for p in Path(self.ws.private).glob("index-*") if p.is_dir()]
+        self.assertEqual(len(directories), 1)
+        self.assertNotEqual(directories[0].name, first)
+        stored = index_store.load(self.ws.private, "A")
+        self.assertIsNotNone(stored)
+        self.assertEqual(json.loads(stored["index.json"])["columns"]["T[Status]"]["class"], "high")
+
+    def test_publish_prunes_symlinks_safely(self):
+        self.run_index(self.a)
         target = Path(self.tmp.name) / "keep"
         target.mkdir()
         (target / "marker").write_text("keep")
         link = Path(self.ws.private) / ("index-" + "f" * 32)
         try:
             link.symlink_to(target, target_is_directory=True)
-        except OSError:
-            self.skipTest("file symlink is unavailable")
+        except (OSError, NotImplementedError):
+            if not make_junction(None, str(link), str(target)):
+                self.skipTest("directory symlink and junction creation are unavailable")
         self.cls = "high"
         self.run_index(self.a)
-        directories = [p for p in Path(self.ws.private).glob("index-*") if p.is_dir()]
-        self.assertEqual(len(directories), 1)
-        self.assertNotEqual(directories[0].name, first)
         self.assertFalse(link.is_symlink())
+        self.assertFalse(os.path.lexists(link))
         self.assertEqual((target / "marker").read_text(), "keep")
-        stored = index_store.load(self.ws.private, "A")
-        self.assertIsNotNone(stored)
-        self.assertEqual(json.loads(stored["index.json"])["columns"]["T[Status]"]["class"], "high")
 
     def test_strict_load_refuses_missing_generation_files(self):
         self.assertIsNone(index_store.load_strict(self.ws.private, "A"))
