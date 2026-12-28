@@ -137,7 +137,10 @@ def run(model) -> list[dict]:
                             if (k - 1) != last_counted and not (
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
-                                    and k + 1 < len(sig) and sig[k + 1].kind == "bracket") and (
+                                    and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
+                                    and (sig[k + 1].start == sig[k].end
+                                         or sig[k].text != sig[k].text.upper()
+                                         or sig[k - 2].text != "=")) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
