@@ -206,8 +206,11 @@ class IndexMatchTests(unittest.TestCase):
         token = "12345-ABC"
         self._index(token)
         text = "-" + token
-        hidden = [text[s:e] for s, e, _lab in self.clf.free_text(text, numbers=True)]
-        self.assertTrue(any("ABC" in piece for piece in hidden), hidden)
+        spans = self.clf.free_text(text, numbers=True)
+        covered = {position for start, end, _lab in spans for position in range(start, end)}
+        token_start = text.index(token)
+        missing = set(range(token_start, token_start + len(token))) - covered
+        self.assertFalse(missing, f"Uncovered token positions: {sorted(missing)}")
 
     def test_t05_3_rejects_tail_only_coverage_of_indexed_token(self):
         with patch.object(self.clf, "free_text", return_value=[(7, 10, "pii")]) as mutant:
