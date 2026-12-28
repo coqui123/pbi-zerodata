@@ -77,6 +77,7 @@ def run(model) -> list[dict]:
         def bounded_returns(start, base_nest):
             depth = base_nest
             count = 0
+            last_counted = -1
             for n in range(start, len(sig)):
                 t = sig[n]
                 if t.text in ("(", "{"):
@@ -97,9 +98,15 @@ def run(model) -> list[dict]:
                                            ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))):
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
-                        and t.value.upper() == "RETURN" and not (
+                        and t.value.upper() == "RETURN" and n > 0 \
+                        and (n - 1) != last_counted and (
+                            sig[n - 1].kind in ("num", "str", "bracket", "table")
+                            or sig[n - 1].text in (")", "}")
+                            or (sig[n - 1].kind == "ident"
+                                and sig[n - 1].value.upper() not in
+                                ("VAR", "RETURN", "AND", "OR", "IN"))) and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket"
-                            and (n > 0 and sig[n - 1].kind == "ident"
+                            and (sig[n - 1].kind == "ident"
                                  and sig[n - 1].value.upper() == "NOT"
                                  and (sig[n - 1].text == sig[n - 1].text.upper()
                                       or sig[n - 1].text == sig[n - 1].text.lower())
@@ -107,6 +114,7 @@ def run(model) -> list[dict]:
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns())))):
                     count += 1
+                    last_counted = n
             return count
 
         return_keywords = set()
@@ -209,11 +217,14 @@ def run(model) -> list[dict]:
                                                       and sig[k - 2].value.upper() == "RETURN"))
                                          or ((sig[k - 1].text == sig[k - 1].text.upper()
                                               or sig[k - 1].text == sig[k - 1].text.lower())
-                                             and (sig[k + 1].start == sig[k].end
-                                                  or sig[k - 2].text not in ("=", "(", ",")
+                                             and (sig[k - 2].text not in ("=", "(", ",")
                                                   or not (model.measure(sig[k + 1].value)
                                                           or any(c.name.lower() == sig[k + 1].value.lower()
-                                                                 for c in model.all_columns())))))) and (
+                                                                 for c in model.all_columns()))
+                                                  or any(tname.lower() == "return" and any(
+                                                      c.name.lower() == sig[k + 1].value.lower()
+                                                      for c in tbl.columns.values())
+                                                      for tname, tbl in model.tables.items()))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
