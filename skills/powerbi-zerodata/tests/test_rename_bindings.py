@@ -1852,6 +1852,33 @@ class RenameBindingsTests(unittest.TestCase):
         rename.rename(ws, project, "table", "Sales.Region", "Sales")
         self.assertEqual(json.loads(path.read_text())["refs"][0]["queryRef"], "Sales.Total.Level")
 
+    def test_success_cases_reject_noop_rename(self):
+        def noop(ws, project, kind, old, new, table=None):
+            next_step = "pbz diff, then pbz push"
+            result = {"verb": "rename", "kind": kind, "from": old, "to": new, "files": []}
+            if kind == "column":
+                result["table"] = table
+            else:
+                next_step = "pbz diff, pbz validate, then pbz push"
+            return {**result, "next": next_step}
+
+        for test, kind, old, new, table in (
+            (self.test_table_rename_to_shorter_name_no_self_preflight_block, "table", "Sales.Region", "Sales", None),
+            (self.test_column_rename_destination_extending_extension_path_allowed, "column", "Amount", "Fee.Share", 'Sales.Region'),
+            (self.test_column_rename_ambiguous_unbound_string_unchanged, "column", "Region.Amount", "Value", 'Sales'),
+            (self.test_table_rename_bound_string_of_other_table_unchanged, "table", "Sales", "Revenue", None),
+            (self.test_column_rename_dotted_sibling_path_not_followed, "column", "Order", "Ord", 'Sales'),
+        ):
+            with self.subTest(test=test.__name__), patch.object(rename, "rename", side_effect=noop) as stub:
+                try:
+                    with self.assertRaisesRegex(AssertionError, "rename destination missing"):
+                        test()
+                finally:
+                    stub.assert_called()
+                    for call in stub.call_args_list:
+                        self.assertEqual(call.args[2:], (kind, old, new))
+                        self.assertEqual(call.kwargs.get("table"), table)
+
     def test_table_rename_to_shorter_name_no_self_preflight_block(self):
         ws, project, mdef, path = self._report_project({"refs": []})
         os.remove(os.path.join(mdef, "tables", "Sales.tmdl"))
