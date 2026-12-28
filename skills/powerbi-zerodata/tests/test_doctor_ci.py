@@ -4608,6 +4608,19 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertEqual(after_pyc, before_pyc)
         self.assertEqual(list(repo.rglob("*.pyc")), [])
 
+    def test_public_launcher_preserves_shared_bytecode(self):
+        shared_skill = self.test_root / "shared-skill"
+        shutil.copytree(SKILL, shared_skill)
+        sentinel = shared_skill / "sentinel.pyc"
+        sentinel.write_bytes(b"shared bytecode sentinel")
+        self.assertTrue(sentinel.is_file())
+
+        with patch.dict(globals(), {"SKILL": shared_skill}):
+            self.test_public_launcher_writes_no_bytecode()
+
+        self.assertTrue(sentinel.is_file(), "launcher test deleted shared bytecode")
+        self.assertEqual(sentinel.read_bytes(), b"shared bytecode sentinel")
+
     def test_labeled_replay_can_succeed_and_local_file_cannot(self):
         # artifact_provenance authenticated is a labeled replay, not hosted evidence.
         base = {
