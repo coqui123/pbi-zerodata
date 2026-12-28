@@ -131,11 +131,13 @@ def run(model) -> list[dict]:
                                     if groups == 1 or not known:
                                         negated_qualifier = True
                                         break
-                                    groups += 1
                                 elif not sibling_var:
                                     groups += 1
                                 continue
-                            if (k - 1) != last_counted and (
+                            if (k - 1) != last_counted and not (
+                                    sig[k - 1].kind == "ident"
+                                    and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
+                                    and k + 1 < len(sig) and sig[k + 1].kind == "bracket") and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
