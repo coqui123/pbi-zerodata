@@ -58,12 +58,18 @@ class PushBoundaryFixtureTests(unittest.TestCase):
 
 class PushBoundaryTests(unittest.TestCase):
     def setUp(self):
+        key = "PBZ_PRIVATE_ROOT"
+        previous = os.environ.get(key)
+        if previous is None:
+            self.addCleanup(os.environ.pop, key, None)
+        else:
+            self.addCleanup(os.environ.__setitem__, key, previous)
+
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        os.environ[key] = os.path.join(self.tmp.name, "private")
         self.ws = common.Workspace(root)
         self.project = self.ws.project()
         mirror.pull(self.ws, self.project)
