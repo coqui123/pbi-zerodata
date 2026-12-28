@@ -1235,6 +1235,25 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertEqual(index_bytes_before, index_bytes_after)
         self.assertEqual(set(before_files.keys()), set(after_files.keys()))
 
+    def test_read_only_guarantee_rejects_content_overwrite(self):
+        real_doctor = doctor.cmd_doctor_ci
+
+        def overwrite_after_diagnostic(*, ws_path, offline):
+            result = real_doctor(ws_path=ws_path, offline=offline)
+            readme = ws_path / "README.md"
+            self.assertEqual(readme.read_text(encoding="utf-8"), "hello\n")
+            readme.write_bytes(b"overwritten\n")
+            return result
+
+        with patch.object(doctor, "cmd_doctor_ci", side_effect=overwrite_after_diagnostic) as diagnostic:
+            try:
+                with self.assertRaisesRegex(AssertionError, "working-tree snapshot changed"):
+                    self.test_doctor_ci_read_only_guarantee_including_git_index()
+            finally:
+                repo = self.test_root / "repo"
+                diagnostic.assert_called_once_with(ws_path=repo, offline=True)
+                self.assertEqual((repo / "README.md").read_bytes(), b"overwritten\n")
+
     def test_cli_dispatch_and_exit_codes(self):
         """Full CLI dispatch asserting JSON outcome and exit code triples."""
         buf = io.StringIO()
