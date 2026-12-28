@@ -311,5 +311,44 @@ class RevertAtomicTests(unittest.TestCase):
             self.assertEqual(handle.read(), b"OUTSIDE")
 
 
+
+class RevertPostconditionWitnessTests(unittest.TestCase):
+    """T23-5: false-success revert must be rejected by byte baseline."""
+
+    def test_false_success_revert_rejected(self):
+        case = RevertAtomicTests("setUp")
+        calls = []
+        try:
+            case.setUp()
+            edited = {path: open(path, "rb").read() for path in case.paths}
+            files = sorted(os.path.relpath(p, case.ws.mirror).replace("\\", "/")
+                           for p in case.paths)
+            results = [
+                {"verb": "revert", "project": case.project.name,
+                 "files": files, "result": "REVERTED"},
+                {"verb": "revert", "project": case.project.name,
+                 "files": [], "result": "NOTHING_TO_REVERT"},
+            ]
+
+            def false_success(ws, project, obj=None):
+                calls.append(obj)
+                return results[min(len(calls) - 1, 1)]
+
+            error = None
+            with patch.object(mirror, "revert", false_success):
+                try:
+                    case.test_whole_file_result_control()
+                except AssertionError as exc:
+                    error = exc
+            self.assertGreaterEqual(len(calls), 1, "false-success stub not invoked")
+            for path, data in edited.items():
+                self.assertEqual(open(path, "rb").read(), data,
+                                 "stub unexpectedly restored edited bytes")
+            self.assertIsNotNone(error, "false-success revert was accepted")
+            self.assertIn("T23-5 revert postcondition", str(error))
+        finally:
+            case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()

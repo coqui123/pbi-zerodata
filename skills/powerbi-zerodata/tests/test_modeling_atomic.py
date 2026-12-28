@@ -220,5 +220,44 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertNotIn("AddTwo", text + sales)
 
 
+
+class FormatPostconditionWitnessTests(unittest.TestCase):
+    """T23-5: false-success format must be rejected by physical postcondition."""
+
+    def test_false_success_format_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+        seen = {}
+
+        def false_success(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            seen["database"] = os.path.join(mdef, "database.tmdl")
+            with open(seen["database"], "rb") as f:
+                seen["before"] = f.read()
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", false_success):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "false-success stub was not invoked")
+            with open(seen["database"], "rb") as f:
+                self.assertEqual(f.read(), seen["before"],
+                                 "stub unexpectedly wrote the database file")
+            self.assertIsNotNone(error, "false-success format was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+        finally:
+            case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
