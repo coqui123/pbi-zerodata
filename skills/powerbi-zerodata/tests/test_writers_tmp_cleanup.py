@@ -162,6 +162,11 @@ class WriterTmpCleanupTests(unittest.TestCase):
         self.assertEqual(list(Path(self.tmp.name).rglob("*.pbz-tmp")), [])
 
     def test_malformed_ops_leave_the_file_map_unchanged(self):
+        def file_map():
+            return {str(p.relative_to(self.tmp.name)): p.read_bytes()
+                    for p in Path(self.tmp.name).rglob("*") if p.is_file()}
+
+        before_map = file_map()
         before = open(self.path, "rb").read()
         opened = []
         real_open = open
@@ -171,11 +176,17 @@ class WriterTmpCleanupTests(unittest.TestCase):
             return real_open(path, *args, **kwargs)
 
         with patch("builtins.open", watch):
-            for op in (("write", self.path), ("write", self.path, 1), ("write_bytes", self.path, "x"),
-                       ("delete", self.path, "extra"), ("nope", self.path)):
+            for label, op in (("write-missing-data", ("write", self.path)),
+                              ("write-int-data", ("write", self.path, 1)),
+                              ("write-bytes-str", ("write_bytes", self.path, "x")),
+                              ("delete-extra", ("delete", self.path, "extra")),
+                              ("unknown-op", ("nope", self.path))):
+              with self.subTest(op=label):
                 with self.assertRaises(PbzError) as caught:
                     commit_bytes([op], root=self.tmp.name)
                 self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertEqual(file_map(), before_map)
+                self.assertEqual(opened, [])
         self.assertEqual(open(self.path, "rb").read(), before)
         self.assertEqual(opened, [])
 

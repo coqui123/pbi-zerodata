@@ -527,7 +527,8 @@ class AuditTests(test_parity.CheckCase):
         base = audit.run(ws, self.project, save_baseline="b1")
         check(base.get("baseline_saved") == "b1" and os.path.isfile(os.path.join(ws.pbz_dir, "audit", "baselines", "b1.json")),
               "baseline saved")
-        saved = open(os.path.join(ws.pbz_dir, "audit", "baselines", "b1.json"), encoding="utf-8").read()
+        with open(os.path.join(ws.pbz_dir, "audit", "baselines", "b1.json"), encoding="utf-8") as handle:
+            saved = handle.read()
         check("Jane Doe" not in saved and "SUMX" not in saved, "baseline holds fingerprints and names only")
 
     def test_baseline_filtered_audit_keeps_present_finding_unresolved(self):

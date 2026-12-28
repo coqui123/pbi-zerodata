@@ -746,7 +746,8 @@ class Runner:
     def __init__(self, ws: str, private_root: str):
         self.ws = ws
         self.synth_root = os.path.join(os.path.dirname(private_root), "synth")  # keep `pbz synth` inside the temp dir
-        self.env = {**os.environ, "PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root, "PYTHONUTF8": "1"}
+        self.env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+        self.env.update({"PBZ_PRIVATE_ROOT": private_root, "PBZ_SYNTH_ROOT": self.synth_root})
         self.records: list[tuple[str, str, str]] = []  # (kind, verb or "verb:target", text)
         self.log: list[str] = []
 
@@ -754,7 +755,7 @@ class Runner:
         # values / describe record their target, so scan_corpus binds a values list to its column
         verb = f"{args[0]}:{args[1]}" if args[0] in ("values", "describe") and len(args) > 1 else args[0]
         try:
-            p = subprocess.run([sys.executable, "-I", CLI, *args], cwd=self.ws, env=self.env,
+            p = subprocess.run([sys.executable, "-I", "-X", "utf8", CLI, *args], cwd=self.ws, env=self.env,
                                capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             out = (e.output or b"").decode("utf-8", errors="replace")
@@ -776,6 +777,29 @@ class Runner:
             return {"_unparsed": True, "_rc": p.returncode}
         res["_rc"] = p.returncode  # harness-only: records keep the raw stdout
         return res
+
+
+def utf8_witness(expect) -> None:
+    """T54-7: child must get UTF-8 mode via argv, not inert PYTHONUTF8 under -I."""
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env") or {}
+        return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+    runner = Runner(tempfile.gettempdir(), os.path.join(tempfile.gettempdir(), "private"))
+    real_run = subprocess.run
+    subprocess.run = fake_run
+    try:
+        runner.pbz("health")
+    finally:
+        subprocess.run = real_run
+    argv = captured.get("argv") or []
+    expect("-X" in argv and "utf8" in argv,
+           f"T54-7 witness: runner argv lacks -X utf8: {argv[:4]}")
+    expect("PYTHONUTF8" not in captured.get("env", {}),
+           "T54-7 witness: PYTHONUTF8 is inert under -I and must not be set")
 
 
 def outcome_pair(res) -> tuple:
@@ -936,6 +960,7 @@ def main() -> int:
     blocks_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     outcome_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    utf8_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]

@@ -406,11 +406,34 @@ class ParityAccessibilityTests(unittest.TestCase):
               f"remove phone position: {r}")
         self.assertTrue(not [f for f in pbircheck.run(project.mirror_report) if f["severity"] == "error"], "a11y edits fail PBIR checks")
         style.run(ws, project, pg, card["id"], sets=["container.general.altText=Total sales"])  # the planted token is not in the map
-        res = mirror.push(ws, project)
+        calls = []
+
+        def recording_author(*args, **kwargs):
+            calls.append((args, kwargs))
+            return []
+
+        with mock.patch.object(validate, "report_author", recording_author):
+            res = mirror.push(ws, project)
+        self.assertTrue(calls, "push did not run the author validator")
         errs = [f for f in res.get("findings", []) if f["severity"] == "error"]
         self.assertTrue(res["result"] == "PUSHED" and not errs, f"push: {res.get('result')} {errs}")
         real = os.path.join(project.report_dir, os.path.relpath(os.path.dirname(self.path(ch)), project.mirror_report), "mobile.json")
         self.assertTrue(os.path.exists(real), "mobile.json not pushed to the real report")
+
+
+
+class AuthorStubScopeProbeTests(unittest.TestCase):
+    """T50-4 red probe: push runs under a recording validator, audit read closed."""
+
+    def test_push_validator_is_recording_and_audit_read_closed(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src[src.index("def test_place_push_mobile_layout"):src.index("class AuthorStubScopeProbeTests")]
+        self.assertTrue("recording" + "_author" in body, "push validator not recording")
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_audit.py"),
+                  encoding="utf-8") as handle:
+            audit_src = handle.read()
+        self.assertFalse('saved = open(' in audit_src, "audit bare read remains")
 
 
 if __name__ == "__main__":

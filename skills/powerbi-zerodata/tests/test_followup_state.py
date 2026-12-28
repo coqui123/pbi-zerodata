@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +21,7 @@ from pbz.common import PbzError  # noqa: E402
 
 SECRET = "SECRET_LEDGER_PAYLOAD"
 MARKER = "ARITY_MARKER_zz"
+PINNED_DAY = dt.date(2026, 1, 15)
 
 
 def _bytes(path) -> bytes:
@@ -77,6 +79,12 @@ MEMORY = {
 
 class FollowupStateTests(unittest.TestCase):
     def setUp(self):
+        pinned = SimpleNamespace(
+            date=type("PinnedDate", (dt.date,), {"today": classmethod(lambda cls: PINNED_DAY)}),
+            timedelta=dt.timedelta)
+        clock = patch.object(checks, "dt", pinned)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = os.path.join(self.tmp.name, "ws")
@@ -96,7 +104,7 @@ class FollowupStateTests(unittest.TestCase):
     def test_missing_state_is_a_fresh_budget(self):
         self.assertFalse(os.path.exists(self.state))
         st = checks._load_state(self.ws)
-        self.assertEqual(st["day"], dt.date.today().isoformat())
+        self.assertEqual(st["day"], PINNED_DAY.isoformat())
         self.assertEqual(st["checks"], 0)
         self.assertEqual(st["probes"], 0)
         self.assertEqual(st["ledger"]["authored"], [])
@@ -106,8 +114,8 @@ class FollowupStateTests(unittest.TestCase):
         self.assertEqual(checks._load_state(self.ws)["probes"], 1)
 
     def test_valid_ledger_survives_load(self):
-        today = dt.date.today().isoformat()
-        yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+        today = PINNED_DAY.isoformat()
+        yesterday = (PINNED_DAY - dt.timedelta(days=1)).isoformat()
         self._write_state(json.dumps({
             "day": yesterday, "checks": 9, "probes": 4,
             "ledger": {"constants": {"target": [{"h": "abc123", "day": yesterday}]}, "authored": ["feedface"]},
@@ -131,7 +139,7 @@ class FollowupStateTests(unittest.TestCase):
         self.assertEqual(kept["ledger"]["constants"]["target"][0], {"h": "h1", "day": today})
 
     def test_malformed_state_fields_refuse_before_migration(self):
-        today = dt.date.today().isoformat()
+        today = PINNED_DAY.isoformat()
         cases = [{"ledger": []}, {"ledger": None}, {"day": 1}, {"constants": []},
                  {"constants": {"t": "hash"}}, {"constants": {"t": [1]}}, {"per_target": []}]
         cases.extend({"per_target": {"t": value}} for value in (True, -1, 1.5, "1"))
@@ -211,7 +219,7 @@ class FollowupStateTests(unittest.TestCase):
 
         os.remove(self.state)
         st = checks._load_state(self.ws)
-        self.assertEqual(st["day"], dt.date.today().isoformat())
+        self.assertEqual(st["day"], PINNED_DAY.isoformat())
         self.assertEqual(st["checks"], 0)
         self.assertEqual(st["probes"], 0)
         self.assertEqual(st["ledger"]["authored"], [])
@@ -219,7 +227,7 @@ class FollowupStateTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.state))
 
     def test_failed_stat_does_not_load_a_fresh_budget(self):
-        today = dt.date.today().isoformat()
+        today = PINNED_DAY.isoformat()
         self._write_state(json.dumps({
             "day": today, "checks": 7, "probes": 3,
             "ledger": {"constants": {}, "authored": ["KEEP_BYTES"]},
@@ -398,6 +406,16 @@ class FollowupStateTests(unittest.TestCase):
                         call()
                     self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
                     self.assertNotIn("not-closed", str(caught.exception))
+
+
+class PinnedClockProbeTests(unittest.TestCase):
+    """T34-2 red probe: state tests pin the date checks looks up."""
+
+    def test_state_tests_pin_the_clock(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        self.assertFalse("dt.date.today" + "()" in src, "live date read in state tests")
+        self.assertTrue("PINNED_DAY" in src, "pinned day constant missing")
 
 
 if __name__ == "__main__":

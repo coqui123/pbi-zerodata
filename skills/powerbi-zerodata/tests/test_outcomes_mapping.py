@@ -2,13 +2,14 @@
 """
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -115,14 +116,19 @@ CASES = [
 ]
 
 
-def _mcp(cmd):
+def _mcp():
     def fake_bounded(command, cwd=None, env=None, timeout=None, mid=0):
-        fake_bounded.calls.append(command)
-        out = io.StringIO()
-        with redirect_stdout(out):
+        prefix = [sys.executable, "-I", mcp.CLI]
+        if list(command[:3]) != prefix:
+            raise AssertionError(f"launcher prefix {command[:3]!r} != {prefix!r}")
+        fake_bounded.calls.append(list(command))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(command[3:])
+        fake_bounded.stderr.append(err.getvalue())
         return code, out.getvalue().encode("utf-8"), None
     fake_bounded.calls = []
+    fake_bounded.stderr = []
     return fake_bounded
 
 
@@ -166,11 +172,11 @@ class OutcomeMappingTests(unittest.TestCase):
     def test_envelope_cli_and_mcp_agree(self):
         for payload, status, code, rc in CASES:
             with self.subTest(payload=payload):
-                env, got = outcomes.envelope(payload)
+                env, got = outcomes.envelope(copy.deepcopy(payload))
                 self.assertEqual((env["outcome"]["status"], env["outcome"]["code"], got), (status, code, rc))
-                with patch("pbz.mirror.recover", lambda *a, **k: dict(payload)):
+                with patch("pbz.mirror.recover", lambda *a, **k: copy.deepcopy(payload)):
                     cli_rc, body = self._cli(["recover"])
-                    fake_bounded = _mcp(None)
+                    fake_bounded = _mcp()
                     with patch("pbz.mcp._bounded_output", fake_bounded):
                         mcp_out = mcp.call_tool("recover", {"workspace": self.ws.root, "project": "Parity"}, self.ws.root, None)
                 self.assertTrue(fake_bounded.calls)
@@ -381,7 +387,7 @@ class OutcomeMappingTests(unittest.TestCase):
 
         with patch("pbz.synthtest.QUERY", query), patch("pbz.cli.find_workspace", return_value=self.ws):
             cli_rc, body = self._cli(["synth-test", "run", "err"])
-            fake_bounded = _mcp(None)
+            fake_bounded = _mcp()
             with patch("pbz.mcp._bounded_output", fake_bounded):
                 mcp_out = mcp.call_tool("synth_test", {"action": "run", "name": "err",
                                                        "workspace": self.ws.root, "project": "Parity"}, self.ws.root, None)
@@ -399,6 +405,16 @@ class OutcomeMappingTests(unittest.TestCase):
                          ["synth-test:err", "synth-test:err"])
         self.assertEqual([record["summary"]["outcome"] for record in records],
                          ["FAIL", "FAIL"])
+
+
+
+class McpLauncherProbeTests(unittest.TestCase):
+    """T43-16 red probe: fake_bounded rejects a wrong launcher prefix."""
+
+    def test_wrong_launcher_prefix_is_rejected(self):
+        fake_bounded = _mcp()
+        with self.assertRaises(AssertionError):
+            fake_bounded(["wrong-python", "-I", "wrong-cli.py", "--help"])
 
 
 if __name__ == "__main__":

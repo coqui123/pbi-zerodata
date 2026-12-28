@@ -234,6 +234,15 @@ def _saved_doc_problems(doc, project_name=None) -> list:
     return problems
 
 
+def unavailable_desktop_witness() -> bool:
+    """T45-8: the unavailable-Desktop case must stub require_port before memory.run."""
+    src = Path(__file__).read_text("utf-8")
+    body = src[src.index("def test_offline(tmp"):]
+    stub_at = body.find("desktop.require_port" + " =")
+    run_at = body.find("memory.run(ws" + ", project)")
+    return 0 <= stub_at < run_at
+
+
 def test_offline(tmp: Path) -> None:
     expect("detectors: bad_bands flags FAKE", bad_bands(FAKE))
     expect("detectors: numbers flags FAKE", numbers(FAKE))
@@ -467,11 +476,19 @@ def test_offline(tmp: Path) -> None:
     _model, live_allowed = model_names(ws, project)
     live_allowed |= set(SIZE) | set(SHARE) | ENUMS
     expect("detectors: stray_strings flags FAKE", stray_strings(FAKE, live_allowed))
+    real_require_port = desktop.require_port
+
+    def _unavailable(project):
+        raise PbzError("ENGINE_UNAVAILABLE", "synthetic unavailable Desktop")
+
+    desktop.require_port = _unavailable
     try:
         memory.run(ws, project)
         expect("wrapper: Desktop not open -> PbzError ENGINE_UNAVAILABLE", False, {"raised": None})
     except PbzError as e:
         expect("wrapper: Desktop not open -> PbzError ENGINE_UNAVAILABLE", e.code == "ENGINE_UNAVAILABLE", {"code": e.code})
+    finally:
+        desktop.require_port = real_require_port
     saved_path = Path(ws.pbz_dir) / "memory.json"
     expect("wrapper: nothing saved and no probe budget charged when Desktop is not open",
            not saved_path.exists() and probes_used(ws) == 0)
@@ -848,6 +865,8 @@ def main() -> int:
                not hits, {"labels": hits})
 
     try:
+        expect("T45-8 witness: require_port stubbed before first memory.run",
+               unavailable_desktop_witness())
         _run_section("offline", lambda: test_offline(tmp))
         _run_section("unhashable engine class", lambda: test_unhashable_engine_class(tmp))
         _run_section("detector census", lambda: test_detector_census(tmp))

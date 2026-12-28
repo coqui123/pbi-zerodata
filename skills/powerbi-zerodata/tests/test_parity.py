@@ -513,27 +513,27 @@ def heuristic_canary_scan(check) -> None:
     strings = blocks["canary-strings"] + blocks["canary-blob-strings"]
     numbers = blocks["canary-numbers"] + blocks["canary-derived-numbers"]
     exempt = {s for s in strings if "_NOCOL_" in s or "DT-LABEL" in s}  # DAX identifier / category labels (e2e rule)
-    tmp = tempfile.mkdtemp(prefix="pbzcanary-")
-    wsd = os.path.join(tmp, "ws")
-    shutil.copytree(fixture, wsd, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
-    env = {**os.environ, "PBZ_PRIVATE_ROOT": os.path.join(tmp, "private"), "PYTHONUTF8": "1"}
-    outs = []
-    for args in (["pull"], ["unused", "--all", "--impact"], ["lineage", "[Canary Person Hours]", "--up"], ["lineage", "Person"],
-                 ["suggest"], ["m-lineage"], ["similar"], ["changes"], ["docs", "--dax"], ["docs", "--format", "html", "--dax"],
-                 ["docs", "--format", "json"], ["unused", "--remove", "--dry-run"], ["bpa"], ["layout", "--page", "Canary Page"],
-                 ["format"], ["repair", "--dry-run"], ["status"], ["bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run"]):
-        p = subprocess.run([sys.executable, "-I", os.path.join(SKILL, "pbz", "cli.py"), *args], cwd=wsd, env=env,
-                           capture_output=True, timeout=600)
-        outs.append((" ".join(args), p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")))
-        check(p.returncode == 0, f"heuristic run {' '.join(args)} rc {p.returncode}")
-    for cur, _d, files in os.walk(os.path.join(wsd, "pbz-workspace")):
-        for f in files:
-            outs.append((f, open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()))
-    for name, blob in outs:
-        leaks = [s for s in strings if s not in exempt and s.lower() in blob.lower()]
-        leaks += [n for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", blob)]
-        check(not leaks, f"heuristic-mode canary leak in {name}: {len(leaks)} hit(s)")
-    shutil.rmtree(tmp, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="pbzcanary-") as tmp_obj:
+        tmp = tmp_obj
+        wsd = os.path.join(tmp, "ws")
+        shutil.copytree(fixture, wsd, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
+        env = {**os.environ, "PBZ_PRIVATE_ROOT": os.path.join(tmp, "private"), "PYTHONUTF8": "1"}
+        outs = []
+        for args in (["pull"], ["unused", "--all", "--impact"], ["lineage", "[Canary Person Hours]", "--up"], ["lineage", "Person"],
+                     ["suggest"], ["m-lineage"], ["similar"], ["changes"], ["docs", "--dax"], ["docs", "--format", "html", "--dax"],
+                     ["docs", "--format", "json"], ["unused", "--remove", "--dry-run"], ["bpa"], ["layout", "--page", "Canary Page"],
+                     ["format"], ["repair", "--dry-run"], ["status"], ["bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run"]):
+            p = subprocess.run([sys.executable, "-I", os.path.join(SKILL, "pbz", "cli.py"), *args], cwd=wsd, env=env,
+                               capture_output=True, timeout=600)
+            outs.append((" ".join(args), p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")))
+            check(p.returncode == 0, f"heuristic run {' '.join(args)} rc {p.returncode}")
+        for cur, _d, files in os.walk(os.path.join(wsd, "pbz-workspace")):
+            for f in files:
+                outs.append((f, open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()))
+        for name, blob in outs:
+            leaks = [s for s in strings if s not in exempt and s.lower() in blob.lower()]
+            leaks += [n for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", blob)]
+            check(not leaks, f"heuristic-mode canary leak in {name}: {len(leaks)} hit(s)")
 
 
 class CheckCase(unittest.TestCase):
@@ -781,6 +781,18 @@ class LifecycleTests(CheckCase):
         check(pushed["result"] == "PUSHED", f"push of the restore: {pushed.get('result')}")
         real = {rel: open(os.path.join(self.root, *rel.split("/")), "rb").read() for rel in self.before}
         check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
+
+
+
+class CanaryScanCleanupProbeTests(unittest.TestCase):
+    """T42-1 red probe: canary scan workspace is managed."""
+
+    def test_canary_scan_uses_temporary_directory(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src[src.index("def heuristic_canary_scan"):src.index("class CheckCase")]
+        self.assertTrue("TemporaryDirectory" in body, "canary scan workspace unmanaged")
+        self.assertFalse("mkd" + "temp" in body, "canary scan still uses mkdtemp")
 
 
 if __name__ == "__main__":

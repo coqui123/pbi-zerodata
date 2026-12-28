@@ -60,7 +60,7 @@ class RefactorTests(unittest.TestCase):
         mt = mirror.mirror_texts(ws, project)
         blob = "\n".join(t for rel, t in mt.items())
         plain = re.sub(r"«[^»]*»", "", blob)  # token labels keep the old name until the next pull
-        self.assertTrue(not re.search(r"\bCustomer\b(?!Key)", plain), "old table name still referenced")
+        self.assertTrue(not re.search(r"\bCustomer\b", plain), "old table name still referenced")
         model_t = mt["Parity.SemanticModel/definition/model.tmdl"]
         self.assertTrue("ref table 'Client Accounts'" in model_t, "model.tmdl ref not renamed")
         rels = mt["Parity.SemanticModel/definition/relationships.tmdl"]
@@ -87,6 +87,7 @@ class RefactorTests(unittest.TestCase):
         sp = os.path.join(ws.mirror, "Parity.SemanticModel", "definition", "tables", "Sales.tmdl")
         with open(sp, encoding="utf-8", newline="") as f:
             text = f.read()
+        self.assertIn("measure 'Base Unused' = [Total Sales] * 2", text)
         text = text.replace("measure 'Base Unused' = [Total Sales] * 2", "measure 'Base Unused' = Sales[Ship Sales] * 2")
         with open(sp, "w", encoding="utf-8", newline="") as f:
             f.write(text)
@@ -168,6 +169,24 @@ class RefactorTests(unittest.TestCase):
         with self.assertRaises(PbzError) as ctx:
             fix.run(ws, project, ["USE_THE_DIVIDE_FUNCTION_FOR_DIVISION"])
         self.assertEqual(ctx.exception.code, "UNSUPPORTED")
+
+
+class RefactorFixtureGuardProbeTests(unittest.TestCase):
+    """T47-10 red probe: fixture marker guarded, dead fragments removed."""
+
+    def test_fixture_marker_is_guarded_and_dead_fragments_gone(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "test_refactor.py"), encoding="utf-8") as f:
+            refactor_src = f.read()
+        marker = "measure 'Base Unused' = [Total Sales] * 2"
+        guard_at = refactor_src.find('assertIn("' + marker + '"')
+        replace_at = refactor_src.find('text.replace("' + marker + '"')
+        self.assertTrue(0 <= guard_at < replace_at,
+                        "fixture marker must be asserted before replace")
+        self.assertNotIn("Customer" + r"\b(?!Key)", refactor_src)
+        with open(os.path.join(here, "test_rewrite_scopes.py"), encoding="utf-8") as f:
+            scopes_src = f.read()
+        self.assertNotIn("sys.path.insert(0, os.path.dirname(" + "__file__))", scopes_src)
 
 
 if __name__ == "__main__":

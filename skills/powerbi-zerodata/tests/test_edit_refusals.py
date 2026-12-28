@@ -19,26 +19,16 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness_support import file_map as _bytes, write_fixture_file as _write  # noqa: E402
 
 SALES = "table Sales\n\n\tcolumn Region\n\t\tdataType: string\n\n\tmeasure Amount = 1\n\n"
 MODEL = "model Model\n\tculture: en-US\n\nref table Sales\n"
 DATABASE = "database\n\tcompatibilityLevel: 1400\n"
 
 
-def _bytes(root: str) -> dict[str, bytes]:
-    out = {}
-    for cur, _dirs, files in os.walk(root):
-        for name in files:
-            path = os.path.join(cur, name)
-            with open(path, "rb") as f:
-                out[os.path.relpath(path, root)] = f.read()
-    return out
 
 
-def _write(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
 
 
 class EditRefusalTests(unittest.TestCase):
@@ -156,6 +146,7 @@ class EditRefusalTests(unittest.TestCase):
                     self._check_fenced_edit(eol, True, action, description_gap="\n")
 
     def _check_fenced_edit(self, eol, fenced, action, fence_style="flat", description_gap=""):
+        self.setUp()  # fresh managed workspace per matrix combination
         path, before, target, after = self._fenced_fixture(eol, fenced, fence_style, description_gap)
         original = common.read_checked(path, root=self.ws.mirror)
         model = tmdl.load_model(os.path.dirname(os.path.dirname(path)))
@@ -787,6 +778,18 @@ class MoveRelateResidualTests(unittest.TestCase):
         relate.set_(self.ws, self.project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]",
                     active=True)
         self.assertTrue(self._rel_text().endswith(neighbor))
+
+
+
+class FencedMatrixIsolationProbeTests(unittest.TestCase):
+    """T39-8 red probe: each fenced-matrix case gets a fresh managed workspace."""
+
+    def test_fenced_matrix_cases_are_isolated(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src[src.index("def _check_fenced_edit"):src.index("def test_property_insert")]
+        self.assertTrue("setUp" in body or "TemporaryDirectory" in body,
+                        "fenced matrix reuses one workspace")
 
 
 if __name__ == "__main__":

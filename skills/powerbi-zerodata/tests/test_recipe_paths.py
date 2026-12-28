@@ -40,8 +40,9 @@ class RecipePathTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.private_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.private_tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = self.private_tmp.name
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": self.private_tmp.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = self.tmp.name
         self.ws = common.Workspace(root)
         _write(os.path.join(root, "Mini.pbip"), "{}")
@@ -249,6 +250,22 @@ class RecipePathTests(unittest.TestCase):
             "verb": "recipe", "action": "check", "recipe": "t", "steps": ["validate"], "result": "VALID",
             "outcome": {"version": 1, "status": "SUCCEEDED", "code": "VALID", "exit_code": 0},
         }))
+
+
+class RecipeEnvRestoreProbeTests(unittest.TestCase):
+    """T53-2 red probe: caller PBZ_PRIVATE_ROOT survives recipe-path cleanup."""
+
+    def test_caller_private_root_survives_recipe_cleanup(self):
+        outer = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ""})
+        outer.start()
+        self.addCleanup(outer.stop)
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(
+            unittest.TestSuite([RecipePathTests(
+                "test_forbidden_second_step_refused_before_snapshot")]))
+        self.assertTrue(result.wasSuccessful(), stream.getvalue())
+        self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
+        self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
 
 
 if __name__ == "__main__":
