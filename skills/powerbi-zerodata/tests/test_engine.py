@@ -273,16 +273,37 @@ def hmac_hex(key: bytes, v) -> str:
 
 
 def _index_hmac_problems(cols: dict, key: bytes, known: dict) -> list:
-    name_entry = cols.get("Person[Name]", {})
-    name_h = set(name_entry.get("hmacs", []))
-    if name_entry.get("class") == "high":
-        if not (len(name_h) == 4 and hmac_hex(key, PERSONS[0]) in name_h
-                and hmac_hex(key, PERSONS[3]) in name_h):
-            return ["Person[Name] high-class HMAC check failed"]
-        return []
-    if "hmacs" in name_entry:
-        return ["category Person[Name] carries hmacs"]
-    return []
+    problems = []
+    name_entry = cols.get("Person[Name]")
+    if name_entry is None:
+        problems.append("missing Person[Name] column")
+    else:
+        if name_entry.get("class") != "category":
+            problems.append(
+                f"pin: Person[Name] class is {name_entry.get('class')!r}, "
+                "expected 'category'")
+        elif "hmacs" in name_entry:
+            problems.append("pin: category Person[Name] carries hmacs")
+    for col, entry in cols.items():
+        if entry.get("class") == "high" and not entry.get("hmacs"):
+            problems.append(f"empty-hmacs: high column {col} has no hmacs")
+    for col, values in known.items():
+        entry = cols.get(col)
+        if entry is None:
+            if col != "Person[Name]":
+                problems.append(f"missing mapped column {col}")
+            continue
+        if entry.get("class") != "high":
+            continue
+        expected = {hmac_hex(key, value) for value in values}
+        actual = set(entry.get("hmacs", []))
+        if len(actual) != len(expected):
+            problems.append(
+                f"cardinality: {col} holds {len(actual)} HMACs, "
+                f"expected exactly {len(expected)}")
+        if not expected.issubset(actual):
+            problems.append(f"membership: {col} is missing known-value HMACs")
+    return problems
 
 
 class IndexHmacAssertionTests(unittest.TestCase):
