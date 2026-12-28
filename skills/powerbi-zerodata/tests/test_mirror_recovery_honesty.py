@@ -55,6 +55,7 @@ def _rename_with_recreate_hook(real_rename, target, recreated):
 _RECOVER_CHILD_CODE = """
 import json, os, sys
 from pbz import common, mirror
+mirror.desktop.find_instance = lambda *a, **k: None
 ws = common.Workspace(sys.argv[1]); ws.private = sys.argv[2]
 print(json.dumps(mirror.recover(ws, ws.project())))
 """
@@ -879,6 +880,9 @@ _CRASH_CHILD_TIMEOUT = 30
 
 class MirrorEditJournalTests(unittest.TestCase):
     def setUp(self):
+        discovery = patch.object(mirror.desktop, "find_instance", return_value=None)
+        discovery.start()
+        self.addCleanup(discovery.stop)
         from test_mirror_writers_root import _tiny
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
