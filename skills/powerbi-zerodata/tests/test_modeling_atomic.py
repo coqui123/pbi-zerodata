@@ -203,8 +203,8 @@ class ModelingAtomicTests(unittest.TestCase):
         prefix = "T23-5 modeling postcondition: "
         self.assertEqual(set(after), set(before),
                          prefix + "file set changed beyond the two edited files")
-        database = next(rel for rel in after if rel.endswith("definition/database.tmdl"))
-        sales = next(rel for rel in after if rel.endswith("tables/Sales.tmdl"))
+        database = next(rel for rel in after if rel.replace("\\", "/").endswith("definition/database.tmdl"))
+        sales = next(rel for rel in after if rel.replace("\\", "/").endswith("tables/Sales.tmdl"))
         self.assertIn(b"compatibilityLevel: 1400", before[database], prefix + "fixture level")
         self.assertIn(b"compatibilityLevel: 1601", after[database],
                       prefix + "compatibilityLevel was not raised to 1601")
