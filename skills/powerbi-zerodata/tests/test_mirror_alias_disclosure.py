@@ -209,6 +209,77 @@ class MirrorAliasDisclosureTests(unittest.TestCase):
         self.assertIn(result.get("result"), ("DRY_RUN_OK", "CONFLICT", "INVALID", "NOTHING_TO_PUSH"))
         self.assertGreaterEqual(validated["n"], 1)
 
+    def test_t25_4_independent_addition_and_deletion_detect_sabotage(self):
+        legacy = "test_deleted_and_added_are_not_refused"
+        mutations = ("CONFLICT", "NOTHING_TO_PUSH", "wrong staged set")
+        push = mirror._push
+
+        def run_target(name, mutation=None):
+            delivered = []
+            validated = []
+
+            def push_with_mutation(ws, project, *args, **kwargs):
+                validator = validate.run_stage
+                calls_before = len(validated)
+
+                def inspect_stage(stage_ws, stage_project, stage, tm):
+                    real = mirror._staged_inventory(ws.root, project)
+                    staged = mirror._staged_inventory(stage, project)
+                    added = staged.keys() - real.keys()
+                    deleted = real.keys() - staged.keys()
+                    validated.append((bool(added), bool(deleted)))
+                    if mutation == "wrong staged set" and (added or deleted):
+                        for rel in added:
+                            (Path(stage) / rel).unlink()
+                        for rel in deleted:
+                            path = Path(stage) / rel
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_bytes((Path(ws.root) / rel).read_bytes())
+                        delivered.append(mutation)
+                    return validator(stage_ws, stage_project, stage, tm)
+
+                with patch.object(validate, "run_stage", inspect_stage):
+                    result = push(ws, project, *args, **kwargs)
+                if (mutation in ("CONFLICT", "NOTHING_TO_PUSH")
+                        and len(validated) > calls_before and result.get("result") == "DRY_RUN_OK"):
+                    delivered.append(mutation)
+                    return {**result, "result": mutation}
+                return result
+
+            result = unittest.TestResult()
+            with patch.object(mirror, "_push", push_with_mutation), \
+                    patch.multiple(guard, _ROOT={}, _SYN={}, _POL={}):
+                type(self)(name).run(result)
+            details = result.failures + result.errors + result.skipped
+            self.assertEqual(result.testsRun, 1, name)
+            self.assertFalse(result.errors or result.skipped, (name, mutation, details))
+            self.assertTrue(validated, (name, mutation, "validation did not run"))
+            if mutation is not None:
+                self.assertIn(mutation, delivered, (name, "mutation did not reach the target"))
+            return result, validated
+
+        for mutation in (None, *mutations):
+            result, _ = run_target(legacy, mutation)
+            self.assertTrue(result.wasSuccessful(), (legacy, mutation, result.failures))
+
+        diagnostic = f"{legacy} accepts CONFLICT, NOTHING_TO_PUSH, and the wrong staged set"
+        names = unittest.defaultTestLoader.getTestCaseNames(type(self))
+        for pattern, expected in (("addition_only", (True, False)), ("deletion_only", (False, True))):
+            with self.subTest(pattern=pattern):
+                targets = [name for name in names
+                           if pattern in name and "t25_4" not in name and name != legacy]
+                self.assertTrue(targets, f"no independent {pattern} targets found; {diagnostic}")
+                for name in targets:
+                    with self.subTest(target=name):
+                        clean, validated = run_target(name)
+                        self.assertTrue(clean.wasSuccessful(), clean.failures)
+                        self.assertEqual(set(validated), {expected}, name)
+                        for mutation in mutations:
+                            with self.subTest(mutation=mutation):
+                                result, validated = run_target(name, mutation)
+                                self.assertEqual(set(validated), {expected}, name)
+                                self.assertTrue(result.failures, f"{name} accepts {mutation}")
+
     def test_post_validation_delete_is_conflict(self):
         text = "table T\n"
         with open(self.mirror_file, "w", encoding="utf-8") as handle:
