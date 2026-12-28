@@ -42,7 +42,7 @@ def _rename_with_recreate_hook(real_rename, target, recreated):
     def rename_with_recreate(src, dst):
         if src == target:
             try:
-                real_rename(src, dst)
+                return real_rename(src, dst)
             except FileNotFoundError:
                 with open(target, "wb") as handle:
                     handle.write(recreated)
