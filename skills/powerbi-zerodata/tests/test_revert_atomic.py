@@ -47,6 +47,7 @@ class RevertAtomicTests(unittest.TestCase):
                     self.paths.append(os.path.join(dirpath, name))
         self.paths = sorted(self.paths)[:2]
         self.assertGreaterEqual(len(self.paths), 2)
+        self.baseline = file_map(self.ws.mirror)
         for path in self.paths:
             with open(path, "a", encoding="utf-8") as f:
                 f.write("\n")
@@ -92,6 +93,9 @@ class RevertAtomicTests(unittest.TestCase):
         files = sorted(os.path.relpath(p, self.ws.mirror).replace("\\", "/") for p in self.paths)
         self.assertEqual(result, {"verb": "revert", "project": self.project.name,
                                   "files": files, "result": "REVERTED"})
+        self.assertEqual(file_map(self.ws.mirror), self.baseline,
+                         "T23-5 revert postcondition: restored bytes differ "
+                         "from the pre-edit baseline")
         self.assertEqual(mirror.revert(self.ws, self.project),
                          {"verb": "revert", "project": self.project.name,
                           "files": [], "result": "NOTHING_TO_REVERT"})
@@ -309,6 +313,45 @@ class RevertAtomicTests(unittest.TestCase):
         self.assertEqual(file_map(self.ws.mirror), before)
         with open(outside_file, "rb") as handle:
             self.assertEqual(handle.read(), b"OUTSIDE")
+
+
+
+class RevertPostconditionWitnessTests(unittest.TestCase):
+    """T23-5: false-success revert must be rejected by byte baseline."""
+
+    def test_false_success_revert_rejected(self):
+        case = RevertAtomicTests("setUp")
+        calls = []
+        try:
+            case.setUp()
+            edited = {path: open(path, "rb").read() for path in case.paths}
+            files = sorted(os.path.relpath(p, case.ws.mirror).replace("\\", "/")
+                           for p in case.paths)
+            results = [
+                {"verb": "revert", "project": case.project.name,
+                 "files": files, "result": "REVERTED"},
+                {"verb": "revert", "project": case.project.name,
+                 "files": [], "result": "NOTHING_TO_REVERT"},
+            ]
+
+            def false_success(ws, project, obj=None):
+                calls.append(obj)
+                return results[min(len(calls) - 1, 1)]
+
+            error = None
+            with patch.object(mirror, "revert", false_success):
+                try:
+                    case.test_whole_file_result_control()
+                except AssertionError as exc:
+                    error = exc
+            self.assertGreaterEqual(len(calls), 1, "false-success stub not invoked")
+            for path, data in edited.items():
+                self.assertEqual(open(path, "rb").read(), data,
+                                 "stub unexpectedly restored edited bytes")
+            self.assertIsNotNone(error, "false-success revert was accepted")
+            self.assertIn("T23-5 revert postcondition", str(error))
+        finally:
+            case.doCleanups()
 
 
 if __name__ == "__main__":

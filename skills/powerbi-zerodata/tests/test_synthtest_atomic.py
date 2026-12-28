@@ -38,6 +38,9 @@ class SynthtestAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         os.environ["PBZ_SYNTH_ROOT"] = os.path.join(self.tmp.name, "synth")
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
@@ -164,6 +167,31 @@ class SynthtestAtomicTests(unittest.TestCase):
         self.assertEqual(out["queries"], [])
         self.assertIn("synth_stale", out.get("drift", {}))
         self.assertEqual(self.calls["query"], 0)
+
+
+
+class SynthEnvRestoreWitnessTests(unittest.TestCase):
+    """T24-1: setUp must restore prior PBZ_SYNTH_ROOT after cleanups."""
+
+    def _exercise(self):
+        case = SynthtestAtomicTests("setUp")
+        case.setUp()
+        try:
+            # Control: during the case the variable points at its tmp root.
+            self.assertTrue(os.environ["PBZ_SYNTH_ROOT"].startswith(case.tmp.name))
+        finally:
+            case.doCleanups()
+
+    def test_prior_value_restored(self):
+        with patch.dict(os.environ, {"PBZ_SYNTH_ROOT": "t24-1-sentinel"}):
+            self._exercise()
+            self.assertEqual(os.environ.get("PBZ_SYNTH_ROOT"), "t24-1-sentinel")
+
+    def test_prior_absence_restored(self):
+        with patch.dict(os.environ):
+            os.environ.pop("PBZ_SYNTH_ROOT", None)
+            self._exercise()
+            self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
 
 
 if __name__ == "__main__":

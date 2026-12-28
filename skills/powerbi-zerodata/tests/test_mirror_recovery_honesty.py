@@ -38,6 +38,28 @@ def file_map(root):
     return out
 
 
+def _rename_with_recreate_hook(real_rename, target, recreated):
+    def rename_with_recreate(src, dst):
+        if src == target:
+            try:
+                return real_rename(src, dst)
+            except FileNotFoundError:
+                with open(target, "wb") as handle:
+                    handle.write(recreated)
+                raise
+        return real_rename(src, dst)
+
+    return rename_with_recreate
+
+
+_RECOVER_CHILD_CODE = """
+import json, os, sys
+from pbz import common, mirror
+mirror.desktop.find_instance = lambda *a, **k: None
+ws = common.Workspace(sys.argv[1]); ws.private = sys.argv[2]
+print(json.dumps(mirror.recover(ws, ws.project())))
+"""
+
 class RecoveryHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -168,16 +190,7 @@ class RecoveryHonestyTests(unittest.TestCase):
                 if calls == 2:
                     os.remove(target)
 
-        real_rename = os.rename
-        def rename_with_recreate(src, dst):
-            if src == target:
-                try:
-                    real_rename(src, dst)
-                except FileNotFoundError:
-                    with open(target, "wb") as handle:
-                        handle.write(recreated)
-                    raise
-            return real_rename(src, dst)
+        rename_with_recreate = _rename_with_recreate_hook(os.rename, target, recreated)
 
         with patch.object(mirror.desktop, "find_instance", return_value=None), \
              patch.object(mirror, "_must_stay", side_effect=delete_and_recreate_after_second_check), \
@@ -867,6 +880,9 @@ _CRASH_CHILD_TIMEOUT = 30
 
 class MirrorEditJournalTests(unittest.TestCase):
     def setUp(self):
+        discovery = patch.object(mirror.desktop, "find_instance", return_value=None)
+        discovery.start()
+        self.addCleanup(discovery.stop)
         from test_mirror_writers_root import _tiny
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1178,12 +1194,7 @@ mirror_txn.transaction(ws.mirror, edit, ws=ws, project=project)
         self.assertNotEqual(common.read_checked(self.path, root=self.ws.mirror), self.before)
         hold = os.path.join(self.tmp.name, "recover-hold")
         os.makedirs(hold)
-        code = """
-import json, os, sys
-from pbz import common, mirror
-ws = common.Workspace(sys.argv[1]); ws.private = sys.argv[2]
-print(json.dumps(mirror.recover(ws, ws.project())))
-"""
+        code = _RECOVER_CHILD_CODE
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
         env["PBZ_RECOVER_HOLD"] = hold
@@ -2987,6 +2998,93 @@ class JournalEntryShapeTests(unittest.TestCase):
                       "transactions": [{"id": "tx1", "result": "RECOVERY_REQUIRED"}]},
                      before_trees),
                 )
+
+
+
+class RenameHookWitnessTests(unittest.TestCase):
+    """T10-9: hook must rename an existing target exactly once."""
+
+    def test_existing_target_renamed_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        src = os.path.join(tmp.name, "src.bin")
+        dst = os.path.join(tmp.name, "dst.bin")
+        with open(src, "wb") as handle:
+            handle.write(b"original bytes")
+        calls = []
+
+        def counting_rename(a, b):
+            calls.append((a, b))
+            return os.rename(a, b)
+
+        hook = _rename_with_recreate_hook(counting_rename, src, b"recreated")
+        error = None
+        try:
+            hook(src, dst)
+        except BaseException as exc:  # reported as assertion below
+            error = exc
+        self.assertIsNone(error, f"hook raised {error!r} after {len(calls)} rename calls")
+        self.assertEqual(calls, [(src, dst)])
+        with open(dst, "rb") as handle:
+            self.assertEqual(handle.read(), b"original bytes")
+
+
+
+class DesktopIsolationWitnessTests(unittest.TestCase):
+    """T10-10: MirrorEditJournalTests recovery must not consult Desktop."""
+
+    def _sentinel(self):
+        calls = []
+
+        def sentinel(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"unsaved": True}
+
+        return sentinel, calls
+
+    def test_in_process_recovery_isolated(self):
+        sentinel, calls = self._sentinel()
+        case = MirrorEditJournalTests("setUp")
+        with patch.object(mirror.desktop, "find_instance", sentinel):
+            try:
+                case.setUp()
+                case._killed_child(write=True)
+                out = mirror.recover(case.ws, case.project)
+                self.assertEqual(
+                    (out.get("result"), len(calls)), ("RECOVERED", 0),
+                    f"result={out.get('result')!r} discovery_calls={len(calls)}")
+                self.assertEqual(common.read_checked(case.path, root=case.ws.mirror), case.before)
+                self.assertFalse(mirror.pending_recovery(case.ws, case.project))
+            finally:
+                case.doCleanups()
+            self.assertIs(mirror.desktop.find_instance, sentinel)
+
+    def test_child_code_recovery_isolated(self):
+        import contextlib
+        import io
+
+        sentinel, calls = self._sentinel()
+        case = MirrorEditJournalTests("setUp")
+        try:
+            case.setUp()
+            case._killed_child(write=True)
+            self.assertIs(sys.modules["pbz.mirror"].desktop, mirror.desktop)
+            argv = sys.argv
+            buf = io.StringIO()
+            try:
+                sys.argv = ["recover-child", case.ws.root, case.ws.private]
+                with patch.object(mirror.desktop, "find_instance", sentinel):
+                    with contextlib.redirect_stdout(buf):
+                        exec(_RECOVER_CHILD_CODE, {"__name__": "__main__"})
+            finally:
+                sys.argv = argv
+            result = json.loads(buf.getvalue())["result"]
+            self.assertEqual(
+                (result, len(calls)), ("RECOVERED", 0),
+                f"result={result!r} discovery_calls={len(calls)}")
+            self.assertEqual(common.read_checked(case.path, root=case.ws.mirror), case.before)
+        finally:
+            case.doCleanups()
 
 
 if __name__ == "__main__":
