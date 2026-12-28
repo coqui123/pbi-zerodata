@@ -131,7 +131,9 @@ def run(model) -> list[dict]:
                                           for tname, tbl in model.tables.items()))
                                  or not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
-                                            for c in model.all_columns())))):
+                                            for c in model.all_columns()))
+                                 or (sig[n].text != sig[n].text.upper()
+                                     and sig[n].text != sig[n].text.lower()))):
                     count += 1
                     last_counted = n
             return count
@@ -241,7 +243,7 @@ def run(model) -> list[dict]:
                                     known = model.measure(bracket_name) or any(
                                         c.name.lower() == bracket_name.lower()
                                         for c in model.all_columns())
-                                    if groups == 1 or not known:
+                                    if groups == 1:
                                         negated_qualifier = True
                                         break
                                 elif not sibling_var:
@@ -249,7 +251,11 @@ def run(model) -> list[dict]:
                                 continue
                             if (k - 1) != last_counted and not (
                                     sig[k - 1].kind == "ident"
-                                    and sig[k - 1].value.upper() in ("AND", "OR", "IN")) and not (
+                                    and sig[k - 1].value.upper() in ("AND", "OR", "IN")
+                                    and not ((k - 2) == last_counted
+                                             or sig[k - 2].text in ("=", "(", ",")
+                                             or (sig[k - 2].kind == "ident"
+                                                 and sig[k - 2].value.upper() == "IN"))) and not (
                                     not (sig[k - 2].kind == "ident"
                                          and sig[k - 2].value.upper() == "IN")
                                     and sig[k - 1].kind == "ident"
