@@ -3169,14 +3169,15 @@ class RenameBindingsTests(unittest.TestCase):
                 self.assertIn('source = ' + expected, Path(mdef, 'tables', 'Revenue.tmdl').read_text())
 
     _M_SHARED_SELECTOR_CASES = (
-        ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]'),
+        ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]', b'Revenue', b'Revenue'),
         ('#shared[ /* before */ Sales /* after */ ]', 'Revenue',
-         '#shared[ /* before */ Revenue /* after */ ]'),
-        ('#shared[// note\n Sales // end\n]', 'Revenue', '#shared[// note\n Revenue // end\n]'),
-        ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]'),
+         '#shared[ /* before */ Revenue /* after */ ]', b'Revenue', b'Revenue'),
+        ('#shared[// note\n Sales // end\n]', 'Revenue',
+         '#shared[// note\n Revenue // end\n]', b'Revenue', b'Revenue'),
+        ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]', b"'New Sales'", b'#"New Sales"'),
     )
 
-    def _check_m_shared_selector_case(self, expr, target, expected):
+    def _check_m_shared_selector_case(self, expr, target, expected, decl_name, m_token):
         ws, project, mdef = self._project()
         path = Path(mdef, 'tables', 'Sales.tmdl')
         source = '\n'.join('\t\t\t\t' + line for line in expr.splitlines())
@@ -3193,11 +3194,10 @@ class RenameBindingsTests(unittest.TestCase):
         rename.rename(ws, project, 'table', 'Sales', target)
         renamed = Path(mdef, 'tables', target + '.tmdl').read_bytes()
         # All non-name bytes, including comments, survive the real rename.
-        decl_name = rename.lexers.tmdl_name(target).encode()
         expected_bytes = before.replace(b'table Sales', b'table ' + decl_name).replace(
             b'partition Sales', b'partition ' + decl_name).replace(
             b'#"Sales"' if token.startswith('#') else b'Sales',
-            rename._m_ident(target).encode())
+            m_token)
         self.assertEqual(renamed, expected_bytes, "selector rename bytes differ")
         self.assertIn(expected.splitlines()[0], renamed.decode())
 
