@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,11 +58,145 @@ def _offline_query_refusal(ws, project, check) -> None:
               f"offline query refusal reached the engine ({engine.call_count} call(s))")
 
 
+T11_3_FAULTS = {
+    "invalid-build": (60, r"TOM.valid|invalid build"),
+    "missing-artifact": (60, r"model\.tmdl|generated artifact"),
+    "missing-marker": (60, r"marker"),
+    "missing-table-column": (60, r"CustomerKey|missing (?:table|column)"),
+    "missing-response-field": (60, r"tables_faked|response field"),
+}
+
+
+def _check_t11_3_witnesses(check) -> None:
+    for fault, (timeout, diagnostic) in T11_3_FAULTS.items():
+        label = f"T11-3 {fault}"
+        with tempfile.TemporaryDirectory(prefix="pbz-witness-") as sandbox:
+            env = dict(os.environ, PBZ_T11_3_WITNESS="1", TMPDIR=sandbox, TEMP=sandbox, TMP=sandbox)
+            try:
+                child = subprocess.run(
+                    [sys.executable, __file__, f"--t11-3-fault={fault}"],
+                    env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                check(False, f"{label}: subprocess failed: {exc}")
+                continue
+            output = child.stdout + child.stderr
+            check(child.returncode == 0 and "Traceback (most recent call last)" not in output,
+                  f"{label}: offline raised or child failed (exit {child.returncode}): {output.strip()}")
+            try:
+                receipt = json.loads(child.stdout.splitlines()[-1])
+            except (IndexError, ValueError):
+                check(False, f"{label}: missing witness receipt: {output.strip()}")
+                continue
+            check(receipt["injected"], f"{label}: fault injection was not reached")
+            check(any(re.search(diagnostic, msg, re.I) for msg in receipt["diagnostics"]),
+                  f"{label}: expected prerequisite diagnostic, got {receipt['diagnostics']}")
+            check(not receipt["dependents"], f"{label}: dependent checks ran: {receipt['dependents']}")
+            check(receipt["independent_ran"], f"{label}: independent provenance check did not run")
+            check(receipt["env_restored"], f"{label}: PBZ_SYNTH_ROOT was not restored")
+            check(receipt["tmp_removed"], f"{label}: offline temporary directory was not removed")
+
+
+def _run_t11_3_fault(fault: str) -> int:
+    if fault not in T11_3_FAULTS:
+        raise ValueError(f"unknown T11-3 fault: {fault}")
+    fails: list[str] = []
+    tmp_dirs: list[str] = []
+    dependents: list[str] = []
+    injected = False
+    build = synth.build
+    load_model = tmdl.load_model
+    mkdtemp = tempfile.mkdtemp
+    original_root = os.path.join(tempfile.gettempdir(), "prior-synth-root")
+
+    def track_tmp(*args, **kwargs):
+        path = mkdtemp(*args, **kwargs)
+        if kwargs.get("prefix") == "pbzsynth-":
+            tmp_dirs.append(path)
+        return path
+
+    def fault_build(ws, project, *args, **kwargs):
+        nonlocal injected
+        response = build(ws, project, *args, **kwargs)
+        if fault == "invalid-build":
+            response["valid"] = False
+        elif fault == "missing-response-field":
+            del response["tables_faked"]
+        elif fault in {"missing-artifact", "missing-marker"}:
+            model_file = Path(synth.synth_project(ws, project).model_dir) / "definition" / "model.tmdl"
+            if fault == "missing-artifact":
+                model_file.unlink()
+            else:
+                source = model_file.read_text(encoding="utf-8")
+                source, removed = re.subn(r"(?m)^annotation PBZ_SYNTHETIC = \w+\n", "", source)
+                if removed != 1:
+                    raise RuntimeError("expected one synthetic annotation to remove")
+                model_file.write_text(source, encoding="utf-8")
+        if fault != "missing-table-column":
+            injected = True
+        return response
+
+    def fault_load(definition_dir, *args, **kwargs):
+        nonlocal injected
+        synth_root = os.environ.get("PBZ_SYNTH_ROOT")
+        synthetic = synth_root and definition_dir and Path(synth_root) in Path(definition_dir).parents
+        if synthetic and fault in {"invalid-build", "missing-artifact"}:
+            dependents.append("tmdl.load_model(synthetic definition)")
+        model = load_model(definition_dir, *args, **kwargs)
+        if synthetic and fault == "missing-table-column":
+            del model.tables["Customer"].columns["CustomerKey"]
+            injected = True
+        return model
+
+    # Keep the actual fixture and build path. Replace only the external TOM boundary.
+    with (
+        patch.dict(os.environ, PBZ_T11_3_WITNESS="1", PBZ_SYNTH_ROOT=original_root),
+        patch.object(tempfile, "mkdtemp", side_effect=track_tmp),
+        patch.object(synth, "engine_call", return_value={"ok": True}),
+        patch.object(validate, "engine_call", return_value={"ok": True}),
+        patch.object(synth.desktop, "status", return_value={}),
+        patch.object(synth.desktop, "find_instance", return_value=None),
+        patch.object(synth, "build", side_effect=fault_build),
+        patch.object(tmdl, "load_model", side_effect=fault_load),
+        patch.object(validate, "run_mirror", wraps=validate.run_mirror) as mirror_check,
+        patch.object(synth, "status", wraps=synth.status) as status_check,
+        patch.object(sys.modules[__name__], "_rows", wraps=_rows) as rows_check,
+        patch.object(sys.modules[__name__], "_offline_query_refusal", wraps=_offline_query_refusal) as query_check,
+        patch.object(sys.modules[__name__], "_check_provenance_deadline",
+                     wraps=_check_provenance_deadline) as independent,
+    ):
+        exit_code = 0
+        try:
+            offline(fails)
+        except Exception:
+            traceback.print_exc()
+            exit_code = 1
+        for selected_fault, spy, name in (
+            ("missing-marker", mirror_check, "validate.run_mirror marker scenario"),
+            ("missing-table-column", rows_check, "_rows key checks"),
+            ("missing-response-field", status_check, "status checks"),
+            ("missing-response-field", query_check, "query checks"),
+        ):
+            if fault == selected_fault and spy.called:
+                dependents.append(name)
+        print(json.dumps({
+            "injected": injected,
+            "diagnostics": fails,
+            "dependents": dependents,
+            "independent_ran": independent.called,
+            "env_restored": os.environ.get("PBZ_SYNTH_ROOT") == original_root,
+            "tmp_removed": bool(tmp_dirs) and all(not os.path.exists(path) for path in tmp_dirs),
+        }))
+    return exit_code
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
+    if not os.environ.get("PBZ_T11_3_WITNESS"):
+        _check_t11_3_witnesses(check)
     _check_provenance_deadline(check)
 
     # PKG-T2-03 (E10-1) source pin: Provenance.Run must account explicitly
@@ -1553,6 +1689,9 @@ def require_live() -> None:
 
 
 def main() -> int:
+    for arg in sys.argv[1:]:
+        if arg.startswith("--t11-3-fault="):
+            return _run_t11_3_fault(arg.split("=", 1)[1])
     if "--provenance" in sys.argv:
         return provenance_fixtures()
     if "--live" in sys.argv:
