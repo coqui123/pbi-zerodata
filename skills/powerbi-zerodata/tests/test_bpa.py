@@ -11,6 +11,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -1119,6 +1120,35 @@ def main() -> int:
     return 1 if fails else 0
 
 
+def test_table_lineage_tag_is_stable_across_hash_seeds():
+    probe = """
+import json
+import runpy
+import sys
+import uuid
+
+table = runpy.run_path(sys.argv[1])["table"]
+def tag(name):
+    return table(name, "").splitlines()[1].split(": ", 1)[1]
+
+name = "Sales"
+sales, other = tag(name), tag("Other")
+assert str(uuid.UUID(sales)) == sales
+assert str(uuid.UUID(other)) == other
+assert sales != other
+print(json.dumps([name, hash(name), sales]))
+"""
+    first, second = [
+        json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-c", probe, os.path.abspath(__file__)],
+            env=dict(os.environ, PYTHONHASHSEED=seed), text=True))
+        for seed in ("1", "2")
+    ]
+    assert first[0] == second[0] == "Sales"
+    assert first[1] != second[1], "hash seeds did not change the hash of Sales"
+    assert first[2] == second[2], f"T16-5 lineage tags differ across hash seeds: {first[2]}, {second[2]}"
+
+
 def test_main_isolates_analysis_failure():
     error = RuntimeError("T16-4 injected BPA analysis failure")
     real_run = bpa.run
@@ -1160,4 +1190,5 @@ if __name__ == "__main__":
     status = main()
     if status == 0:
         test_main_isolates_analysis_failure()
+        test_table_lineage_tag_is_stable_across_hash_seeds()
     sys.exit(status)
