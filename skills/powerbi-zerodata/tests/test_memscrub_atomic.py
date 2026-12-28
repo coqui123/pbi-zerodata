@@ -19,7 +19,9 @@ sys.path.insert(0, SKILL)
 
 from pbz import cli, common, memscrub, policy  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
-from test_repair_props_atomic import _OpenSpy, _assert_snapshot, _snapshot  # noqa: E402
+from test_repair_props_atomic import (  # noqa: E402
+    _OpenSpy, _assert_snapshot, _assert_t22_6_write_forwarding, _snapshot,
+)
 
 _HARDLINK_CAPABILITY_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS, errno.EOPNOTSUPP}
 
@@ -243,6 +245,10 @@ class MemscrubAtomicT22_4Tests(unittest.TestCase):
 
 
 class MemscrubAtomicTests(unittest.TestCase):
+    def test_t22_6_memscrub_write_stub_forwards_kwargs(self):
+        _assert_t22_6_write_forwarding(
+            self, memscrub, "run", self.test_mid_write_restores_notes)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

@@ -18,7 +18,9 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from test_repair_props_atomic import _OpenSpy, _assert_snapshot, _snapshot  # noqa: E402
+from test_repair_props_atomic import (  # noqa: E402
+    _OpenSpy, _assert_snapshot, _assert_t22_6_write_forwarding, _snapshot,
+)
 from pbz import common, handoff, mirror  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -105,6 +107,10 @@ class HandoffAtomicT22_4Tests(unittest.TestCase):
 
 
 class HandoffAtomicTests(unittest.TestCase):
+    def test_t22_6_handoff_write_stub_forwards_kwargs(self):
+        _assert_t22_6_write_forwarding(
+            self, handoff, "build", self.test_mid_commit_restores)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

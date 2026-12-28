@@ -138,6 +138,53 @@ class _OpenSpy(ExitStack):
                         "T22-4 I/O spy: expected atomic temporary files")
 
 
+def _assert_t22_6_write_forwarding(case, module, entry, run_target):
+    real_write = common.write_text
+    real_entry = getattr(module, entry)
+    record_open = _OpenSpy._record
+    received = []
+
+    with tempfile.TemporaryDirectory(prefix="pbz-t22-6-") as scratch:
+        probe = os.path.join(scratch, "sentinel.md")
+
+        def recording_write(path, *args, **kwargs):
+            if path == probe:
+                received.append(kwargs.pop("pbz_sentinel", None))
+            return real_write(path, *args, **kwargs)
+
+        def record_outside_scratch(spy, path, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)).parent == Path(scratch):
+                return
+            return record_open(spy, path, *args, **kwargs)
+
+        def wrapped_entry(*args, **kwargs):
+            stub = common.write_text
+            closure = dict(zip(stub.__code__.co_freevars, stub.__closure__))
+            calls = closure["calls"].cell_contents
+
+            def reset_calls():
+                for key in ("attempted", "completed", "failed"):
+                    calls[key].clear()
+                if "n" in calls:
+                    calls["n"] = 0
+
+            reset_calls()
+            try:
+                # Exclude only scratch I/O while exercising the installed stub.
+                with patch.object(_OpenSpy, "_record", record_outside_scratch):
+                    stub(probe, "synthetic", root=scratch, pbz_sentinel=1)
+            finally:
+                reset_calls()
+            return real_entry(*args, **kwargs)
+
+        with patch.object(common, "write_text", recording_write), \
+                patch.object(module, entry, wrapped_entry):
+            run_target()
+
+        case.assertEqual(Path(probe).read_bytes(), b"synthetic")
+        case.assertEqual(received, [1], "T22-6 installed fault stub dropped pbz_sentinel")
+
+
 def _write(path: str, text: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -232,6 +279,10 @@ class RepairPropsAtomicT22_4Tests(unittest.TestCase):
 
 
 class RepairPropsAtomicTests(unittest.TestCase):
+    def test_t22_6_props_write_stub_forwards_kwargs(self):
+        _assert_t22_6_write_forwarding(
+            self, props, "run", self.test_props_second_write_rolls_back)
+
     def _assert_causal(self, calls, before, mirror, eligible):
         self.assertTrue(calls["failed"], "the injected write fault never fired")
         self.assertEqual(calls["failed"][0], calls["attempted"][1])
