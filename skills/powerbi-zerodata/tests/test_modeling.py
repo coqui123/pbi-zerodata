@@ -492,6 +492,13 @@ def check_lint_unknown_ref(check):
         ("VAR t = Not VAR b = 1 RETURN NOT Return [Amount]", "'Return'[Amount]"),
         ("VAR c = Not VAR f = VAR c = Sales RETURN c RETURN NOT Return [Amount]", "'Return'[Amount]"),
         ("VAR outer = NOT VAR inner = 1 VAR t = Not RETURN [Amount] RETURN [Amount]", None),
+        ("VAR a = Not VAR b = Return RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = Not VAR b = Return[Other] RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = Not VAR b = 1 RETURN NOT Return[Nope] + Return[Other]", "'Return'[Nope]"),
+        ("VAR v = NOT Return[Nope] + VAR a = Not VAR b = 1 RETURN Return[Other] RETURN v", "'Return'[Nope]"),
+        ("VAR t = Not RETURN [Amount] + VAR b = NOT RETURN [Other] RETURN b", None),
+        ("VAR v = NOT Return[Nope] + VAR t = NOT RETURN[Amount] RETURN v", "'Return'[Nope]"),
+        ("VAR v = NOT Return[Nope] + VAR t = not return[Amount] RETURN v", "'Return'[Nope]"),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
