@@ -58,6 +58,16 @@ def _contention_patch(target_thread_name: str, event: threading.Event, contentio
         return patch("fcntl.flock", side_effect=hook)
 
 
+
+def _join_workers(threads, events, timeout=5.0) -> None:
+    for th in threads:
+        th.join(timeout=timeout)
+    survivors = [th.name for th in threads if th.is_alive()]
+    if survivors:
+        raise AssertionError(
+            f"worker thread(s) still alive after join: {survivors}; events: {events!r}")
+
+
 def scenario_tighten_race_unlocked(root: str, private: str) -> None:
     ws = Workspace(root)
     ws.private = private
@@ -103,8 +113,7 @@ def scenario_tighten_race_unlocked(root: str, private: str) -> None:
             raise TimeoutError("T2 failed to finish before T1 resume")
     finally:
         resume_t1.set()
-        th1.join(timeout=5.0)
-        th2.join(timeout=5.0)
+        _join_workers([th1, th2], worker_errors)
 
     if worker_errors:
         raise RuntimeError(f"Worker thread error(s): {worker_errors}")
@@ -210,8 +219,7 @@ def scenario_tighten_concurrent_load_save_serialized(root: str, private: str) ->
         finally:
             resume_t1.set()
             t2_contended.set()
-            for th in started_threads:
-                th.join(timeout=5.0)
+            _join_workers(started_threads, (worker_errors, lock_events))
 
     if worker_errors:
         raise RuntimeError(f"Worker thread error(s): {worker_errors}")
@@ -330,8 +338,7 @@ def scenario_cmd_init_concurrent_tighten(root: str, private: str) -> None:
         finally:
             resume_init.set()
             tighten_contended.set()
-            for th in started_threads:
-                th.join(timeout=5.0)
+            _join_workers(started_threads, (worker_errors, lock_events))
 
     if worker_errors:
         raise RuntimeError(f"Worker thread error(s): {worker_errors}")
@@ -465,6 +472,7 @@ class PolicyAtomicTests(unittest.TestCase):
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
+            self.assertIsNotNone(proc.poll(), "supervised scenario process not reaped")
             self.assertEqual(proc.returncode, 0, f"Supervised scenario {scenario_name} failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
         finally:
             if proc.poll() is None:
@@ -579,14 +587,13 @@ policy.tighten(ws, sensitive_hosts=[sys.argv[5]])
         env = dict(os.environ)
         env["PYTHONPATH"] = SKILL + os.pathsep + env.get("PYTHONPATH", "")
         env["PBZ_TIGHTEN_HOLD"] = hold
-        children = [
-            subprocess.Popen(
-                [sys.executable, "-c", code, self.ws.root, self.ws.private, hold, str(i), f"proc-{i}.example.com"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            for i in range(2)
-        ]
+        children = []
         try:
+            for i in range(2):
+                children.append(subprocess.Popen(
+                    [sys.executable, "-c", code, self.ws.root, self.ws.private, hold, str(i), f"proc-{i}.example.com"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
             deadline = time.monotonic() + 20
             collided = False
             while time.monotonic() < deadline:
@@ -625,6 +632,80 @@ policy.tighten(ws, sensitive_hosts=[sys.argv[5]])
                 if child.poll() is None:
                     child.kill()
                     child.communicate()
+
+
+
+class WorkerLifecycleWitnessTests(unittest.TestCase):
+    """T21-4: surviving workers and partial child launch must be caught."""
+
+    def test_surviving_worker_rejected(self):
+        release = threading.Event()
+        stuck = threading.Thread(target=release.wait, name="StuckWorker")
+        stuck.start()
+        try:
+            with self.assertRaises(AssertionError) as caught:
+                _join_workers([stuck], [("StuckWorker", "held")], timeout=0.2)
+            self.assertIn("StuckWorker", str(caught.exception))
+        finally:
+            release.set()
+            stuck.join(timeout=5.0)
+        self.assertFalse(stuck.is_alive())
+        # Control: a dead worker joins cleanly under both semantics.
+        done = threading.Thread(target=lambda: None, name="DoneWorker")
+        done.start()
+        _join_workers([done], [], timeout=5.0)
+        self.assertFalse(done.is_alive())
+
+    def test_partial_child_launch_reaps_first_child(self):
+        case = PolicyAtomicTests("setUp")
+        case.setUp()
+        injected = OSError("injected second launch failure")
+        real_popen = subprocess.Popen
+        reaped = []
+        first = []
+
+        def fake_popen(*args, **kwargs):
+            if first:
+                raise injected
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            real_wait, real_communicate = proc.wait, proc.communicate
+
+            def wait(*a, **k):
+                result = real_wait(*a, **k)
+                reaped.append("wait")
+                return result
+
+            def communicate(*a, **k):
+                result = real_communicate(*a, **k)
+                reaped.append("communicate")
+                return result
+
+            proc.wait = wait
+            proc.communicate = communicate
+            first.append(proc)
+            return proc
+
+        error = None
+        try:
+            with patch.object(subprocess, "Popen", fake_popen):
+                try:
+                    case.test_two_process_concurrent_tighten()
+                except BaseException as exc:
+                    error = exc
+            # Evidence snapshot before any witness fallback cleanup.
+            reaped_by_scenario = list(reaped)
+            alive_before_fallback = first[0].poll() is None if first else None
+            self.assertIs(error, injected)
+            self.assertTrue(
+                reaped_by_scenario,
+                f"scenario did not reap first child; alive={alive_before_fallback}")
+        finally:
+            if first and first[0].poll() is None:
+                first[0].kill()
+                first[0].communicate(timeout=10)
+            case.doCleanups()
 
 
 if __name__ == "__main__":

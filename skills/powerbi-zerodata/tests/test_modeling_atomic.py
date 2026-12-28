@@ -195,9 +195,42 @@ class ModelingAtomicTests(unittest.TestCase):
 
     def test_format_files_include_database(self):
         ws, project, _mdef = self._project()
+        before = _bytes(ws.mirror)
         out = modeling.format_expression(ws, project, "[Keep]", '"0"', upgrade=True)
         self.assertTrue(any(f.endswith("database.tmdl") for f in out["files"]))
         self.assertTrue(any(f.endswith("Sales.tmdl") for f in out["files"]))
+        after = _bytes(ws.mirror)
+        prefix = "T23-5 modeling postcondition: "
+        self.assertEqual(set(after), set(before),
+                         prefix + "file set changed beyond the two edited files")
+        database = next(rel for rel in after if rel.replace("\\", "/").endswith("definition/database.tmdl"))
+        sales = next(rel for rel in after if rel.replace("\\", "/").endswith("tables/Sales.tmdl"))
+        self.assertEqual(before[database].count(b"compatibilityLevel:"), 1,
+                         prefix + "fixture must declare exactly one level")
+        self.assertEqual(
+            before[database].count(b"\tcompatibilityLevel: 1400\n"), 1,
+            prefix + "fixture level is not exactly 1400")
+        expected_database = before[database].replace(
+            b"compatibilityLevel: 1400", b"compatibilityLevel: 1601", 1)
+        self.assertNotEqual(expected_database, before[database],
+                            prefix + "database transformation is vacuous")
+        self.assertEqual(after[database], expected_database,
+                         prefix + "database.tmdl is not the exact "
+                                  "1400 to 1601 transformation")
+        self.assertEqual(before[sales].count(b"\tmeasure Keep = AddOne(1)\n"), 1,
+                         prefix + "fixture Keep anchor is not unique")
+        expected_sales = before[sales].replace(
+            b"\tmeasure Keep = AddOne(1)\n",
+            b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition = "0"\n', 1)
+        self.assertNotEqual(expected_sales, before[sales],
+                            prefix + "Sales transformation is vacuous")
+        self.assertEqual(after[sales], expected_sales,
+                         prefix + "Sales.tmdl is not the exact Keep-scoped "
+                                  "formatStringDefinition transformation")
+        for rel in before:
+            if rel not in (database, sales):
+                self.assertEqual(after[rel], before[rel],
+                                 prefix + f"unrelated file changed: {rel}")
 
     def test_cross_file_rename_rolls_back(self):
         ws, project, mdef = self._project()
@@ -218,6 +251,139 @@ class ModelingAtomicTests(unittest.TestCase):
         self.assertIn("AddOne", text)
         self.assertIn("AddOne", sales)
         self.assertNotIn("AddTwo", text + sales)
+
+
+
+class FormatPostconditionWitnessTests(unittest.TestCase):
+    """T23-5: false-success format must be rejected by physical postcondition."""
+
+    def test_false_success_format_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+        seen = {}
+
+        def false_success(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            seen["database"] = os.path.join(mdef, "database.tmdl")
+            with open(seen["database"], "rb") as f:
+                seen["before"] = f.read()
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", false_success):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "false-success stub was not invoked")
+            with open(seen["database"], "rb") as f:
+                self.assertEqual(f.read(), seen["before"],
+                                 "stub unexpectedly wrote the database file")
+            self.assertIsNotNone(error, "false-success format was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+        finally:
+            case.doCleanups()
+
+    def test_wrong_measure_format_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+
+        def wrong_target(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            database = os.path.join(mdef, "database.tmdl")
+            sales = os.path.join(mdef, "tables", "Sales.tmdl")
+            with open(database, "rb") as f:
+                data = f.read()
+            assert data.count(b"compatibilityLevel: 1400") == 1
+            with open(database, "wb") as f:
+                f.write(data.replace(b"compatibilityLevel: 1400",
+                                     b"compatibilityLevel: 1601"))
+            with open(sales, "rb") as f:
+                data = f.read()
+            assert data.count(b"\tmeasure Other = 1\n") == 1
+            mutated = data.replace(
+                b"\tmeasure Other = 1\n",
+                b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"\n')
+            assert b'\tmeasure Other = 1\n\t\tformatStringDefinition = "0"' in mutated
+            assert b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition' not in mutated
+            with open(sales, "wb") as f:
+                f.write(mutated)
+            with open(database, "rb") as f:
+                assert b"compatibilityLevel: 1601" in f.read()
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", wrong_target):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "wrong-target stub was not invoked")
+            self.assertIsNotNone(error, "wrong-measure format was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+            self.assertIn("Keep-scoped", str(error))
+        finally:
+            case.doCleanups()
+
+    def test_wrong_compatibility_level_rejected(self):
+        case = ModelingAtomicTests("setUp")
+        calls = []
+
+        def wrong_level(ws, project, *args, **kwargs):
+            calls.append((args, kwargs))
+            mdef = os.path.join(project.mirror_model, "definition")
+            database = os.path.join(mdef, "database.tmdl")
+            sales = os.path.join(mdef, "tables", "Sales.tmdl")
+            with open(database, "rb") as f:
+                data = f.read()
+            assert data.count(b"compatibilityLevel: 1400") == 1
+            with open(database, "wb") as f:
+                f.write(data.replace(b"compatibilityLevel: 1400",
+                                     b"compatibilityLevel: 16010"))
+            with open(sales, "rb") as f:
+                data = f.read()
+            assert data.count(b"\tmeasure Keep = AddOne(1)\n") == 1
+            with open(sales, "wb") as f:
+                f.write(data.replace(
+                    b"\tmeasure Keep = AddOne(1)\n",
+                    b'\tmeasure Keep = AddOne(1)\n'
+                    b'\t\tformatStringDefinition = "0"\n', 1))
+            with open(database, "rb") as f:
+                assert b"compatibilityLevel: 16010" in f.read()
+            rel = os.path.relpath(mdef, ws.mirror).replace("\\", "/")
+            return {"verb": "format-expr", "measure": "Keep", "result": "SET",
+                    "files": [rel + "/tables/Sales.tmdl", rel + "/database.tmdl"],
+                    "next": "pbz diff, pbz push; check the format on fake data "
+                            "with pbz synth (it can return any text)",
+                    "note": "compatibility level raised from 1400 to 1601"}
+
+        error = None
+        try:
+            with patch.object(modeling, "format_expression", wrong_level):
+                try:
+                    case.test_format_files_include_database()
+                except AssertionError as exc:
+                    error = exc
+            self.assertEqual(len(calls), 1, "wrong-level stub was not invoked")
+            self.assertIsNotNone(error, "wrong compatibility level was accepted")
+            self.assertIn("T23-5 modeling postcondition", str(error))
+            self.assertIn("database", str(error))
+        finally:
+            case.doCleanups()
 
 
 if __name__ == "__main__":

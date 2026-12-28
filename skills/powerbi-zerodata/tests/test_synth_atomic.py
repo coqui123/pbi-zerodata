@@ -20,16 +20,30 @@ from pbz import common, mirror, synth  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
-def _files(root: str) -> dict[str, bytes]:
-    out = {}
+def _snapshot(root: str):
+    """(exists, entries): entries maps rel paths to bytes, directories
+    as "rel/" -> b"", so absent, empty, and subdir roots all differ."""
     if not os.path.isdir(root):
-        return out
-    for cur, _dirs, files in os.walk(root):
+        return (False, {})
+    out = {}
+    for cur, dirs, files in os.walk(root):
+        for name in dirs:
+            rel = os.path.relpath(os.path.join(cur, name), root).replace("\\", "/")
+            out[rel + "/"] = b""
         for name in files:
             path = os.path.join(cur, name)
             with open(path, "rb") as f:
                 out[os.path.relpath(path, root).replace("\\", "/")] = f.read()
-    return out
+    return (True, out)
+
+
+_files = _snapshot
+
+
+def _assert_no_expressions(snapshot) -> None:
+    bad = [rel for rel in snapshot[1] if os.path.basename(rel.rstrip("/")) == "expressions.tmdl"]
+    if bad:
+        raise AssertionError(f"expressions.tmdl published: {bad}")
 
 
 def _ok(verb, request, timeout=120):
@@ -42,6 +56,9 @@ class SynthAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         os.environ["PBZ_SYNTH_ROOT"] = os.path.join(self.tmp.name, "synth")
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
@@ -263,7 +280,7 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertTrue(retried["valid"])
         after = _files(self.dest)
         self.assertNotEqual(after, before)
-        synth_json = next(data for rel, data in after.items() if rel.endswith(".pbz/synth.json"))
+        synth_json = next(data for rel, data in after[1].items() if rel.endswith(".pbz/synth.json"))
         self.assertIn(b'"seed": 2', synth_json)
 
     def test_unavailable_then_success_can_retry(self):
@@ -280,7 +297,7 @@ class SynthAtomicTests(unittest.TestCase):
             built = synth.build(self.ws, self.project, rows=20, seed=1)
         self.assertTrue(built["valid"])
         self.assertTrue(synth._is_synthetic_root(self.dest))
-        self.assertNotIn("expressions.tmdl", _files(self.dest))
+        _assert_no_expressions(_files(self.dest))
 
     def test_unrelated_destination_is_untouched(self):
         os.makedirs(self.dest)
@@ -447,7 +464,7 @@ class SynthAtomicTests(unittest.TestCase):
         with patch("pbz.synth.engine_call", _ok):
             synth.build(self.ws, self.project, rows=20, seed=1)
         published = _files(self.dest)
-        self.assertFalse(any("CANARY-CACHE" in rel or b"CANARY-CACHE" in data for rel, data in published.items()))
+        self.assertFalse(any("CANARY-CACHE" in rel or b"CANARY-CACHE" in data for rel, data in published[1].items()))
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
 
     def test_malformed_validation_envelope_is_closed(self):
@@ -465,6 +482,7 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertNotIn("classes=", text)
         self.assertEqual(_files(self.dest), before)
         self.assertFalse(os.path.exists(self.dest + ".pbz-stage"))
+        self.assertFalse(os.path.exists(self.dest))
         self.assertEqual(self._tmps(), [])
 
     def test_null_collections_do_not_publish(self):
@@ -599,7 +617,67 @@ class SynthAtomicTests(unittest.TestCase):
         self.assertTrue(out.get("valid"))
         self.assertTrue(synth._is_synthetic_root(self.dest) or os.path.isdir(out["root"]))
         published = _files(out["root"])
-        self.assertFalse(any(b"CANARY" in blob for blob in published.values()))
+        self.assertFalse(any(b"CANARY" in blob for blob in published[1].values()))
+
+
+
+class SynthSnapshotWitnessTests(unittest.TestCase):
+    """T24-2: snapshot must distinguish absent/empty roots and nested files."""
+
+    def _tree(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for rel, data in files.items():
+            path = os.path.join(tmp.name, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return tmp.name
+
+    def test_nested_expressions_rejected(self):
+        root = self._tree({"model/expressions.tmdl": b"x", "model/a.tmdl": b"y"})
+        with self.assertRaises(AssertionError):
+            _assert_no_expressions(_snapshot(root))
+        # Control: top-level expressions.tmdl is rejected under both semantics.
+        top = self._tree({"expressions.tmdl": b"x"})
+        with self.assertRaises(AssertionError):
+            _assert_no_expressions(_snapshot(top))
+
+    def test_absent_empty_and_subdir_distinct(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        absent = os.path.join(tmp.name, "absent")
+        empty = os.path.join(tmp.name, "empty")
+        os.makedirs(empty)
+        with_sub = os.path.join(tmp.name, "with_sub")
+        os.makedirs(os.path.join(with_sub, "sub"))
+        snaps = [_snapshot(absent), _snapshot(empty), _snapshot(with_sub)]
+        self.assertEqual(len({repr(s) for s in snaps}), 3,
+                         f"snapshots must distinguish absent/empty/subdir: {snaps!r}")
+
+
+class SynthEnvRestoreWitnessTests(unittest.TestCase):
+    """T24-1: setUp must restore prior PBZ_SYNTH_ROOT after cleanups."""
+
+    def _exercise(self):
+        case = SynthAtomicTests("setUp")
+        case.setUp()
+        try:
+            # Control: during the case the variable points at its tmp root.
+            self.assertTrue(os.environ["PBZ_SYNTH_ROOT"].startswith(case.tmp.name))
+        finally:
+            case.doCleanups()
+
+    def test_prior_value_restored(self):
+        with patch.dict(os.environ, {"PBZ_SYNTH_ROOT": "t24-1-sentinel"}):
+            self._exercise()
+            self.assertEqual(os.environ.get("PBZ_SYNTH_ROOT"), "t24-1-sentinel")
+
+    def test_prior_absence_restored(self):
+        with patch.dict(os.environ):
+            os.environ.pop("PBZ_SYNTH_ROOT", None)
+            self._exercise()
+            self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
 
 
 if __name__ == "__main__":
