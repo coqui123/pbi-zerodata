@@ -19,7 +19,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from test_pull_refusal import assert_t27_2_junction_cleanup  # noqa: E402
+from test_pull_refusal import assert_t27_2_junction_cleanup, register_junction_cleanup  # noqa: E402
 from pbz import cli, common, mcp, mirror, outcomes, tokens  # noqa: E402
 
 
@@ -491,6 +491,7 @@ class PushBoundaryTests(unittest.TestCase):
             self.skipTest("creating a junction is unavailable")
         if made.returncode != 0:
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, link)
         with patch("pbz.mirror.desktop.find_instance", lambda p: None):
             out = mirror.preflight(self.ws, self.project)
         rel = self.project.name + ".Report/definition/outside/"
@@ -539,6 +540,7 @@ class PushBoundaryTests(unittest.TestCase):
             self.skipTest("creating a junction is unavailable")
         if made.returncode != 0:
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, link)
         with patch("pbz.mirror.desktop.find_instance", lambda p: None):
             pre = mirror.preflight(self.ws, self.project)
             dry = mirror.push(self.ws, self.project, dry_run=True)

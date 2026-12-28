@@ -356,6 +356,21 @@ class TokenizeBoundaryTests(unittest.TestCase):
 
 
 
+def register_junction_cleanup(case, junction, held=None):
+    def cleanup():
+        # Once restored, the original directory must survive repeated cleanup.
+        if held is not None and not os.path.lexists(held):
+            return
+        try:
+            os.rmdir(junction)
+        except FileNotFoundError:
+            pass
+        if held is not None:
+            os.rename(held, junction)
+
+    case.addCleanup(cleanup)
+
+
 def assert_t27_2_junction_cleanup(
     witness, method_name, operation, *, replaces_directory=False, rebase_probe=False,
     before_rebase_pull=False,
@@ -730,6 +745,7 @@ class PullRefusalTests(unittest.TestCase):
         if made.returncode != 0:
             os.rename(held, definition)
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, definition, held)
         before_m = file_map(self.ws.mirror)
         before_base = file_map(mirror.base_dir(self.ws, self.project))
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
@@ -744,9 +760,6 @@ class PullRefusalTests(unittest.TestCase):
         self.assertTrue(no_tmp(outside))
         self.assertTrue(no_tmp(self.ws.mirror))
         self._assert_refusal_unchanged(before)
-        # cleanup junction so TemporaryDirectory can remove the tree
-        os.rmdir(definition)
-        os.rename(held, definition)
 
     def test_stale_symlink_delete_preflight_keeps_maps(self):
         files = mirror.project_files(self.project)
@@ -816,6 +829,7 @@ class PullRefusalTests(unittest.TestCase):
         if made.returncode != 0:
             os.rename(held, parent)
             self.skipTest("creating a junction is unavailable")
+        register_junction_cleanup(self, parent, held)
         external_opens = []
         external_reads = []
         real_open = open
@@ -851,24 +865,20 @@ class PullRefusalTests(unittest.TestCase):
         before_man = file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project)))
         before_out = file_map(outside)
         before = self._refusal_snapshot()
-        try:
-            with patch("builtins.open", watch):
-                with self.assertRaises(common.PbzError) as caught:
-                    mirror.pull(self.ws, self.project, rebase=True)
-            self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-            self.assertEqual(external_opens, [])
-            self.assertEqual(external_reads, [])
-            self.assertNotIn("CANARY-REBASE", str(caught.exception))
-            self.assertEqual(file_map(self.ws.mirror), before_m)
-            self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
-            self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
-            self.assertEqual(file_map(outside), before_out)
-            self.assertTrue(no_tmp(self.ws.mirror))
-            self.assertTrue(no_tmp(outside))
-            self._assert_refusal_unchanged(before)
-        finally:
-            os.rmdir(parent)
-            os.rename(held, parent)
+        with patch("builtins.open", watch):
+            with self.assertRaises(common.PbzError) as caught:
+                mirror.pull(self.ws, self.project, rebase=True)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(external_opens, [])
+        self.assertEqual(external_reads, [])
+        self.assertNotIn("CANARY-REBASE", str(caught.exception))
+        self.assertEqual(file_map(self.ws.mirror), before_m)
+        self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
+        self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
+        self.assertEqual(file_map(outside), before_out)
+        self.assertTrue(no_tmp(self.ws.mirror))
+        self.assertTrue(no_tmp(outside))
+        self._assert_refusal_unchanged(before)
 
     def test_aliased_source_report_root_is_refused(self):
         import subprocess
