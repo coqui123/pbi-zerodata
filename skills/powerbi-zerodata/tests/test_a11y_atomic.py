@@ -119,32 +119,78 @@ class A11yAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    def _assert_refusal_rejects_rollback(self, refusal, operation):
+        original = getattr(a11y, operation)
+        restored = []
+
+        def mutate_then_refuse(ws, project, *args, **kwargs):
+            target = Path(project.mirror_report, "definition", "pages", "p1",
+                          "visuals", "v_ok", "visual.json")
+            before = target.read_bytes()
+            changed = b"T20-1 temporary mutation"
+            a11y.commit_bytes([("write_bytes", str(target), changed)], root=ws.mirror)
+            try:
+                self.assertEqual(target.read_bytes(), changed)
+            finally:
+                a11y.commit_bytes([("write_bytes", str(target), before)], root=ws.mirror)
+            self.assertEqual(target.read_bytes(), before)
+            restored.append(True)
+            return original(ws, project, *args, **kwargs)
+
+        with patch.object(a11y, operation, side_effect=mutate_then_refuse):
+            try:
+                with self.assertRaisesRegex(AssertionError, "T20-1 mutation before refusal"):
+                    refusal()
+            finally:
+                self.assertEqual(restored, [True])
+
+    def test_mutation_spy_records_successful_commit(self):
+        ws, project = self._project()
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            a11y.fix_tab_order(ws, project, "Page")
+        self.assertGreater(commit.call_count, 0)
+
+    def test_rollback_witness_malformed_candidate_refuses(self):
+        self._assert_refusal_rejects_rollback(self.test_malformed_candidate_refuses, "fix_tab_order")
+
+    def test_rollback_witness_malformed_mobile_refuses(self):
+        self._assert_refusal_rejects_rollback(self.test_malformed_mobile_refuses, "mobile")
+
+    def test_rollback_witness_nonfinite_pos_refuses_before_write(self):
+        self._assert_refusal_rejects_rollback(self.test_nonfinite_pos_refuses_before_write, "mobile")
+
     def test_malformed_candidate_refuses(self):
         ws, project = self._project(broken=True)
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.fix_tab_order(ws, project, "Page")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.fix_tab_order(ws, project, "Page")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("v_next/visual.json", caught.exception.detail.replace("\\", "/"))
         self.assertNotIn("Expecting", caught.exception.detail)
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_malformed_mobile_refuses(self):
         ws, project = self._project(mobile={"v_ok": "{"})
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.mobile(ws, project, "Page", "v_ok", pos="0,0,100,40")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.mobile(ws, project, "Page", "v_ok", pos="0,0,100,40")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertIn("mobile.json", caught.exception.detail.replace("\\", "/"))
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_nonfinite_pos_refuses_before_write(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
-        with self.assertRaises(PbzError) as caught:
-            a11y.mobile(ws, project, "Page", "v_ok", pos="nan,0,100,40")
+        with patch.object(a11y, "commit_bytes", wraps=a11y.commit_bytes) as commit:
+            with self.assertRaises(PbzError) as caught:
+                a11y.mobile(ws, project, "Page", "v_ok", pos="nan,0,100,40")
         self.assertEqual(caught.exception.code, "BAD_REQUEST")
         self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(commit.call_count, 0, "T20-1 mutation before refusal")
 
     def test_remove_failure_restores_deletes(self):
         doc = '{"position": {"x": 0, "y": 0, "width": 10, "height": 10}}\n'

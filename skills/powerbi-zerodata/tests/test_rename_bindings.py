@@ -633,6 +633,9 @@ class RenameBindingsTests(unittest.TestCase):
             bookmark.write_text(json.dumps({"queryRef": text}))
             rename.rename(ws, project, "column", "Order", "Ord", table="Sales")
             self.assertEqual(json.loads(bookmark.read_text())["queryRef"], text)
+            declarations = Path(mdef, "tables", "Sales.tmdl").read_text(encoding="utf-8-sig").splitlines()
+            self.assertIn('\tcolumn Ord', declarations, "rename destination missing")
+            self.assertNotIn('\tcolumn Order', declarations)
 
     def test_column_rename_selector_aggregation_landing_refused(self):
         # The selector naming the plain column would follow the rename
@@ -1313,6 +1316,9 @@ class RenameBindingsTests(unittest.TestCase):
         before = path.read_bytes()
         rename.rename(ws, project, "column", "Region.Amount", "Value", table="Sales")
         self.assertEqual(path.read_bytes(), before)
+        declarations = Path(mdef, "tables", "Sales.tmdl").read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn('\tcolumn Value', declarations, "rename destination missing")
+        self.assertNotIn("\tcolumn 'Region.Amount'", declarations)
 
     def test_table_rename_casefold_length_mismatch(self):
         from types import SimpleNamespace as NS
@@ -1384,6 +1390,12 @@ class RenameBindingsTests(unittest.TestCase):
         before = path.read_bytes()
         rename.rename(ws, project, "table", "Sales", "Revenue")
         self.assertEqual(path.read_bytes(), before)
+        destination = Path(mdef, "tables", "Revenue.tmdl")
+        self.assertTrue(destination.is_file(), "rename destination missing")
+        self.assertFalse(Path(mdef, "tables", "Sales.tmdl").exists())
+        declarations = destination.read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("table Revenue", declarations)
+        self.assertNotIn('table Sales', declarations)
 
     def test_column_rename_bare_native_query_ref_extension_measure_of_other(self):
         ws, project, mdef, path = self._report_project({"refs": [{"nativeQueryRef": "Other.Ext.Share"}]})
@@ -1782,6 +1794,9 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales", "measures": [{"name": "Region.Fee", "expression": "1"}]}]}))
         rename.rename(ws, project, "column", "Amount", "Fee.Share", table="Sales.Region")
+        declarations = Path(mdef, "tables", "Sales.Region.tmdl").read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("\tcolumn 'Fee.Share'", declarations, "rename destination missing")
+        self.assertNotIn('\tcolumn Amount', declarations)
 
     def test_column_rename_bare_destination_owned_by_other_table_refused(self):
         fld = {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Amount"},
@@ -1852,6 +1867,33 @@ class RenameBindingsTests(unittest.TestCase):
         rename.rename(ws, project, "table", "Sales.Region", "Sales")
         self.assertEqual(json.loads(path.read_text())["refs"][0]["queryRef"], "Sales.Total.Level")
 
+    def test_success_cases_reject_noop_rename(self):
+        def noop(ws, project, kind, old, new, table=None):
+            next_step = "pbz diff, then pbz push"
+            result = {"verb": "rename", "kind": kind, "from": old, "to": new, "files": []}
+            if kind == "column":
+                result["table"] = table
+            else:
+                next_step = "pbz diff, pbz validate, then pbz push"
+            return {**result, "next": next_step}
+
+        for test, kind, old, new, table in (
+            (self.test_table_rename_to_shorter_name_no_self_preflight_block, "table", "Sales.Region", "Sales", None),
+            (self.test_column_rename_destination_extending_extension_path_allowed, "column", "Amount", "Fee.Share", 'Sales.Region'),
+            (self.test_column_rename_ambiguous_unbound_string_unchanged, "column", "Region.Amount", "Value", 'Sales'),
+            (self.test_table_rename_bound_string_of_other_table_unchanged, "table", "Sales", "Revenue", None),
+            (self.test_column_rename_dotted_sibling_path_not_followed, "column", "Order", "Ord", 'Sales'),
+        ):
+            with self.subTest(test=test.__name__), patch.object(rename, "rename", side_effect=noop) as stub:
+                try:
+                    with self.assertRaisesRegex(AssertionError, "rename destination missing"):
+                        test()
+                finally:
+                    stub.assert_called()
+                    for call in stub.call_args_list:
+                        self.assertEqual(call.args[2:], (kind, old, new))
+                        self.assertEqual(call.kwargs.get("table"), table)
+
     def test_table_rename_to_shorter_name_no_self_preflight_block(self):
         ws, project, mdef, path = self._report_project({"refs": []})
         os.remove(os.path.join(mdef, "tables", "Sales.tmdl"))
@@ -1861,6 +1903,12 @@ class RenameBindingsTests(unittest.TestCase):
         ext_path.write_text(json.dumps({"name": "extension", "entities": [
             {"name": "Sales.Region", "measures": [{"name": "Total", "expression": "1"}]}]}))
         rename.rename(ws, project, "table", "Sales.Region", "Sales")
+        destination = Path(mdef, "tables", "Sales.tmdl")
+        self.assertTrue(destination.is_file(), "rename destination missing")
+        self.assertFalse(Path(mdef, "tables", "Sales.Region.tmdl").exists())
+        declarations = destination.read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("table Sales", declarations)
+        self.assertNotIn("table 'Sales.Region'", declarations)
 
     def test_table_rename_shorter_source_not_blocked_by_destination_set(self):
         ws, project, mdef, path = self._report_project({"refs": [{"queryRef": "A.B.C.X"}]})
@@ -3120,38 +3168,43 @@ class RenameBindingsTests(unittest.TestCase):
                 rename.rename(ws, project, 'table', 'Sales', 'Revenue')
                 self.assertIn('source = ' + expected, Path(mdef, 'tables', 'Revenue.tmdl').read_text())
 
+    _M_SHARED_SELECTOR_CASES = (
+        ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]', b'Revenue', b'Revenue'),
+        ('#shared[ /* before */ Sales /* after */ ]', 'Revenue',
+         '#shared[ /* before */ Revenue /* after */ ]', b'Revenue', b'Revenue'),
+        ('#shared[// note\n Sales // end\n]', 'Revenue',
+         '#shared[// note\n Revenue // end\n]', b'Revenue', b'Revenue'),
+        ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]', b"'New Sales'", b'#"New Sales"'),
+    )
+
+    def _check_m_shared_selector_case(self, expr, target, expected, decl_name, m_token):
+        ws, project, mdef = self._project()
+        path = Path(mdef, 'tables', 'Sales.tmdl')
+        source = '\n'.join('\t\t\t\t' + line for line in expr.splitlines())
+        path.write_text('table Sales\n\tpartition Sales = m\n\t\tsource =\n' + source + '\n')
+        res = deps.Resolver(tmdl.load_model(mdef))
+        res.expressions.update({name: name for name in res.model.tables})
+        bindings = deps.m_bindings(expr, res, base=7)
+        self.assertEqual([b.ref for b in bindings], [deps.Ref('m_query', '', 'Sales', 'm')])
+        self.assertFalse(bindings[0].uncertain)
+        token = '#"Sales"' if '#"Sales"' in expr else 'Sales'
+        start = 7 + expr.index(token)
+        self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len(token)))
+        before = path.read_bytes()
+        rename.rename(ws, project, 'table', 'Sales', target)
+        renamed = Path(mdef, 'tables', target + '.tmdl').read_bytes()
+        # All non-name bytes, including comments, survive the real rename.
+        expected_bytes = before.replace(b'table Sales', b'table ' + decl_name).replace(
+            b'partition Sales', b'partition ' + decl_name).replace(
+            b'#"Sales"' if token.startswith('#') else b'Sales',
+            m_token)
+        self.assertEqual(renamed, expected_bytes, "selector rename bytes differ")
+        self.assertIn(expected.splitlines()[0], renamed.decode())
+
     def test_m_shared_selector_trivia_and_quoted_name(self):
-        for expr, target, expected in (
-            ('#shared[/* note */ Sales]', 'Revenue', '#shared[/* note */ Revenue]'),
-            ('#shared[ /* before */ Sales /* after */ ]', 'Revenue',
-             '#shared[ /* before */ Revenue /* after */ ]'),
-            ('#shared[// note\n Sales // end\n]', 'Revenue', '#shared[// note\n Revenue // end\n]'),
-            ('#shared[#"Sales"]', 'New Sales', '#shared[#"New Sales"]'),
-        ):
-            with self.subTest(expr=expr):
-                ws, project, mdef = self._project()
-                path = Path(mdef, 'tables', 'Sales.tmdl')
-                source = '\n'.join('\t\t\t\t' + line for line in expr.splitlines())
-                path.write_text('table Sales\n\tpartition Sales = m\n\t\tsource =\n' + source + '\n')
-                res = deps.Resolver(tmdl.load_model(mdef))
-                res.expressions.update({name: name for name in res.model.tables})
-                bindings = deps.m_bindings(expr, res, base=7)
-                self.assertEqual([b.ref for b in bindings], [deps.Ref('m_query', '', 'Sales', 'm')])
-                self.assertFalse(bindings[0].uncertain)
-                token = '#"Sales"' if '#"Sales"' in expr else 'Sales'
-                start = 7 + expr.index(token)
-                self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len(token)))
-                before = path.read_bytes()
-                rename.rename(ws, project, 'table', 'Sales', target)
-                renamed = Path(mdef, 'tables', target + '.tmdl').read_bytes()
-                # All non-name bytes, including comments, survive the real rename.
-                decl_name = rename.lexers.tmdl_name(target).encode()
-                expected_bytes = before.replace(b'table Sales', b'table ' + decl_name).replace(
-                    b'partition Sales', b'partition ' + decl_name).replace(
-                    b'#"Sales"' if token.startswith('#') else b'Sales',
-                    rename._m_ident(target).encode())
-                self.assertEqual(renamed, expected_bytes)
-                self.assertIn(expected.splitlines()[0], renamed.decode())
+        for case in self._M_SHARED_SELECTOR_CASES:
+            with self.subTest(expr=case[0]):
+                self._check_m_shared_selector_case(*case)
 
         ws, project, mdef = self._project()
         path = Path(mdef, 'tables', 'Sales.tmdl')
@@ -3168,6 +3221,27 @@ class RenameBindingsTests(unittest.TestCase):
         self.assertEqual((bindings[0].start, bindings[0].end), (start, start + len('Sales Total')))
         rename.rename(ws, project, 'table', 'Sales Total', 'Revenue')
         self.assertIn('source = #shared[Revenue]', path.read_text())
+
+    def test_m_shared_selector_oracle_rejects_quoting_drift(self):
+        case, = (case for case in self._M_SHARED_SELECTOR_CASES if case[0].startswith("#shared[//"))
+        written = []
+        real_rename = rename.rename
+
+        def record_success(ws, project, kind, old, new):
+            result = real_rename(ws, project, kind, old, new)
+            model = Path(project.mirror_model, "definition", "tables")
+            written.append((model / "Revenue.tmdl").read_bytes())
+            return result
+
+        with patch.object(rename, "_m_ident", return_value='#"Revenue"') as spelling, \
+                patch.object(rename, "rename", side_effect=record_success):
+            try:
+                with self.assertRaisesRegex(AssertionError, "selector rename bytes differ"):
+                    self._check_m_shared_selector_case(*case)
+            finally:
+                spelling.assert_called_with("Revenue")
+                self.assertEqual(len(written), 1)
+                self.assertIn(b'#"Revenue" // end', written[0])
 
     def test_m_shared_selector_only_dependency_is_used(self):
         from test_unused_atomic import UnusedAtomicTests, SALES
