@@ -1223,17 +1223,29 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
 
+        def snapshot():
+            entries = {}
+            for path in repo.rglob("*"):
+                if path.is_symlink():
+                    state = ("symlink", os.readlink(path))
+                elif path.is_file():
+                    state = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+                else:
+                    state = ("directory",)
+                entries[path.relative_to(repo)] = state
+            return entries
+
         index_file = repo / ".git" / "index"
         index_bytes_before = index_file.read_bytes()
-        before_files = {p: p.stat().st_mtime_ns for p in repo.rglob("*")}
+        before_files = snapshot()
 
         doctor.cmd_doctor_ci(ws_path=repo, offline=True)
 
         index_bytes_after = index_file.read_bytes()
-        after_files = {p: p.stat().st_mtime_ns for p in repo.rglob("*")}
+        after_files = snapshot()
 
         self.assertEqual(index_bytes_before, index_bytes_after)
-        self.assertEqual(set(before_files.keys()), set(after_files.keys()))
+        self.assertEqual(before_files, after_files, "working-tree snapshot changed")
 
     def test_read_only_guarantee_rejects_content_overwrite(self):
         real_doctor = doctor.cmd_doctor_ci
