@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import unittest
 import zlib
 from datetime import datetime
 from decimal import Decimal
@@ -269,6 +270,68 @@ def norm_value(v) -> str:
 
 def hmac_hex(key: bytes, v) -> str:
     return hmac_mod.new(key, norm_value(v).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _index_hmac_problems(cols: dict, key: bytes, known: dict) -> list:
+    name_entry = cols.get("Person[Name]", {})
+    name_h = set(name_entry.get("hmacs", []))
+    if name_entry.get("class") == "high":
+        if not (len(name_h) == 4 and hmac_hex(key, PERSONS[0]) in name_h
+                and hmac_hex(key, PERSONS[3]) in name_h):
+            return ["Person[Name] high-class HMAC check failed"]
+        return []
+    if "hmacs" in name_entry:
+        return ["category Person[Name] carries hmacs"]
+    return []
+
+
+class IndexHmacAssertionTests(unittest.TestCase):
+    """T04-6: high-cardinality HMAC assertions must execute offline."""
+
+    KEY = b"k" * 32
+    EMAIL = "person@example.com"
+
+    def _cols(self, email_hmacs):
+        return {
+            "Person[Name]": {"class": "category", "type": "string"},
+            "Person[Email]": {"class": "high", "type": "string",
+                              "hmacs": email_hmacs},
+        }
+
+    def test_high_email_missing_known_hmac_rejected(self):
+        known = {"Person[Name]": PERSONS, "Person[Email]": [self.EMAIL]}
+        valid = self._cols([hmac_hex(self.KEY, self.EMAIL)])
+        self.assertEqual(_index_hmac_problems(valid, self.KEY, known), [])
+        missing = self._cols([])
+        problems = _index_hmac_problems(missing, self.KEY, known)
+        self.assertTrue(problems,
+                        "high Person[Email] without known HMAC was accepted")
+        wrong = self._cols([hmac_hex(self.KEY, "other@example.com")])
+        self.assertTrue(_index_hmac_problems(wrong, self.KEY, known))
+
+    def test_person_name_pin_and_cardinality(self):
+        known = {"Person[Name]": PERSONS}
+        four = [hmac_hex(self.KEY, person) for person in PERSONS]
+        cols = {"Person[Name]": {"class": "high", "type": "string", "hmacs": four}}
+        problems = _index_hmac_problems(cols, self.KEY, known)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("pin", problems[0])
+        five = {"Person[Name]": {"class": "high", "type": "string",
+                                 "hmacs": four + [hmac_hex(self.KEY, "extra")]}}
+        problems = _index_hmac_problems(five, self.KEY, known)
+        self.assertTrue(any("cardinality" in p for p in problems), problems)
+        three = {"Person[Name]": {"class": "high", "type": "string",
+                                  "hmacs": four[:3]}}
+        problems = _index_hmac_problems(three, self.KEY, known)
+        self.assertTrue(any("membership" in p for p in problems), problems)
+
+    def test_category_hmacs_and_missing_mapped_column(self):
+        known = {"Person[Name]": PERSONS, "Person[Email]": [self.EMAIL]}
+        cols = {"Person[Name]": {"class": "category", "type": "string",
+                                 "hmacs": ["x"]}}
+        problems = _index_hmac_problems(cols, self.KEY, known)
+        self.assertTrue(any("pin" in p for p in problems), problems)
+        self.assertTrue(any("missing" in p for p in problems), problems)
 
 
 def words(value: str) -> list[str]:
@@ -5903,13 +5966,9 @@ def test_live(env: Env, key_holder: dict) -> None:
     expect("key.bin: DPAPI-protected 32-byte key readable from Python", len(key) == 32)
     idx = json.loads((env.pd / "index.json").read_text("utf-8"))
     cols = idx.get("columns", {})
-    name_entry = cols.get("Person[Name]", {})
-    name_h = set(name_entry.get("hmacs", []))
-    if name_entry.get("class") == "high":
-        expect("index.json: Person[Name] holds 4 HMACs, Python HMAC of a planted name matches",
-               len(name_h) == 4 and hmac_hex(key, PERSONS[0]) in name_h and hmac_hex(key, PERSONS[3]) in name_h)
-    else:
-        expect("index.json: a category name column has no value hmac list", "hmacs" not in name_entry)
+    problems = _index_hmac_problems(cols, key, {"Person[Name]": PERSONS})
+    expect("index.json: Person[Name] category pin and high-column HMACs valid",
+           not problems, problems)
     expect("index.json: numeric/date columns have no hmacs", all("hmacs" not in v for k, v in cols.items() if v.get("type") != "string"))
     wh = set(cols.get("Person[Name]", {}).get("word_hmacs", []))
     expect("index.json v1.1: word_hmacs on name-like columns (Person[Name], Hours[Person]) only",
@@ -8354,7 +8413,7 @@ def main() -> int:
     # A scanner-suite failure must not hide the engine phases below: run
     # them regardless (when the engine exists) and fold the scanner result
     # into the final exit status.
-    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests"], module=sys.modules[__name__]))
+    scanner_tests = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromNames(["CanaryScanTests", "ProjectionTests", "GroupedStreamingLauncherTests", "PerfPrivacyTests", "EngineTransportTests", "EngineExitStatusTests", "JobContainmentTests", "FinalizationTests", "IndexHmacAssertionTests"], module=sys.modules[__name__]))
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")
         return 1 if not scanner_tests.wasSuccessful() else 2
