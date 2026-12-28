@@ -227,6 +227,16 @@
     "test": "__main__.GuardLogEscapeTests.test_log_returns_without_opening_fifo",
     "reason": "FIFO creation unavailable"
    }
+  ],
+  "disclosure_gate": [
+   {
+    "test": "__main__.IndexLinkTests.test_index_junction_is_unsafe",
+    "reason": "creating a junction is unavailable"
+   },
+   {
+    "test": "__main__.IndexGenerationTests.test_publish_prunes_symlinks_safely",
+    "reason": "directory symlink and junction creation are unavailable"
+   }
   ]
  },
  "posix": {}
