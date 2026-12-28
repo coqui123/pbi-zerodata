@@ -582,6 +582,9 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
         parts = pointer.split("/")
         if len(parts) != 3 or parts[0] != "" or parts[1] != "$defs":
             continue
+        import re as _re
+        if _re.search(r"~(?![01])", parts[2]):
+            continue
         referenced.add(parts[2].replace("~1", "/").replace("~0", "~"))
     for name, branch in doc.get("$defs", {}).items():
         if name not in referenced:
@@ -1626,6 +1629,10 @@ class OracleDecoyProbeTests(unittest.TestCase):
                                 "check": {"properties": {"verb": {"const": "check"}}}},
                       "oneOf": [{"$ref": "#decoy/$defs/check"}]}
         self.assertEqual(schema_verbs(nonpointer), ({"check"}, set()))
+        malformed = {"$defs": {"verb": {"enum": ["check"]},
+                               "foo~2bar": {"properties": {"verb": {"const": "check"}}}},
+                     "oneOf": [{"$ref": "#/$defs/foo~2bar"}]}
+        self.assertEqual(schema_verbs(malformed), ({"check"}, set()))
 
 
 if __name__ == "__main__":
