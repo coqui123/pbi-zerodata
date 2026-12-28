@@ -207,14 +207,23 @@ class ModelingAtomicTests(unittest.TestCase):
         sales = next(rel for rel in after if rel.replace("\\", "/").endswith("tables/Sales.tmdl"))
         self.assertEqual(before[database].count(b"compatibilityLevel:"), 1,
                          prefix + "fixture must declare exactly one level")
+        self.assertEqual(
+            before[database].count(b"\tcompatibilityLevel: 1400\n"), 1,
+            prefix + "fixture level is not exactly 1400")
         expected_database = before[database].replace(
             b"compatibilityLevel: 1400", b"compatibilityLevel: 1601", 1)
+        self.assertNotEqual(expected_database, before[database],
+                            prefix + "database transformation is vacuous")
         self.assertEqual(after[database], expected_database,
                          prefix + "database.tmdl is not the exact "
                                   "1400 to 1601 transformation")
+        self.assertEqual(before[sales].count(b"\tmeasure Keep = AddOne(1)\n"), 1,
+                         prefix + "fixture Keep anchor is not unique")
         expected_sales = before[sales].replace(
             b"\tmeasure Keep = AddOne(1)\n",
             b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition = "0"\n', 1)
+        self.assertNotEqual(expected_sales, before[sales],
+                            prefix + "Sales transformation is vacuous")
         self.assertEqual(after[sales], expected_sales,
                          prefix + "Sales.tmdl is not the exact Keep-scoped "
                                   "formatStringDefinition transformation")
