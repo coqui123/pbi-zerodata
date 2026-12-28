@@ -4586,23 +4586,81 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self._git(repo, "commit", "-m", "A")
         before = subprocess.run(["git", "-C", str(repo), "status", "--porcelain=v1", "-uall"], check=True, capture_output=True, text=True).stdout
         before_cfg = subprocess.run(["git", "-C", str(repo), "config", "--local", "--list"], check=True, capture_output=True, text=True).stdout
-        for stale in SKILL.rglob("*.pyc"):
-            stale.unlink(missing_ok=True)
-        before_pyc = {p.relative_to(SKILL).as_posix() for p in SKILL.rglob("*.pyc")}
-        if sys.platform == "win32":
-            cmd = ["cmd", "/c", str(SKILL / "bin" / "pbz.cmd"), "doctor", "ci", "--offline"]
-        else:
-            cmd = ["bash", str(SKILL / "bin" / "pbz"), "doctor", "ci", "--offline"]
+        skill = self.test_root.resolve() / "launcher-skill"
+        shutil.copytree(SKILL, skill)
+        for stale in skill.rglob("*.pyc"):
+            stale.unlink()
+
+        cli = skill / "pbz" / "cli.py"
+        record = skill / "launcher-origin.json"
+        future_import = "from __future__ import annotations\n"
+        source = cli.read_text(encoding="utf-8")
+        self.assertIn(future_import, source)
+        recorder = f"""
+import atexit as _origin_atexit
+import json as _origin_json
+import sys as _origin_sys
+from pathlib import Path as _OriginPath
+
+@_origin_atexit.register
+def _record_launcher_origin():
+    _OriginPath({str(record)!r}).write_text(_origin_json.dumps({{
+        "argv": _origin_sys.orig_argv,
+        "isolated": _origin_sys.flags.isolated,
+        "dont_write_bytecode": _origin_sys.dont_write_bytecode,
+        "script": str(_OriginPath(__file__).resolve()),
+        "modules": {{
+            name: str(_OriginPath(module.__file__).resolve())
+            for name, module in _origin_sys.modules.items()
+            if (name == "pbz" or name.startswith("pbz."))
+            and getattr(module, "__file__", None)
+        }},
+    }}), encoding="utf-8")
+"""
+        cli.write_text(source.replace(future_import, future_import + recorder, 1), encoding="utf-8")
+
+        args = ["doctor", "ci", "--offline"]
         env = os.environ.copy()
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         env.pop("PYTHONPYCACHEPREFIX", None)
+        cache = skill / "control-cache"
+        control = subprocess.run(
+            [sys.executable, "-I", "-X", f"pycache_prefix={cache}", str(cli), *args],
+            cwd=repo, capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(control.returncode, 3, control.stdout + control.stderr)
+        self.assertTrue(list(cache.rglob("pbz/common.*.pyc")), "control did not cache copied pbz.common")
+        shutil.rmtree(cache)
+        for stale in skill.rglob("*.pyc"):
+            stale.unlink()
+
+        before_pyc = {p.relative_to(skill).as_posix() for p in skill.rglob("*.pyc")}
+        if sys.platform == "win32":
+            cmd = ["cmd", "/c", str(skill / "bin" / "pbz.cmd"), *args]
+        else:
+            cmd = ["bash", str(skill / "bin" / "pbz"), *args]
         for _ in range(2):
+            record.unlink(missing_ok=True)
             proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
             self.assertEqual(json.loads(proc.stdout)["outcome"]["exit_code"], 3)
+            self.assertTrue(record.is_file(), "launcher did not record its origin")
+            origin = json.loads(record.read_text(encoding="utf-8"))
+            self.assertIn("-I", origin["argv"])
+            self.assertIn("-B", origin["argv"])
+            self.assertEqual(Path(origin["argv"][-len(args) - 1]).resolve(), cli)
+            self.assertEqual(origin["isolated"], 1)
+            self.assertTrue(origin["dont_write_bytecode"])
+            self.assertEqual(Path(origin["script"]), cli)
+            modules = origin["modules"]
+            self.assertTrue({"pbz.common", "pbz.doctor"} <= modules.keys(), modules)
+            for name, file in modules.items():
+                path = Path(file)
+                self.assertTrue(path.is_relative_to(skill), (name, file))
+                self.assertFalse(path.is_relative_to(SKILL.resolve()), (name, file))
         after = subprocess.run(["git", "-C", str(repo), "status", "--porcelain=v1", "-uall"], check=True, capture_output=True, text=True).stdout
         after_cfg = subprocess.run(["git", "-C", str(repo), "config", "--local", "--list"], check=True, capture_output=True, text=True).stdout
-        after_pyc = {p.relative_to(SKILL).as_posix() for p in SKILL.rglob("*.pyc")}
+        after_pyc = {p.relative_to(skill).as_posix() for p in skill.rglob("*.pyc")}
         self.assertEqual(after, before)
         self.assertEqual(after_cfg, before_cfg)
         self.assertEqual(after_pyc, before_pyc)
