@@ -577,8 +577,14 @@ def schema_verbs(doc: dict) -> tuple[set[str], set[str]]:
         ref = entry["$ref"]
         if not ref.startswith("#"):
             continue
+        import re as _re2
+        if _re2.search(r"%(?![0-9A-Fa-f]{2})", ref):
+            continue
         from urllib.parse import unquote
-        pointer = unquote(ref[1:])
+        try:
+            pointer = unquote(ref[1:], errors="strict")
+        except UnicodeDecodeError:
+            continue
         parts = pointer.split("/")
         if len(parts) != 3 or parts[0] != "" or parts[1] != "$defs":
             continue
@@ -1633,6 +1639,14 @@ class OracleDecoyProbeTests(unittest.TestCase):
                                "foo~2bar": {"properties": {"verb": {"const": "check"}}}},
                      "oneOf": [{"$ref": "#/$defs/foo~2bar"}]}
         self.assertEqual(schema_verbs(malformed), ({"check"}, set()))
+        bad_percent = {"$defs": {"verb": {"enum": ["check"]},
+                                 "foo%ZZbar": {"properties": {"verb": {"const": "check"}}}},
+                       "oneOf": [{"$ref": "#/$defs/foo%ZZbar"}]}
+        self.assertEqual(schema_verbs(bad_percent), ({"check"}, set()))
+        bad_utf8 = {"$defs": {"verb": {"enum": ["check"]},
+                              "foo\ufffdbar": {"properties": {"verb": {"const": "check"}}}},
+                    "oneOf": [{"$ref": "#/$defs/foo%FFbar"}]}
+        self.assertEqual(schema_verbs(bad_utf8), ({"check"}, set()))
 
 
 if __name__ == "__main__":
