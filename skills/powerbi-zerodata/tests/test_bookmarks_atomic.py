@@ -240,6 +240,37 @@ class BookmarkAtomicTests(unittest.TestCase):
         self.assertIn('"suppressData": true', text)
 
 
+class BookmarkTouchedPathsWitness(unittest.TestCase):
+    def test_t18_3_target_rejects_inexact_touched_paths(self):
+        real_add = bookmarks.add
+
+        for replacement in ("duplicate", "unrelated"):
+            with self.subTest(replacement=replacement):
+                injected = []
+
+                def add_with_inexact_files(ws, project, *args, **kwargs):
+                    out = real_add(ws, project, *args, **kwargs)
+                    bookmark, metadata = out["files"]
+                    pages = Path(project.mirror_report, "definition", "pages", "pages.json")
+                    other = bookmark if replacement == "duplicate" else pages.relative_to(ws.mirror).as_posix()
+                    injected.append((other, metadata, Path(ws.mirror, other).is_file()))
+                    return dict(out, files=[bookmark, other])
+
+                target = BookmarkAtomicTests("test_files_match_touched_paths")
+                result = unittest.TestResult()
+                with patch.object(bookmarks, "add", side_effect=add_with_inexact_files) as sabotaged:
+                    target.run(result)
+
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.skipped, [])
+                sabotaged.assert_called_once()
+                self.assertEqual(len(injected), 1, "sabotage did not return a replacement")
+                other, metadata, exists = injected[0]
+                self.assertNotEqual(other, metadata)
+                self.assertTrue(exists, "replacement path did not exist during the target test")
+                self.assertEqual(len(result.failures), 1, "target accepted inexact touched paths")
+
+
 class BookmarkResolutionTests(unittest.TestCase):
     """A-bookmarks-2: a reference that names an ID resolves to that ID's owner in
     find() and add() alike; case-insensitive ambiguity is an explicit error."""
