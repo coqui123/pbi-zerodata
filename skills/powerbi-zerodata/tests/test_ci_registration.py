@@ -23952,7 +23952,11 @@ class CiRegistrationTests(unittest.TestCase):
             self.assertEqual(report['executed'][0]['failure_reason'], 'HISTORICAL_FAILURE')
             self.assertFalse(report['ok'])
             self.assertEqual(report['executed'][0]['argv'], ['suite.py'])
-            self.assertEqual(len(report['executed'][0]['source']['sha256']), 64)
+            historical_bytes = subprocess.check_output(
+                ['git', 'show', f'{revision}:suite.py'], cwd=root)
+            expected_sha256 = hashlib.sha256(historical_bytes).hexdigest()
+            self.assertEqual(report['executed'][0]['source']['sha256'], expected_sha256,
+                             'T12-4 historical digest mismatch')
             def child(argv, **kwargs):
                 if Path(argv[2]).name == 'suite.py':
                     return subprocess.run(argv, **kwargs)
@@ -23971,7 +23975,7 @@ class CiRegistrationTests(unittest.TestCase):
             source = next(row for row in reference['executed'] if row['id'] == 'guard')['source']
             self.assertEqual(source['revision'], revision)
             self.assertEqual(source['path'], 'suite.py')
-            self.assertEqual(len(source['sha256']), 64)
+            self.assertEqual(source['sha256'], expected_sha256)
             wrong_record = dict(record, sha256='0' * 64)
             agreeing = copy.deepcopy([reference, *shards])
             for report in agreeing:
