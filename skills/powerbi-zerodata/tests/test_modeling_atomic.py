@@ -205,9 +205,13 @@ class ModelingAtomicTests(unittest.TestCase):
                          prefix + "file set changed beyond the two edited files")
         database = next(rel for rel in after if rel.replace("\\", "/").endswith("definition/database.tmdl"))
         sales = next(rel for rel in after if rel.replace("\\", "/").endswith("tables/Sales.tmdl"))
-        self.assertIn(b"compatibilityLevel: 1400", before[database], prefix + "fixture level")
-        self.assertIn(b"compatibilityLevel: 1601", after[database],
-                      prefix + "compatibilityLevel was not raised to 1601")
+        self.assertEqual(before[database].count(b"compatibilityLevel:"), 1,
+                         prefix + "fixture must declare exactly one level")
+        expected_database = before[database].replace(
+            b"compatibilityLevel: 1400", b"compatibilityLevel: 1601", 1)
+        self.assertEqual(after[database], expected_database,
+                         prefix + "database.tmdl is not the exact "
+                                  "1400 to 1601 transformation")
         expected_sales = before[sales].replace(
             b"\tmeasure Keep = AddOne(1)\n",
             b'\tmeasure Keep = AddOne(1)\n\t\tformatStringDefinition = "0"\n', 1)
