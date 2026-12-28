@@ -98,6 +98,7 @@ def run(model) -> list[dict]:
                 prev2_tok = sig[j - 2] if j > 1 else None
                 operator_prev = (prev_tok.kind == "ident"
                                  and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
+                                 and (j - 2) not in return_keywords
                                  and not (prev2_tok is not None and prev2_tok.text in ("=", "(", ",")))
                 negated_qualifier = False
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
@@ -139,7 +140,6 @@ def run(model) -> list[dict]:
                                     and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
                                     and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                     and (sig[k + 1].start == sig[k].end
-                                         or sig[k].text != sig[k].text.upper()
                                          or sig[k - 2].text != "=")) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
