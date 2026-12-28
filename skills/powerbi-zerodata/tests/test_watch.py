@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import getpass
 import hashlib
 import io
 import json
@@ -663,9 +662,7 @@ class TestWatch(unittest.TestCase):
             self.assertNotIn("Permission denied", out_str)
             self.assertNotIn(self.root, out_str)
             self.assertNotIn(os.path.basename(self.tmp), out_str)
-            current_user = getpass.getuser()
-            if current_user and len(current_user) > 2:
-                self.assertNotIn(current_user, out_str)
+            self.assertNotIn(_PROFILE_SENTINEL, out_str, "T09-7 profile username leaked")
 
         # 2. Force UNSAFE_PATH via link on specific mirror target
         real_islink = watch._is_any_link
@@ -684,8 +681,7 @@ class TestWatch(unittest.TestCase):
             self.assertIn('"detail": "refusing to scan link"', out_str)
             self.assertNotIn(self.root, out_str)
             self.assertNotIn(os.path.basename(self.tmp), out_str)
-            if current_user and len(current_user) > 2:
-                self.assertNotIn(current_user, out_str)
+            self.assertNotIn(_PROFILE_SENTINEL, out_str, "T09-7 profile username leaked")
 
     def test_zero_data_error_tokens_reject_profile_sentinel(self):
         real_main = cli.main
