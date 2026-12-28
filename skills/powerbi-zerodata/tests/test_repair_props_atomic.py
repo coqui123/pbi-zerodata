@@ -197,13 +197,13 @@ def _boom():
     real = common.write_text
     calls = {"n": 0, "attempted": [], "completed": [], "failed": []}
 
-    def wrapped(path, text, bom=b"", *, root=None, **_kw):
+    def wrapped(path, *args, **kwargs):
         calls["n"] += 1
         calls["attempted"].append(path)
         if calls["n"] >= 2:
             calls["failed"].append(path)
             raise OSError("disk")
-        result = real(path, text, bom, root=root)
+        result = real(path, *args, **kwargs)
         with open(path, "rb") as f:
             calls["completed"].append((path, f.read()))
         return result

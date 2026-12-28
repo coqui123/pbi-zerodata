@@ -163,12 +163,12 @@ class HandoffAtomicTests(unittest.TestCase):
         real = common.write_text
         calls = {"attempted": [], "completed": [], "failed": []}
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
+        def boom(path, *args, **kwargs):
             calls["attempted"].append(path)
             if len(calls["attempted"]) > 1:
                 calls["failed"].append(path)
                 raise OSError("mid")
-            result = real(path, text, bom, root=root)
+            result = real(path, *args, **kwargs)
             with open(path, "rb") as f:
                 calls["completed"].append((path, f.read()))
             return result

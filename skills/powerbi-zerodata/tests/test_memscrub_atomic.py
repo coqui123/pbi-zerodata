@@ -314,7 +314,7 @@ class MemscrubAtomicTests(unittest.TestCase):
         real = common.write_text
         calls = {"attempted": [], "completed": [], "failed": []}
 
-        def boom(path, text, bom=b"", *, root=None, **_kw):
+        def boom(path, *args, **kwargs):
             selected = (path.replace("\\", "/").endswith(".md")
                         and "memory-backup" not in path.replace("\\", "/"))
             if selected:
@@ -322,7 +322,7 @@ class MemscrubAtomicTests(unittest.TestCase):
                 if len(calls["attempted"]) > 1:
                     calls["failed"].append(path)
                     raise OSError("mid")
-            result = real(path, text, bom, root=root)
+            result = real(path, *args, **kwargs)
             if selected:
                 with open(path, "rb") as f:
                     calls["completed"].append((path, f.read()))
