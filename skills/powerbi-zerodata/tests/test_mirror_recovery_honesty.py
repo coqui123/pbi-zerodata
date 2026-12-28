@@ -38,6 +38,20 @@ def file_map(root):
     return out
 
 
+def _rename_with_recreate_hook(real_rename, target, recreated):
+    def rename_with_recreate(src, dst):
+        if src == target:
+            try:
+                real_rename(src, dst)
+            except FileNotFoundError:
+                with open(target, "wb") as handle:
+                    handle.write(recreated)
+                raise
+        return real_rename(src, dst)
+
+    return rename_with_recreate
+
+
 class RecoveryHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -168,16 +182,7 @@ class RecoveryHonestyTests(unittest.TestCase):
                 if calls == 2:
                     os.remove(target)
 
-        real_rename = os.rename
-        def rename_with_recreate(src, dst):
-            if src == target:
-                try:
-                    real_rename(src, dst)
-                except FileNotFoundError:
-                    with open(target, "wb") as handle:
-                        handle.write(recreated)
-                    raise
-            return real_rename(src, dst)
+        rename_with_recreate = _rename_with_recreate_hook(os.rename, target, recreated)
 
         with patch.object(mirror.desktop, "find_instance", return_value=None), \
              patch.object(mirror, "_must_stay", side_effect=delete_and_recreate_after_second_check), \
@@ -2987,6 +2992,35 @@ class JournalEntryShapeTests(unittest.TestCase):
                       "transactions": [{"id": "tx1", "result": "RECOVERY_REQUIRED"}]},
                      before_trees),
                 )
+
+
+
+class RenameHookWitnessTests(unittest.TestCase):
+    """T10-9: hook must rename an existing target exactly once."""
+
+    def test_existing_target_renamed_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        src = os.path.join(tmp.name, "src.bin")
+        dst = os.path.join(tmp.name, "dst.bin")
+        with open(src, "wb") as handle:
+            handle.write(b"original bytes")
+        calls = []
+
+        def counting_rename(a, b):
+            calls.append((a, b))
+            return os.rename(a, b)
+
+        hook = _rename_with_recreate_hook(counting_rename, src, b"recreated")
+        error = None
+        try:
+            hook(src, dst)
+        except BaseException as exc:  # reported as assertion below
+            error = exc
+        self.assertIsNone(error, f"hook raised {error!r} after {len(calls)} rename calls")
+        self.assertEqual(calls, [(src, dst)])
+        with open(dst, "rb") as handle:
+            self.assertEqual(handle.read(), b"original bytes")
 
 
 if __name__ == "__main__":
