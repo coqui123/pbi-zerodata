@@ -96,7 +96,9 @@ def run(model) -> list[dict]:
                                        or (sig[n - 1].kind == "ident"
                                            and (sig[n - 1].value.upper() not in
                                                 ("VAR", "RETURN", "NOT", "AND", "OR", "IN")
-                                                or (n > 1 and sig[n - 2].text == "="
+                                                or (n > 1 and (sig[n - 2].text == "="
+                                                               or (sig[n - 2].kind == "ident"
+                                                                   and sig[n - 2].value.upper() == "IN"))
                                                     and sig[n - 1].value.upper() != "NOT"))))):
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
@@ -108,12 +110,25 @@ def run(model) -> list[dict]:
                                 and (sig[n - 1].value.upper() not in
                                      ("VAR", "RETURN", "AND", "OR", "IN")
                                      or (n - 2) == last_counted
-                                     or (n > 1 and sig[n - 2].text in ("=", "(", ","))))) and not (
+                                     or (n > 1 and (sig[n - 2].text in ("=", "(", ",")
+                                                    or (sig[n - 2].kind == "ident"
+                                                        and sig[n - 2].value.upper() == "IN")))))) and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket"
                             and sig[n - 1].kind == "ident"
                             and sig[n - 1].value.upper() == "NOT"
-                            and (sig[n - 1].text == sig[n - 1].text.upper()
-                                 or sig[n - 1].text == sig[n - 1].text.lower()
+                            and not (n > 1 and sig[n - 2].kind == "ident"
+                                     and sig[n - 2].value.upper() == "IN")
+                            and ((sig[n - 1].text == sig[n - 1].text.upper()
+                                  or sig[n - 1].text == sig[n - 1].text.lower())
+                                 and ((n > 1 and sig[n - 2].kind == "ident"
+                                       and sig[n - 2].value.upper() == "RETURN")
+                                      or not (model.measure(sig[n + 1].value)
+                                           or any(c.name.lower() == sig[n + 1].value.lower()
+                                                  for c in model.all_columns()))
+                                      or any(tname.lower() == "return" and any(
+                                          c.name.lower() == sig[n + 1].value.lower()
+                                          for c in tbl.columns.values())
+                                          for tname, tbl in model.tables.items()))
                                  or not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns())))):
@@ -143,10 +158,15 @@ def run(model) -> list[dict]:
                                                  or (sig[j - 2].kind == "ident"
                                                      and sig[j - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
-                                             and not (sig[j - 2].text == "="
-                                                      and bounded_returns(j + 1, nest) <= len(
-                                                          {f[2] for f in var_frames
-                                                           if f[0] == nest})))))
+                                             and not ((sig[j - 2].kind == "ident"
+                                                       and sig[j - 2].value.upper() == "IN")
+                                                      or (sig[j - 2].text == "=" and j > 3
+                                                          and sig[j - 3].kind == "ident"
+                                                          and sig[j - 4].kind == "ident"
+                                                          and sig[j - 4].value.upper() == "VAR"
+                                                          and bounded_returns(j + 1, nest) <= len(
+                                                              {f[2] for f in var_frames
+                                                               if f[0] == nest}))))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
                                 or sig[j - 1].text in (")", "}")))
                 var_frames.append([nest, False, var_frames[-1][2] if sibling else j,
@@ -169,6 +189,8 @@ def run(model) -> list[dict]:
                                                   and prev_tok.text != prev_tok.text.lower()))))))
                 negated_qualifier = False
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
+                        and not (prev2_tok is not None and prev2_tok.kind == "ident"
+                                 and prev2_tok.value.upper() == "IN") \
                         and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
                     scan_nest = nest
                     returns_after = 0
@@ -198,8 +220,13 @@ def run(model) -> list[dict]:
                                                  or (sig[k - 2].kind == "ident"
                                                      and sig[k - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
-                                             and not (sig[k - 2].text == "="
-                                                      and bounded_returns(k + 1, nest) <= groups)))) and (
+                                             and not ((sig[k - 2].kind == "ident"
+                                                       and sig[k - 2].value.upper() == "IN")
+                                                      or (sig[k - 2].text == "=" and k > 3
+                                                          and sig[k - 3].kind == "ident"
+                                                          and sig[k - 4].kind == "ident"
+                                                          and sig[k - 4].value.upper() == "VAR"
+                                                          and bounded_returns(k + 1, nest) <= groups))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0:
@@ -214,7 +241,9 @@ def run(model) -> list[dict]:
                                     groups += 1
                                 continue
                             if (k - 1) != last_counted and not (
-                                    sig[k - 1].kind == "ident"
+                                    not (sig[k - 2].kind == "ident"
+                                         and sig[k - 2].value.upper() == "IN")
+                                    and sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("NOT", "AND", "OR", "IN")
                                     and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                     and ((sig[k].text != sig[k].text.upper()
