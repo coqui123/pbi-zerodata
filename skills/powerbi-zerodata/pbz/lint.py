@@ -74,6 +74,18 @@ def run(model) -> list[dict]:
                                        f"table. Scope it to columns or use ALLSELECTED for the selected window."})
         sig = lexers.significant(lexers.lex_dax(m.expression))
 
+        def var_assignment(i):
+            return (i >= 2 and sig[i].text == "=" and sig[i - 1].kind == "ident"
+                    and sig[i - 2].kind == "ident" and sig[i - 2].value.upper() == "VAR")
+
+        def infix_operator(i):
+            return (sig[i].text == "=" or sig[i].kind == "op") and not var_assignment(i)
+
+        # Mixed-case Not retains the existing ambiguity with an identifier.
+        def uniform_not(token):
+            return (token.kind == "ident" and token.value.upper() == "NOT"
+                    and token.text in (token.text.upper(), token.text.lower()))
+
         def bounded_returns(start, base_nest):
             depth = base_nest
             count = 0
@@ -97,7 +109,10 @@ def run(model) -> list[dict]:
                                            sig[n - 1].value.upper() not in
                                            ("VAR", "RETURN", "NOT", "AND", "OR", "IN")
                                            or (n > 1 and ((n - 2) == last_counted
-                                                          or sig[n - 2].text == "=" or sig[n - 2].kind == "op"
+                                                          or ((sig[n - 2].text == "=" or sig[n - 2].kind == "op")
+                                                              and not (sig[n - 1].value.upper() == "NOT"
+                                                                       and sig[n - 2].text == "="
+                                                                       and not var_assignment(n - 2)))
                                                           or (sig[n - 2].kind == "ident"
                                                               and sig[n - 2].value.upper() == "IN"))))))):
                     count -= 1
@@ -118,8 +133,8 @@ def run(model) -> list[dict]:
                             and sig[n - 1].value.upper() == "NOT"
                             and not (n > 1 and sig[n - 2].kind == "ident"
                                      and sig[n - 2].value.upper() == "IN")
-                            and ((sig[n - 1].text == sig[n - 1].text.upper()
-                                  or sig[n - 1].text == sig[n - 1].text.lower())
+                            and ((n > 1 and infix_operator(n - 2) and uniform_not(sig[n - 1]))
+                                 or uniform_not(sig[n - 1])
                                  and ((n > 1 and sig[n - 2].kind == "ident"
                                        and sig[n - 2].value.upper() == "RETURN")
                                       or any(tname.lower() == "return" and any(
@@ -160,17 +175,14 @@ def run(model) -> list[dict]:
                                                  or (sig[j - 2].kind == "ident"
                                                      and sig[j - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
-                                             and not ((j - 2) in return_keywords
+                                             and not (((j - 2) in return_keywords and not uniform_not(sig[j - 1]))
                                                       or (sig[j - 2].kind == "ident"
                                                           and sig[j - 2].value.upper() == "IN")
                                                       or (sig[j - 2].kind == "op" and sig[j - 2].text != "="
                                                           and bounded_returns(j + 1, nest) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))
-                                                      or (sig[j - 2].text == "=" and j > 3
-                                                          and sig[j - 3].kind == "ident"
-                                                          and sig[j - 4].kind == "ident"
-                                                          and sig[j - 4].value.upper() == "VAR"
+                                                      or (var_assignment(j - 2)
                                                           and bounded_returns(j + 1, nest) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))))))
@@ -183,6 +195,10 @@ def run(model) -> list[dict]:
                     and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0:
                 prev_tok = sig[j - 1]
                 prev2_tok = sig[j - 2] if j > 1 else None
+                # In can be the value of an assignment before the membership operator.
+                membership_after_in = (j > 2 and var_assignment(j - 3)
+                                       and prev_tok.kind == "ident" and prev_tok.value.upper() == "IN"
+                                       and prev2_tok.kind == "ident" and prev2_tok.value.upper() == "IN")
                 operator_prev = (prev_tok.kind == "ident"
                                  and prev_tok.value.upper() in ("NOT", "AND", "OR", "IN")
                                  and (j - 2) not in return_keywords
@@ -190,7 +206,8 @@ def run(model) -> list[dict]:
                                      prev2_tok.text in ("=", "(", ",")
                                      or prev2_tok.kind == "op"
                                      or (prev2_tok.kind == "ident"
-                                         and (prev2_tok.value.upper() == "IN"
+                                         and ((prev2_tok.value.upper() == "IN" and not membership_after_in)
+                                              or prev2_tok.value.upper() == "NOT"
                                               or (prev2_tok.value.upper() in ("AND", "OR")
                                                   and prev_tok.text != prev_tok.text.upper()
                                                   and prev_tok.text != prev_tok.text.lower()))))))
@@ -233,13 +250,10 @@ def run(model) -> list[dict]:
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
                                              and not ((sig[k - 2].kind == "ident"
                                                        and sig[k - 2].value.upper() == "IN")
-                                                      or (k - 2) == last_counted
+                                                      or ((k - 2) == last_counted and not uniform_not(sig[k - 1]))
                                                       or (sig[k - 2].kind == "op" and sig[k - 2].text != "="
                                                           and bounded_returns(k + 1, nest) <= groups)
-                                                      or (sig[k - 2].text == "=" and k > 3
-                                                          and sig[k - 3].kind == "ident"
-                                                          and sig[k - 4].kind == "ident"
-                                                          and sig[k - 4].value.upper() == "VAR"
+                                                      or (var_assignment(k - 2)
                                                           and bounded_returns(k + 1, nest) <= groups))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
@@ -272,10 +286,7 @@ def run(model) -> list[dict]:
                                           and ((sig[k - 1].text == sig[k - 1].text.upper()
                                                 or sig[k - 1].text == sig[k - 1].text.lower())
                                                or ((sig[k - 2].text not in ("=", "(", ",") and sig[k - 2].kind != "op")
-                                               or (sig[k - 2].text == "=" and not (
-                                                   k > 3 and sig[k - 3].kind == "ident"
-                                                   and sig[k - 4].kind == "ident"
-                                                   and sig[k - 4].value.upper() == "VAR")))
+                                               or (sig[k - 2].text == "=" and not var_assignment(k - 2)))
                                                or not (model.measure(sig[k + 1].value)
                                                        or any(c.name.lower() == sig[k + 1].value.lower()
                                                               for c in model.all_columns()))
@@ -286,20 +297,15 @@ def run(model) -> list[dict]:
                                          or (((sig[k - 2].text not in ("=", "(", ",")
                                                 and (sig[k - 2].kind != "op"
                                                      or (sig[k - 1].value.upper() == "NOT"
-                                                         and sig[k].end == sig[k + 1].start)))
-                                               or (sig[k - 2].text == "=" and not (
-                                                   k > 3 and sig[k - 3].kind == "ident"
-                                                   and sig[k - 4].kind == "ident"
-                                                   and sig[k - 4].value.upper() == "VAR")))
+                                                         and (uniform_not(sig[k - 1])
+                                                              or sig[k].end == sig[k + 1].start))))
+                                               or (sig[k - 2].text == "=" and not var_assignment(k - 2)))
                                              and not (sig[k - 2].kind == "ident"
                                                       and sig[k - 2].value.upper() == "RETURN"))
                                          or ((sig[k - 1].text == sig[k - 1].text.upper()
                                               or sig[k - 1].text == sig[k - 1].text.lower())
                                              and (((sig[k - 2].text not in ("=", "(", ",") and sig[k - 2].kind != "op")
-                                               or (sig[k - 2].text == "=" and not (
-                                                   k > 3 and sig[k - 3].kind == "ident"
-                                                   and sig[k - 4].kind == "ident"
-                                                   and sig[k - 4].value.upper() == "VAR")))
+                                               or (sig[k - 2].text == "=" and not var_assignment(k - 2)))
                                                   or not (model.measure(sig[k + 1].value)
                                                           or any(c.name.lower() == sig[k + 1].value.lower()
                                                                  for c in model.all_columns()))
