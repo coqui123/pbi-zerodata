@@ -784,6 +784,16 @@ class LifecycleTests(CheckCase):
 
 
 
+class LifecycleSnapshotProbeTests(unittest.TestCase):
+    """T42-4: destructive assertions snapshot the whole file set."""
+
+    def test_lifecycle_snapshots_full_root_immediately(self):
+        import inspect
+        source = inspect.getsource(LifecycleTests.test_lifecycle_remove_push_cascade_restore_chain)
+        self.assertIn("_snapshot_root", source)
+        self.assertGreaterEqual(source.count("_snapshot_root"), 4)
+
+
 class CanaryScanCleanupProbeTests(unittest.TestCase):
     """T42-1 red probe: canary scan workspace is managed."""
 
