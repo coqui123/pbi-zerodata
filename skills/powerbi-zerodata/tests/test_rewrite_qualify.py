@@ -223,5 +223,31 @@ class QualifyRunValidationTests(unittest.TestCase):
         self.assertEqual(self._model().measure("Qual Target").expression.strip(), "SUM(Sales[Amount])")
 
 
+class CompileCandidatePatchProbeTests(unittest.TestCase):
+    """T47-3 probe: compile_candidate patches must not use create=True."""
+
+    def test_compile_candidate_patches_do_not_create(self):
+        import ast
+
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "object"):
+                continue
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                    and node.args[1].value == "compile_candidate":
+                calls.append(node)
+        self.assertEqual(len(calls), 3, "expected three compile_candidate patches")
+        for call in calls:
+            keywords = {kw.arg: kw.value for kw in call.keywords}
+            self.assertNotIn("create", keywords,
+                             "compile_candidate patch uses create=True")
+        self.assertTrue(hasattr(rewrite, "compile_candidate"))
+
+
 if __name__ == "__main__":
     unittest.main()
