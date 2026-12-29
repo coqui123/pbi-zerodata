@@ -174,6 +174,10 @@ def run(model) -> list[dict]:
             return (negated_infix_bracket(i)
                     and (not uniform_case(sig[i]) or not bracket_resolves(i)))
 
+        def spaced_infix_return(i):
+            return (negated_infix_bracket(i) and not uniform_not(sig[i - 1])
+                    and sig[i].end != sig[i + 1].start)
+
         @lru_cache(maxsize=None)
         def bounded_returns(start, base_nest, count_spaced_infix=False):
             depth = base_nest
@@ -214,8 +218,7 @@ def run(model) -> list[dict]:
                     count -= 1
                 # A spaced bracket after infix Not can be the enclosing VAR's result.
                 elif (depth == base_nest and count_spaced_infix and last_counted >= 0
-                      and word(n) == "RETURN" and negated_infix_ref(n)
-                      and not uniform_not(sig[n - 1]) and t.end != sig[n + 1].start):
+                      and word(n) == "RETURN" and spaced_infix_return(n) and negated_infix_ref(n)):
                     count += 1
                     last_counted = n
                 elif depth == base_nest and t.kind == "ident" \
@@ -236,7 +239,7 @@ def run(model) -> list[dict]:
                                                     or (sig[n - 2].kind == "ident"
                                                         and sig[n - 2].value.upper() == "IN")
                                                     or (word(n - 1) == "RETURN"
-                                                        and word(n - 2) in ("AND", "OR"))))))) and not (
+                                                        and word(n - 2) in ("NOT", "AND", "OR"))))))) and not (
                             (n - 2 != last_counted or not uniform_case(t))
                             and stacked is not False and not stacked_return_candidate(n)
                             and n + 1 < len(sig) and sig[n + 1].kind == "bracket"
@@ -263,6 +266,7 @@ def run(model) -> list[dict]:
             return count
 
         return_keywords: dict[int, int] = {}
+        negated_var_returns = set()
         var_frames = []
         nest = 0
         for j, tok in enumerate(sig):
@@ -291,11 +295,11 @@ def run(model) -> list[dict]:
                                              and not ((((j - 2) in return_keywords and not uniform_not(sig[j - 1])
                                                        or word(j - 2) in ("NOT", "AND", "OR")
                                                        or word(j - 2) == "IN" and not uniform_not(sig[j - 1]))
-                                                      and bounded_returns(j + 1, nest) <= len(
+                                                      and bounded_returns(j + 1, nest, count_spaced_infix=True) <= len(
                                                           {f[2] for f in var_frames if f[0] == nest}))
                                                       or (infix_operator(j - 2)
                                                           and (sig[j - 2].text != "=" or not uniform_not(sig[j - 1]))
-                                                          and bounded_returns(j + 1, nest) <= len(
+                                                          and bounded_returns(j + 1, nest, count_spaced_infix=True) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))
                                                       or (var_assignment(j - 2)
@@ -331,8 +335,15 @@ def run(model) -> list[dict]:
                                 or any(c.name.lower() == sig[j + 1].value.lower()
                                        for c in model.all_columns()))):
                     continue
+                # A NOT VAR in an inner result can leave an enclosing delimiter
+                # after a spaced infix Not, even if another RETURN follows.
+                closes_after_negated_var = (
+                    spaced_infix_return(j)
+                    and next((r for r in reversed(return_keywords) if return_keywords[r] == nest), -1)
+                    in negated_var_returns)
                 # A literal or qualified column can start the result after a bare Not value.
                 if (stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig)
+                        and not closes_after_negated_var
                         and sig[j + 1].kind not in ("num", "str", "table")
                         and not (sig[j + 1].kind == "ident" and j + 2 < len(sig)
                                  and sig[j + 2].kind == "bracket")):
@@ -375,12 +386,12 @@ def run(model) -> list[dict]:
                                                          or word(k - 2) == "IN")
                                                         and not uniform_not(sig[k - 1])
                                                         or word(k - 2) in ("NOT", "AND", "OR"))
-                                                       and bounded_returns(k + 1, nest) <= groups)
+                                                       and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
                                                       or (infix_operator(k - 2)
                                                           and not uniform_not(sig[k - 1])
-                                                          and bounded_returns(k + 1, nest) <= groups)
+                                                          and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
                                                       or (var_assignment(k - 2)
-                                                          and bounded_returns(k + 1, nest) <= groups)))))) and (
+                                                          and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 preceding_var_is_sibling = sibling_var
@@ -395,7 +406,9 @@ def run(model) -> list[dict]:
                                 continue
                             # A sibling assignment can use NOT RETURN[Column]
                             # as its value when another delimiter follows.
-                            if (stacked is True or negated_infix_ref(k)
+                            spaced_delimiter = last_counted >= 0 and spaced_infix_return(k)
+                            if not spaced_delimiter and (
+                                    stacked is True or negated_infix_ref(k)
                                     or (preceding_var_is_sibling and var_assignment(k - 2)
                                         and uniform_not(sig[k - 1]) and k + 1 < len(sig)
                                         and sig[k + 1].kind == "bracket"
@@ -405,11 +418,8 @@ def run(model) -> list[dict]:
                                     or (groups == initial_groups and not preceding_var_is_sibling
                                         and negated_infix_bracket(k) and bracket_resolves(k))):
                                 continue
-                            if (k - 1) != last_counted and (stacked is False or stacked_return_candidate(k) or (not (
-                                    sig[k - 1].kind == "ident"
-                                    and sig[k - 1].value.upper() == "RETURN"
-                                    and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
-                                    and sig[k].end == sig[k + 1].start) and not (
+                            if (k - 1) != last_counted and (
+                                    spaced_delimiter or stacked is False or stacked_return_candidate(k) or (not (
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("AND", "OR", "IN")
                                     and not ((k - 2) == last_counted
@@ -487,6 +497,8 @@ def run(model) -> list[dict]:
                     return_keywords[j] = nest
                     bounded_returns.cache_clear()
                     group = var_frames[-1][2]
+                    if word(group - 1) == "NOT" and group - 2 in return_keywords:
+                        negated_var_returns.add(j)
                     var_frames = [f for f in var_frames if f[2] != group]
         for i, t in enumerate(sig):
             if (t.kind == "ident" and t.text.upper() in ("CONTAINSSTRING", "SEARCH", "FIND")
