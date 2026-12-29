@@ -126,6 +126,10 @@ class WriterTmpCleanupTests(unittest.TestCase):
             tmp = names.get("tmp")
             if not tmp or not os.path.basename(tmp).startswith(".pbz-"):
                 return info
+            try:
+                os.close(fd)  # Windows cannot replace an open file
+            except OSError:
+                pass
             os.replace(tmp, tmp + ".away")
             os.replace(foreign, tmp)
             swapped["done"] = True

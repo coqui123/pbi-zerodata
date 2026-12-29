@@ -50,6 +50,15 @@ class RefactorTests(unittest.TestCase):
         # T47-11: the pushed source tree on disk, not only the result.
         for pushed_base, mirror_base in ((project.model_dir, project.mirror_model),
                                          (project.report_dir, project.mirror_report)):
+            def rel_files(base):
+                found = set()
+                for cur, _dirs, files in os.walk(os.path.join(base, "definition")):
+                    for name in files:
+                        found.add(os.path.relpath(os.path.join(cur, name), base))
+                return found
+
+            self.assertEqual(rel_files(pushed_base), rel_files(mirror_base),
+                             "pushed and mirror file sets differ")
             for cur, _dirs, files in os.walk(os.path.join(pushed_base, "definition")):
                 for name in files:
                     pushed = os.path.join(cur, name)
@@ -57,8 +66,21 @@ class RefactorTests(unittest.TestCase):
                     with open(pushed, "rb") as handle:
                         pushed_bytes = handle.read()
                     with open(os.path.join(mirror_base, rel), "rb") as handle:
-                        self.assertEqual(pushed_bytes, handle.read(),
+                        mirror_bytes = handle.read()
+                    # Mirror is tokenized; pushed tree carries real values.
+                    # Every literal segment outside a token must appear in
+                    # the pushed bytes in order, and file sets must match.
+                    segments = re.split(rb"\xc2\xab[^\xc2\xbb]*\xc2\xbb", mirror_bytes)
+                    if len(segments) == 1:
+                        self.assertEqual(pushed_bytes, mirror_bytes,
                                          f"pushed tree differs from mirror: {rel}")
+                    else:
+                        pos = 0
+                        for segment in segments:
+                            found = pushed_bytes.find(segment, pos) if segment else pos
+                            self.assertGreaterEqual(found, 0,
+                                                    f"pushed tree missing mirror segment: {rel}")
+                            pos = found + len(segment)
 
     def setUp(self):
         # Schema validator needs a Desktop-made report; TOM still runs.
