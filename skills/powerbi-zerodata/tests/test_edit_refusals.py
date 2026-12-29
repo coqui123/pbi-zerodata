@@ -4,7 +4,9 @@ Run: python tests/test_edit_refusals.py
 """
 from __future__ import annotations
 
+import builtins
 import decimal
+import io
 import json
 import os
 import re
@@ -12,12 +14,14 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused  # noqa: E402
+from pbz import cli, common, filters, move, props, relate, rename, tmdl, unused, zipdash  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness_support import file_map as _bytes, write_fixture_file as _write  # noqa: E402
@@ -27,8 +31,190 @@ MODEL = "model Model\n\tculture: en-US\n\nref table Sales\n"
 DATABASE = "database\n\tcompatibilityLevel: 1400\n"
 
 
+def _snapshot_workspace(ws):
+    mirror = Path(ws.mirror)
+    contents = {}
+    if common._reparse_link(str(mirror)):
+        return contents
+    for directory, dirs, files in os.walk(mirror):
+        dirs[:] = [name for name in dirs if not common._reparse_link(os.path.join(directory, name))]
+        for name in files:
+            path = Path(directory) / name
+            if not common._reparse_link(str(path)) and path.is_file():
+                contents[path.relative_to(mirror).as_posix()] = path.read_bytes()
+    return contents
 
 
+def _refusal_problems(before, after):
+    return [
+        f"snapshot {path}: {operation}"
+        for operation, paths in (
+            ("added", after.keys() - before.keys()),
+            ("removed", before.keys() - after.keys()),
+            ("changed", {path for path in before.keys() & after.keys() if before[path] != after[path]}),
+        )
+        for path in sorted(paths)
+    ]
+
+
+@contextmanager
+def _refusal_guard(ws):
+    before = _snapshot_workspace(ws)
+    attempts = []
+
+    def record_write(path, *args, **kwargs):
+        attempts.append(f"pbz.common.write_text {path}")
+        raise AssertionError(attempts[-1])
+
+    try:
+        with patch.object(common, "write_text", side_effect=record_write):
+            yield
+    finally:
+        original = sys.exc_info()[1]
+        problems = attempts + _refusal_problems(before, _snapshot_workspace(ws))
+        if problems:
+            raise AssertionError("\n".join(problems)) from original
+
+
+class RefusalOracleWitnessTests(unittest.TestCase):
+    data = b"original!"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.space = Path(temp.name)
+        self.root = self.space / "workspace"
+        self.ws = common.Workspace(str(self.root))
+        self.ws.private = str(self.root / "private")
+        Path(self.ws.private).mkdir(parents=True)
+        self.mirror = Path(self.ws.mirror)
+        self.mirror.mkdir(parents=True, exist_ok=True)
+        self.ledger = self.mirror / "ledger"
+        self.ledger.write_bytes(self.data)
+        self.external = self.space / "outside"
+        self.external.write_bytes(b"synthetic outside")
+
+    def _symlink(self, target, link):
+        try:
+            os.symlink(target, link)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable for {link.name}: {exc}")
+
+    def _transient(self, opener, operation):
+        with self.assertRaisesRegex(AssertionError, operation + r" [^\n]*ledger"):
+            with _refusal_guard(self.ws):
+                with opener(self.ledger, "r+b") as stream:
+                    stream.write(b"modified!")
+                    stream.seek(0)
+                    stream.write(self.data)
+        self.assertEqual(self.ledger.read_bytes(), self.data)
+
+    def test_refusal_oracle_detects_empty_directory(self):
+        with self.assertRaisesRegex(AssertionError, r"os\.mkdir [^\n]*empty"):
+            with _refusal_guard(self.ws):
+                (self.mirror / "empty").mkdir()
+
+    def test_refusal_oracle_detects_private_write(self):
+        with self.assertRaisesRegex(AssertionError, r"io\.open [^\n]*private[/\\]note"):
+            with _refusal_guard(self.ws):
+                (Path(self.ws.private) / "note").write_text("synthetic", encoding="utf-8")
+
+    def test_refusal_oracle_detects_transient_builtins_write_restore(self):
+        self._transient(lambda path, mode: builtins.open(path, mode), r"builtins\.open")
+
+    def test_refusal_oracle_detects_transient_io_write_restore(self):
+        self._transient(lambda path, mode: io.open(path, mode), r"io\.open")
+
+    def test_refusal_oracle_detects_fileio_write_restore(self):
+        self._transient(lambda path, mode: io.FileIO(path, mode), r"io\.FileIO")
+
+    def test_refusal_oracle_detects_int_fd_write_restore(self):
+        @contextmanager
+        def reopen(path, mode):
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+            try:
+                with builtins.open(fd, mode, closefd=False) as stream:
+                    yield stream
+            finally:
+                os.close(fd)
+
+        self._transient(reopen, r"os\.open [^\n]*ledger[\s\S]*builtins\.open")
+
+    def test_refusal_oracle_detects_mutating_os_family(self):
+        cases = {
+            "replace": lambda src, dst: os.replace(src, dst),
+            "rename": lambda src, dst: os.rename(src, dst),
+            "remove": lambda src, _: os.remove(src),
+            "unlink": lambda src, _: os.unlink(src),
+            "mkdir": lambda _, dst: os.mkdir(dst),
+            "rmdir": lambda src, _: os.rmdir(src),
+            "link": lambda src, dst: os.link(src, dst),
+            "symlink": self._symlink,
+            "truncate": lambda src, _: os.truncate(src, 0),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.mirror) as case:
+                src, dst = Path(case) / f"{name}-source", Path(case) / f"{name}-dest"
+                if name == "rmdir":
+                    src.mkdir()
+                else:
+                    src.write_bytes(self.data)
+                with self.assertRaisesRegex(AssertionError, rf"os\.{name} [^\n]*{name}-(source|dest)"):
+                    with _refusal_guard(self.ws):
+                        mutate(src, dst)
+
+    def test_refusal_oracle_detects_zipdash_link_replace(self):
+        for name in ("link", "replace"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.mirror) as case:
+                src, dst = Path(case) / f"{name}-source", Path(case) / f"{name}-dest"
+                src.write_bytes(self.data)
+                with self.assertRaisesRegex(AssertionError, rf"pbz\.zipdash\.{name} [^\n]*{name}-source"):
+                    with _refusal_guard(self.ws):
+                        getattr(zipdash, name)(src, dst)
+
+    def test_refusal_oracle_detects_cross_boundary_symlink_write(self):
+        outgoing, incoming = self.mirror / "outgoing", self.space / "incoming"
+        self._symlink(self.external, outgoing)
+        self._symlink(self.ledger, incoming)
+        for alias, attributed in ((outgoing, "outgoing"), (incoming, "ledger")):
+            with self.subTest(alias=alias.name):
+                with self.assertRaisesRegex(AssertionError, rf"builtins\.open [^\n]*{attributed}"):
+                    with _refusal_guard(self.ws):
+                        with open(alias, "r+b"):
+                            pass
+
+    def test_refusal_guard_chains_original_and_write_diagnostic(self):
+        original = common.PbzError("REFUSED", "synthetic")
+        with self.assertRaisesRegex(AssertionError, r"builtins\.open [^\n]*ledger") as caught:
+            with _refusal_guard(self.ws):
+                with builtins.open(self.ledger, "r+b") as stream:
+                    stream.write(b"modified!")
+                    stream.seek(0)
+                    stream.write(self.data)
+                raise original
+        self.assertIs(caught.exception.__cause__, original)
+
+    def test_refusal_oracle_allows_no_write_control(self):
+        original = common.PbzError("REFUSED", "synthetic")
+        with self.assertRaises(common.PbzError) as caught:
+            with _refusal_guard(self.ws):
+                self.assertEqual(self.ledger.read_bytes(), self.data)
+                self.external.write_bytes(b"external control")
+                raise original
+        self.assertIs(caught.exception, original)
+
+    def test_refusal_oracle_ignores_external_symlink_target_text(self):
+        alias = self.space / "external-alias"
+        self._symlink(self.ledger, alias)
+        with _refusal_guard(self.ws):
+            os.unlink(alias)
+            self._symlink(self.ledger, alias)
+            os.rename(alias, self.space / "renamed-alias")
+
+    def test_refusal_oracle_detects_persistent_mirror_content_change_control(self):
+        with self.assertRaisesRegex(AssertionError, r"snapshot [^\n]*ledger: changed"):
+            with _refusal_guard(self.ws):
+                self.ledger.write_bytes(b"modified!")
 
 
 class EditRefusalTests(unittest.TestCase):
