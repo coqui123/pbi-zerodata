@@ -40,8 +40,13 @@ def _line(verb, stage, scope, summary, project="Canary", ts=TS, extra=None):
 
 def _install_private_root(test_case, tmp_name):
     private_root = os.path.join(tmp_name, "private")
-    os.environ["PBZ_PRIVATE_ROOT"] = private_root
-    test_case.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+    key = "PBZ_PRIVATE_ROOT"
+    previous = os.environ.get(key)
+    os.environ[key] = private_root
+    if previous is None:
+        test_case.addCleanup(os.environ.pop, key, None)
+    else:
+        test_case.addCleanup(os.environ.__setitem__, key, previous)
     return private_root
 
 
