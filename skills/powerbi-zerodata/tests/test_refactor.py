@@ -189,5 +189,20 @@ class RefactorFixtureGuardProbeTests(unittest.TestCase):
         self.assertNotIn("sys.path.insert(0, os.path.dirname(" + "__file__))", scopes_src)
 
 
+class RefactorOutcomeProbeTests(unittest.TestCase):
+    """T47-11 probe: captured results asserted, fixed items exact,
+    token labels refreshed after pull, pushed tree checked."""
+
+    def test_outcomes_are_asserted(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class RefactorOutcomeProbeTests")[0]
+        self.assertIn('assertEqual(res["fixed"], dry["fixed"])', body)
+        self.assertIn('"verb": "move"', body)
+        self.assertIn("mirror.pull(ws, project)", body.split("test_rename_table")[1])
+        self.assertIn("project.model_dir", body)
+        self.assertIn("project.report_dir", body)
+
+
 if __name__ == "__main__":
     unittest.main()
