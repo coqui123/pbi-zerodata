@@ -250,15 +250,115 @@ def _compatible_subset(tool: mcp.Tool, subsets, opt_arg=None):
     raise AssertionError(f"{tool.name} {opt_arg}: no compatible opt subset contains it")
 
 
-def _enums(tool: mcp.Tool, arg: str) -> set[str]:
-    found = set()
-    for name, schema, _required in tool.pos:
-        if name == arg and schema.get("enum"):
-            found |= set(schema["enum"])
-    for name, (_flag, schema, _mode) in tool.opts.items():
-        if name == arg and schema.get("enum"):
-            found |= set(schema["enum"])
-    return found
+def _advertised_values(schema):
+    yield from schema.get("enum", ())
+    for key in ("default", "const"):
+        if key in schema:
+            yield schema[key]
+
+
+def _human_only_probes(tool, prohibited):
+    """Exercise the required arguments, then vary one property at a time."""
+    schema = tool.schema()
+    properties = schema["properties"]
+    fallback = {"array": ["syn-item"], "boolean": True, "object": {}}
+    samples = {
+        name: list(_advertised_values(spec)) or [
+            fallback.get(spec.get("type"), _synthetic(name, spec)[1])]
+        for name, spec in properties.items()
+    }
+    baseline = {name: samples[name][0] for name in schema.get("required", ())}
+    yield baseline
+
+    positionals = {name for name, _spec, _required in tool.pos}
+    for name, spec in properties.items():
+        if name in ("workspace", "project"):
+            continue
+        values = samples[name]
+        if prohibited is not None and name in positionals and spec.get("type") == "string":
+            values.append(prohibited)
+        elif spec.get("type") == "boolean" and True not in values:
+            values.append(True)
+        for value in values:
+            if name not in baseline or value != baseline[name]:
+                yield {**baseline, name: value}
+
+
+def _builder_enforced(properties, required, args, prohibited, error):
+    """Recognize a targeted enum or dash rejection in a well-formed probe."""
+    if (not isinstance(args, dict) or args.keys() - properties.keys()
+            or not required <= args.keys()):
+        return False
+    rejected = False
+    for name, value in args.items():
+        spec = properties[name]
+        if value == prohibited and isinstance(value, str):
+            if (error == f"argument {name} has the wrong type or value"
+                    and "enum" in spec and value not in spec["enum"]
+                    and mcp._type_ok(value, {**spec, "enum": [value]})):
+                rejected = True
+                continue
+            if error == f"{name} cannot start with '-'" and value.startswith("-"):
+                rejected = True
+        if not mcp._type_ok(value, spec):
+            return False
+    return rejected
+
+
+def _human_only_problems(tools, verb, prohibited, workspace=None, probes=None):
+    """Check every targeting tool and classify each rejected or exposing probe."""
+    problems = []
+    parser = cli.argument_parser() if probes else None
+    is_option = prohibited is not None and prohibited.startswith("--")
+    option_key = prohibited[2:].replace("-", "_") if is_option else None
+    option_dest = None
+    if parser and is_option:
+        option_dest = next(action.dest for action in _subcommands(parser)[verb]._actions
+                           if prohibited in action.option_strings)
+    for tool in tools.values():
+        if tool.verb[:1] != [verb]:
+            continue
+
+        schema = tool.schema()
+        properties = schema["properties"]
+        flags = {flag for flag, _spec, _mode in tool.opts.values()}
+        if (prohibited is None or prohibited in tool.verb[1:] or prohibited in flags
+                or prohibited in properties or option_key in properties
+                or any(prohibited in _advertised_values(spec) for spec in properties.values())):
+            problems.append(("static", tool.name, prohibited if prohibited is not None else verb))
+
+        for args in (probes or {}).get(tool.name, ()):
+            try:
+                if not isinstance(args, dict):
+                    raise ValueError(f"malformed arguments: {args!r}")
+                argv, _cwd = mcp.build_argv(tool, args, workspace, None)
+            except mcp.ToolError as exc:
+                message = str(exc)
+                enforced = _builder_enforced(
+                    properties, set(schema.get("required", ())), args, prohibited, message)
+                kind = "builder-enforcement" if enforced else "failed-probe"
+                problems.append((kind, tool.name, message))
+                continue
+            except (Exception, SystemExit) as exc:
+                problems.append(("failed-probe", tool.name, f"builder {type(exc).__name__}: {exc}"))
+                continue
+            try:
+                if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+                    raise ValueError(f"malformed argv: {argv!r}")
+                parsed = _parse(parser, argv)
+                if parsed.cmd != verb:
+                    raise ValueError(f"expected CLI verb {verb!r}, got {parsed.cmd!r}")
+            except SystemExit as exc:
+                problems.append(("failed-probe", tool.name, f"parser exit {exc.code}: {argv!r}"))
+                continue
+            except Exception as exc:
+                problems.append(("failed-probe", tool.name, f"parser {type(exc).__name__}: {exc}"))
+                continue
+            exposed = (getattr(parsed, option_dest, False) if is_option
+                       else getattr(parsed, "action", None) == prohibited)
+            if prohibited is None or exposed:
+                problems.append(("dynamic", tool.name, prohibited if prohibited is not None else verb))
+    return problems
 
 
 class RecordingStream(io.StringIO):
@@ -474,24 +574,83 @@ class CliMcpParityTests(unittest.TestCase):
 
     def test_human_only_surfaces_stay_off_mcp(self):
         for item in HUMAN_ONLY:
+            verb = item[0]
+            prohibited = item[1] if len(item) == 2 else None
+            self.assertEqual(_human_only_problems(mcp.BY_NAME, verb, prohibited), [], item)
             if item == ("admin",):
                 self.assertIn("admin", CLI_ONLY)
                 continue
             if item == ("memscrub", "--apply"):
-                flags = {spec[0] for spec in mcp.BY_NAME["memscrub"].opts.values()}
-                self.assertNotIn("--apply", flags)
+                self.assertIn("memscrub", mcp.BY_NAME)
                 mem = self.commands["memscrub"]
                 self.assertIn("--apply", {opt for action in mem._actions for opt in action.option_strings})
                 continue
             verb, action = item
-            exposed = set()
-            for tool in mcp.TOOLS:
-                if tool.verb[0] == verb:
-                    exposed |= set(tool.verb[1:])
-                    exposed |= _enums(tool, "action")
-            self.assertNotIn(action, exposed, item)
             actions = [a for a in self.commands[verb]._actions if a.dest == "action" and a.choices]
             self.assertTrue(actions and action in actions[0].choices, item)
+
+    def test_human_only_memscrub_static_alias(self):
+        tool = mcp.Tool("memscrub_alias", "", ["memscrub"],
+                        opts={"dir": ("--dir", mcp.S, "value"),
+                              "commit": ("--apply", mcp.B, "flag")}, need=["dir"])
+        args = {"dir": "synthetic-memory", "commit": True}
+        argv, _cwd = mcp.build_argv(tool, args, None, None)
+        self.assertTrue(_parse(cli.argument_parser(), argv).apply)
+        tools = {"memscrub": mcp.BY_NAME["memscrub"], tool.name: tool}
+        problems = _human_only_problems(tools, "memscrub", "--apply")
+        self.assertIn(("static", tool.name), [problem[:2] for problem in problems])
+
+    def test_human_only_dynamic_positional_aliases(self):
+        for verb, action in (("consent", "approve"), ("requirements", "accept")):
+            with self.subTest(verb=verb):
+                tool = mcp.Tool(f"{verb}_alias", "", [verb],
+                                pos=[("operation", mcp.S, True), ("target", mcp.S, True)])
+                tools = {tool.name: tool}
+                args = {"operation": action, "target": "syn-target"}
+                argv, _cwd = mcp.build_argv(tool, args, None, None)
+                self.assertEqual(_parse(cli.argument_parser(), argv).action, action)
+                self.assertEqual(_human_only_problems(tools, verb, action), [])
+                problems = _human_only_problems(tools, verb, action, probes={tool.name: [args]})
+                self.assertIn(("dynamic", tool.name), [problem[:2] for problem in problems])
+
+    def test_human_only_fixed_action_aliases(self):
+        for verb, action in (("consent", "approve"), ("requirements", "accept")):
+            fixed = mcp.Tool(f"{verb}_fixed_alias", "", [verb, action])
+            enum = mcp.Tool(f"{verb}_enum_alias", "", [verb],
+                            pos=[("action", mcp.E(action), True)])
+            for tool in (fixed, enum):
+                with self.subTest(tool=tool.name):
+                    problems = _human_only_problems({tool.name: tool}, verb, action)
+                    self.assertEqual(problems, [("static", tool.name, action)])
+
+    def test_human_only_permitted_tools(self):
+        for name, prohibited, args in (
+            ("requirements_import", "accept", {"spec": "accept"}),
+            ("requirements_status", "accept", {}),
+            ("requirements_verify", "accept", {"id": "accept"}),
+            ("consent_request", "approve", {"path": "approve"}),
+            ("consent_status", "approve", {"id": "approve"}),
+            ("consent_read", "approve", {"id": "approve"}),
+            ("memscrub", "--apply", {"dir": "--apply"}),
+        ):
+            with self.subTest(tool=name):
+                tool = mcp.BY_NAME[name]
+                problems = _human_only_problems(
+                    {name: tool}, tool.verb[0], prohibited, probes={name: [args]})
+                self.assertEqual(problems, [])
+
+    def test_human_only_admin_has_zero_tools(self):
+        self.assertEqual(_human_only_problems({}, "admin", None), [])
+
+    def test_human_only_probe_diagnostics(self):
+        tool = mcp.Tool("consent_probe", "", ["consent"],
+                        pos=[("operation", mcp.E("request"), True), ("target", mcp.S, False)])
+        probes = {tool.name: [{"operation": "request"}, {"operation": "approve"}]}
+        problems = _human_only_problems({tool.name: tool}, "consent", "approve", probes=probes)
+        self.assertEqual([problem[:2] for problem in problems],
+                         [("failed-probe", tool.name), ("builder-enforcement", tool.name)])
+        self.assertIn("parser exit 2", problems[0][2])
+        self.assertIn("argument operation has the wrong type or value", problems[1][2])
 
     def test_interaction_and_interactions_stay_distinct(self):
         self.assertIn("interaction", self.commands)
