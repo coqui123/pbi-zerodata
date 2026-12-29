@@ -38,12 +38,40 @@ def _line(verb, stage, scope, summary, project="Canary", ts=TS, extra=None):
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _install_private_root(test_case, tmp_name):
+    private_root = os.path.join(tmp_name, "private")
+    os.environ["PBZ_PRIVATE_ROOT"] = private_root
+    test_case.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+    return private_root
+
+
+class PrivateRootInstallTests(unittest.TestCase):
+    def test_private_root_install_restores_preset_value(self):
+        key = "PBZ_PRIVATE_ROOT"
+        preset = "synthetic-preset-private-root"
+        fixture = unittest.TestCase()
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(os.environ, {key: preset}):
+            private_root = _install_private_root(fixture, tmp_name)
+            fixture.doCleanups()
+            self.assertEqual(private_root, os.path.join(tmp_name, "private"))
+            self.assertEqual(os.environ.get(key), preset)
+
+    def test_private_root_install_unset_control(self):
+        key = "PBZ_PRIVATE_ROOT"
+        fixture = unittest.TestCase()
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(os.environ):
+            os.environ.pop(key, None)
+            private_root = _install_private_root(fixture, tmp_name)
+            self.assertEqual(os.environ.get(key), private_root)
+            fixture.doCleanups()
+            self.assertNotIn(key, os.environ)
+
+
 class EvidenceHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        _install_private_root(self, self.tmp.name)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8").close()
@@ -3048,8 +3076,7 @@ class BoundRefreshTests(unittest.TestCase):
         from test_mirror_writers_root import _tiny
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        _install_private_root(self, self.tmp.name)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         _tiny(self.root)
