@@ -427,7 +427,7 @@ class ToolsTests(unittest.TestCase):
         sim = keep(similar.run(ws, project))
         ident = [set(g["measures"]) for g in sim["identical"]]
         check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
-        check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]"} in sim["aliases"],
+        check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]", "uncertain": False} in sim["aliases"],
               f"alias: {sim['aliases']}")
         shape = next((g for g in sim["same_shape"] if {"[Hours 2025]", "[Hours 2026]"} <= set(g["measures"])), None)
         check(shape is not None and any("literal differs" in d["slots"] for d in shape["differences"]),
