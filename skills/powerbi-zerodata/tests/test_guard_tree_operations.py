@@ -371,7 +371,6 @@ class WindowsPrerequisiteProbeTests(unittest.TestCase):
         "test_recursive_flag_and_glob_delete_forms",
         "test_wildcard_and_ancestor_patterns",
         "test_wildcard_bracket_forms",
-        "test_existing_short_prefix_is_not_a_policy_name",
     )
 
     def test_drive_letter_predicate_is_platform_independent(self):
@@ -393,6 +392,17 @@ class WindowsPrerequisiteProbeTests(unittest.TestCase):
             try:
                 with self.assertRaises(unittest.SkipTest, msg=name):
                     getattr(case, name)()
+            finally:
+                case.doCleanups()
+        # The short-prefix case gates on ctypes.windll alone, not on a
+        # drive letter: it skips only when windll is absent.
+        import ctypes
+        if not hasattr(ctypes, "windll"):
+            case = GuardTreeOperations("test_existing_short_prefix_is_not_a_policy_name")
+            case.setUp()
+            try:
+                with self.assertRaises(unittest.SkipTest):
+                    case.test_existing_short_prefix_is_not_a_policy_name()
             finally:
                 case.doCleanups()
 

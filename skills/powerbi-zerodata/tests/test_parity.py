@@ -751,8 +751,8 @@ class LifecycleTests(CheckCase):
 
         Immediate dry-run/conflict pairs use no exclusion: neither
         operation legitimately writes anywhere under the root. The
-        final round-trip comparison excludes pbz-workspace/ only,
-        where restore points are legitimately recorded.
+        final round-trip comparison excludes pbz-workspace/ (restore
+        points) and .pbz/push-log.jsonl (appended by push).
         """
         snapshot = {}
         for base, dirs, files in os.walk(self.root):
