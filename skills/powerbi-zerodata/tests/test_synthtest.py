@@ -98,7 +98,9 @@ def offline(fails: list) -> None:
     stub = Stub()
     synthtest.QUERY = stub
 
+    calls_before = len(stub.calls)
     refused(synthtest.save, ws, project, "before-build", measures=["[Total Sales]"], code="UNSAFE")
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
     sroot = synth.synth_project(ws, project).ws.root  # a stand-in synthetic folder (no Desktop offline)
     os.makedirs(os.path.join(sroot, ".pbz"))
     with open(os.path.join(sroot, ".pbz", "policy.json"), "w", encoding="utf-8") as f:
@@ -250,10 +252,12 @@ def offline(fails: list) -> None:
     refused(synthtest.remove, ws, "positional", code="NOT_FOUND")
     refused(synthtest.run, ws, project, "nope", code="NOT_FOUND")
     os.remove(os.path.join(sroot, ".pbz", "policy.json"))
+    calls_before = len(stub.calls)
     refused(synthtest.run, ws, project, "sales", code="UNSAFE")
-    calls = len(stub.calls)
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
+    calls_before = len(stub.calls)
     refused(synthtest.save, ws, project, "again", measures=["[Total Sales]"], code="UNSAFE")
-    check(len(stub.calls) == calls, "a query ran although the synthetic folder is not marked")
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
     check(len(stub.bound) == len(stub.calls) and stub.bound_to(ws, project, synthtest.MAX_ROWS),
           "a stubbed query got another workspace, project or row cap")
     synthtest.QUERY = synth.query
