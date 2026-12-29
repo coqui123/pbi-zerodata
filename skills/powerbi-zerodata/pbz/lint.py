@@ -164,15 +164,18 @@ def run(model) -> list[dict]:
             return (word(i - 1) == "NOT" and i + 1 < len(sig)
                     and sig[i + 1].kind == "bracket" and sig[i].end == sig[i + 1].start)
 
-        # An infix operand may qualify a spaced bracket. Preserve the
-        # delimiter candidate when a bare bracket resolves on its own.
+        def negated_infix_bracket(i):
+            return (i >= 2 and word(i - 1) == "NOT"
+                    and i + 1 < len(sig) and sig[i + 1].kind == "bracket"
+                    and (infix_operator(i - 2) or word(i - 2) == "IN"))
+
+        # Preserve the delimiter candidate when a bare bracket resolves on its own.
         def negated_infix_ref(i):
-            return (i >= 2 and word(i - 1) == "NOT" and i + 1 < len(sig) and sig[i + 1].kind == "bracket"
-                    and (infix_operator(i - 2) or word(i - 2) == "IN")
+            return (negated_infix_bracket(i)
                     and (not uniform_case(sig[i]) or not bracket_resolves(i)))
 
         @lru_cache(maxsize=None)
-        def bounded_returns(start, base_nest):
+        def bounded_returns(start, base_nest, count_spaced_infix=False):
             depth = base_nest
             count = 0
             last_counted = -1
@@ -209,6 +212,12 @@ def run(model) -> list[dict]:
                                                                    or (not uniform_not(sig[n - 1])
                                                                        and bounded_returns(n + 1, base_nest) <= 1))))))))):
                     count -= 1
+                # A spaced bracket after infix Not can be the enclosing VAR's result.
+                elif (depth == base_nest and count_spaced_infix and last_counted >= 0
+                      and word(n) == "RETURN" and negated_infix_ref(n)
+                      and not uniform_not(sig[n - 1]) and t.end != sig[n + 1].start):
+                    count += 1
+                    last_counted = n
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
                         and (n - 1) != last_counted and not trailing_negated_return(n) \
@@ -290,7 +299,8 @@ def run(model) -> list[dict]:
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))
                                                       or (var_assignment(j - 2)
-                                                          and bounded_returns(j + 1, nest) <= len(
+                                                          and bounded_returns(
+                                                              j + 1, nest, count_spaced_infix=True) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest})))))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
@@ -321,7 +331,11 @@ def run(model) -> list[dict]:
                                 or any(c.name.lower() == sig[j + 1].value.lower()
                                        for c in model.all_columns()))):
                     continue
-                if stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig):
+                # A literal or qualified column can start the result after a bare Not value.
+                if (stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig)
+                        and sig[j + 1].kind not in ("num", "str", "table")
+                        and not (sig[j + 1].kind == "ident" and j + 2 < len(sig)
+                                 and sig[j + 2].kind == "bracket")):
                     preceding_var_is_sibling = False
                     scan_nest = nest
                     returns_after = 0
@@ -363,7 +377,7 @@ def run(model) -> list[dict]:
                                                         or word(k - 2) in ("NOT", "AND", "OR"))
                                                        and bounded_returns(k + 1, nest) <= groups)
                                                       or (infix_operator(k - 2)
-                                                          and (sig[k - 2].text != "=" or not uniform_not(sig[k - 1]))
+                                                          and not uniform_not(sig[k - 1])
                                                           and bounded_returns(k + 1, nest) <= groups)
                                                       or (var_assignment(k - 2)
                                                           and bounded_returns(k + 1, nest) <= groups)))))) and (
@@ -387,7 +401,9 @@ def run(model) -> list[dict]:
                                         and sig[k + 1].kind == "bracket"
                                         and bounded_returns(k + 2, nest) > 0)
                                     or trailing_negated_return(k, nest, groups)
-                                    or (k - 2 == last_counted and negated_return_ref(k))):
+                                    or (k - 2 == last_counted and negated_return_ref(k))
+                                    or (groups == initial_groups and not preceding_var_is_sibling
+                                        and negated_infix_bracket(k) and bracket_resolves(k))):
                                 continue
                             if (k - 1) != last_counted and (stacked is False or stacked_return_candidate(k) or (not (
                                     sig[k - 1].kind == "ident"
@@ -449,17 +465,20 @@ def run(model) -> list[dict]:
                                     break
                 # An inner group's result can contain an infix reference while
                 # its enclosing VAR still awaits a delimiter.
-                if (negated_infix_ref(j) and any(
-                        r > var_frames[-1][2] and depth == nest
-                        for r, depth in return_keywords.items())
+                if (negated_infix_ref(j) and (uniform_not(prev_tok) or tok.end == sig[j + 1].start)
+                        and any(r > var_frames[-1][2] and depth == nest
+                                for r, depth in return_keywords.items())
                         and bounded_returns(j + 2, nest) < groups):
                     continue
                 # A bare Return value before the inner delimiter can leave a
-                # spaced RETURN bracket for the enclosing group.
+                # spaced RETURN bracket for the enclosing group if it still needs a delimiter.
                 outer_delimiter = (word(j - 2) == "RETURN" and j + 1 < len(sig)
-                                   and sig[j + 1].kind == "bracket" and tok.end != sig[j + 1].start)
+                                   and sig[j + 1].kind == "bracket" and tok.end != sig[j + 1].start
+                                   and bounded_returns(j + 2, nest) < groups)
                 if (((j - 1) not in return_keywords or outer_delimiter)
                         and not operator_prev and not negated_qualifier
+                        and not (negated_return_ref(j) and not uniform_case(tok)
+                                 and bounded_returns(j + 2, nest) > 0)
                         and not trailing_negated_return(
                             j, nest, len(
                                 {f[2] for f in var_frames if f[0] == nest}))) and (
