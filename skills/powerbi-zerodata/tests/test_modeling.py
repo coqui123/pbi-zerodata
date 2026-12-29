@@ -863,10 +863,13 @@ class ModelingContentProbeTests(__import__("unittest").TestCase):
         self.assertIn("amount * 1.2", body.split("stored_body", 1)[1])
         self.assertEqual(body.count("check(stored_body(format_child) =="), 2,
                          "format stored-body comparisons")
-        self.assertEqual(body.count('check(stored_body(model().functions['), 3,
-                         "function stored-body comparisons")
-        self.assertEqual(body.count('check(stored_signature(model().functions['), 3,
-                         "function signature comparisons")
+        for exact, count in (
+                ('check(stored_body(model().functions["AddTax"]) == "(amount : NUMERIC) => amount * 1.1"', 1),
+                ('check(stored_body(model().functions["SafeRatio"]) ==', 1),
+                ('check(stored_body(model().functions["AddTax"]) == "(amount : NUMERIC) => amount * 1.2"', 1),
+                ('check(stored_signature(model().functions["AddTax"]) == "function AddTax ="', 2),
+                ('check(stored_signature(model().functions["SafeRatio"]) == "function SafeRatio ="', 1)):
+            self.assertEqual(body.count(exact), count, exact)
         for expected in ('"(amount : NUMERIC) => amount * 1.1"',
                          '"(amount : NUMERIC) => amount * 1.2"',
                          '"function AddTax ="', '"function SafeRatio ="'):

@@ -178,17 +178,18 @@ class FollowupAuthorTests(unittest.TestCase):
             self.assertIn("[Stay]", still)
             self.assertNotIn("VAR u", still)
             self.assertEqual(still.upper().count("RETURN"), 2)
-        with self.subTest(shape="table-and-followed"):
+        with self.subTest(shape="table"):
             table = rewrite._unused("VAR u = 0\nVAR a = {1, 2}\nRETURN a")
+            self.assertIsNotNone(table)
+            self.assertIn("{1, 2}", table)
+            self.assertIn("RETURN", table.upper())
+            self.assertNotIn("VAR u", table)
+        with self.subTest(shape="followed"):
             followed = rewrite._unused("VAR z = 0\nVAR t = {1}\nRETURN VAR u = [Stay]\nRETURN u + COUNTROWS(t)")
             self.assertIsNotNone(followed)
             self.assertIn("[Stay]", followed)
             self.assertEqual(followed.upper().count("RETURN"), 2)
             self.assertNotIn("VAR z", followed)
-            self.assertIsNotNone(table)
-            self.assertIn("{1, 2}", table)
-            self.assertIn("RETURN", table.upper())
-            self.assertNotIn("VAR u", table)
         with self.subTest(shape="leading-refused"):
             with self.assertRaises(PbzError) as leading:
                 rewrite._unused("[Stay] + [End] + VAR drop = [Gone]\nRETURN 0")

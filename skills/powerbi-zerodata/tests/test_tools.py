@@ -536,6 +536,9 @@ class ToolsTests(unittest.TestCase):
         self._assert_checks()
 
     def test_secret_redaction(self):
+        # Scan outputs collected across similar and docs in one workspace,
+        # as the old single outputs list did, plus the mirror blob.
+        self.test_similar()
         self._collect_docs()
         self._assert_checks()
 

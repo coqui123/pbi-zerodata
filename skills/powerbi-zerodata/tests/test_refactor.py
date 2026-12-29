@@ -266,8 +266,17 @@ class RefactorOutcomeProbeTests(unittest.TestCase):
             src = handle.read()
         body = src.split("class RefactorOutcomeProbeTests")[0]
         self.assertIn('assertEqual(res["fixed"], dry["fixed"])', body)
-        self.assertIn('"verb": "move"', body)
-        self.assertIn("mirror.pull(ws, project)", body.split("test_rename_table")[1])
+        for field in ('"verb": "move"', '"measure": "Ship Sales"',
+                      '"from": "Sales"', '"to": "Client Accounts"',
+                      '"next": "pbz diff, pbz validate, then pbz push"',
+                      'self.assertTrue(r["files"]'):
+            self.assertIn(field, body)
+        rename_case = body.split("def test_rename_table")[1].split("def test_")[0]
+        self.assertLess(rename_case.index("mirror.push(ws, project)"),
+                        rename_case.index("mirror.pull(ws, project)"),
+                        "pull after push in rename case")
+        self.assertEqual(body.count("self._assert_pushed_matches_mirror(ws, project)"), 4,
+                         "pushed-tree comparison after each push")
         self.assertIn("project.model_dir", body)
         self.assertIn("project.report_dir", body)
 
