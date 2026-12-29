@@ -2014,5 +2014,23 @@ class FollowupEnvRestoreProbeTests(unittest.TestCase):
         self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
 
 
+class ScenarioSeparationProbeTests(unittest.TestCase):
+    """T34-12 probe: independent scenarios are named tests or subTests."""
+
+    def test_scenarios_are_separated(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "test_followup_author.py"), encoding="utf-8") as handle:
+            author_src = handle.read()
+        body = author_src.split("class ScenarioSeparationProbeTests")[0]
+        self.assertIn("def test_script_duplicate_measure_is_refused", body)
+        self.assertIn("def test_script_changed_apply_round_trip", body)
+        unused = body.split("def test_unused_keeps_return_of_a_remaining_var")[1]
+        unused = unused.split("\n    def test_")[0]
+        self.assertIn("subTest", unused)
+        with open(os.path.join(here, "test_followup_state.py"), encoding="utf-8") as handle:
+            state_src = handle.read()
+        self.assertIn("def test_save_state_serialization_failure_keeps_prior_state", state_src)
+
+
 if __name__ == "__main__":
     unittest.main()
