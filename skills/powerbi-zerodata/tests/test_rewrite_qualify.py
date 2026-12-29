@@ -156,7 +156,7 @@ class QualifyRunValidationTests(unittest.TestCase):
             return {"status": "FAIL", "errors": 1}
 
         with self._closed_desktop(), patch.object(
-            rewrite, "compile_candidate", side_effect=fail_candidate, create=True
+            rewrite, "compile_candidate", side_effect=fail_candidate
         ):
             with self.assertRaises(PbzError) as caught:
                 rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
@@ -194,7 +194,7 @@ class QualifyRunValidationTests(unittest.TestCase):
 
         with self._closed_desktop(), patch.object(
             rewrite, "compile_candidate",
-            side_effect=self._recording_candidate("PASS", calls), create=True
+            side_effect=self._recording_candidate("PASS", calls)
         ), patch.object(rewrite, "compile_note", side_effect=done_note, create=True):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
         self._assert_candidate_invoked_once(calls)
@@ -213,7 +213,7 @@ class QualifyRunValidationTests(unittest.TestCase):
         calls = []
         with self._closed_desktop(), patch.object(
             rewrite, "compile_candidate",
-            side_effect=self._recording_candidate("NOT_RUN", calls), create=True
+            side_effect=self._recording_candidate("NOT_RUN", calls)
         ):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
         self._assert_candidate_invoked_once(calls)
@@ -221,6 +221,32 @@ class QualifyRunValidationTests(unittest.TestCase):
         self.assertEqual(out["compile"], "NOT_COMPILED")
         self.assertNotIn("compile_counts", out)
         self.assertEqual(self._model().measure("Qual Target").expression.strip(), "SUM(Sales[Amount])")
+
+
+class CompileCandidatePatchProbeTests(unittest.TestCase):
+    """T47-3 probe: compile_candidate patches must not use create=True."""
+
+    def test_compile_candidate_patches_do_not_create(self):
+        import ast
+
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "object"):
+                continue
+            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                    and node.args[1].value == "compile_candidate":
+                calls.append(node)
+        self.assertEqual(len(calls), 3, "expected three compile_candidate patches")
+        for call in calls:
+            keywords = {kw.arg: kw.value for kw in call.keywords}
+            self.assertNotIn("create", keywords,
+                             "compile_candidate patch uses create=True")
+        self.assertTrue(hasattr(rewrite, "compile_candidate"))
 
 
 if __name__ == "__main__":

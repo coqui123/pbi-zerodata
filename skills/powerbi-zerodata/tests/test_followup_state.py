@@ -265,6 +265,10 @@ class FollowupStateTests(unittest.TestCase):
         self.assertNotIn("OLD_LEDGER_MARKER", _text(self.state))
         self.assertEqual(os.listdir(self.ws.private), ["state.json"])
 
+
+    def test_save_state_serialization_failure_keeps_prior_state(self):
+        checks._save_state(self.ws, {"checks": 3, "marker": "NEW"})
+
         def dump(obj, fp, *args, **kwargs):
             fp.write("PARTIAL_SECRET_9f3a")
             raise OSError("disk")

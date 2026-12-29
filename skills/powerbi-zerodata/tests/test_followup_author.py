@@ -170,39 +170,43 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertEqual(expand._compact_dax("/* comment */ 123"), "/* comment */ 123")
 
     def test_unused_keeps_return_of_a_remaining_var(self):
-        expr = "VAR keep = [Stay]\nVAR drop = [Gone]\nRETURN keep"
-        out = rewrite._unused(expr)
-        self.assertIsNotNone(out)
-        self.assertIn("RETURN", out.upper())
-        self.assertIn("[Stay]", out)
-        self.assertIn("keep", out)
-        self.assertNotIn("drop", out)
-        self.assertNotIn("[Gone]", out)
-
-        with self.assertRaises(PbzError) as nested:
-            rewrite._unused("VAR keep =\n    VAR drop = [Gone]\n    RETURN [Stay]\nRETURN keep")
-        self.assertEqual(nested.exception.code, "REFUSED")
-        self.assertEqual(nested.exception.detail, "unused-var rewrite did not keep the rest of the expression")
-        still = rewrite._unused("VAR u = 0\nVAR a = 1\nRETURN a +\nVAR b = [Stay]\nRETURN b")
-        self.assertIsNotNone(still)
-        self.assertIn("[Stay]", still)
-        self.assertNotIn("VAR u", still)
-        self.assertEqual(still.upper().count("RETURN"), 2)
-        table = rewrite._unused("VAR u = 0\nVAR a = {1, 2}\nRETURN a")
-        followed = rewrite._unused("VAR z = 0\nVAR t = {1}\nRETURN VAR u = [Stay]\nRETURN u + COUNTROWS(t)")
-        self.assertIsNotNone(followed)
-        self.assertIn("[Stay]", followed)
-        self.assertEqual(followed.upper().count("RETURN"), 2)
-        self.assertNotIn("VAR z", followed)
-        self.assertIsNotNone(table)
-        self.assertIn("{1, 2}", table)
-        self.assertIn("RETURN", table.upper())
-        self.assertNotIn("VAR u", table)
-
-        with self.assertRaises(PbzError) as leading:
-            rewrite._unused("[Stay] + [End] + VAR drop = [Gone]\nRETURN 0")
-        self.assertEqual(leading.exception.code, "REFUSED")
-        self.assertEqual(leading.exception.detail, "unused-var rewrite did not keep the rest of the expression")
+        with self.subTest(shape="keep-and-drop"):
+            expr = "VAR keep = [Stay]\nVAR drop = [Gone]\nRETURN keep"
+            out = rewrite._unused(expr)
+            self.assertIsNotNone(out)
+            self.assertIn("RETURN", out.upper())
+            self.assertIn("[Stay]", out)
+            self.assertIn("keep", out)
+            self.assertNotIn("drop", out)
+            self.assertNotIn("[Gone]", out)
+        with self.subTest(shape="nested-refused"):
+            with self.assertRaises(PbzError) as nested:
+                rewrite._unused("VAR keep =\n    VAR drop = [Gone]\n    RETURN [Stay]\nRETURN keep")
+            self.assertEqual(nested.exception.code, "REFUSED")
+            self.assertEqual(nested.exception.detail, "unused-var rewrite did not keep the rest of the expression")
+        with self.subTest(shape="two-returns"):
+            still = rewrite._unused("VAR u = 0\nVAR a = 1\nRETURN a +\nVAR b = [Stay]\nRETURN b")
+            self.assertIsNotNone(still)
+            self.assertIn("[Stay]", still)
+            self.assertNotIn("VAR u", still)
+            self.assertEqual(still.upper().count("RETURN"), 2)
+        with self.subTest(shape="table"):
+            table = rewrite._unused("VAR u = 0\nVAR a = {1, 2}\nRETURN a")
+            self.assertIsNotNone(table)
+            self.assertIn("{1, 2}", table)
+            self.assertIn("RETURN", table.upper())
+            self.assertNotIn("VAR u", table)
+        with self.subTest(shape="followed"):
+            followed = rewrite._unused("VAR z = 0\nVAR t = {1}\nRETURN VAR u = [Stay]\nRETURN u + COUNTROWS(t)")
+            self.assertIsNotNone(followed)
+            self.assertIn("[Stay]", followed)
+            self.assertEqual(followed.upper().count("RETURN"), 2)
+            self.assertNotIn("VAR z", followed)
+        with self.subTest(shape="leading-refused"):
+            with self.assertRaises(PbzError) as leading:
+                rewrite._unused("[Stay] + [End] + VAR drop = [Gone]\nRETURN 0")
+            self.assertEqual(leading.exception.code, "REFUSED")
+            self.assertEqual(leading.exception.detail, "unused-var rewrite did not keep the rest of the expression")
 
     def test_unused_refuses_a_leading_return_left_by_a_nested_var(self):
         expr = "VAR x = 1 RETURN SUMX(T, VAR y = [a] RETURN y)"
@@ -257,13 +261,26 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertEqual(applied["result"], "NOTHING_TO_CHANGE")
         self.assertEqual(applied["measures"], [])
         self.assertEqual(_bytes(self.project.mirror_model), before)
-
         with open(path, encoding="utf-8") as handle:
             doc = json.load(handle)
         padded = next(item for item in doc["measures"] if item["name"] == "Padded")
-        padded_expression = padded["expression"]
         self.assertFalse(padded["expression"].startswith("\t"))
         self.assertIn("SUM(Sales[Amount])", padded["expression"])
+
+    def test_script_duplicate_measure_is_refused(self):
+        self._model(
+            "table Sales\n"
+            "\tmeasure 'Total Sales' = SUM(Sales[Amount])\n"
+            "\tmeasure Padded =\n"
+            "\t\t\tSUM(Sales[Amount]) + [Total Sales]\n"
+            "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n",
+        )
+        path = os.path.join(self.root, "measures.json")
+        before = _bytes(self.project.mirror_model)
+        scripts.export(self.ws, self.project, path)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        padded = next(item for item in doc["measures"] if item["name"] == "Padded")
         doc["measures"].append(dict(padded))
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(doc, handle)
@@ -273,7 +290,21 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertIn("duplicate", caught.exception.detail)
         self.assertEqual(_bytes(self.project.mirror_model), before)
 
-        doc["measures"].pop()
+    def test_script_changed_apply_round_trip(self):
+        self._model(
+            "table Sales\n"
+            "\tmeasure 'Total Sales' = SUM(Sales[Amount])\n"
+            "\tmeasure Padded =\n"
+            "\t\t\tSUM(Sales[Amount]) + [Total Sales]\n"
+            "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n",
+        )
+        path = os.path.join(self.root, "measures.json")
+        before = _bytes(self.project.mirror_model)
+        scripts.export(self.ws, self.project, path)
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        padded = next(item for item in doc["measures"] if item["name"] == "Padded")
+        padded_expression = padded["expression"]
         changed = next(item for item in doc["measures"] if item["name"] == "Total Sales")
         changed["expression"] = "SUM(Sales[Amount]) + 0"
         with open(path, "w", encoding="utf-8") as handle:
@@ -2024,6 +2055,24 @@ class FollowupEnvRestoreProbeTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful(), stream.getvalue())
         self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
         self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
+
+
+class ScenarioSeparationProbeTests(unittest.TestCase):
+    """T34-12 probe: independent scenarios are named tests or subTests."""
+
+    def test_scenarios_are_separated(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "test_followup_author.py"), encoding="utf-8") as handle:
+            author_src = handle.read()
+        body = author_src.split("class ScenarioSeparationProbeTests")[0]
+        self.assertIn("def test_script_duplicate_measure_is_refused", body)
+        self.assertIn("def test_script_changed_apply_round_trip", body)
+        unused = body.split("def test_unused_keeps_return_of_a_remaining_var")[1]
+        unused = unused.split("\n    def test_")[0]
+        self.assertIn("subTest", unused)
+        with open(os.path.join(here, "test_followup_state.py"), encoding="utf-8") as handle:
+            state_src = handle.read()
+        self.assertIn("def test_save_state_serialization_failure_keeps_prior_state", state_src)
 
 
 if __name__ == "__main__":

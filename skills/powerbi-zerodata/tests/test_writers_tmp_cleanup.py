@@ -119,14 +119,20 @@ class WriterTmpCleanupTests(unittest.TestCase):
             f.write(b"FOREIGN")
         real_fstat = os.fstat
         names = {}
+        swapped = {"done": False}
 
         def swap(fd):
             info = real_fstat(fd)
             tmp = names.get("tmp")
             if not tmp or not os.path.basename(tmp).startswith(".pbz-"):
                 return info
+            try:
+                os.close(fd)  # Windows cannot replace an open file
+            except OSError:
+                pass
             os.replace(tmp, tmp + ".away")
             os.replace(foreign, tmp)
+            swapped["done"] = True
             raise OSError("fstat")
 
         real_mkstemp = __import__("tempfile").mkstemp
@@ -146,6 +152,10 @@ class WriterTmpCleanupTests(unittest.TestCase):
         with patch("tempfile.mkstemp", named), patch("os.fstat", swap), patch("os.remove", watch):
             with self.assertRaises(OSError):
                 write_text(self.path, "NEW", root=self.tmp.name)
+        self.assertTrue(swapped["done"], "swap did not execute")
+        self.assertFalse(os.path.exists(foreign), "original foreign path still exists")
+        self.assertEqual(open(names["tmp"], "rb").read(), b"FOREIGN")
+        self.assertNotIn(os.path.abspath(names["tmp"]), removed)
         self.assertEqual(open(self.path, "rb").read(), b"KEEP")
         held = [p for p in Path(self.tmp.name).rglob("*") if p.is_file() and p.read_bytes() == b"FOREIGN"]
         self.assertTrue(held)
@@ -570,6 +580,25 @@ class JunctionClassificationTests(unittest.TestCase):
         run = self._completed(1, stdout=b"", stderr=b"")
         kind, payload, _ = self._invoke(object(), self.link, self.target, "nt", run)
         self.assertEqual(kind, "runtime")
+
+
+class SwappedTempProofProbeTests(unittest.TestCase):
+    """T55-1 probe: swapped-temp test must fail when the swap never runs."""
+
+    def test_swapped_temp_test_fails_without_swap(self):
+        case = WriterTmpCleanupTests(
+            "test_metadata_failure_does_not_delete_swapped_temp")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+
+        def raise_fstat(_fd):
+            raise OSError("fstat")
+
+        with patch("os.fstat", raise_fstat):
+            with self.assertRaises(AssertionError) as caught:
+                case.test_metadata_failure_does_not_delete_swapped_temp()
+        self.assertIn("swap", str(caught.exception).lower(),
+                      "failure is not the swap assertion")
 
 
 if __name__ == "__main__":

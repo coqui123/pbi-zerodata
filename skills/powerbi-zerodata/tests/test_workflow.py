@@ -98,20 +98,38 @@ def main() -> int:
     check("Geo" in tmdl.load_model(os.path.join(project.mirror_model, "definition")).tables["Customer"].hierarchies,
           "recipe effect")
     snap = recipes._snapshot(ws, project)
+
+    def direct_mirror_bytes():
+        # T48-4: independent byte walk of the mirror model and report
+        # trees, read directly, not via recipes._snapshot.
+        walked = {}
+        for base in (project.mirror_model, project.mirror_report):
+            for cur, dirs, files in os.walk(base):
+                for name in files:
+                    path = os.path.join(cur, name)
+                    with open(path, "rb") as handle:
+                        walked[os.path.relpath(path, ws.mirror)] = handle.read()
+        return walked
+
+    direct_before = direct_mirror_bytes()
     bad = {"recipe": "breaks", "steps": [{"verb": "set", "args": ["[Total Sales]", "displayFolder=Temp"]},
                                          {"verb": "rename", "args": ["measure", "Nope", "Nope2"]}]}
     out = recipes.run(ws, project, json.dumps(bad))
     check(out["result"] == "ROLLED_BACK" and recipes._snapshot(ws, project) == snap, f"rollback on a failed step: {out}")
+    check(direct_mirror_bytes() == direct_before, "direct bytes after rollback on a failed step")
     exp = {"recipe": "expects", "steps": [{"verb": "set", "args": ["[Total Sales]", "displayFolder=Temp2"],
                                            "expect": {"result": "NOTHING_TO_CHANGE"}}]}
     out = recipes.run(ws, project, json.dumps(exp))
     check(out["result"] == "ROLLED_BACK" and recipes._snapshot(ws, project) == snap, f"rollback on expectation: {out}")
+    check(direct_mirror_bytes() == direct_before, "direct bytes after rollback on expectation")
     lim = {"recipe": "limits", "steps": [{"verb": "add", "args": ["page", "One"]}, {"verb": "add", "args": ["page", "Two"]}],
            "limits": {"max_files": 2}}
     out = recipes.run(ws, project, json.dumps(lim))
     check(out["result"] == "ROLLED_BACK" and recipes._snapshot(ws, project) == snap, f"rollback on limit: {out}")
+    check(direct_mirror_bytes() == direct_before, "direct bytes after rollback on limit")
     out = recipes.run(ws, project, json.dumps({"recipe": "dry", "steps": [{"verb": "add", "args": ["page", "Dry"]}]}), dry_run=True)
     check(out["result"] == "DRY_RUN" and recipes._snapshot(ws, project) == snap, f"dry run: {out}")
+    check(direct_mirror_bytes() == direct_before, "direct bytes after dry run")
     for spec, why in (({"steps": [{"verb": "push", "args": []}]}, "push"),
                       ({"steps": [{"verb": "set", "args": ["--workspace", "x"]}]}, "workspace arg"),
                       ({"steps": [{"verb": "set", "args": ["{nope}", "isHidden=true"]}]}, "missing parameter"),
@@ -122,6 +140,7 @@ def main() -> int:
         except PbzError as e:
             check(e.code == "BAD_REQUEST", f"{why}: {e.code}")
     check(recipes._snapshot(ws, project) == snap, "refused recipes changed the mirror")
+    check(direct_mirror_bytes() == direct_before, "direct bytes after refused recipes")
 
     # ---------------------------------------------------------------- pending Power Query edits
     pbz("set", "[Total Sales]", "displayFolder=Guarded")
@@ -167,5 +186,22 @@ def main() -> int:
     return 0
 
 
+class DirectPreservationProbeTests(__import__("unittest").TestCase):
+    """T48-4 probe: preservation checked by direct byte walk, not only
+    recipes._snapshot equality."""
+
+    def test_direct_byte_walk_at_all_sites(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class DirectPreservationProbeTests")[0]
+        self.assertIn("def direct_mirror_bytes", body)
+        self.assertEqual(body.count("check(direct_mirror_bytes() == direct_before"), 5,
+                         "five direct comparison sites")
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import unittest
+
+    probe = unittest.TextTestRunner(verbosity=1).run(
+        unittest.TestLoader().loadTestsFromTestCase(DirectPreservationProbeTests))
+    raise SystemExit(main() if probe.wasSuccessful() else 1)

@@ -252,7 +252,9 @@ class PreviewTests(unittest.TestCase):
             if made.returncode!=0:
                 self.skipTest('Creating symlinks is unavailable')
             outside=holder/'kept.txt'
-        preview.run(self.ws,self.project)
+        result=preview.run(self.ws,self.project)
+        self.assertEqual(Path(result['pages'][0]['svg']).name,
+                         hashlib.sha256(b'p1').hexdigest()[:20]+'.svg')
         self.assertEqual(outside.read_text(encoding='utf-8'),'KEEP')
         self.assertTrue(link.exists())
 
@@ -891,6 +893,19 @@ class PreviewRegionFillTests(unittest.TestCase):
         codes, fill = self.run_preview(126)
         self.assertEqual(fill, 0.504)
         self.assertNotIn('REGION_UNDERUSED', codes)
+
+
+class TemporaryOutputNameProbeTests(unittest.TestCase):
+    """T51-1 probe: symlink test ties temp name to the real svg name."""
+
+    def test_symlink_test_asserts_svg_name(self):
+        src = Path(__file__).resolve().read_text(encoding='utf-8')
+        body = src.split('def test_temporary_output_symlink_cannot_truncate_external_file')[1]
+        body = body.split('\n    def test_')[0]
+        self.assertIn("result=preview.run", body.replace(' ', ''),
+                      'symlink test discards the preview result')
+        self.assertIn("['svg']", body, 'symlink test never reads the svg record')
+        self.assertIn(".name", body, 'symlink test never compares the svg file name')
 
 
 if __name__ == '__main__':
