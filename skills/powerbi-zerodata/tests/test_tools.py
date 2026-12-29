@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -504,6 +505,20 @@ def main() -> int:
         print("FAIL", f)
     print("ok" if not fails else f"{len(fails)} failure(s)")
     return 1 if fails else 0
+
+
+class ToolsDiscoverabilityProbeTests(unittest.TestCase):
+    """T44-2 probe: test_tools cases are independently discoverable."""
+
+    def test_named_cases_discoverable(self):
+        loader = unittest.TestLoader()
+        names = set()
+        for suite in loader.loadTestsFromModule(sys.modules[__name__]):
+            for case in suite:
+                names.add(case._testMethodName)
+        for required in ("test_similar", "test_pa_bands", "test_changes_lifecycle",
+                         "test_docs", "test_secret_redaction"):
+            self.assertIn(required, names)
 
 
 if __name__ == "__main__":
