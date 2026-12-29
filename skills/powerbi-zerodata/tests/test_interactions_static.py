@@ -301,6 +301,13 @@ class InteractionsStatic(unittest.TestCase):
         self.assertNotIn("Traceback", shown)
         self.assertNotIn("AttributeError", shown)
 
+    def test_behavioral_boundary_probe_present(self):
+        # T52-1 probe: behavioral boundary tests supplement source bans.
+        import inspect
+        source = inspect.getsource(InteractionsStatic)
+        self.assertIn("test_interactions_never_touch_network_or_engine", source)
+        self.assertIn("test_static_evidence_does_not_satisfy_requirements", source)
+
     def test_requirements_verify_ignores_static_contract(self):
         import inspect
         from pbz import requirements
