@@ -90,7 +90,7 @@ def run(model) -> list[dict]:
                     and uniform_case(token))
 
         def word(i):
-            return sig[i].value.upper() if i >= 0 and sig[i].kind == "ident" else ""
+            return sig[i].value.upper() if 0 <= i < len(sig) and sig[i].kind == "ident" else ""
 
         def stacked_operator(i, after_return):
             """Return True for an operator, False for a value, or None for the caller's fallback."""
@@ -100,21 +100,28 @@ def run(model) -> list[dict]:
                 return None
             if current == "NOT" and previous in ("NOT", "AND", "OR") and uniform_not(sig[i]):
                 return previous != "NOT" or uniform_not(sig[i - 1])
+            # A qualified Return after stacked NOT can belong to the expression.
+            if current == previous == "NOT" and uniform_not(sig[i - 1]) \
+                    and word(i + 1) == "RETURN" and negated_return_ref(i + 1):
+                return None
             if i >= 2 and previous == current == "IN" and (
                     after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"
-                    or (uniform_not(sig[i - 2]) and not uniform_case(sig[i - 1])
+                    or (word(i - 2) in ("NOT", "AND", "OR") and uniform_case(sig[i - 2])
+                        and not uniform_case(sig[i - 1])
                         and uniform_case(sig[i]))):
                 return True
+            # A uniform infix word can follow a mixed-case operator-named value.
+            if previous in ("NOT", "AND", "OR", "IN") and not uniform_case(sig[i - 1]) \
+                    and current != "NOT" and uniform_case(sig[i]):
+                return True
             if previous in ("NOT", "AND", "OR"):
-                # After the mixed-case value Not, a uniform infix word is an operator.
-                return (previous == "NOT" and not uniform_not(sig[i - 1])
-                        and current != "NOT"
-                        and uniform_case(sig[i]))
+                return False
             return None
 
         def trailing_negated_return(i):
             return (word(i - 1) == "NOT"
-                    and (i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",")))
+                    and (i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",")
+                         or infix_operator(i + 1)))
 
         # After a RETURN delimiter, NOT Return[Column] starts the result expression.
         def negated_return_ref(i):
@@ -149,6 +156,7 @@ def run(model) -> list[dict]:
                                            or (n > 1 and ((n - 2) == last_counted
                                                           or ((sig[n - 2].text == "=" or sig[n - 2].kind == "op")
                                                               and not (sig[n - 1].value.upper() == "NOT"
+                                                                       and uniform_not(sig[n - 1])
                                                                        and sig[n - 2].text == "="
                                                                        and not var_assignment(n - 2)))
                                                           or (sig[n - 2].kind == "ident"
@@ -222,7 +230,8 @@ def run(model) -> list[dict]:
                                              and not (((j - 2) in return_keywords and not uniform_not(sig[j - 1]))
                                                       or (sig[j - 2].kind == "ident"
                                                           and sig[j - 2].value.upper() == "IN")
-                                                      or (sig[j - 2].kind == "op" and sig[j - 2].text != "="
+                                                      or (infix_operator(j - 2)
+                                                          and (sig[j - 2].text != "=" or not uniform_not(sig[j - 1]))
                                                           and bounded_returns(j + 1, nest) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))
@@ -291,7 +300,8 @@ def run(model) -> list[dict]:
                                              and not ((sig[k - 2].kind == "ident"
                                                        and sig[k - 2].value.upper() == "IN")
                                                       or ((k - 2) == last_counted and not uniform_not(sig[k - 1]))
-                                                      or (sig[k - 2].kind == "op" and sig[k - 2].text != "="
+                                                      or (infix_operator(k - 2)
+                                                          and (sig[k - 2].text != "=" or not uniform_not(sig[k - 1]))
                                                           and bounded_returns(k + 1, nest) <= groups)
                                                       or (var_assignment(k - 2)
                                                           and bounded_returns(k + 1, nest) <= groups)))))) and (
