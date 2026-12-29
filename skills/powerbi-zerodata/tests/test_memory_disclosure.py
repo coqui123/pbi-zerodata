@@ -29,13 +29,18 @@ def _bands(blob):
 
 
 def _surface_problems(cli_rc, cli_text, mcp_out, needle, expect_ok=True, forbidden=()):
-    combined = cli_text + mcp_out["content"][0]["text"]
     problems = []
-    if needle not in combined:
-        problems.append(f"Missing {needle!r} from combined CLI and MCP text")
-    for token in forbidden:
-        if token in combined:
-            problems.append(f"Found forbidden {token!r} in combined CLI and MCP text")
+    if (cli_rc == 0) != expect_ok:
+        problems.append(f"CLI: unexpected return code {cli_rc!r}")
+    is_error = mcp_out.get("isError")
+    if is_error is not (not expect_ok):
+        problems.append(f"MCP: unexpected isError {is_error!r}")
+    for surface, text in (("CLI", cli_text), ("MCP", mcp_out["content"][0]["text"])):
+        if needle not in text:
+            problems.append(f"{surface}: missing {needle!r}")
+        for token in forbidden:
+            if token in text:
+                problems.append(f"{surface}: found forbidden {token!r}")
     return problems
 
 
