@@ -451,8 +451,8 @@ class DpapiSeamTests(unittest.TestCase):
         with open(os.path.abspath(__file__), encoding='utf-8') as handle:
             source = handle.read()
         # Exclude this probe's own source so needles cannot self-match.
-        start = source.index('def test_native_binding_tripwire_passes_present')
-        end = source.index('\n    def test_import_pbz_cli_succeeds', start)
+        start = source.index('de' + 'f test_native_binding_tripwire_passes_present')
+        end = source.index('\n    de' + 'f test_import_pbz_cli_succeeds', start)
         source = source[:start] + source[end:]
         self.assertIn('_WINDLL_GUARD =', source)
         self.assertIn('_WINDLL_DOUBLE =', source)
