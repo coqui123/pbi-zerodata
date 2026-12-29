@@ -11,10 +11,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,43 +32,221 @@ MODEL = "model Model\n\tculture: en-US\n\nref table Sales\n"
 DATABASE = "database\n\tcompatibilityLevel: 1400\n"
 
 
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _path(value):
+    return Path(os.fsdecode(value))
+
+
+def _write_flags(flags):
+    mask = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    tmpfile = getattr(os, "O_TMPFILE", 0)
+    return bool(flags & mask or (tmpfile and flags & tmpfile == tmpfile))
+
+
+@contextmanager
+def _refusal_file_boundary(on_write):
+    """Track names and identities for descriptors acquired through instrumented opens."""
+    descriptors = {}
+
+    def fd_path(fd):
+        try:
+            identity = _identity(os.fstat(fd))
+        except OSError:
+            descriptors.pop(fd, None)
+            return None
+        known = descriptors.get(fd)
+        if known and identity == known[0]:
+            return known[1]
+        descriptors.pop(fd, None)
+        return None
+
+    def absolute(value, dir_fd=None):
+        if isinstance(value, int):
+            return fd_path(value)
+        path = _path(value)
+        if not path.is_absolute() and dir_fd is not None:
+            parent = fd_path(dir_fd)
+            return descriptors[dir_fd][2] / path if parent is not None else None
+        # Keep '..' until symlink resolution has interpreted it.
+        return Path.cwd() / path
+
+    def remember(fd, path):
+        descriptors.pop(fd, None)
+        if path is not None:
+            descriptors[fd] = (_identity(os.fstat(fd)), path, path.resolve())
+
+    def record_write(operation, location, follow, value, **kwargs):
+        if isinstance(value, int) and location is not None:
+            kwargs["effective"] = descriptors[value][2]
+        on_write(operation, location, follow, **kwargs)
+
+    def wrap_open(real, operation, raw=False):
+        def open_file(file, mode="r", *args, **kwargs):
+            path = absolute(file)
+            writing = any(flag in mode for flag in "wax+")
+            opener_index = 1 if raw else 5
+            positional_opener = args[opener_index] if len(args) > opener_index else None
+            opener = kwargs.get("opener", positional_opener)
+            if writing:
+                record_write(operation, path, True, file)
+                if opener is not None:
+                    on_write(operation + " custom opener", None, True)
+            handle = real(file, mode, *args, **kwargs)
+            if not isinstance(file, int):
+                try:
+                    remember(handle.fileno(), path if opener is None else None)
+                except BaseException:
+                    handle.close()
+                    raise
+            return handle
+
+        return open_file
+
+    real_open, real_close = os.open, os.close
+
+    def open_fd(path, flags, mode=0o777, *, dir_fd=None):
+        location = absolute(path, dir_fd)
+        if _write_flags(flags):
+            on_write("os.open", location, True)
+        options = {} if dir_fd is None else {"dir_fd": dir_fd}
+        fd = real_open(path, flags, mode, **options)
+        try:
+            remember(fd, location)
+        except BaseException:
+            real_close(fd)
+            raise
+        return fd
+
+    def close_fd(fd):
+        real_close(fd)
+        descriptors.pop(fd, None)
+
+    def wrap_operation(real, operation, operands):
+        def mutate(*args, **kwargs):
+            for index, name, dir_key, follow in operands:
+                value = args[index] if len(args) > index else kwargs[name]
+                location = absolute(value, kwargs.get(dir_key))
+                link_source = operation.endswith(".link") and index == 0
+                dereference = kwargs.get("follow_symlinks", follow) if link_source else follow
+                record_write(operation, location, dereference, value, link_source=link_source)
+            return real(*args, **kwargs)
+
+        return mutate
+
+    with ExitStack() as stack:
+        for module, name, operation, raw in (
+            (builtins, "open", "builtins.open", False), (io, "open", "io.open", False),
+            (io, "FileIO", "io.FileIO", True),
+        ):
+            stack.enter_context(patch.object(module, name, wrap_open(getattr(module, name), operation, raw)))
+        for name, wrapper in (("open", open_fd), ("close", close_fd)):
+            stack.enter_context(patch.object(os, name, wrapper))
+        entry = ((0, "path", "dir_fd", False),)
+        pair = ((0, "src", "src_dir_fd", False), (1, "dst", "dst_dir_fd", False))
+        link = ((0, "src", "src_dir_fd", True), pair[1])
+        for module, names, operands in (
+            (os, ("replace", "rename"), pair),
+            (os, ("remove", "unlink", "mkdir", "rmdir"), entry),
+            (os, ("link",), link), (os, ("symlink",), ((1, "dst", "dir_fd", False),)),
+            (os, ("truncate",), ((0, "path", "dir_fd", True),)),
+            (zipdash, ("replace",), pair), (zipdash, ("link",), link),
+        ):
+            for name in names:
+                label = ("os." if module is os else "pbz.zipdash.") + name
+                stack.enter_context(patch.object(module, name, wrap_operation(getattr(module, name), label, operands)))
+
+        real_write_text = common.write_text
+
+        def write_text(path, *args, **kwargs):
+            on_write(
+                "pbz.common.write_text must not have been called",
+                absolute(path),
+                True,
+                unconditional=True,
+            )
+            return real_write_text(path, *args, **kwargs)
+
+        stack.enter_context(patch.object(common, "write_text", write_text))
+        yield
+
+
+def _workspace_root(ws):
+    return _path(ws if isinstance(ws, (str, bytes, os.PathLike)) else ws.root).absolute()
+
+
 def _snapshot_workspace(ws):
-    mirror = Path(ws.mirror)
-    contents = {}
-    if common._reparse_link(str(mirror)):
-        return contents
-    for directory, dirs, files in os.walk(mirror):
-        dirs[:] = [name for name in dirs if not common._reparse_link(os.path.join(directory, name))]
-        for name in files:
-            path = Path(directory) / name
-            if not common._reparse_link(str(path)) and path.is_file():
-                contents[path.relative_to(mirror).as_posix()] = path.read_bytes()
-    return contents
+    entries = {}
+
+    def visit(path, relative):
+        info = path.lstat()
+        mode = info.st_mode
+        if stat.S_ISLNK(mode) or getattr(info, "st_reparse_tag", None) in common._LINK_TAGS:
+            entries[relative] = ("symlink", os.readlink(path))
+        elif stat.S_ISDIR(mode):
+            entries[relative] = ("directory",)
+            for child in path.iterdir():
+                visit(child, (Path(relative) / child.name).as_posix())
+        elif stat.S_ISREG(mode):
+            entries[relative] = ("file", path.read_bytes())
+        else:
+            entries[relative] = ("special", stat.S_IFMT(mode))
+
+    root = _workspace_root(ws)
+    if os.path.lexists(root):
+        visit(root, ".")
+    return entries
 
 
 def _refusal_problems(before, after):
-    return [
-        f"snapshot {path}: {operation}"
-        for operation, paths in (
-            ("added", after.keys() - before.keys()),
-            ("removed", before.keys() - after.keys()),
-            ("changed", {path for path in before.keys() & after.keys() if before[path] != after[path]}),
-        )
-        for path in sorted(paths)
-    ]
+    return [f"snapshot {path}: {operation}" for operation, paths in (
+        ("added", after.keys() - before.keys()),
+        ("removed", before.keys() - after.keys()),
+        ("changed", {key for key in before.keys() & after.keys() if before[key] != after[key]}),
+    ) for path in sorted(paths)]
 
 
 @contextmanager
 def _refusal_guard(ws):
+    """Record attempts and compare persistent state even when the body raises."""
     before = _snapshot_workspace(ws)
+    root = _workspace_root(ws).resolve()
     attempts = []
 
-    def record_write(path, *args, **kwargs):
-        attempts.append(f"pbz.common.write_text {path}")
-        raise AssertionError(attempts[-1])
+    def source_identity_path(path, follow):
+        try:
+            source_id = _identity(path.stat(follow_symlinks=follow))
+        except OSError:
+            return ()
+        for relative in before:
+            tracked = root / relative
+            try:
+                if _identity(tracked.lstat()) == source_id:
+                    return (tracked,)
+            except FileNotFoundError:
+                continue
+        return ()
+
+    def record(operation, path, follow, *, unconditional=False, effective=None, link_source=False):
+        if path is None:
+            attempts.append(f"{operation} <unresolved fd or unsupported acquisition>")
+            return
+        entry = path.parent.resolve() / path.name
+        # Resolving the parent expands Windows short paths without following the last component.
+        candidates = (Path(os.path.abspath(path)), entry, effective or path.resolve()) if follow else (entry,)
+        if link_source and not any(candidate.is_relative_to(root) for candidate in candidates):
+            candidates += source_identity_path(path, follow)
+        for candidate in candidates:
+            if candidate.is_relative_to(root):
+                attempts.append(f"{operation} {candidate.relative_to(root).as_posix()}")
+                return
+        if unconditional:
+            attempts.append(f"{operation} {path}")
 
     try:
-        with patch.object(common, "write_text", side_effect=record_write):
+        with _refusal_file_boundary(record):
             yield
     finally:
         original = sys.exc_info()[1]
@@ -236,13 +415,9 @@ class EditRefusalTests(unittest.TestCase):
         self.before = _bytes(self.ws.mirror)
 
     def _refuse(self, fn):
-        with patch("pbz.common.write_text", side_effect=AssertionError("wrote")) as write_text:
-            try:
-                with self.assertRaises(PbzError) as caught:
-                    fn()
-            finally:
-                self.assertFalse(write_text.called, "write_text must not have been called")
-        self.assertEqual(_bytes(self.ws.mirror), self.before)
+        with _refusal_guard(self.ws):
+            with self.assertRaises(PbzError) as caught:
+                fn()
         return caught.exception
 
     def test_refuse_detects_masked_write(self):
