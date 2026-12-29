@@ -119,6 +119,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
             f.write(b"FOREIGN")
         real_fstat = os.fstat
         names = {}
+        swapped = {"done": False}
 
         def swap(fd):
             info = real_fstat(fd)
@@ -127,6 +128,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
                 return info
             os.replace(tmp, tmp + ".away")
             os.replace(foreign, tmp)
+            swapped["done"] = True
             raise OSError("fstat")
 
         real_mkstemp = __import__("tempfile").mkstemp
@@ -146,6 +148,10 @@ class WriterTmpCleanupTests(unittest.TestCase):
         with patch("tempfile.mkstemp", named), patch("os.fstat", swap), patch("os.remove", watch):
             with self.assertRaises(OSError):
                 write_text(self.path, "NEW", root=self.tmp.name)
+        self.assertTrue(swapped["done"], "swap did not execute")
+        self.assertFalse(os.path.exists(foreign), "original foreign path still exists")
+        self.assertEqual(open(names["tmp"], "rb").read(), b"FOREIGN")
+        self.assertNotIn(os.path.abspath(names["tmp"]), removed)
         self.assertEqual(open(self.path, "rb").read(), b"KEEP")
         held = [p for p in Path(self.tmp.name).rglob("*") if p.is_file() and p.read_bytes() == b"FOREIGN"]
         self.assertTrue(held)
