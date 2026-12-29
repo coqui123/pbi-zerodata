@@ -728,6 +728,22 @@ def check_lint_unknown_ref(check):
         ("VAR v = Not VAR v = NOT Return RETURN Return[Nope]", "'Return'[Nope]"),
         ("VAR w = VAR w = Not RETURN Or VAR v = NOT Return[Nope] RETURN 1", "'Return'[Nope]"),
         ("VAR v = NOT Return[Nope] IN Not RETURN And = Sales[Nope]", ["'Return'[Nope]", "'Sales'[Nope]"]),
+        ("VAR v = Not RETURN 1 IN NOT RETURN[Nope]", "'RETURN'[Nope]"),
+        ("VAR v = Not RETURN 1 IN NOT return[Nope]", "'return'[Nope]"),
+        ("VAR t = Not RETURN [Amount] IN NOT RETURN[Nope]", "'RETURN'[Nope]"),
+        ("VAR t = Not RETURN [Amount] + Not RETURN [Nope]", "'RETURN'[Nope]"),
+        ("VAR t = Not RETURN [Amount] + Not return [Nope]", "'return'[Nope]"),
+        ("VAR t = Not RETURN TRUE() AND Not Return[Nope]", "'Return'[Nope]"),
+        ("VAR t = Not RETURN NOT Not Return[Nope]", "'Return'[Nope]"),
+        ("VAR t = Not RETURN [Amount] && TRUE() AND Not Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = NOT VAR b = 1 RETURN NOT RETURN [Amount]", None),
+        ("VAR a = NOT VAR b = 1 RETURN Not RETURN [Nope]", None),
+        ("VAR a = 1 IN NOT VAR b = 1 RETURN NOT Return[Other] && NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR t = VAR u = Not RETURN 1 VAR v = NOT RETURN [Amount] RETURN v", "'RETURN'[Amount]"),
+        ("VAR t = VAR u = Not RETURN 1 VAR v = NOT RETURN[Amount] RETURN v", "'RETURN'[Amount]"),
+        ("VAR a = VAR b = Not RETURN c IN NOT RETURN [Nope] RETURN 1", "'RETURN'[Nope]"),
+        ("VAR a = VAR b = Not RETURN c IN NOT RETURN[Nope] RETURN 1", "'RETURN'[Nope]"),
+        ("VAR t = VAR w = Not Return RETURN Return [Nope]", None),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
