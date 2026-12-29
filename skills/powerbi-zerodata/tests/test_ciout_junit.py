@@ -199,6 +199,8 @@ class CioutJUnitFingerprintingTests(unittest.TestCase):
         self.assertEqual(os.path.getsize(boundary_path), ciout.MAX_BASELINE_BYTES)
         loaded = ciout.load_baseline(self.ws, "boundary")
         self.assertEqual(len(loaded), 14084)
+        with open(boundary_path, "rb") as handle:
+            bytes_before = handle.read()
 
         # Baseline with 14,085 fingerprints serializes to 1,000,071 bytes (> 1,000,000)
         doc_14085 = [{"rule": f"R_{i:05d}", "code": "C", "object": f"O_{i:05d}", "where": "w"} for i in range(14085)]
@@ -206,9 +208,12 @@ class CioutJUnitFingerprintingTests(unittest.TestCase):
             ciout.save_baseline(self.ws, "boundary", doc_14085)
         self.assertEqual(cm.exception.code, "REFUSED")
 
-        # Prior existing baseline remains intact and loadable
+        # Prior existing baseline remains intact and loadable, byte for byte
+        with open(boundary_path, "rb") as handle:
+            self.assertEqual(handle.read(), bytes_before)
         reloaded = ciout.load_baseline(self.ws, "boundary")
         self.assertEqual(len(reloaded), 14084)
+        self.assertEqual(reloaded, loaded)
 
     def test_baseline_versioning_and_legacy_detection(self):
         findings = self._sample_findings(3)
