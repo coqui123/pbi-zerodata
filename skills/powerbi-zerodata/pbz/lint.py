@@ -122,9 +122,6 @@ def run(model) -> list[dict]:
                                   or sig[n - 1].text == sig[n - 1].text.lower())
                                  and ((n > 1 and sig[n - 2].kind == "ident"
                                        and sig[n - 2].value.upper() == "RETURN")
-                                      or not (model.measure(sig[n + 1].value)
-                                           or any(c.name.lower() == sig[n + 1].value.lower()
-                                                  for c in model.all_columns()))
                                       or any(tname.lower() == "return" and any(
                                           c.name.lower() == sig[n + 1].value.lower()
                                           for c in tbl.columns.values())
@@ -181,10 +178,11 @@ def run(model) -> list[dict]:
                 prev_tok = sig[j - 1]
                 prev2_tok = sig[j - 2] if j > 1 else None
                 operator_prev = (prev_tok.kind == "ident"
-                                 and prev_tok.value.upper() in ("VAR", "NOT", "AND", "OR", "IN")
+                                 and prev_tok.value.upper() in ("NOT", "AND", "OR", "IN")
                                  and (j - 2) not in return_keywords
                                  and not (prev2_tok is not None and (
                                      prev2_tok.text in ("=", "(", ",")
+                                     or prev2_tok.kind == "op"
                                      or (prev2_tok.kind == "ident"
                                          and (prev2_tok.value.upper() == "IN"
                                               or (prev2_tok.value.upper() in ("AND", "OR")
@@ -200,7 +198,7 @@ def run(model) -> list[dict]:
                     last_counted = -1
                     groups = len({f[2] for f in var_frames if f[0] == nest})
                     initial_groups = groups
-                    for k in range(j + 2, len(sig)):
+                    for k in range(j + 2 if sig[j + 1].kind == "bracket" else j + 1, len(sig)):
                         if sig[k].text in ("(", "{"):
                             scan_nest += 1
                         elif sig[k].text in (")", "}"):
