@@ -28,8 +28,10 @@ class SynthtestStatePathTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(
+            os.environ, {"PBZ_PRIVATE_ROOT": os.path.join(self.tmp.name, "private")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = os.path.join(self.tmp.name, "ws")
         os.makedirs(root)
         self.ws = Workspace(root)
