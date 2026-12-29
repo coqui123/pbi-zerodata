@@ -98,16 +98,21 @@ def run(model) -> list[dict]:
             current = word(i)
             if current not in ("NOT", "AND", "OR", "IN"):
                 return None
-            if current == "NOT" and previous in ("NOT", "AND", "OR") and uniform_not(sig[i]):
-                return previous != "NOT" or uniform_not(sig[i - 1])
-            # A qualified Return after stacked NOT can belong to the expression.
-            if current == previous == "NOT" and uniform_not(sig[i - 1]) \
-                    and word(i + 1) == "RETURN" and negated_return_ref(i + 1):
-                return None
-            if i >= 2 and previous == current == "IN" and (
-                    after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"
-                    or (word(i - 2) in ("NOT", "AND", "OR") and uniform_case(sig[i - 2])
-                        and not uniform_case(sig[i - 1])
+            if current == "NOT" and previous in ("NOT", "AND", "OR"):
+                if uniform_not(sig[i]) and (previous != "NOT" or uniform_not(sig[i - 1])):
+                    return True
+                if word(i + 1) == "RETURN" and i + 2 < len(sig) and sig[i + 2].kind == "bracket":
+                    delimiter = sig[i + 1]
+                    # A spaced RETURN can close the group after a mixed-case Not value.
+                    # A measure can also be referenced as RETURN [Measure].
+                    if uniform_case(delimiter) and delimiter.end != sig[i + 2].start:
+                        return bool(model.measure(sig[i + 2].value))
+                    return None
+            if i >= 2 and current == "IN" and (
+                    (previous in ("IN", "AND", "OR") and (
+                        after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"))
+                    or (previous == "IN" and word(i - 2) in ("NOT", "AND", "OR")
+                        and uniform_case(sig[i - 2]) and not uniform_case(sig[i - 1])
                         and uniform_case(sig[i]))):
                 return True
             # A uniform infix word can follow a mixed-case operator-named value.
@@ -118,10 +123,18 @@ def run(model) -> list[dict]:
                 return False
             return None
 
-        def trailing_negated_return(i):
-            return (word(i - 1) == "NOT"
-                    and (i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",")
-                         or infix_operator(i + 1)))
+        def trailing_negated_return(i, nest=0, groups=None):
+            if word(i - 1) != "NOT":
+                return False
+            if i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",") \
+                    or word(i + 1) in ("IN", "AND", "OR"):
+                return True
+            if not infix_operator(i + 1):
+                return False
+            # A sign can start the result expression if this group still needs a RETURN.
+            return (sig[i + 1].text not in ("+", "-") or groups is None
+                    or (i >= 2 and infix_operator(i - 2))
+                    or bounded_returns(i + 1, nest) >= groups)
 
         # After a RETURN delimiter, NOT Return[Column] starts the result expression.
         def negated_return_ref(i):
@@ -214,7 +227,7 @@ def run(model) -> list[dict]:
                 stacked = stacked_operator(j - 1, j - 3 in return_keywords)
                 sibling = (stacked is not True and var_frames
                            and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0 and (j - 1) not in return_keywords
-                           and (stacked is False or not (sig[j - 1].kind == "ident"
+                           and ((stacked is False and word(j - 1) != "NOT") or not (sig[j - 1].kind == "ident"
                                     and (sig[j - 1].value.upper() in ("AND", "OR", "IN")
                                           and not ((j - 2) in return_keywords
                                                    or sig[j - 2].text == "=" or sig[j - 2].kind == "op"
@@ -227,7 +240,10 @@ def run(model) -> list[dict]:
                                                  or (sig[j - 2].kind == "ident"
                                                      and sig[j - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
-                                             and not (((j - 2) in return_keywords and not uniform_not(sig[j - 1]))
+                                             and not ((((j - 2) in return_keywords and not uniform_not(sig[j - 1])
+                                                       or word(j - 2) in ("NOT", "AND", "OR"))
+                                                      and bounded_returns(j + 1, nest) <= len(
+                                                          {f[2] for f in var_frames if f[0] == nest}))
                                                       or (sig[j - 2].kind == "ident"
                                                           and sig[j - 2].value.upper() == "IN")
                                                       or (infix_operator(j - 2)
@@ -252,6 +268,7 @@ def run(model) -> list[dict]:
                 operator_prev = stacked if stacked is not None else (
                     word(j - 1) in ("NOT", "AND", "OR", "IN")
                     and j - 2 not in return_keywords
+                    and not (word(j - 1) == "NOT" and word(j - 2) in ("NOT", "AND", "OR"))
                     and not (prev2_tok is not None and (
                         prev2_tok.text in ("=", "(", ",") or prev2_tok.kind == "op"
                         or word(j - 2) == "IN")))
@@ -284,7 +301,7 @@ def run(model) -> list[dict]:
                                 k - 1, k - 3 == last_counted or k - 3 in return_keywords)
                             if sig[k].value.upper() == "VAR":
                                 sibling_var = stacked is not True and (k - 1) != last_counted and (
-                                    stacked is False or not (
+                                    (stacked is False and word(k - 1) != "NOT") or not (
                                     sig[k - 1].kind == "ident"
                                     and (sig[k - 1].value.upper() in ("AND", "OR", "IN")
                                           and not ((k - 2) == last_counted or sig[k - 2].text == "=" or sig[k - 2].kind == "op"
@@ -299,7 +316,10 @@ def run(model) -> list[dict]:
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
                                              and not ((sig[k - 2].kind == "ident"
                                                        and sig[k - 2].value.upper() == "IN")
-                                                      or ((k - 2) == last_counted and not uniform_not(sig[k - 1]))
+                                                      or ((((k - 2) == last_counted or k - 2 in return_keywords)
+                                                           and not uniform_not(sig[k - 1])
+                                                           or word(k - 2) in ("NOT", "AND", "OR"))
+                                                          and bounded_returns(k + 1, nest) <= groups)
                                                       or (infix_operator(k - 2)
                                                           and (sig[k - 2].text != "=" or not uniform_not(sig[k - 1]))
                                                           and bounded_returns(k + 1, nest) <= groups)
@@ -308,14 +328,16 @@ def run(model) -> list[dict]:
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0 and groups == initial_groups:
-                                    if groups == 1 and (sig[j + 1].kind != "bracket"
-                                                        or sig[j].end == sig[j + 1].start):
+                                    # Another assignment in this group keeps the current
+                                    # RETURN in the value expression, even before a spaced bracket.
+                                    if groups == 1:
                                         negated_qualifier = True
                                         break
                                 elif not sibling_var:
                                     groups += 1
                                 continue
-                            if (stacked is True or trailing_negated_return(k)
+                            if (stacked is True or trailing_negated_return(
+                                    k, nest, groups)
                                     or (k - 2 == last_counted and negated_return_ref(k))):
                                 continue
                             if (k - 1) != last_counted and (stacked is False or (not (
@@ -374,7 +396,9 @@ def run(model) -> list[dict]:
                                     negated_qualifier = True
                                     break
                 if ((j - 1) not in return_keywords and not operator_prev and not negated_qualifier
-                        and not trailing_negated_return(j)) and (
+                        and not trailing_negated_return(
+                            j, nest, len(
+                                {f[2] for f in var_frames if f[0] == nest}))) and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
