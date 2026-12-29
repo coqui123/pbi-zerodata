@@ -57,8 +57,9 @@ class GuardTreeOperations(unittest.TestCase):
 
     def test_drive_root_delete_denied(self):
         self._require_drive_letter()
-        self.assertEqual(self._shell("Remove-Item C:\\ -Recurse"), "policy")
-        self.assertEqual(self._shell("Remove-Item C:\\* -Recurse"), "policy")
+        drive = ntpath.splitdrive(self.root)[0][0].upper()
+        self.assertEqual(self._shell(f"Remove-Item {drive}:\\ -Recurse"), "policy")
+        self.assertEqual(self._shell(f"Remove-Item {drive}:\\* -Recurse"), "policy")
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("Remove-Item -Recurse /", child), "policy")
@@ -95,12 +96,12 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"rd -Recurse -Force /{top}", child), "policy")
         self.assertEqual(self._shell(f"del -Recurse /{top}", child), "policy")
         self.assertEqual(self._shell(f"move /{top} D:\\x", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/", child), "policy")
-        self.assertEqual(self._shell("del /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c"), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/"), "policy")
-        self.assertEqual(self._shell("del /s -x /c"), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}", child), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}/", child), "policy")
+        self.assertEqual(self._shell(f"del /s -x /{drive}", child), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}"), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}/"), "policy")
+        self.assertEqual(self._shell(f"del /s -x /{drive}"), "policy")
 
     def test_recursive_long_option_forms(self):
         child = os.path.join(self.root, "sub")
@@ -228,14 +229,14 @@ class GuardTreeOperations(unittest.TestCase):
             self.assertEqual(self._shell("rd /s /q %CD%"), "policy")
             self.assertEqual(self._shell("rd /s /q %CD%\\..", child), "policy")
             self.assertEqual(self._shell("Remove-Item -Recurse !CD!", child), "policy")
-        profile = os.path.expanduser("~")
+        ancestor = os.path.dirname(self.root)
         if os.name == "nt":
             import ctypes
             buf = ctypes.create_unicode_buffer(32768)
-            n = ctypes.windll.kernel32.GetShortPathNameW(profile, buf, len(buf))
+            n = ctypes.windll.kernel32.GetShortPathNameW(ancestor, buf, len(buf))
             if n > 0:
-                profile = buf.value
-        self.assertEqual(self._shell(f'rm -rf "{profile}"', child), "policy")
+                ancestor = buf.value
+        self.assertEqual(self._shell(f'rm -rf "{ancestor}"', child), "policy")
         self.assertEqual(self._shell("Remove-Item -Recurse sub\\pkg~1", child), "policy")
         self.assertEqual(self._shell("TMP=..; rm -rf $TMP", child), "policy")
         self.assertEqual(self._shell('export APPDATA=..; rm -rf "$APPDATA"', child), "policy")
