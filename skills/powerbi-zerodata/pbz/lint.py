@@ -81,10 +81,13 @@ def run(model) -> list[dict]:
         def infix_operator(i):
             return (sig[i].text == "=" or sig[i].kind == "op") and not var_assignment(i)
 
+        def uniform_case(token):
+            return token.text in (token.text.upper(), token.text.lower())
+
         # Mixed-case Not retains the existing ambiguity with an identifier.
         def uniform_not(token):
             return (token.kind == "ident" and token.value.upper() == "NOT"
-                    and token.text in (token.text.upper(), token.text.lower()))
+                    and uniform_case(token))
 
         def word(i):
             return sig[i].value.upper() if i >= 0 and sig[i].kind == "ident" else ""
@@ -95,19 +98,28 @@ def run(model) -> list[dict]:
             current = word(i)
             if current not in ("NOT", "AND", "OR", "IN"):
                 return None
+            if current == "NOT" and previous in ("NOT", "AND", "OR") and uniform_not(sig[i]):
+                return previous != "NOT" or uniform_not(sig[i - 1])
             if i >= 2 and previous == current == "IN" and (
-                    after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"):
+                    after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"
+                    or (uniform_not(sig[i - 2]) and not uniform_case(sig[i - 1])
+                        and uniform_case(sig[i]))):
                 return True
             if previous in ("NOT", "AND", "OR"):
                 # After the mixed-case value Not, a uniform infix word is an operator.
                 return (previous == "NOT" and not uniform_not(sig[i - 1])
                         and current != "NOT"
-                        and sig[i].text in (sig[i].text.upper(), sig[i].text.lower()))
+                        and uniform_case(sig[i]))
             return None
 
         def trailing_negated_return(i):
-            return (uniform_not(sig[i - 1])
+            return (word(i - 1) == "NOT"
                     and (i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",")))
+
+        # After a RETURN delimiter, NOT Return[Column] starts the result expression.
+        def negated_return_ref(i):
+            return (word(i - 1) == "NOT" and i + 1 < len(sig)
+                    and sig[i + 1].kind == "bracket" and sig[i].end == sig[i + 1].start)
 
         def bounded_returns(start, base_nest):
             depth = base_nest
@@ -145,6 +157,8 @@ def run(model) -> list[dict]:
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
                         and (n - 1) != last_counted and not trailing_negated_return(n) \
+                        and not ((n - 2 == last_counted or n - 2 in return_keywords)
+                                 and negated_return_ref(n)) \
                         and stacked is not True and (
                             stacked is False
                             or sig[n - 1].kind in ("num", "str", "bracket", "table")
@@ -233,6 +247,8 @@ def run(model) -> list[dict]:
                         prev2_tok.text in ("=", "(", ",") or prev2_tok.kind == "op"
                         or word(j - 2) == "IN")))
                 negated_qualifier = False
+                if j - 2 in return_keywords and negated_return_ref(j):
+                    continue
                 if stacked is None and prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and not (prev2_tok is not None and prev2_tok.kind == "ident"
                                  and prev2_tok.value.upper() == "IN") \
@@ -289,7 +305,8 @@ def run(model) -> list[dict]:
                                 elif not sibling_var:
                                     groups += 1
                                 continue
-                            if stacked is True or trailing_negated_return(k):
+                            if (stacked is True or trailing_negated_return(k)
+                                    or (k - 2 == last_counted and negated_return_ref(k))):
                                 continue
                             if (k - 1) != last_counted and (stacked is False or (not (
                                     sig[k - 1].kind == "ident"
