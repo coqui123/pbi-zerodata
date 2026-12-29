@@ -402,5 +402,24 @@ class WindowsPrerequisiteProbeTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
 
 
+class DriveLiteralProbeTests(unittest.TestCase):
+    """T28-2: drive literals derive from the workspace, not hardcoded."""
+
+    def test_no_hardcoded_drive_root_literals(self):
+        import ast
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            source = handle.read()
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in (
+                    "DriveLiteralProbeTests", "WindowsPrerequisiteProbeTests"):
+                segment = ast.get_source_segment(source, node)
+                source = source.replace(segment, "", 1)
+        banned = ("Remove-Item " + "C:", "rd /s -x " + "/c", "del /s -x " + "/c")
+        for literal in banned:
+            self.assertNotIn(literal, source)
+        self.assertNotIn("expand" + "user", source)
+
+
 if __name__ == "__main__":
     unittest.main()
