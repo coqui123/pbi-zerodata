@@ -156,7 +156,7 @@ class QualifyRunValidationTests(unittest.TestCase):
             return {"status": "FAIL", "errors": 1}
 
         with self._closed_desktop(), patch.object(
-            rewrite, "compile_candidate", side_effect=fail_candidate, create=True
+            rewrite, "compile_candidate", side_effect=fail_candidate
         ):
             with self.assertRaises(PbzError) as caught:
                 rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
@@ -194,7 +194,7 @@ class QualifyRunValidationTests(unittest.TestCase):
 
         with self._closed_desktop(), patch.object(
             rewrite, "compile_candidate",
-            side_effect=self._recording_candidate("PASS", calls), create=True
+            side_effect=self._recording_candidate("PASS", calls)
         ), patch.object(rewrite, "compile_note", side_effect=done_note, create=True):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
         self._assert_candidate_invoked_once(calls)
@@ -213,7 +213,7 @@ class QualifyRunValidationTests(unittest.TestCase):
         calls = []
         with self._closed_desktop(), patch.object(
             rewrite, "compile_candidate",
-            side_effect=self._recording_candidate("NOT_RUN", calls), create=True
+            side_effect=self._recording_candidate("NOT_RUN", calls)
         ):
             out = rewrite.run(self.ws, self.project, "qualify", "[Qual Target]")
         self._assert_candidate_invoked_once(calls)
