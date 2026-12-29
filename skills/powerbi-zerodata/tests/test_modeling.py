@@ -729,18 +729,17 @@ def _main_scenario() -> int:
     refused(md.function_add, ws, project, "AddTax", "amount : NUMERIC", "amount * 1.1", code="COMPAT_LEVEL")
     r = md.function_add(ws, project, "AddTax", "amount : NUMERIC", "amount * 1.1", upgrade=True)
     check("AddTax" in model().functions, f"function add: {r}")
-    check(stored_body(model().functions["AddTax"]) == "amount * 1.1",
+    check(stored_body(model().functions["AddTax"]) == "(amount : NUMERIC) => amount * 1.1",
           f"stored AddTax body: {stored_body(model().functions['AddTax'])!r}")
-    check("amount : NUMERIC" in stored_signature(model().functions["AddTax"]),
+    check(stored_signature(model().functions["AddTax"]) == "function AddTax =",
           f"stored AddTax signature: {stored_signature(model().functions['AddTax'])!r}")
     r = md.function_add(ws, project, "SafeRatio", "(numerator : NUMERIC, denominator : NUMERIC)",
                         "IF(denominator = 0,\nBLANK(),\nnumerator / denominator)")
     check("SafeRatio" in model().functions, f"multi-line function: {r}")
     check(stored_body(model().functions["SafeRatio"]) ==
-          "IF(denominator = 0,\nBLANK(),\nnumerator / denominator)",
+          "(numerator : NUMERIC, denominator : NUMERIC) =>\nIF(denominator = 0,\nBLANK(),\nnumerator / denominator)",
           f"stored SafeRatio body: {stored_body(model().functions['SafeRatio'])!r}")
-    check("numerator : NUMERIC" in stored_signature(model().functions["SafeRatio"])
-          and "denominator : NUMERIC" in stored_signature(model().functions["SafeRatio"]),
+    check(stored_signature(model().functions["SafeRatio"]) == "function SafeRatio =",
           f"stored SafeRatio signature: {stored_signature(model().functions['SafeRatio'])!r}")
     refused(md.function_add, ws, project, "AddTax", "x", "x", code="NAME_TAKEN")
     refused(md.function_add, ws, project, "Bad", "x : WIDGET", "x", code="BAD_REQUEST")
@@ -754,7 +753,7 @@ def _main_scenario() -> int:
     lst = md.function_list(ws, project)
     check({f["function"]: f["calls"] for f in lst["functions"]}.get("AddTax") == 1, f"list: {lst}")
     r = md.function_update(ws, project, "AddTax", None, "amount * 1.2")
-    check(stored_body(model().functions["AddTax"]) == "amount * 1.2",
+    check(stored_body(model().functions["AddTax"]) == "(amount : NUMERIC) => amount * 1.2",
           f"stored updated AddTax body: {stored_body(model().functions['AddTax'])!r} update: {r}")
     r = md.function_rename(ws, project, "AddTax", "WithTax")
     check(r["calls_fixed"] == 1 and "WithTax" in model().functions and "WithTax(" in model().measure("Taxed Sales").expression,

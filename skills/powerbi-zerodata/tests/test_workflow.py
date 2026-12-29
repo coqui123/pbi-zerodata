@@ -105,8 +105,6 @@ def main() -> int:
         walked = {}
         for base in (project.mirror_model, project.mirror_report):
             for cur, dirs, files in os.walk(base):
-                for name in dirs:
-                    walked[os.path.relpath(os.path.join(cur, name), ws.mirror) + "/"] = None
                 for name in files:
                     path = os.path.join(cur, name)
                     with open(path, "rb") as handle:
