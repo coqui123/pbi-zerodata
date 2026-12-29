@@ -394,6 +394,17 @@ class DpapiSeamTests(unittest.TestCase):
         # module's child scripts and snippet constants.
         self.assertEqual(_duplicate_definitions(_child_code_strings()), {})
 
+    def test_native_binding_tripwire_passes_present(self):
+        # T56-3 probe: passes A-F with shared guard/double constants.
+        with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+            source = handle.read()
+        self.assertIn('_WINDLL_GUARD =', source)
+        self.assertIn('_WINDLL_DOUBLE =', source)
+        self.assertIn('{"windll", "oledll", "pydll", "cdll"}', source)
+        self.assertGreaterEqual(source.count('boom.accesses'), 3)
+        self.assertGreaterEqual(source.count('prohibited_reads'), 3)
+        self.assertGreaterEqual(source.count('windll_calls'), 6)
+
     def test_import_pbz_cli_succeeds(self):
         child = self._child('''
             import pbz.cli
