@@ -132,8 +132,7 @@ def run(model) -> list[dict]:
                                  or not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns()))
-                                 or (sig[n].text != sig[n].text.upper()
-                                     and sig[n].text != sig[n].text.lower()))):
+                                 or sig[n].end == sig[n + 1].start)):
                     count += 1
                     last_counted = n
             return count
@@ -174,8 +173,7 @@ def run(model) -> list[dict]:
                                                                if f[0] == nest}))))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
                                 or sig[j - 1].text in (")", "}")))
-                var_frames.append([nest, False, var_frames[-1][2] if sibling else j,
-                                   sig[j + 1].value if j + 1 < len(sig) else ""])
+                var_frames.append([nest, False, var_frames[-1][2] if sibling else j])
             elif tok.text == "=" and var_frames and var_frames[-1][0] == nest:
                 var_frames[-1][1] = True
             elif tok.kind == "ident" and tok.value.upper() == "RETURN" and var_frames \
@@ -196,7 +194,7 @@ def run(model) -> list[dict]:
                 if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and not (prev2_tok is not None and prev2_tok.kind == "ident"
                                  and prev2_tok.value.upper() == "IN") \
-                        and j + 1 < len(sig) and sig[j + 1].kind == "bracket":
+                        and j + 1 < len(sig):
                     scan_nest = nest
                     returns_after = 0
                     last_counted = -1
@@ -239,10 +237,6 @@ def run(model) -> list[dict]:
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0 and groups == initial_groups:
-                                    bracket_name = sig[j + 1].value
-                                    known = model.measure(bracket_name) or any(
-                                        c.name.lower() == bracket_name.lower()
-                                        for c in model.all_columns())
                                     if groups == 1:
                                         negated_qualifier = True
                                         break
