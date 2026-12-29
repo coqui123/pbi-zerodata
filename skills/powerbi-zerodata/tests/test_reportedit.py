@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import unittest
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -233,6 +234,19 @@ def main() -> int:
         return 1
     print("ok")
     return 0
+
+
+class ReportEditDiscoverabilityProbeTests(unittest.TestCase):
+    """T38-3 probe: sections are independently discoverable cases."""
+
+    def test_named_cases_discoverable(self):
+        loader = unittest.TestLoader()
+        names = set()
+        for suite in loader.loadTestsFromModule(sys.modules[__name__]):
+            for case in suite:
+                names.add(case._testMethodName)
+        for required in ('test_filters', 'test_interactions', 'test_tooltip_and_links', 'test_bookmarks'):
+            self.assertIn(required, names)
 
 
 if __name__ == "__main__":
