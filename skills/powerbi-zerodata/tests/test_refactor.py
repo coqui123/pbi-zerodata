@@ -46,6 +46,53 @@ class RefactorTests(unittest.TestCase):
         mirror.pull(ws, project)
         return ws, project
 
+    def _assert_pushed_matches_mirror(self, ws, project):
+        # T47-11: the pushed source tree on disk, not only the result.
+        for pushed_base, mirror_base in ((project.model_dir, project.mirror_model),
+                                         (project.report_dir, project.mirror_report)):
+            def rel_files(base):
+                found = set()
+                for cur, _dirs, files in os.walk(os.path.join(base, "definition")):
+                    for name in files:
+                        found.add(os.path.relpath(os.path.join(cur, name), base))
+                return found
+
+            self.assertEqual(rel_files(pushed_base), rel_files(mirror_base),
+                             "pushed and mirror file sets differ")
+            for cur, _dirs, files in os.walk(os.path.join(pushed_base, "definition")):
+                for name in files:
+                    pushed = os.path.join(cur, name)
+                    rel = os.path.relpath(pushed, pushed_base)
+                    with open(pushed, "rb") as handle:
+                        pushed_bytes = handle.read()
+                    with open(os.path.join(mirror_base, rel), "rb") as handle:
+                        mirror_bytes = handle.read()
+                    # Mirror is tokenized; pushed tree carries real values.
+                    # Every literal segment outside a token must appear in
+                    # the pushed bytes in order, and file sets must match.
+                    segments = re.split(rb"\xc2\xab[^\xc2\xbb]*\xc2\xbb", mirror_bytes)
+                    if len(segments) == 1:
+                        self.assertEqual(pushed_bytes, mirror_bytes,
+                                         f"pushed tree differs from mirror: {rel}")
+                    else:
+                        # Anchored: pushed bytes start and end with the
+                        # literal segments, segments occur in order, each
+                        # substituted span is nonempty and token-free.
+                        self.assertNotIn(b"\xc2\xab", pushed_bytes,
+                                         f"pushed tree retains a token: {rel}")
+                        self.assertTrue(pushed_bytes.startswith(segments[0]),
+                                        f"pushed tree prefix differs: {rel}")
+                        self.assertTrue(pushed_bytes.endswith(segments[-1]),
+                                        f"pushed tree suffix differs: {rel}")
+                        pos = len(segments[0])
+                        for segment in segments[1:-1]:
+                            found = pushed_bytes.find(segment, pos) if segment else pos
+                            self.assertGreater(found, pos,
+                                               f"pushed tree segment order: {rel}")
+                            pos = found + len(segment)
+                        self.assertGreater(len(pushed_bytes) - len(segments[-1]), pos,
+                                           f"pushed tree last span empty: {rel}")
+
     def setUp(self):
         # Schema validator needs a Desktop-made report; TOM still runs.
         author = patch.object(validate, "report_author", return_value=[])
@@ -76,6 +123,19 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after rename: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
+        pushed_tables = os.path.join(project.model_dir, "definition", "tables")
+        self.assertTrue(os.path.exists(os.path.join(pushed_tables, "Client Accounts.tmdl")))
+        self.assertFalse(os.path.exists(os.path.join(pushed_tables, "Customer.tmdl")))
+        mirror.pull(ws, project)
+        pulled = "\n".join(mirror.mirror_texts(ws, project).values())
+        self.assertIsNone(re.search(r"\u00ab[^\u00bb]*Customer", pulled),
+                          "token labels still carry the old table name after pull")
+        mirror_tables = os.path.join(project.mirror_model, "definition", "tables")
+        self.assertTrue(os.path.exists(os.path.join(mirror_tables, "Client Accounts.tmdl")),
+                        "renamed table missing in refreshed mirror")
+        self.assertFalse(os.path.exists(os.path.join(mirror_tables, "Customer.tmdl")),
+                         "old table file still in refreshed mirror")
 
     def test_rename_then_move(self):
         ws, project = self.fixture()
@@ -84,6 +144,7 @@ class RefactorTests(unittest.TestCase):
         res = mirror.push(ws, project)
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])))
+        self._assert_pushed_matches_mirror(ws, project)
         sp = os.path.join(ws.mirror, "Parity.SemanticModel", "definition", "tables", "Sales.tmdl")
         with open(sp, encoding="utf-8", newline="") as f:
             text = f.read()
@@ -92,6 +153,11 @@ class RefactorTests(unittest.TestCase):
         with open(sp, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         r = move.move_measure(ws, project, "Ship Sales", "Client Accounts")
+        self.assertEqual({k: r[k] for k in ("verb", "measure", "from", "to", "next")},
+                         {"verb": "move", "measure": "Ship Sales", "from": "Sales",
+                          "to": "Client Accounts",
+                          "next": "pbz diff, pbz validate, then pbz push"})
+        self.assertTrue(r["files"], f"move files: {r}")
         mt = mirror.mirror_texts(ws, project)
         sales = mt["Parity.SemanticModel/definition/tables/Sales.tmdl"]
         client = mt["Parity.SemanticModel/definition/tables/Client Accounts.tmdl"]
@@ -107,6 +173,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after move: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
 
     def test_invalid_move(self):
         for bad, code in ((("Nope", "Sales"), "NOT_FOUND"), (("Total Sales", "Sales"), "BAD_REQUEST"),
@@ -155,7 +222,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(mirror.mirror_texts(ws, project), before, "fix dry run wrote files")
         res = fix.run(ws, project, want)
         self.assertEqual(res["result"], "FIXED")
-        self.assertEqual(len(res["fixed"]), len(dry["fixed"]))
+        self.assertEqual(res["fixed"], dry["fixed"])
         again = {f["rule"] for f in bpa.run(ws, project, "model")["findings"]}
         self.assertTrue(not ({"HIDE_FOREIGN_KEYS", "NUMERIC_COLUMN_SUMMARIZE_BY"} & again), "rules still fire after the fix")
         self.assertTrue(fix.run(ws, project, want)["result"] == "NOTHING_TO_FIX", "fix is not idempotent")
@@ -163,6 +230,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after fix: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
 
     def test_fix_unsupported(self):
         ws, project = self.fixture()
@@ -187,6 +255,30 @@ class RefactorFixtureGuardProbeTests(unittest.TestCase):
         with open(os.path.join(here, "test_rewrite_scopes.py"), encoding="utf-8") as f:
             scopes_src = f.read()
         self.assertNotIn("sys.path.insert(0, os.path.dirname(" + "__file__))", scopes_src)
+
+
+class RefactorOutcomeProbeTests(unittest.TestCase):
+    """T47-11 probe: captured results asserted, fixed items exact,
+    token labels refreshed after pull, pushed tree checked."""
+
+    def test_outcomes_are_asserted(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class RefactorOutcomeProbeTests")[0]
+        self.assertIn('assertEqual(res["fixed"], dry["fixed"])', body)
+        for field in ('"verb": "move"', '"measure": "Ship Sales"',
+                      '"from": "Sales"', '"to": "Client Accounts"',
+                      '"next": "pbz diff, pbz validate, then pbz push"',
+                      'self.assertTrue(r["files"]'):
+            self.assertIn(field, body)
+        rename_case = body.split("def test_rename_table")[1].split("def test_")[0]
+        self.assertLess(rename_case.index("mirror.push(ws, project)"),
+                        rename_case.index("mirror.pull(ws, project)"),
+                        "pull after push in rename case")
+        self.assertEqual(body.count("self._assert_pushed_matches_mirror(ws, project)"), 4,
+                         "pushed-tree comparison after each push")
+        self.assertIn("project.model_dir", body)
+        self.assertIn("project.report_dir", body)
 
 
 if __name__ == "__main__":

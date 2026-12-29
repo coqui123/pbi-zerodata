@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,51 +40,13 @@ def _push_problems(res) -> list[str]:
     return problems
 
 
-def _main_body() -> int:
-    fails: list[str] = []
-
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
-
-    check(_push_problems({"result": "PUSHED", "findings": []}),
-          "TOM witness: push accepted without TOM evidence")
-    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
-                                              {"code": "UNRELATED", "severity": "error"}]}
-    check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
-          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
-    check(not tom_evidence_ok([]),
-          "TOM predicate row (a): empty findings must not be TOM evidence")
-    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
-          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
-    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
-          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
-    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
-          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
-
-    def refused(fn, *args, code, **kw):
-        try:
-            fn(*args, **kw)
-            check(False, f"{fn.__name__}{args[2:]} should fail with {code}")
-        except PbzError as e:
-            check(e.code == code, f"{fn.__name__}{args[2:]}: {e.code} (want {code})")
-
-    def pushed(label):
-        res = mirror.push(ws, project)
-        for problem in _push_problems(res):
-            fails.append(problem.replace("{label}", label, 1))
-
-    tmp = tempfile.mkdtemp(prefix="pbzauthor-")
-    root = os.path.join(tmp, "ws")
-    test_parity.build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
-    mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
-
-    # ---------------------------------------------------------------- scaffolds
+def _scaffolds(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    mdef = ctx.mdef
+    pushed = ctx.pushed
     scaffold.measure_table(ws, project, "_Measures")
     mp = os.path.join(mdef, "model.tmdl")
     mtext = open(mp, encoding="utf-8", newline="").read()
@@ -166,7 +129,14 @@ def _main_body() -> int:
     check(cal.columns["Month"].sort_by == "Month Number" and "Calendar" in cal.hierarchies, "date table sort / hierarchy")
     pushed("date table")
 
-    # ---------------------------------------------------------------- relationships
+
+def _relationships(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    mdef = ctx.mdef
+    pushed = ctx.pushed
     refused(relate.add, ws, project, "'Sales'[CustomerKey]", "'Customer'[CustomerKey]", code="DUPLICATE")
     refused(relate.add, ws, project, "'Sales'[Region]", "'Date'[Date]", code="TYPE_MISMATCH")
     refused(relate.add, ws, project, "'Sales'[Amount]", "'Sales'[Amount]", code="BAD_REQUEST")
@@ -181,7 +151,13 @@ def _main_body() -> int:
     check(relate.set_(ws, project, "'Sales'[DueDateKey]", "'Date'[Date]", both=False)["action"] == "updated", "set single")
     pushed("relationships")
 
-    # ---------------------------------------------------------------- pages and visuals
+
+def _pages_and_visuals(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    pushed = ctx.pushed
     pg = author.add_page(ws, project, "Sales Review", after="Overview")
     check(pg["position"] == 1, f"page position: {pg}")
     made = {}
@@ -214,7 +190,13 @@ def _main_body() -> int:
           g.state[usage.key("measure", "Sales", "Total Sales")] == "used", "new bindings not seen by the usage graph")
     pushed("pages and visuals")
 
-    # ---------------------------------------------------------------- repair
+
+def _repair(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    mdef = ctx.mdef
+    pushed = ctx.pushed
     d = os.path.join(project.mirror_report, "definition")
     pj = os.path.join(d, "pages", "pages.json")
     meta = json.load(open(pj, encoding="utf-8"))
@@ -239,8 +221,13 @@ def _main_body() -> int:
     check("10000000-0000-0000-0000-000000000002" in open(sp, encoding="utf-8").read(), "the first object lost its tag")
     pushed("repair")
 
-    # ---------------------------------------------------------------- geometry (A-author-1)
-    # Runs last, after the final push, so invalid geometry accepted on the base
+
+def _geometry(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    # Runs after the final push, so invalid geometry accepted on the base
     # cannot pollute earlier staged validation.
     def refused_geo(fn, *args, code, **kw):
         # refused() records acceptance and wrong PbzError codes; a non-PbzError
@@ -310,7 +297,12 @@ def _main_body() -> int:
                 for f in class_page["files"] + class_visual["files"]}
     check(changed == expected, f"class-level valid pair changed {sorted(changed)} (want {sorted(expected)})")
 
-    # ---------------------------------------------------------------- A-author-2
+
+def _missing_page_order(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
     # A page that exists but is missing from pageOrder is a known degraded
     # state (PAGE_NOT_IN_ORDER). Anchoring add_page on it must not crash with
     # a bare ValueError: the new page appends after the last existing
@@ -347,9 +339,6 @@ def _main_body() -> int:
               f"[{appended['id']!r}], other entries undisturbed)")
         check(anchor not in order_after,
               "A-author-2: anchor was inserted into pageOrder (want left out until repair)")
-
-    shutil.rmtree(tmp, ignore_errors=True)
-    return fails
 
 
 def _run_body(body):
@@ -408,18 +397,107 @@ def _scaffold_token_name_cases():
     return fails
 
 
+class AuthoringTests(unittest.TestCase):
+    def setUp(self):
+        self.fails = []
+        orig = validate.report_author
+        self.addCleanup(self._assert_restored, orig)
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbzauthor-"))
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        self.enterContext(patch.object(validate, "report_author", lambda *a, **k: []))  # schema validator needs a Desktop-made report; TOM still runs
+        mdef = os.path.join(ws.mirror, "Parity.SemanticModel", "definition")
+        self.ws = ws
+        self.project = project
+        self.mdef = mdef
+
+    def _assert_restored(self, orig):
+        self.assertIs(validate.report_author, orig,
+                      "restoration witness: validate.report_author was not restored")
+
+    def check(self, cond, msg):
+        if not cond:
+            self.fails.append(msg)
+
+    def refused(self, fn, *args, code, **kw):
+        try:
+            fn(*args, **kw)
+            self.check(False, f"{fn.__name__}{args[2:]} should fail with {code}")
+        except PbzError as e:
+            self.check(e.code == code, f"{fn.__name__}{args[2:]}: {e.code} (want {code})")
+
+    def pushed(self, label):
+        res = mirror.push(self.ws, self.project)
+        for problem in _push_problems(res):
+            self.fails.append(problem.replace("{label}", label, 1))
+
+    def _run_sections(self, *sections):
+        check = self.check
+        check(_push_problems({"result": "PUSHED", "findings": []}),
+              "TOM witness: push accepted without TOM evidence")
+        mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                                  {"code": "UNRELATED", "severity": "error"}]}
+        check(tom_evidence_ok(mixed["findings"]) and _push_problems(mixed),
+              "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+        check(not tom_evidence_ok([]),
+              "TOM predicate row (a): empty findings must not be TOM evidence")
+        check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+              "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+        check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+              "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+        check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+              "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
+        for section in sections:
+            section(self)
+        self.assertFalse(self.fails, "\n".join("FAIL " + failure for failure in self.fails))
+
+    def test_scaffolds(self):
+        self.check(_restoration_control(),
+                   "restoration control: report_author not restored after an exception")
+        self.fails.extend(_scaffold_token_name_cases())
+        self._run_sections(_scaffolds)
+
+    def test_relationships(self):
+        self._run_sections(_scaffolds, _relationships)
+
+    def test_pages_and_visuals(self):
+        self._run_sections(_scaffolds, _relationships, _pages_and_visuals)
+
+    def test_repair(self):
+        self._run_sections(_scaffolds, _relationships, _pages_and_visuals, _repair)
+
+    def test_geometry(self):
+        self._run_sections(_scaffolds, _relationships, _pages_and_visuals, _repair, _geometry)
+
+    def test_missing_page_order(self):
+        self._run_sections(
+            _scaffolds, _relationships, _pages_and_visuals, _repair, _geometry, _missing_page_order)
+
+
 def main() -> int:
-    if not _restoration_control():
-        print("FAIL restoration control: report_author not restored after an exception")
-        return 1
-    orig = validate.report_author
-    fails = _scaffold_token_name_cases() + _run_body(_main_body)
-    if validate.report_author is not orig:
-        fails.append("restoration witness: validate.report_author was not restored")
-    for f in fails:
-        print("FAIL", f)
-    print("ok" if not fails else f"{len(fails)} failure(s)")
-    return 1 if fails else 0
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite((
+        loader.loadTestsFromTestCase(AuthoringTests),
+        loader.loadTestsFromTestCase(AuthoringDiscoverabilityProbeTests),
+    ))
+    return int(not unittest.TextTestRunner().run(suite).wasSuccessful())
+
+
+class AuthoringDiscoverabilityProbeTests(unittest.TestCase):
+    """T38-3 probe: sections are independently discoverable cases."""
+
+    def test_named_cases_discoverable(self):
+        loader = unittest.TestLoader()
+        names = set()
+        for suite in loader.loadTestsFromModule(sys.modules[__name__]):
+            for case in suite:
+                names.add(case._testMethodName)
+        for required in ('test_scaffolds', 'test_relationships', 'test_pages_and_visuals', 'test_repair', 'test_geometry', 'test_missing_page_order'):
+            self.assertIn(required, names)
 
 
 if __name__ == "__main__":
