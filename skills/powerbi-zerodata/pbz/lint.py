@@ -144,11 +144,11 @@ def run(model) -> list[dict]:
                 return False
             if i + 1 == len(sig) or sig[i + 1].text in (")", "}", ","):
                 return True
-            # A spaced, resolvable bracket can be the next RETURN's result.
+            # A resolvable bracket can be the next RETURN's result.
             if word(i + 1) == "RETURN" and (
                     not uniform_case(sig[i])
                     or (i + 2 < len(sig) and sig[i + 2].kind == "bracket"
-                        and sig[i + 1].end != sig[i + 2].start and bracket_resolves(i + 1))):
+                        and bracket_resolves(i + 1))):
                 return True
             if word(i + 1) in ("IN", "AND", "OR"):
                 # A word operator needs a right operand. A mixed-case word
@@ -203,7 +203,7 @@ def run(model) -> list[dict]:
                         and t.value.upper() == "VAR" and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket") and not (
                             n > 0 and stacked is not True
-                            and (stacked is False
+                            and ((stacked is False and word(n - 1) != "NOT")
                                  or sig[n - 1].kind in ("num", "str", "bracket", "table")
                                        or sig[n - 1].text in (")", "}")
                                        or (sig[n - 1].kind == "ident" and (
@@ -347,6 +347,10 @@ def run(model) -> list[dict]:
                         and sig[j + 1].kind not in ("num", "str", "table")
                         and not (sig[j + 1].kind == "ident" and j + 2 < len(sig)
                                  and sig[j + 2].kind == "bracket")):
+                    # Mixed-case Not can be a value followed by a delimiter
+                    # whose result starts with an independently resolvable bracket.
+                    bracket_result = (not uniform_not(prev_tok) and sig[j + 1].kind == "bracket"
+                                      and bracket_resolves(j))
                     preceding_var_is_sibling = False
                     scan_nest = nest
                     returns_after = 0
@@ -368,7 +372,10 @@ def run(model) -> list[dict]:
                             stacked = stacked_operator(
                                 k - 1, k - 3 == last_counted or k - 3 in return_keywords)
                             if sig[k].value.upper() == "VAR":
-                                sibling_var = stacked is not True and (k - 1) != last_counted and (
+                                sibling_var = (stacked is not True and (k - 1) != last_counted
+                                               and not (stacked is False and word(k - 1) == "NOT"
+                                                        and j - 2 in return_keywords
+                                                        and bracket_result) and (
                                     (stacked is False and word(k - 1) != "NOT") or not (
                                     sig[k - 1].kind == "ident"
                                     and (sig[k - 1].value.upper() in ("AND", "OR", "IN")
@@ -388,12 +395,13 @@ def run(model) -> list[dict]:
                                                         or word(k - 2) in ("NOT", "AND", "OR"))
                                                        and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
                                                       or (infix_operator(k - 2)
-                                                          and not uniform_not(sig[k - 1])
+                                                          and (not uniform_not(sig[k - 1])
+                                                               or sig[k - 2].text != "=" and not bracket_result)
                                                           and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
                                                       or (var_assignment(k - 2)
                                                           and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
-                                    or sig[k - 1].text in (")", "}"))
+                                    or sig[k - 1].text in (")", "}")))
                                 preceding_var_is_sibling = sibling_var
                                 if sibling_var and returns_after == 0 and groups == initial_groups:
                                     # Another assignment in this group keeps the current
