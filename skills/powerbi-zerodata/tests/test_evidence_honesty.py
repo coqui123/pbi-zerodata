@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,13 +39,79 @@ def _line(verb, stage, scope, summary, project="Canary", ts=TS, extra=None):
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _check_outcome(statuses):
+    if any(status in {"FAIL", "ERROR", "PROTOCOL_ERROR", "INVALID", "DIFF", "RELOAD_FAILED"}
+           or status.startswith("ERROR:") for status in statuses):
+        return "FAIL"
+    if any(status in {"BUDGET", "ENGINE_UNAVAILABLE", "DESKTOP_DIRTY", "DESKTOP_STATE_UNKNOWN"}
+           for status in statuses):
+        return "BLOCKED"
+    if not statuses or any(status not in {"PASS", "OK", "SAME", "RELOADED", "N/A"}
+                           for status in statuses):
+        return "INCOMPLETE"
+    return "PASS"
+
+
 def _check_batch_problems(active_text, results):
-    return [] if '"verb": "check"' in active_text else ["missing check verb"]
+    expected = Counter()
+    for row in results:
+        raw = row.get("status", "UNKNOWN")
+        status = evidence._verdict(raw)
+        summary = dict(id=row.get("id"), status=status, outcome=_check_outcome([status]),
+                       executed=raw not in ("BUDGET", "UNSUPPORTED"))
+        scope = "check:" + str(row.get("id", "?"))
+        expected["EXECUTED", "check", scope, json.dumps(summary, sort_keys=True)] += 1
+
+    observed = Counter()
+    problems = []
+    lines = active_text.removesuffix("\n").split("\n") if active_text else []
+    for number, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            problems.append(f"line {number}: malformed JSON")
+            continue
+        if not isinstance(record, dict):
+            problems.append(f"line {number}: expected a record object")
+            continue
+        stage, verb, scope = (record.get(key) for key in ("stage", "verb", "scope"))
+        summary = record.get("summary")
+        if (not all(isinstance(value, str) for value in (stage, verb, scope))
+                or not isinstance(summary, dict)
+                or set(summary) != {"id", "status", "outcome", "executed"}):
+            problems.append(f"line {number}: unexpected scoped record shape")
+            continue
+        observed[stage, verb, scope, json.dumps(summary, sort_keys=True)] += 1
+
+    for label, difference in (("missing", expected - observed), ("unexpected", observed - expected)):
+        problems.extend(f"{label} {count} × {key[2]} {key[3]}" for key, count in difference.items())
+    return problems
 
 
 def _check_aggregate_problems(record, results):
-    return [] if isinstance(record, dict) and record.get("verb") == "check" else [
-        "aggregate verb must be check"]
+    if not isinstance(record, dict) or record.get("verb") != "check":
+        return ["aggregate verb must be check"]
+    if record.get("stage") != "EXECUTED" or record.get("scope", "check") != "check":
+        return ["aggregate stage or scope mismatch"]
+    summary = record.get("summary")
+    if not isinstance(summary, dict) or set(summary) != {"checks", "ids", "outcome", "executed"}:
+        return ["aggregate summary keys mismatch"]
+
+    statuses = [evidence._verdict(row.get("status", "UNKNOWN")) for row in results]
+    expected_ids = [row.get("id") for row in results[:50]]
+    checks, ids = summary["checks"], summary["ids"]
+    problems = []
+    if (not isinstance(checks, dict) or checks != dict(Counter(statuses))
+            or any(type(count) is not int for count in checks.values())):
+        problems.append("aggregate checks mismatch")
+    if (not isinstance(ids, list) or ids != expected_ids
+            or any(type(actual) is not type(expected) for actual, expected in zip(ids, expected_ids))):
+        problems.append("aggregate ids mismatch")
+    if summary["outcome"] != _check_outcome(statuses):
+        problems.append("aggregate outcome mismatch")
+    if summary["executed"] is not bool(results):
+        problems.append("aggregate executed mismatch")
+    return problems
 
 
 def _install_private_root(test_case, tmp_name):
@@ -917,6 +984,20 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(_check_batch_problems(active, primary["results"]), [])
         self.assertLess(len(active.encode("utf-8")), evidence.LOG_CAP)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+        stage, summary = evidence.summarize("check", None, primary)
+        aggregate = {"stage": stage, "verb": "check", "scope": "check", "summary": summary}
+        self.assertEqual(_check_aggregate_problems(aggregate, primary["results"]), [])
+
+        executed = next(stage for stage in self._review()["evidence"] if stage["stage"] == "EXECUTED")
+        self.assertCountEqual(
+            [(item["scope"], item["verb"], item["status"], item["summary"]) for item in executed["items"]],
+            [(f"check:{check_id}", "check", "CURRENT",
+              dict(id=check_id, status=status, outcome=status, executed=True))
+             for check_id, status in (("a", "PASS"), ("b", "PASS"), ("c", "FAIL"))],
+        )
+        self.assertEqual(executed["summary"],
+                         {"scopes": 3, "current_scopes": 3, "outcomes": {"PASS": 2, "FAIL": 1}})
 
     def test_skipped_lines_still_accept(self):
         self._write_log("[]\n" + _line("validate", "PARSED", "validate",
