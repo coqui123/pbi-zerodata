@@ -419,6 +419,23 @@ def _main_scenario() -> int:
           f"documented partition sources: {partitions.partitions}")
     check(partitions.calculated, "calculated partition sets table flag")
 
+    def stored_body(node):
+        # T46-2: exact stored expression body from the parsed expr region.
+        doc = model().docs[node.file]
+        region = node.expr
+        if region is None:
+            regions = doc.regions_for(node)
+            region = regions[0] if regions else None
+        if region is None:
+            return None
+        text = doc.text[region.start:region.end]
+        return "\n".join(line.lstrip("\t").rstrip() for line in text.splitlines()).strip()
+
+    def stored_signature(node):
+        doc = model().docs[node.file]
+        end = node.expr.start if node.expr is not None else node.block_end
+        return " ".join(doc.text[node.block_start:end].split())
+
     # ---------------------------------------------------------------- hierarchies
     r = md.hierarchy_add(ws, project, "Customer", "Geo", ["Segment", "Name"], names=["Segment", "Customer"])
     check(model().tables["Customer"].hierarchies.get("Geo") == {"Segment": "Segment", "Customer": "Name"}, f"add: {r}")
@@ -429,6 +446,9 @@ def _main_scenario() -> int:
     new_tags = {lv.name: lv.props.get("lineageTag") for lv in h.children}
     check(r["kept_identity"] == 2 and new_tags["Segment"] == tags["Segment"] and new_tags["Customer"] == tags["Customer"]
           and [lv.name for lv in h.children] == ["Segment", "Order", "Customer"], f"relevel keeps identity: {r} {new_tags}")
+    check(model().tables["Customer"].hierarchies.get("Geo") ==
+          {"Segment": "Segment", "Order": "SortOrder", "Customer": "Name"},
+          "relevel level-to-column binding")
     refused(md.hierarchy_add, ws, project, "Customer", "Geo", ["Segment"], code="NAME_TAKEN")
     refused(md.hierarchy_add, ws, project, "Customer", "Bad", ["Segment", "Segment"], code="BAD_REQUEST")
     refused(md.hierarchy_add, ws, project, "Customer", "Bad", ["Nope"], code="NOT_FOUND")
@@ -655,11 +675,31 @@ def _main_scenario() -> int:
 
     # ---------------------------------------------------------------- dynamic format strings
     refused(md.format_expression, ws, project, "[Total Sales]", '"#,0"', code="COMPAT_LEVEL")
+    measure_expr_before = model().measure("Total Sales").expression
+    neighbor_exprs_before = {name: meas.expression for name, meas in
+                             model().tables["Sales"].measures.items()}
     r = md.format_expression(ws, project, "[Total Sales]", 'IF([Total Sales] >= 1000, "#,0,K", "#,0")', upgrade=True)
     check("1601" in r.get("note", ""), f"compat upgrade note: {r}")
     m = model().measure("Total Sales")
     check(any(c.kind == "formatStringDefinition" for c in m.node.children), f"format expr: {r}")
+    format_child = next(c for c in m.node.children if c.kind == "formatStringDefinition")
+    check(stored_body(format_child) == 'IF([Total Sales] >= 1000, "#,0,K", "#,0")',
+          f"stored format body: {stored_body(format_child)!r}")
+    check(model().measure("Total Sales").expression == measure_expr_before,
+          "measure expression changed by format write")
     r = md.format_expression(ws, project, "[Total Sales]", 'SWITCH(TRUE(),\n[Total Sales] >= 1000000, "#,0,,M",\n"#,0")')
+    format_child = next(c for c in model().measure("Total Sales").node.children
+                        if c.kind == "formatStringDefinition")
+    check(stored_body(format_child) ==
+          'SWITCH(TRUE(),\n[Total Sales] >= 1000000, "#,0,,M",\n"#,0")',
+          f"stored replaced format body: {stored_body(format_child)!r}")
+    check("IF([Total Sales] >= 1000" not in (stored_body(format_child) or ""),
+          "old format body still stored")
+    check(model().measure("Total Sales").expression == measure_expr_before,
+          "measure expression changed by format replacement")
+    check({name: meas.expression for name, meas in
+           model().tables["Sales"].measures.items()} == neighbor_exprs_before,
+          "neighboring measure expressions changed")
     check(sum(1 for c in model().measure("Total Sales").node.children if c.kind == "formatStringDefinition") == 1,
           "format expr replaced, not duplicated")
     check("formatString" not in model().measure("Total Sales").node.props,
@@ -689,9 +729,19 @@ def _main_scenario() -> int:
     refused(md.function_add, ws, project, "AddTax", "amount : NUMERIC", "amount * 1.1", code="COMPAT_LEVEL")
     r = md.function_add(ws, project, "AddTax", "amount : NUMERIC", "amount * 1.1", upgrade=True)
     check("AddTax" in model().functions, f"function add: {r}")
+    check(stored_body(model().functions["AddTax"]) == "amount * 1.1",
+          f"stored AddTax body: {stored_body(model().functions['AddTax'])!r}")
+    check("amount : NUMERIC" in stored_signature(model().functions["AddTax"]),
+          f"stored AddTax signature: {stored_signature(model().functions['AddTax'])!r}")
     r = md.function_add(ws, project, "SafeRatio", "(numerator : NUMERIC, denominator : NUMERIC)",
                         "IF(denominator = 0,\nBLANK(),\nnumerator / denominator)")
     check("SafeRatio" in model().functions, f"multi-line function: {r}")
+    check(stored_body(model().functions["SafeRatio"]) ==
+          "IF(denominator = 0,\nBLANK(),\nnumerator / denominator)",
+          f"stored SafeRatio body: {stored_body(model().functions['SafeRatio'])!r}")
+    check("numerator : NUMERIC" in stored_signature(model().functions["SafeRatio"])
+          and "denominator : NUMERIC" in stored_signature(model().functions["SafeRatio"]),
+          f"stored SafeRatio signature: {stored_signature(model().functions['SafeRatio'])!r}")
     refused(md.function_add, ws, project, "AddTax", "x", "x", code="NAME_TAKEN")
     refused(md.function_add, ws, project, "Bad", "x : WIDGET", "x", code="BAD_REQUEST")
     refused(md.function_add, ws, project, "Bad2", "x", "x + [Nope]", code="UNKNOWN_REF")
@@ -704,7 +754,8 @@ def _main_scenario() -> int:
     lst = md.function_list(ws, project)
     check({f["function"]: f["calls"] for f in lst["functions"]}.get("AddTax") == 1, f"list: {lst}")
     r = md.function_update(ws, project, "AddTax", None, "amount * 1.2")
-    check("1.2" in "".join(model().docs[model().functions['AddTax'].file].text.splitlines()), f"update: {r}")
+    check(stored_body(model().functions["AddTax"]) == "amount * 1.2",
+          f"stored updated AddTax body: {stored_body(model().functions['AddTax'])!r} update: {r}")
     r = md.function_rename(ws, project, "AddTax", "WithTax")
     check(r["calls_fixed"] == 1 and "WithTax" in model().functions and "WithTax(" in model().measure("Taxed Sales").expression,
           f"rename fixes calls: {r}")
@@ -808,8 +859,14 @@ class ModelingContentProbeTests(__import__("unittest").TestCase):
         body = src.split("class ModelingContentProbeTests")[0]
         self.assertIn("def stored_body", body)
         self.assertIn('{"Segment": "Segment", "Order": "SortOrder", "Customer": "Name"}', body)
-        self.assertIn("amount * 1.2", body.split("stored_body")[1])
+        self.assertIn("amount * 1.2", body.split("stored_body", 1)[1])
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import unittest
+
+    probes = unittest.TestSuite()
+    for probe_case in (MonolithHygieneProbeTests, ModelingContentProbeTests):
+        probes.addTests(unittest.TestLoader().loadTestsFromTestCase(probe_case))
+    probe_result = unittest.TextTestRunner(verbosity=1).run(probes)
+    raise SystemExit(main() if probe_result.wasSuccessful() else 1)
