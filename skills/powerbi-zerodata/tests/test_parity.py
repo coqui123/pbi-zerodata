@@ -743,6 +743,8 @@ class LifecycleTests(CheckCase):
                 rel = os.path.relpath(path, cls.root).replace(os.sep, "/")
                 if rel.split("/")[0] == "pbz-workspace":
                     continue
+                if rel == ".pbz/push-log.jsonl":
+                    continue
                 with open(path, "rb") as handle:
                     cls.original_files[rel] = handle.read()
 

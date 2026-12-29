@@ -411,6 +411,7 @@ class WindowsPrerequisiteProbeTests(unittest.TestCase):
         result = unittest.TestResult()
         case.run(result)
         self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertEqual(result.skipped, [])
 
 
 class DriveLiteralProbeTests(unittest.TestCase):
