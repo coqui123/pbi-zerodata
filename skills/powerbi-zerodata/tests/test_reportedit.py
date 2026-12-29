@@ -38,50 +38,15 @@ def _final_push_problems(res) -> list[str]:
     return problems
 
 
-def _main_body() -> int:
-    fails: list[str] = []
-
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
-
-    check(_final_push_problems({"result": "PUSHED", "findings": []}),
-          "TOM witness: push accepted without TOM evidence")
-    mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
-                                              {"code": "UNRELATED", "severity": "error"}]}
-    check(tom_evidence_ok(mixed["findings"]) and _final_push_problems(mixed),
-          "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
-    check(not tom_evidence_ok([]),
-          "TOM predicate row (a): empty findings must not be TOM evidence")
-    check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
-          "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
-    check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
-          "TOM predicate row (c): a lone TOM error must not be TOM evidence")
-    check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
-          "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
-
-    def refused(fn, *args, code, **kw):
-        try:
-            fn(*args, **kw)
-            check(False, f"{fn.__name__} {kw} should fail with {code}")
-        except PbzError as e:
-            check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
-
-    tmp = tempfile.mkdtemp(prefix="pbzrep-")
-    root = os.path.join(tmp, "ws")
-    test_parity.build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []  # schema validator needs a Desktop-made report; TOM still runs
-    pg = author.add_page(ws, project, "Lab")["page"]
-    ch = author.add_visual(ws, project, "clusteredColumnChart", pg, ["'Customer'[Segment]", "[Total Sales]"])
-    tb = author.add_visual(ws, project, "tableEx", pg, ["'Customer'[Name]", "[Total Sales]"])
-    page_json = os.path.join(ws.mirror, ch["files"][0].rsplit("/visuals/", 1)[0], "page.json")
-    pj = lambda: json.load(open(page_json, encoding="utf-8"))  # noqa: E731
-
-    # ---------------------------------------------------------------- filters
+def _filters(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    pg = ctx.pg
+    ch = ctx.ch
+    tb = ctx.tb
+    pj = ctx.page_document
     r = filters.add(ws, project, "'Customer'[Segment]", page=pg, values_in=["Retail", "Corporate"])
     check(r["type"] == "Categorical" and r["condition"] == "in ('Retail', 'Corporate')", f"basic: {r}")
     flt = pj()["filterConfig"]["filters"][0]
@@ -118,7 +83,16 @@ def _main_body() -> int:
     g = usage.build(ws, project)
     check(g.state[usage.key("column", "Sales", "Region")] == "used", "filter fields count as used")
 
-    # ---------------------------------------------------------------- interactions
+
+def _interactions(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    pg = ctx.pg
+    ch = ctx.ch
+    tb = ctx.tb
+    pj = ctx.page_document
     r = filters.interaction(ws, project, pg, ch["id"], tb["id"], "highlight")
     check(pj()["visualInteractions"] == [{"source": ch["id"], "target": tb["id"], "type": "HighlightFilter"}], f"interaction: {r}")
     filters.interaction(ws, project, pg, ch["id"], "all", "none")
@@ -127,7 +101,14 @@ def _main_body() -> int:
     check("visualInteractions" not in pj(), "default removes the entry")
     refused(filters.interaction, ws, project, pg, ch["id"], ch["id"], "none", code="BAD_REQUEST")
 
-    # ---------------------------------------------------------------- tooltip and drillthrough pages, links
+
+def _tooltip_and_links(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    pg = ctx.pg
+    ch = ctx.ch
     tip = author.add_page(ws, project, "Hover Tip", tooltip=True)
     tpj = json.load(open(os.path.join(ws.mirror, tip["files"][0]), encoding="utf-8"))
     check(tpj["width"] == 320 and tpj["height"] == 240 and tpj["visibility"] == "HiddenInViewMode"
@@ -158,8 +139,19 @@ def _main_body() -> int:
     refused(author.link, ws, project, pg, btn["id"], back=True, to_page="Hover Tip", code="BAD_REQUEST")
     refused(author.link, ws, project, pg, ch["id"], tooltip="Lab", code="BAD_REQUEST")
     refused(author.link, ws, project, pg, btn["id"], url="javascript:alert(1)", code="BAD_REQUEST")
+    ctx.button = btn
 
-    # ---------------------------------------------------------------- bookmarks
+
+def _bookmarks(ctx):
+    ws = ctx.ws
+    project = ctx.project
+    check = ctx.check
+    refused = ctx.refused
+    pg = ctx.pg
+    ch = ctx.ch
+    tb = ctx.tb
+    btn = ctx.button
+    fails = ctx.fails
     from pbz import bookmarks
     bm = bookmarks.add(ws, project, "Chart only", pg, hide=[tb["id"]])
     bj = json.load(open(os.path.join(ws.mirror, bm["files"][0]), encoding="utf-8"))
@@ -194,7 +186,6 @@ def _main_body() -> int:
     open(bp, "w", encoding="utf-8").write(saved)
     res = mirror.push(ws, project)
     fails.extend(_final_push_problems(res))
-    return fails
 
 
 def _run_body(body):
@@ -221,19 +212,91 @@ def _restoration_control() -> bool:
     return validate.report_author is orig
 
 
+class ReportEditTests(unittest.TestCase):
+    def setUp(self):
+        self.fails = []
+        orig = validate.report_author
+        self.addCleanup(self._assert_restored, orig)
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbzrep-"))
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        self.enterContext(patch.object(validate, "report_author", lambda *a, **k: []))  # schema validator needs a Desktop-made report; TOM still runs
+        pg = author.add_page(ws, project, "Lab")["page"]
+        ch = author.add_visual(ws, project, "clusteredColumnChart", pg, ["'Customer'[Segment]", "[Total Sales]"])
+        tb = author.add_visual(ws, project, "tableEx", pg, ["'Customer'[Name]", "[Total Sales]"])
+        page_json = os.path.join(ws.mirror, ch["files"][0].rsplit("/visuals/", 1)[0], "page.json")
+        self.page_json = page_json
+        self.ws = ws
+        self.project = project
+        self.pg = pg
+        self.ch = ch
+        self.tb = tb
+
+    def _assert_restored(self, orig):
+        self.assertIs(validate.report_author, orig,
+                      "restoration witness: validate.report_author was not restored")
+
+    def check(self, cond, msg):
+        if not cond:
+            self.fails.append(msg)
+
+    def refused(self, fn, *args, code, **kw):
+        try:
+            fn(*args, **kw)
+            self.check(False, f"{fn.__name__} {kw} should fail with {code}")
+        except PbzError as e:
+            self.check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
+
+    def page_document(self):
+        with open(self.page_json, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _run_sections(self, *sections):
+        check = self.check
+        check(_final_push_problems({"result": "PUSHED", "findings": []}),
+              "TOM witness: push accepted without TOM evidence")
+        mixed = {"result": "PUSHED", "findings": [{"code": "TOM_PASSED", "severity": "info"},
+                                                  {"code": "UNRELATED", "severity": "error"}]}
+        check(tom_evidence_ok(mixed["findings"]) and _final_push_problems(mixed),
+              "TOM row (d): complete guard accepted TOM_PASSED with an unrelated error")
+        check(not tom_evidence_ok([]),
+              "TOM predicate row (a): empty findings must not be TOM evidence")
+        check(tom_evidence_ok([{"code": "TOM_PASSED"}]),
+              "TOM predicate row (b): TOM_PASSED alone must be TOM evidence")
+        check(not tom_evidence_ok([{"code": "TOM_FAILED", "severity": "error"}]),
+              "TOM predicate row (c): a lone TOM error must not be TOM evidence")
+        check(tom_evidence_ok([{"code": "TOM_PASSED"}, {"code": "UNRELATED", "severity": "error"}]),
+              "TOM predicate row (d): TOM_PASSED with an unrelated error is TOM evidence")
+        for section in sections:
+            section(self)
+        self.assertFalse(self.fails, "\n".join("FAIL " + failure for failure in self.fails))
+
+    def test_filters(self):
+        self.check(_restoration_control(),
+                   "restoration control: report_author not restored after an exception")
+        self._run_sections(_filters)
+
+    def test_interactions(self):
+        self._run_sections(_filters, _interactions)
+
+    def test_tooltip_and_links(self):
+        self._run_sections(_filters, _interactions, _tooltip_and_links)
+
+    def test_bookmarks(self):
+        self._run_sections(_filters, _interactions, _tooltip_and_links, _bookmarks)
+
+
 def main() -> int:
-    if not _restoration_control():
-        print("FAIL restoration control: report_author not restored after an exception")
-        return 1
-    orig = validate.report_author
-    fails = _run_body(_main_body)
-    if validate.report_author is not orig:
-        fails.append("restoration witness: validate.report_author was not restored")
-    if fails:
-        print("\n".join("FAIL " + f for f in fails))
-        return 1
-    print("ok")
-    return 0
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite((
+        loader.loadTestsFromTestCase(ReportEditTests),
+        loader.loadTestsFromTestCase(ReportEditDiscoverabilityProbeTests),
+    ))
+    return int(not unittest.TextTestRunner().run(suite).wasSuccessful())
 
 
 class ReportEditDiscoverabilityProbeTests(unittest.TestCase):
