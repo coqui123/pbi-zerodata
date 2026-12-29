@@ -572,5 +572,24 @@ class JunctionClassificationTests(unittest.TestCase):
         self.assertEqual(kind, "runtime")
 
 
+class SwappedTempProofProbeTests(unittest.TestCase):
+    """T55-1 probe: swapped-temp test must fail when the swap never runs."""
+
+    def test_swapped_temp_test_fails_without_swap(self):
+        case = WriterTmpCleanupTests(
+            "test_metadata_failure_does_not_delete_swapped_temp")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+
+        def raise_fstat(_fd):
+            raise OSError("fstat")
+
+        with patch("os.fstat", raise_fstat):
+            with self.assertRaises(AssertionError) as caught:
+                case.test_metadata_failure_does_not_delete_swapped_temp()
+        self.assertIn("swap", str(caught.exception).lower(),
+                      "failure is not the swap assertion")
+
+
 if __name__ == "__main__":
     unittest.main()
