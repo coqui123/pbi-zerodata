@@ -28,6 +28,71 @@ def _bands(blob):
     return "size_band" in blob or "share_band" in blob
 
 
+def _surface_problems(cli_rc, cli_text, mcp_out, needle, expect_ok=True, forbidden=()):
+    problems = []
+    if (cli_rc == 0) != expect_ok:
+        problems.append(f"CLI: unexpected return code {cli_rc!r}")
+    is_error = mcp_out.get("isError")
+    if is_error is not (not expect_ok):
+        problems.append(f"MCP: unexpected isError {is_error!r}")
+    for surface, text in (("CLI", cli_text), ("MCP", mcp_out["content"][0]["text"])):
+        if needle not in text:
+            problems.append(f"{surface}: missing {needle!r}")
+        for token in forbidden:
+            if token in text:
+                problems.append(f"{surface}: found forbidden {token!r}")
+    return problems
+
+
+class SurfaceProblemsTests(unittest.TestCase):
+    def setUp(self):
+        self.needle = "EXPECTED"
+        self.mcp_out = {"content": [{"text": self.needle}], "isError": False}
+
+    def assert_surface_problem(self, surface, problems):
+        self.assertTrue(problems, f"Expected a {surface} problem")
+        self.assertTrue(any(surface in problem for problem in problems), problems)
+
+    def test_surface_problems_detect_cli_rc(self):
+        self.assert_surface_problem("CLI", _surface_problems(1, self.needle, self.mcp_out, self.needle))
+
+    def test_surface_problems_detect_cli_needle_missing(self):
+        self.assert_surface_problem("CLI", _surface_problems(0, "other", self.mcp_out, self.needle))
+
+    def test_surface_problems_detect_mcp_needle_missing(self):
+        self.mcp_out["content"][0]["text"] = "other"
+        self.assert_surface_problem("MCP", _surface_problems(0, self.needle, self.mcp_out, self.needle))
+
+    def test_surface_problems_detect_mcp_is_error(self):
+        for fields in ({"isError": True}, {}, {"isError": "False"}):
+            with self.subTest(fields=fields):
+                mcp_out = {"content": self.mcp_out["content"], **fields}
+                self.assert_surface_problem("MCP", _surface_problems(0, self.needle, mcp_out, self.needle))
+
+    def test_surface_problems_detect_wrong_expected_error_classification(self):
+        for surface, rc, is_error in (("CLI", 0, True), ("MCP", 1, False)):
+            with self.subTest(surface=surface):
+                self.mcp_out["isError"] = is_error
+                self.assert_surface_problem(surface, _surface_problems(
+                    rc, self.needle, self.mcp_out, self.needle, expect_ok=False))
+
+    def test_surface_problems_detect_forbidden_on_either_surface(self):
+        for surface in ("CLI", "MCP"):
+            with self.subTest(surface=surface):
+                cli_text = self.needle + (" forbidden" if surface == "CLI" else "")
+                self.mcp_out["content"][0]["text"] = self.needle + (" forbidden" if surface == "MCP" else "")
+                self.assertTrue(_surface_problems(
+                    0, cli_text, self.mcp_out, self.needle, forbidden=("forbidden",)))
+
+    def test_surface_problems_accept_success(self):
+        self.assertEqual(_surface_problems(0, self.needle, self.mcp_out, self.needle), [])
+
+    def test_surface_problems_accept_expected_error(self):
+        self.mcp_out["isError"] = True
+        self.assertEqual(_surface_problems(
+            1, self.needle, self.mcp_out, self.needle, expect_ok=False), [])
+
+
 class MemoryDisclosureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -78,7 +143,7 @@ class MemoryDisclosureTests(unittest.TestCase):
         buf = io.StringIO()
         with patch("pbz.memory.engine_call", self._engine), patch("pbz.memory.desktop.require_port", lambda p: 1), \
                 patch("pbz.memory.checks.spend", lambda *a, **k: True), redirect_stdout(buf):
-            cli.main(["--workspace", self.ws.root, "--project", "Parity", "audit", "memory"])
+            rc = cli.main(["--workspace", self.ws.root, "--project", "Parity", "audit", "memory"])
 
             def fake_bounded(command, cwd=None, env=None, timeout=None, mid=0):
                 fake_bounded.calls.append(command)
@@ -92,9 +157,8 @@ class MemoryDisclosureTests(unittest.TestCase):
                 mcp_out = mcp.call_tool("audit", {"action": "memory", "workspace": self.ws.root,
                                                   "project": "Parity"}, self.ws.root, None)
         self.assertTrue(fake_bounded.calls)
-        combined = buf.getvalue() + mcp_out["content"][0]["text"]
-        self.assertFalse(_bands(combined))
-        self.assertIn("time_part", combined)
+        self.assertEqual(_surface_problems(
+            rc, buf.getvalue(), mcp_out, "time_part", forbidden=("size_band", "share_band")), [])
 
     def test_describe_reprojects_shape_index_on_all_four_paths(self):
         pol = policy.load(self.ws)
@@ -292,11 +356,10 @@ class MemoryDisclosureTests(unittest.TestCase):
                 mcp_out = mcp.call_tool("audit", {"action": "memory", "workspace": self.ws.root,
                                                   "project": "Parity"}, self.ws.root, None)
         self.assertTrue(fake_bounded.calls)
-        blob = buf.getvalue() + mcp_out["content"][0]["text"]
         self.assertNotEqual(rc, 0)
         self.assertTrue(mcp_out["isError"])
-        self.assertIn("ENGINE_UNAVAILABLE", blob)
-        self.assertNotIn(SENTINEL, blob)
+        self.assertEqual(_surface_problems(
+            rc, buf.getvalue(), mcp_out, "ENGINE_UNAVAILABLE", expect_ok=False, forbidden=(SENTINEL,)), [])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import zlib
 
 SKILL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SKILL))
+sys.path.insert(0, str(SKILL / "tests"))
 from pbz import consent, guard  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -47,6 +49,24 @@ def png(metadata=True, broken_pixels=False):
     return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',2,1,8,2,0,0,0))+
             (chunk(b'tEXt',b'CANARY_PNG_METADATA') if metadata else b'')+
             chunk(b'IDAT',b'bad-zlib' if broken_pixels else zlib.compress(b'\x00\x25\x32\x60\x25\x32\x60'))+chunk(b'IEND',b''))
+
+
+def _link_matrix_outcomes(hardlink_available, symlink_available):
+    hardlink_alias = "test_hardlink_alias_is_never_approved"
+    symlink_alias = "test_symlink_alias_is_never_approved"
+    request_swap = "test_request_handle_swap_is_refused_before_content"
+    hardlink_handle = "test_hardlink_handle_is_refused_before_content"
+    approved_swap = "test_approved_read_handle_swap_is_refused_before_content"
+    executed = ("executed", "")
+    hardlink = executed if hardlink_available else ("named-skip", "Hard links unavailable")
+    symlink = executed if symlink_available else ("named-skip", "Symlinks unavailable")
+    return (
+        (hardlink_alias, *hardlink),
+        (symlink_alias, *symlink),
+        (request_swap, *executed),
+        (hardlink_handle, *hardlink),
+        (approved_swap, *executed),
+    )
 
 
 class ConsentTests(unittest.TestCase):
@@ -249,6 +269,93 @@ class ConsentTests(unittest.TestCase):
         with self.assertRaises(PbzError) as e:consent.request(self.ws,str(private))
         self.assertEqual(e.exception.code,'PROTECTED_SOURCE')
 
+    def test_link_matrix_both_available_control(self):
+        self.assertEqual(_link_matrix_outcomes(True, True), (
+            ("test_hardlink_alias_is_never_approved", "executed", ""),
+            ("test_symlink_alias_is_never_approved", "executed", ""),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "executed", ""),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_symlink_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(True, False), (
+            ("test_hardlink_alias_is_never_approved", "executed", ""),
+            ("test_symlink_alias_is_never_approved", "named-skip", "Symlinks unavailable"),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "executed", ""),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_hardlink_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(False, True), (
+            ("test_hardlink_alias_is_never_approved", "named-skip", "Hard links unavailable"),
+            ("test_symlink_alias_is_never_approved", "executed", ""),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "named-skip", "Hard links unavailable"),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_both_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(False, False), (
+            ("test_hardlink_alias_is_never_approved", "named-skip", "Hard links unavailable"),
+            ("test_symlink_alias_is_never_approved", "named-skip", "Symlinks unavailable"),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "named-skip", "Hard links unavailable"),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+    def _assert_consent_child(self, checks):
+        script = """
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+test_file = Path(sys.argv[1])
+tests_dir = str(test_file.parent)
+check = unittest.TestCase()
+check.assertNotIn(tests_dir, sys.path)
+spec = importlib.util.spec_from_file_location("consent_child", test_file)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script + checks, str(Path(__file__).resolve())],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_consent_tests_dir_present_at_import(self):
+        self._assert_consent_child("""
+check.assertIn(tests_dir, sys.path, "Import must add the tests directory")
+""")
+
+    def test_canonical_private_alias_leaves_sys_path_unchanged(self):
+        self._assert_consent_child("""
+from types import ModuleType
+from unittest.mock import Mock, patch
+
+junction = ModuleType("_junction")
+junction.make_junction = Mock(side_effect=unittest.SkipTest("Synthetic junction unavailable"))
+case = module.ConsentTests("test_canonical_private_alias_cannot_receive_consent")
+try:
+    case.setUp()
+    with patch.dict(sys.modules, {"_junction": junction}), patch(
+        "os.symlink", side_effect=OSError("Synthetic symlink unavailable")
+    ):
+        before = sys.path.copy()
+        with check.assertRaisesRegex(unittest.SkipTest, "Synthetic junction unavailable"):
+            case.test_canonical_private_alias_cannot_receive_consent()
+        junction.make_junction.assert_called_once()
+        check.assertEqual(sys.path, before, "Junction fallback changed sys.path")
+finally:
+    case.doCleanups()
+""")
+
     def test_canonical_private_alias_cannot_receive_consent(self):
         real = self.private
         real.mkdir()
@@ -258,7 +365,6 @@ class ConsentTests(unittest.TestCase):
         try:
             os.symlink(real, alias, target_is_directory=True)
         except OSError:
-            sys.path.insert(0, str(SKILL / "tests"))
             from _junction import make_junction
             make_junction(self, str(alias), str(real))
         self.ws.private = str(alias)
@@ -272,15 +378,25 @@ class ConsentTests(unittest.TestCase):
             self.assertTrue(guard.global_denied(guard.norm(str(note))))
             self.assertFalse(guard.global_denied(guard.norm(str(self.root / "requirements.txt"))))
 
-    def test_symlink_and_hardlink_aliases_are_never_approved(self):
-        p=self.source();link=self.root/'alias.txt'
-        try:os.link(p,link)
-        except OSError:self.skipTest('Hard links unavailable')
-        with self.assertRaises(PbzError):consent.request(self.ws,str(link))
-        link.unlink()
-        try:link.symlink_to(p)
-        except OSError:return  # Windows may not grant symlink creation; hard-link branch still tested.
-        with self.assertRaises(PbzError):consent.request(self.ws,str(link))
+    def test_hardlink_alias_is_never_approved(self):
+        p = self.source()
+        link = self.root / 'alias.txt'
+        try:
+            os.link(p, link)
+        except OSError:
+            self.skipTest('Hard links unavailable')
+        with self.assertRaises(PbzError):
+            consent.request(self.ws, str(link))
+
+    def test_symlink_alias_is_never_approved(self):
+        p = self.source()
+        link = self.root / 'alias.txt'
+        try:
+            link.symlink_to(p)
+        except OSError:
+            self.skipTest('Symlinks unavailable')
+        with self.assertRaises(PbzError):
+            consent.request(self.ws, str(link))
 
     def test_bad_ids_purpose_and_network_path_refused(self):
         with self.assertRaises(PbzError) as e:consent.status(self.ws,'../key')
@@ -335,13 +451,8 @@ class ConsentTests(unittest.TestCase):
                     self._status_page(offset=bad)
                 self.assertEqual(raised.exception.code, 'BAD_REQUEST')
 
-    def test_swapped_handle_is_refused_before_content(self):
-        p = self.source(data=b'SYNTHETIC')
-        other = self.source('other.txt', b'CANARY_SWAPPED')
-        reads = []
-        closed = []
+    def _swap_open(self, p, other):
         real_open = os.open
-        real_fdopen = os.fdopen
 
         def _same_file(path) -> bool:
             try:
@@ -355,6 +466,13 @@ class ConsentTests(unittest.TestCase):
             if _same_file(path):
                 return real_open(str(other), flags)
             return real_open(path, flags, mode)
+
+        return swap
+
+    def _track_fdopen(self):
+        reads = []
+        closed = []
+        real_fdopen = os.fdopen
 
         def wrap_fdopen(fd, mode='r', *args, **kwargs):
             handle = real_fdopen(fd, mode, *args, **kwargs)
@@ -372,6 +490,14 @@ class ConsentTests(unittest.TestCase):
             handle.read = tracked
             handle.close = track_close
             return handle
+
+        return wrap_fdopen, reads, closed
+
+    def test_request_handle_swap_is_refused_before_content(self):
+        p = self.source(data=b'SYNTHETIC')
+        other = self.source('other.txt', b'CANARY_SWAPPED')
+        swap = self._swap_open(p, other)
+        wrap_fdopen, reads, closed = self._track_fdopen()
 
         # Positive control: wrapping fdopen observes a real content read.
         with patch('os.fdopen', wrap_fdopen):
@@ -394,22 +520,28 @@ class ConsentTests(unittest.TestCase):
         self.assertEqual(reads, [])
         self.assertTrue(closed)
         self.assertFalse(store.exists())
+
+    def test_hardlink_handle_is_refused_before_content(self):
+        other = self.source('other.txt', b'CANARY_SWAPPED')
         link = self.root / 'linked.txt'
         try:
             os.link(other, link)
         except OSError:
             self.skipTest('Hard links unavailable')
-        reads.clear()
-        closed.clear()
+        wrap_fdopen, reads, _ = self._track_fdopen()
         with patch('os.fdopen', wrap_fdopen):
             with self.assertRaises(PbzError) as raised:
                 consent.request(self.ws, str(link))
         self.assertEqual(raised.exception.code, 'UNSAFE_PATH')
         self.assertEqual(reads, [])
+
+    def test_approved_read_handle_swap_is_refused_before_content(self):
+        p = self.source(data=b'SYNTHETIC')
+        other = self.source('other.txt', b'CANARY_SWAPPED')
         approved = consent.request(self.ws, str(p))
         self.approve(approved)
-        reads.clear()
-        closed.clear()
+        swap = self._swap_open(p, other)
+        wrap_fdopen, reads, closed = self._track_fdopen()
         with patch('os.open', swap), patch('os.fdopen', wrap_fdopen):
             with self.assertRaises(PbzError) as raised:
                 consent.read(self.ws, approved['id'])

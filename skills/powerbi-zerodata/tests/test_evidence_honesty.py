@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,12 +39,202 @@ def _line(verb, stage, scope, summary, project="Canary", ts=TS, extra=None):
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _check_outcome(statuses):
+    if any(status in {"FAIL", "ERROR", "PROTOCOL_ERROR", "INVALID", "DIFF", "RELOAD_FAILED"}
+           or status.startswith("ERROR:") for status in statuses):
+        return "FAIL"
+    if any(status in {"BUDGET", "ENGINE_UNAVAILABLE", "DESKTOP_DIRTY", "DESKTOP_STATE_UNKNOWN"}
+           for status in statuses):
+        return "BLOCKED"
+    if not statuses or any(status not in {"PASS", "OK", "SAME", "RELOADED", "N/A"}
+                           for status in statuses):
+        return "INCOMPLETE"
+    return "PASS"
+
+
+def _check_batch_problems(active_text, results):
+    expected = Counter()
+    for row in results:
+        raw = row.get("status", "UNKNOWN")
+        status = evidence._verdict(raw)
+        summary = dict(id=row.get("id"), status=status, outcome=_check_outcome([status]),
+                       executed=raw not in ("BUDGET", "UNSUPPORTED"))
+        scope = "check:" + str(row.get("id", "?"))
+        expected["EXECUTED", "check", scope, json.dumps(summary, sort_keys=True)] += 1
+
+    observed = Counter()
+    problems = []
+    lines = active_text.removesuffix("\n").split("\n") if active_text else []
+    for number, line in enumerate(lines, 1):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            problems.append(f"line {number}: malformed JSON")
+            continue
+        if not isinstance(record, dict):
+            problems.append(f"line {number}: expected a record object")
+            continue
+        stage, verb, scope = (record.get(key) for key in ("stage", "verb", "scope"))
+        summary = record.get("summary")
+        if (not all(isinstance(value, str) for value in (stage, verb, scope))
+                or not isinstance(summary, dict)
+                or set(summary) != {"id", "status", "outcome", "executed"}):
+            problems.append(f"line {number}: unexpected scoped record shape")
+            continue
+        observed[stage, verb, scope, json.dumps(summary, sort_keys=True)] += 1
+
+    for label, difference in (("missing", expected - observed), ("unexpected", observed - expected)):
+        problems.extend(f"{label} {count} × {key[2]} {key[3]}" for key, count in difference.items())
+    return problems
+
+
+def _check_aggregate_problems(record, results):
+    if not isinstance(record, dict) or record.get("verb") != "check":
+        return ["aggregate verb must be check"]
+    if record.get("stage") != "EXECUTED" or record.get("scope", "check") != "check":
+        return ["aggregate stage or scope mismatch"]
+    summary = record.get("summary")
+    if not isinstance(summary, dict) or set(summary) != {"checks", "ids", "outcome", "executed"}:
+        return ["aggregate summary keys mismatch"]
+
+    statuses = [evidence._verdict(row.get("status", "UNKNOWN")) for row in results]
+    expected_ids = [row.get("id") for row in results[:50]]
+    checks, ids = summary["checks"], summary["ids"]
+    problems = []
+    if (not isinstance(checks, dict) or checks != dict(Counter(statuses))
+            or any(type(count) is not int for count in checks.values())):
+        problems.append("aggregate checks mismatch")
+    if (not isinstance(ids, list) or ids != expected_ids
+            or any(type(actual) is not type(expected) for actual, expected in zip(ids, expected_ids))):
+        problems.append("aggregate ids mismatch")
+    if summary["outcome"] != _check_outcome(statuses):
+        problems.append("aggregate outcome mismatch")
+    if summary["executed"] is not bool(results):
+        problems.append("aggregate executed mismatch")
+    return problems
+
+
+def _install_private_root(test_case, tmp_name):
+    private_root = os.path.join(tmp_name, "private")
+    key = "PBZ_PRIVATE_ROOT"
+    previous = os.environ.get(key)
+    os.environ[key] = private_root
+    if previous is None:
+        test_case.addCleanup(os.environ.pop, key, None)
+    else:
+        test_case.addCleanup(os.environ.__setitem__, key, previous)
+    return private_root
+
+
+class PrivateRootInstallTests(unittest.TestCase):
+    def test_private_root_install_restores_preset_value(self):
+        key = "PBZ_PRIVATE_ROOT"
+        preset = "synthetic-preset-private-root"
+        fixture = unittest.TestCase()
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(os.environ, {key: preset}):
+            private_root = _install_private_root(fixture, tmp_name)
+            fixture.doCleanups()
+            self.assertEqual(private_root, os.path.join(tmp_name, "private"))
+            self.assertEqual(os.environ.get(key), preset)
+
+    def test_private_root_install_unset_control(self):
+        key = "PBZ_PRIVATE_ROOT"
+        fixture = unittest.TestCase()
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(os.environ):
+            os.environ.pop(key, None)
+            private_root = _install_private_root(fixture, tmp_name)
+            self.assertEqual(os.environ.get(key), private_root)
+            fixture.doCleanups()
+            self.assertNotIn(key, os.environ)
+
+
+class CheckBatchProblemsTests(unittest.TestCase):
+    def setUp(self):
+        self.results = [
+            {"id": "a", "status": "PASS"},
+            {"id": "b", "status": "PASS"},
+            {"id": "c", "status": "FAIL"},
+        ]
+        self.lines = [self._scoped_line("a", "PASS"), self._scoped_line("b", "PASS"),
+                      self._scoped_line("c", "FAIL")]
+
+    def _scoped_line(self, check_id, status):
+        return _line("check", "EXECUTED", f"check:{check_id}",
+                     dict(id=check_id, status=status, outcome=status, executed=True))
+
+    def _batch_problems(self, lines):
+        return _check_batch_problems("\n".join(lines) + "\n", self.results)
+
+    def _aggregate(self, checks, ids, outcome, executed=True):
+        return json.loads(_line("check", "EXECUTED", "check",
+                                dict(checks=checks, ids=ids, outcome=outcome, executed=executed)))
+
+    def test_missing_c(self):
+        self.assertTrue(self._batch_problems(self.lines[:2]), "missing scoped check c")
+
+    def test_duplicate_scoped_record(self):
+        self.assertTrue(self._batch_problems(self.lines + self.lines[:1]), "duplicate scoped record")
+
+    def test_extra_scoped_record(self):
+        lines = self.lines + [self._scoped_line("d", "PASS")]
+        self.assertTrue(self._batch_problems(lines), "extra scoped record")
+
+    def test_mismatched_scoped_summary(self):
+        lines = self.lines[:2] + [self._scoped_line("c", "PASS")]
+        self.assertTrue(self._batch_problems(lines), "mismatched scoped summary")
+
+    def test_malformed_scoped_line(self):
+        lines = [*self.lines[:2], self.lines[2][:-1]]
+        self.assertTrue(self._batch_problems(lines), "malformed scoped line")
+
+    def test_incomplete_scoped_summary(self):
+        line = _line("check", "EXECUTED", "check:c", dict(id="c", status="FAIL", outcome="FAIL"))
+        self.assertTrue(self._batch_problems(self.lines[:2] + [line]), "incomplete scoped summary")
+
+    def test_incorrect_aggregate_pass(self):
+        record = self._aggregate({"PASS": 2, "FAIL": 1}, ["a", "b", "c"], "PASS")
+        self.assertTrue(_check_aggregate_problems(record, self.results),
+                        "incorrect aggregate PASS with a failing result")
+
+    def test_incorrect_aggregate_fail(self):
+        record = self._aggregate({"PASS": 2}, ["a", "b"], "FAIL")
+        self.assertTrue(_check_aggregate_problems(record, self.results[:2]),
+                        "incorrect aggregate FAIL with PASS-only results")
+
+    def test_complete_scoped_batch(self):
+        self.assertEqual(self._batch_problems(self.lines), [], "complete scoped batch")
+
+    def test_aggregate_pass_only(self):
+        record = self._aggregate({"PASS": 2}, ["a", "b"], "PASS")
+        self.assertEqual(_check_aggregate_problems(record, self.results[:2]), [],
+                         "PASS-only aggregate should be PASS")
+
+    def test_aggregate_fail_present(self):
+        record = self._aggregate({"PASS": 2, "FAIL": 1}, ["a", "b", "c"], "FAIL")
+        self.assertEqual(_check_aggregate_problems(record, self.results), [],
+                         "aggregate with a failing result should be FAIL")
+
+    def test_aggregate_budget(self):
+        record = self._aggregate({"BUDGET": 1}, ["a"], "BLOCKED")
+        self.assertEqual(_check_aggregate_problems(record, [{"id": "a", "status": "BUDGET"}]), [],
+                         "BUDGET aggregate should be BLOCKED")
+
+    def test_aggregate_unknown(self):
+        record = self._aggregate({"UNKNOWN": 1}, ["a"], "INCOMPLETE")
+        self.assertEqual(_check_aggregate_problems(record, [{"id": "a", "status": "UNKNOWN"}]), [],
+                         "UNKNOWN aggregate should be INCOMPLETE")
+
+    def test_aggregate_empty(self):
+        record = self._aggregate({}, [], "INCOMPLETE", executed=False)
+        self.assertEqual(_check_aggregate_problems(record, []), [],
+                         "empty aggregate should be INCOMPLETE with executed False")
+
+
 class EvidenceHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        _install_private_root(self, self.tmp.name)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8").close()
@@ -790,8 +981,23 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(open(segment, "rb").read(), before)
         active = open(path, encoding="utf-8").read()
         self.assertIn('"verb": "check"', active)
+        self.assertEqual(_check_batch_problems(active, primary["results"]), [])
         self.assertLess(len(active.encode("utf-8")), evidence.LOG_CAP)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
+
+        stage, summary = evidence.summarize("check", None, primary)
+        aggregate = {"stage": stage, "verb": "check", "scope": "check", "summary": summary}
+        self.assertEqual(_check_aggregate_problems(aggregate, primary["results"]), [])
+
+        executed = next(stage for stage in self._review()["evidence"] if stage["stage"] == "EXECUTED")
+        self.assertCountEqual(
+            [(item["scope"], item["verb"], item["status"], item["summary"]) for item in executed["items"]],
+            [(f"check:{check_id}", "check", "CURRENT",
+              dict(id=check_id, status=status, outcome=status, executed=True))
+             for check_id, status in (("a", "PASS"), ("b", "PASS"), ("c", "FAIL"))],
+        )
+        self.assertEqual(executed["summary"],
+                         {"scopes": 3, "current_scopes": 3, "outcomes": {"PASS": 2, "FAIL": 1}})
 
     def test_skipped_lines_still_accept(self):
         self._write_log("[]\n" + _line("validate", "PARSED", "validate",
@@ -3048,8 +3254,7 @@ class BoundRefreshTests(unittest.TestCase):
         from test_mirror_writers_root import _tiny
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        _install_private_root(self, self.tmp.name)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         _tiny(self.root)
