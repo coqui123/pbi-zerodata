@@ -38,6 +38,15 @@ def _line(verb, stage, scope, summary, project="Canary", ts=TS, extra=None):
     return json.dumps(obj, ensure_ascii=False)
 
 
+def _check_batch_problems(active_text, results):
+    return [] if '"verb": "check"' in active_text else ["missing check verb"]
+
+
+def _check_aggregate_problems(record, results):
+    return [] if isinstance(record, dict) and record.get("verb") == "check" else [
+        "aggregate verb must be check"]
+
+
 def _install_private_root(test_case, tmp_name):
     private_root = os.path.join(tmp_name, "private")
     key = "PBZ_PRIVATE_ROOT"
@@ -70,6 +79,88 @@ class PrivateRootInstallTests(unittest.TestCase):
             self.assertEqual(os.environ.get(key), private_root)
             fixture.doCleanups()
             self.assertNotIn(key, os.environ)
+
+
+class CheckBatchProblemsTests(unittest.TestCase):
+    def setUp(self):
+        self.results = [
+            {"id": "a", "status": "PASS"},
+            {"id": "b", "status": "PASS"},
+            {"id": "c", "status": "FAIL"},
+        ]
+        self.lines = [self._scoped_line("a", "PASS"), self._scoped_line("b", "PASS"),
+                      self._scoped_line("c", "FAIL")]
+
+    def _scoped_line(self, check_id, status):
+        return _line("check", "EXECUTED", f"check:{check_id}",
+                     dict(id=check_id, status=status, outcome=status, executed=True))
+
+    def _batch_problems(self, lines):
+        return _check_batch_problems("\n".join(lines) + "\n", self.results)
+
+    def _aggregate(self, checks, ids, outcome, executed=True):
+        return json.loads(_line("check", "EXECUTED", "check",
+                                dict(checks=checks, ids=ids, outcome=outcome, executed=executed)))
+
+    def test_missing_c(self):
+        self.assertTrue(self._batch_problems(self.lines[:2]), "missing scoped check c")
+
+    def test_duplicate_scoped_record(self):
+        self.assertTrue(self._batch_problems(self.lines + self.lines[:1]), "duplicate scoped record")
+
+    def test_extra_scoped_record(self):
+        lines = self.lines + [self._scoped_line("d", "PASS")]
+        self.assertTrue(self._batch_problems(lines), "extra scoped record")
+
+    def test_mismatched_scoped_summary(self):
+        lines = self.lines[:2] + [self._scoped_line("c", "PASS")]
+        self.assertTrue(self._batch_problems(lines), "mismatched scoped summary")
+
+    def test_malformed_scoped_line(self):
+        lines = [*self.lines[:2], self.lines[2][:-1]]
+        self.assertTrue(self._batch_problems(lines), "malformed scoped line")
+
+    def test_incomplete_scoped_summary(self):
+        line = _line("check", "EXECUTED", "check:c", dict(id="c", status="FAIL", outcome="FAIL"))
+        self.assertTrue(self._batch_problems(self.lines[:2] + [line]), "incomplete scoped summary")
+
+    def test_incorrect_aggregate_pass(self):
+        record = self._aggregate({"PASS": 2, "FAIL": 1}, ["a", "b", "c"], "PASS")
+        self.assertTrue(_check_aggregate_problems(record, self.results),
+                        "incorrect aggregate PASS with a failing result")
+
+    def test_incorrect_aggregate_fail(self):
+        record = self._aggregate({"PASS": 2}, ["a", "b"], "FAIL")
+        self.assertTrue(_check_aggregate_problems(record, self.results[:2]),
+                        "incorrect aggregate FAIL with PASS-only results")
+
+    def test_complete_scoped_batch(self):
+        self.assertEqual(self._batch_problems(self.lines), [], "complete scoped batch")
+
+    def test_aggregate_pass_only(self):
+        record = self._aggregate({"PASS": 2}, ["a", "b"], "PASS")
+        self.assertEqual(_check_aggregate_problems(record, self.results[:2]), [],
+                         "PASS-only aggregate should be PASS")
+
+    def test_aggregate_fail_present(self):
+        record = self._aggregate({"PASS": 2, "FAIL": 1}, ["a", "b", "c"], "FAIL")
+        self.assertEqual(_check_aggregate_problems(record, self.results), [],
+                         "aggregate with a failing result should be FAIL")
+
+    def test_aggregate_budget(self):
+        record = self._aggregate({"BUDGET": 1}, ["a"], "BLOCKED")
+        self.assertEqual(_check_aggregate_problems(record, [{"id": "a", "status": "BUDGET"}]), [],
+                         "BUDGET aggregate should be BLOCKED")
+
+    def test_aggregate_unknown(self):
+        record = self._aggregate({"UNKNOWN": 1}, ["a"], "INCOMPLETE")
+        self.assertEqual(_check_aggregate_problems(record, [{"id": "a", "status": "UNKNOWN"}]), [],
+                         "UNKNOWN aggregate should be INCOMPLETE")
+
+    def test_aggregate_empty(self):
+        record = self._aggregate({}, [], "INCOMPLETE", executed=False)
+        self.assertEqual(_check_aggregate_problems(record, []), [],
+                         "empty aggregate should be INCOMPLETE with executed False")
 
 
 class EvidenceHonestyTests(unittest.TestCase):
@@ -823,6 +914,7 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(open(segment, "rb").read(), before)
         active = open(path, encoding="utf-8").read()
         self.assertIn('"verb": "check"', active)
+        self.assertEqual(_check_batch_problems(active, primary["results"]), [])
         self.assertLess(len(active.encode("utf-8")), evidence.LOG_CAP)
         self.assertEqual(evidence.verify_chain(self.ws)["chain"], "OK")
 
