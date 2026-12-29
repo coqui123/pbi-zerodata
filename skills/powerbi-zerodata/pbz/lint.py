@@ -86,12 +86,36 @@ def run(model) -> list[dict]:
             return (token.kind == "ident" and token.value.upper() == "NOT"
                     and token.text in (token.text.upper(), token.text.lower()))
 
+        def word(i):
+            return sig[i].value.upper() if i >= 0 and sig[i].kind == "ident" else ""
+
+        def stacked_operator(i, after_return):
+            """Return True for an operator, False for a value, or None for the caller's fallback."""
+            previous = word(i - 1)
+            current = word(i)
+            if current not in ("NOT", "AND", "OR", "IN"):
+                return None
+            if i >= 2 and previous == current == "IN" and (
+                    after_return or sig[i - 2].text in ("=", "(", ",") or sig[i - 2].kind == "op"):
+                return True
+            if previous in ("NOT", "AND", "OR"):
+                # After the mixed-case value Not, a uniform infix word is an operator.
+                return (previous == "NOT" and not uniform_not(sig[i - 1])
+                        and current != "NOT"
+                        and sig[i].text in (sig[i].text.upper(), sig[i].text.lower()))
+            return None
+
+        def trailing_negated_return(i):
+            return (uniform_not(sig[i - 1])
+                    and (i + 1 == len(sig) or sig[i + 1].text in (")", "}", ",")))
+
         def bounded_returns(start, base_nest):
             depth = base_nest
             count = 0
             last_counted = -1
             for n in range(start, len(sig)):
                 t = sig[n]
+                stacked = stacked_operator(n - 1, n - 3 == last_counted or n - 3 in return_keywords)
                 if t.text in ("(", "{"):
                     depth += 1
                 elif t.text in (")", "}"):
@@ -103,7 +127,9 @@ def run(model) -> list[dict]:
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "VAR" and not (
                             n + 1 < len(sig) and sig[n + 1].kind == "bracket") and not (
-                            n > 0 and (sig[n - 1].kind in ("num", "str", "bracket", "table")
+                            n > 0 and stacked is not True
+                            and (stacked is False
+                                 or sig[n - 1].kind in ("num", "str", "bracket", "table")
                                        or sig[n - 1].text in (")", "}")
                                        or (sig[n - 1].kind == "ident" and (
                                            sig[n - 1].value.upper() not in
@@ -118,8 +144,10 @@ def run(model) -> list[dict]:
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
-                        and (n - 1) != last_counted and (
-                            sig[n - 1].kind in ("num", "str", "bracket", "table")
+                        and (n - 1) != last_counted and not trailing_negated_return(n) \
+                        and stacked is not True and (
+                            stacked is False
+                            or sig[n - 1].kind in ("num", "str", "bracket", "table")
                             or sig[n - 1].text in (")", "}")
                             or (sig[n - 1].kind == "ident"
                                 and (sig[n - 1].value.upper() not in
@@ -128,7 +156,8 @@ def run(model) -> list[dict]:
                                      or (n > 1 and (sig[n - 2].text in ("=", "(", ",") or sig[n - 2].kind == "op"
                                                     or (sig[n - 2].kind == "ident"
                                                         and sig[n - 2].value.upper() == "IN")))))) and not (
-                            n + 1 < len(sig) and sig[n + 1].kind == "bracket"
+                            stacked is not False
+                            and n + 1 < len(sig) and sig[n + 1].kind == "bracket"
                             and sig[n - 1].kind == "ident"
                             and sig[n - 1].value.upper() == "NOT"
                             and not (n > 1 and sig[n - 2].kind == "ident"
@@ -160,9 +189,10 @@ def run(model) -> list[dict]:
                 var_frames = [f for f in var_frames if f[0] <= nest]
             elif tok.kind == "ident" and tok.value.upper() == "VAR" and not (
                     j + 1 < len(sig) and sig[j + 1].kind == "bracket"):
-                sibling = (var_frames and var_frames[-1][0] == nest and var_frames[-1][1]
-                           and j > 0 and (j - 1) not in return_keywords
-                           and not (sig[j - 1].kind == "ident"
+                stacked = stacked_operator(j - 1, j - 3 in return_keywords)
+                sibling = (stacked is not True and var_frames
+                           and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0 and (j - 1) not in return_keywords
+                           and (stacked is False or not (sig[j - 1].kind == "ident"
                                     and (sig[j - 1].value.upper() in ("AND", "OR", "IN")
                                           and not ((j - 2) in return_keywords
                                                    or sig[j - 2].text == "=" or sig[j - 2].kind == "op"
@@ -185,7 +215,7 @@ def run(model) -> list[dict]:
                                                       or (var_assignment(j - 2)
                                                           and bounded_returns(j + 1, nest) <= len(
                                                               {f[2] for f in var_frames
-                                                               if f[0] == nest}))))))
+                                                               if f[0] == nest})))))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
                                 or sig[j - 1].text in (")", "}")))
                 var_frames.append([nest, False, var_frames[-1][2] if sibling else j])
@@ -195,24 +225,15 @@ def run(model) -> list[dict]:
                     and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0:
                 prev_tok = sig[j - 1]
                 prev2_tok = sig[j - 2] if j > 1 else None
-                # In can be the value of an assignment before the membership operator.
-                membership_after_in = (j > 2 and var_assignment(j - 3)
-                                       and prev_tok.kind == "ident" and prev_tok.value.upper() == "IN"
-                                       and prev2_tok.kind == "ident" and prev2_tok.value.upper() == "IN")
-                operator_prev = (prev_tok.kind == "ident"
-                                 and prev_tok.value.upper() in ("NOT", "AND", "OR", "IN")
-                                 and (j - 2) not in return_keywords
-                                 and not (prev2_tok is not None and (
-                                     prev2_tok.text in ("=", "(", ",")
-                                     or prev2_tok.kind == "op"
-                                     or (prev2_tok.kind == "ident"
-                                         and ((prev2_tok.value.upper() == "IN" and not membership_after_in)
-                                              or prev2_tok.value.upper() == "NOT"
-                                              or (prev2_tok.value.upper() in ("AND", "OR")
-                                                  and prev_tok.text != prev_tok.text.upper()
-                                                  and prev_tok.text != prev_tok.text.lower()))))))
+                stacked = stacked_operator(j - 1, j - 3 in return_keywords)
+                operator_prev = stacked if stacked is not None else (
+                    word(j - 1) in ("NOT", "AND", "OR", "IN")
+                    and j - 2 not in return_keywords
+                    and not (prev2_tok is not None and (
+                        prev2_tok.text in ("=", "(", ",") or prev2_tok.kind == "op"
+                        or word(j - 2) == "IN")))
                 negated_qualifier = False
-                if prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
+                if stacked is None and prev_tok.kind == "ident" and prev_tok.value.upper() == "NOT" \
                         and not (prev2_tok is not None and prev2_tok.kind == "ident"
                                  and prev2_tok.value.upper() == "IN") \
                         and j + 1 < len(sig):
@@ -234,8 +255,11 @@ def run(model) -> list[dict]:
                                 and sig[k].value.upper() in ("RETURN", "VAR") \
                                 and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
                                          and sig[k].value.upper() == "VAR"):
+                            stacked = stacked_operator(
+                                k - 1, k - 3 == last_counted or k - 3 in return_keywords)
                             if sig[k].value.upper() == "VAR":
-                                sibling_var = (k - 1) != last_counted and not (
+                                sibling_var = stacked is not True and (k - 1) != last_counted and (
+                                    stacked is False or not (
                                     sig[k - 1].kind == "ident"
                                     and (sig[k - 1].value.upper() in ("AND", "OR", "IN")
                                           and not ((k - 2) == last_counted or sig[k - 2].text == "=" or sig[k - 2].kind == "op"
@@ -254,7 +278,7 @@ def run(model) -> list[dict]:
                                                       or (sig[k - 2].kind == "op" and sig[k - 2].text != "="
                                                           and bounded_returns(k + 1, nest) <= groups)
                                                       or (var_assignment(k - 2)
-                                                          and bounded_returns(k + 1, nest) <= groups))))) and (
+                                                          and bounded_returns(k + 1, nest) <= groups)))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}"))
                                 if sibling_var and returns_after == 0 and groups == initial_groups:
@@ -265,7 +289,9 @@ def run(model) -> list[dict]:
                                 elif not sibling_var:
                                     groups += 1
                                 continue
-                            if (k - 1) != last_counted and not (
+                            if stacked is True or trailing_negated_return(k):
+                                continue
+                            if (k - 1) != last_counted and (stacked is False or (not (
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() == "RETURN"
                                     and k + 1 < len(sig) and sig[k + 1].kind == "bracket"
@@ -312,7 +338,7 @@ def run(model) -> list[dict]:
                                                   or any(tname.lower() == "return" and any(
                                                       c.name.lower() == sig[k + 1].value.lower()
                                                       for c in tbl.columns.values())
-                                                      for tname, tbl in model.tables.items()))))) and (
+                                                      for tname, tbl in model.tables.items()))))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")):
                                 returns_after += 1
@@ -320,7 +346,8 @@ def run(model) -> list[dict]:
                                 if returns_after >= groups:
                                     negated_qualifier = True
                                     break
-                if (j - 1) not in return_keywords and not operator_prev and not negated_qualifier and (
+                if ((j - 1) not in return_keywords and not operator_prev and not negated_qualifier
+                        and not trailing_negated_return(j)) and (
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
