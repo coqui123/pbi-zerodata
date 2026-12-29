@@ -301,6 +301,90 @@ class InteractionsStatic(unittest.TestCase):
         self.assertNotIn("Traceback", shown)
         self.assertNotIn("AttributeError", shown)
 
+    def test_behavioral_boundary_probe_present(self):
+        # T52-1 probe: behavioral boundary tests supplement source bans.
+        import inspect
+        source = inspect.getsource(InteractionsStatic)
+        own = inspect.getsource(InteractionsStatic.test_behavioral_boundary_probe_present)
+        source = source.replace(own, "", 1)
+        self.assertIn("test_interactions_never_touch_network_or_engine", source)
+        self.assertIn("test_static_evidence_does_not_satisfy_requirements", source)
+
+    def test_interactions_never_touch_network_or_engine(self):
+        # T52-1: fail-fast doubles on every network/engine entry point an
+        # indirection would need; representative paths still evaluate.
+        import http.client
+        import socket
+        import urllib.request
+        from unittest import mock
+        from pbz import checks, common
+        calls = []
+
+        def forbidden(name):
+            def double(*args, **kwargs):
+                calls.append(name)
+                raise AssertionError(f"prohibited entry point called: {name}")
+            return double
+
+        self._visual({"visual": {"visualType": "card", "visualContainerObjects": {
+            "visualHeader": [{"properties": {"showTooltipButton": _lit("true")}}],
+            "visualHeaderTooltip": [{"properties": {"text": _lit("hint")}}],
+        }}})
+        hover = {"version": 1, "cases": [{"id": "h", "action": "hover", "page": "p1", "visual": "v1"}]}
+        back = {"version": 1, "cases": [{"id": "b", "action": "back", "page": "p1", "visual": "v1"}]}
+        with mock.patch.object(socket, "socket", forbidden("socket.socket")), \
+                mock.patch.object(urllib.request, "urlopen", forbidden("urllib.request.urlopen")), \
+                mock.patch.object(http.client, "HTTPConnection", forbidden("http.client.HTTPConnection")), \
+                mock.patch.object(common, "engine_call", forbidden("pbz.common.engine_call")), \
+                mock.patch.object(checks, "engine_call", forbidden("pbz.checks.engine_call")):
+            self.assertEqual(interactiontest.run(self.ws, self.project, hover)["results"][0]["status"], "MATCH")
+            self.assertIn(interactiontest.run(self.ws, self.project, back)["results"][0]["status"],
+                          interactiontest.RESULTS)
+        self.assertEqual(calls, [])
+
+    def test_static_evidence_does_not_satisfy_requirements(self):
+        # T52-1 differential: verify stays INCOMPLETE with static evidence
+        # recorded, exactly as without it.
+        from unittest import mock
+        from pbz import requirements
+        # Sync mirror and real so verify binding passes: copy the setUp
+        # page/visual into the real report and register both in the
+        # manifest with identical digests.
+        import hashlib
+        import shutil
+        manifest = mirror.load_manifest(self.ws, self.project)
+        for rel in ("Parity.Report/definition/pages/p1/page.json",
+                    "Parity.Report/definition/pages/p1/visuals/v1/visual.json"):
+            src = os.path.join(self.ws.mirror, *rel.split("/"))
+            dst = os.path.join(self.ws.root, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+            with open(src, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            manifest["files"][rel] = {"real": digest, "mirror": digest}
+        mirror.save_manifest(self.ws, self.project, manifest)
+        task = {"id": "R1", "description": "synthetic requirement",
+                "source": {"file": "Tasks.xlsx", "sheet": "Tasks", "cells": ["A1"]},
+                "checks": [{"id": "c1", "kind": "compiles", "expr": "1"}]}
+        requirements.import_spec(self.ws, self.project, {"tasks": [task]})
+
+        def failing(_ws, _project, _spec):
+            return {"results": [{"id": "c1", "status": "FAIL"}]}
+
+        with mock.patch("pbz.checks.run_checks", failing):
+            before = requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(before["result"], "INCOMPLETE")
+        back = {"version": 1, "cases": [{"id": "b", "action": "back", "page": "p1", "visual": "v1"}]}
+        out = interactiontest.run(self.ws, self.project, back)
+        evidence.record(self.ws, self.project, "interactions", None, out)
+        coverage = evidence.review(
+            self.ws, self.project, current_spec_digest=out["spec_digest"])["coverage"]
+        self.assertTrue(coverage["static_contract"])
+        with mock.patch("pbz.checks.run_checks", failing):
+            after = requirements.verify(self.ws, self.project, "R1")
+        self.assertEqual(after["result"], "INCOMPLETE")
+        self.assertEqual(after["results"], before["results"])
+
     def test_requirements_verify_ignores_static_contract(self):
         import inspect
         from pbz import requirements

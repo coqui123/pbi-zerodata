@@ -22,6 +22,28 @@ _BOOM = textwrap.dedent("""\
             raise AttributeError("windll sabotaged")
     """)
 
+_WINDLL_GUARD = textwrap.dedent("""\
+    import ctypes
+    prohibited_reads = []
+    for _prohibited in {"windll", "oledll", "pydll", "cdll"}:
+        if _prohibited in vars(ctypes):
+            delattr(ctypes, _prohibited)
+    def _record_prohibited(name):
+        if name in {"windll", "oledll", "pydll", "cdll"}:
+            prohibited_reads.append(name)
+        raise AttributeError(name)
+    ctypes.__getattr__ = _record_prohibited
+    """)
+
+_WINDLL_DOUBLE = textwrap.dedent("""\
+    import ctypes
+    windll_calls = []
+    def _windll_double(*args, **kwargs):
+        windll_calls.append(args)
+        raise RuntimeError("WinDLL sabotaged")
+    ctypes.WinDLL = _windll_double
+    """)
+
 _WIN32_DPAPI = textwrap.dedent("""\
     import ctypes
     import ctypes.wintypes as wt
@@ -105,13 +127,21 @@ class DpapiSeamTests(unittest.TestCase):
             cwd=SKILL, env=env, capture_output=True, text=True, timeout=120)
 
     def test_import_does_not_bind_windll(self):
-        child = self._child(_BOOM + textwrap.dedent('''
+        child = self._child(_BOOM + _WINDLL_DOUBLE + textwrap.dedent('''
             import ctypes
             boom = _Boom()
             ctypes.windll = boom
             import pbz.dpapi
-            if not (not boom.accesses):
-                raise SystemExit("check failed: " + repr(boom.accesses))
+            if boom.accesses or windll_calls:
+                raise SystemExit("check failed: " + repr((boom.accesses, windll_calls)))
+            print("import ok")
+        '''), {})
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn('import ok', child.stdout)
+        child = self._child(_WINDLL_GUARD + _WINDLL_DOUBLE + textwrap.dedent('''
+            import pbz.dpapi
+            if prohibited_reads or windll_calls:
+                raise SystemExit("check failed: " + repr((prohibited_reads, windll_calls)))
             print("import ok")
         '''), {})
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -219,9 +249,10 @@ class DpapiSeamTests(unittest.TestCase):
 
     def test_fake_provider_covers_key_and_file_call_sites(self):
         with tempfile.TemporaryDirectory() as tmp:
-            child = self._child(_BOOM + textwrap.dedent('''
+            child = self._child(_BOOM + _WINDLL_DOUBLE + textwrap.dedent('''
                 import ctypes
-                ctypes.windll = _Boom()
+                boom = _Boom()
+                ctypes.windll = boom
                 import os, sys
                 from pbz import dpapi
                 private = os.path.join(sys.argv[1], "private")
@@ -233,6 +264,27 @@ class DpapiSeamTests(unittest.TestCase):
                 dpapi.write_protected(path, b"payload")
                 if not (dpapi.read_protected(path) == b"payload"):
                     raise SystemExit("check failed")
+                if boom.accesses or windll_calls:
+                    raise SystemExit("check failed: " + repr((boom.accesses, windll_calls)))
+                print("callsites ok")
+            '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn('callsites ok', child.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self._child(_WINDLL_GUARD + _WINDLL_DOUBLE + textwrap.dedent('''
+                import os, sys
+                from pbz import dpapi
+                private = os.path.join(sys.argv[1], "private")
+                key1 = dpapi.load_key(private)
+                key2 = dpapi.load_key(private)
+                if not (key1 == key2 and len(key1) == 32):
+                    raise SystemExit("check failed")
+                path = os.path.join(sys.argv[1], "blob.bin")
+                dpapi.write_protected(path, b"payload")
+                if not (dpapi.read_protected(path) == b"payload"):
+                    raise SystemExit("check failed")
+                if prohibited_reads or windll_calls:
+                    raise SystemExit("check failed: " + repr((prohibited_reads, windll_calls)))
                 print("callsites ok")
             '''), {'PBZ_FAKE_DPAPI': '1', 'PBZ_TEST_HARNESS': '1'}, tmp)
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -394,11 +446,39 @@ class DpapiSeamTests(unittest.TestCase):
         # module's child scripts and snippet constants.
         self.assertEqual(_duplicate_definitions(_child_code_strings()), {})
 
+    def test_native_binding_tripwire_passes_present(self):
+        # T56-3 probe: passes A-F with shared guard/double constants.
+        with open(os.path.abspath(__file__), encoding='utf-8') as handle:
+            source = handle.read()
+        # Exclude this probe's own source so needles cannot self-match.
+        start = source.index('de' + 'f test_native_binding_tripwire_passes_present')
+        end = source.index('\n    de' + 'f test_import_pbz_cli_succeeds', start)
+        source = source[:start] + source[end:]
+        self.assertIn('_WINDLL_GUARD =', source)
+        self.assertIn('_WINDLL_DOUBLE =', source)
+        self.assertIn('{"windll", "oledll", "pydll", "cdll"}', source)
+        # Exactly the three attribute-access and three bare-read passes.
+        self.assertEqual(source.count('if boom.accesses or windll_calls'), 3)
+        self.assertEqual(source.count('if prohibited_reads or windll_calls'), 3)
+
     def test_import_pbz_cli_succeeds(self):
-        child = self._child('''
+        child = self._child(_BOOM + _WINDLL_DOUBLE + textwrap.dedent('''
+            import ctypes
+            boom = _Boom()
+            ctypes.windll = boom
             import pbz.cli
+            if boom.accesses or windll_calls:
+                raise SystemExit("check failed: " + repr((boom.accesses, windll_calls)))
             print("cli ok")
-        ''', {})
+        '''), {})
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn('cli ok', child.stdout)
+        child = self._child(_WINDLL_GUARD + _WINDLL_DOUBLE + textwrap.dedent('''
+            import pbz.cli
+            if prohibited_reads or windll_calls:
+                raise SystemExit("check failed: " + repr((prohibited_reads, windll_calls)))
+            print("cli ok")
+        '''), {})
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertIn('cli ok', child.stdout)
 

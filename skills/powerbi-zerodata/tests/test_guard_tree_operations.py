@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,11 @@ from unittest import mock
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 from pbz import guard  # noqa: E402
+
+
+def _has_drive_letter(root):
+    """True only for a drive-letter root; UNC and POSIX roots are False."""
+    return re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(root)[0] or "") is not None
 
 
 class GuardTreeOperations(unittest.TestCase):
@@ -34,6 +41,10 @@ class GuardTreeOperations(unittest.TestCase):
             guard._POL.clear()
         return guard.check_shell(cmd, self.root if cwd is None else cwd)
 
+    def _require_drive_letter(self):
+        if not _has_drive_letter(self.root):
+            self.skipTest("requires a Windows drive-letter workspace root")
+
     def test_recursive_pbz_copy_and_root_delete_denied(self):
         self.assertEqual(self._shell("Copy-Item -Recurse .pbz ..\\backup"), "policy")
         self.assertEqual(self._shell("Copy-Item . ..\\backup -Recurse"), "policy")
@@ -43,8 +54,12 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Remove-Item -Recurse .\\*"), "policy")
         self.assertEqual(self._shell("rm -rf ."), "policy")
         self.assertEqual(self._shell("rm -fr ."), "policy")
-        self.assertEqual(self._shell("Remove-Item C:\\ -Recurse"), "policy")
-        self.assertEqual(self._shell("Remove-Item C:\\* -Recurse"), "policy")
+
+    def test_drive_root_delete_denied(self):
+        self._require_drive_letter()
+        drive = ntpath.splitdrive(self.root)[0][0].upper()
+        self.assertEqual(self._shell(f"Remove-Item {drive}:\\ -Recurse"), "policy")
+        self.assertEqual(self._shell(f"Remove-Item {drive}:\\* -Recurse"), "policy")
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("Remove-Item -Recurse /", child), "policy")
@@ -68,6 +83,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item pbz-workspace\\node_modules\\pkg"))
 
     def test_msys_drive_root_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         drive = os.path.splitdrive(self.root)[0][0].lower()
@@ -80,12 +96,12 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"rd -Recurse -Force /{top}", child), "policy")
         self.assertEqual(self._shell(f"del -Recurse /{top}", child), "policy")
         self.assertEqual(self._shell(f"move /{top} D:\\x", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/", child), "policy")
-        self.assertEqual(self._shell("del /s -x /c", child), "policy")
-        self.assertEqual(self._shell("rd /s -x /c"), "policy")
-        self.assertEqual(self._shell("rd /s -x /c/"), "policy")
-        self.assertEqual(self._shell("del /s -x /c"), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}", child), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}/", child), "policy")
+        self.assertEqual(self._shell(f"del /s -x /{drive}", child), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}"), "policy")
+        self.assertEqual(self._shell(f"rd /s -x /{drive}/"), "policy")
+        self.assertEqual(self._shell(f"del /s -x /{drive}"), "policy")
 
     def test_recursive_long_option_forms(self):
         child = os.path.join(self.root, "sub")
@@ -106,6 +122,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_wildcard_and_ancestor_patterns(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -184,6 +201,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Copy-Item -Recurse .`. D:\\out", child), "policy")
 
     def test_dotted_workspace_and_parent_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -193,6 +211,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse " + os.path.join(parent, "workspace-old.")))
 
     def test_home_and_environment_expansion(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -210,14 +229,14 @@ class GuardTreeOperations(unittest.TestCase):
             self.assertEqual(self._shell("rd /s /q %CD%"), "policy")
             self.assertEqual(self._shell("rd /s /q %CD%\\..", child), "policy")
             self.assertEqual(self._shell("Remove-Item -Recurse !CD!", child), "policy")
-        profile = os.path.expanduser("~")
+        ancestor = os.path.dirname(self.root)
         if os.name == "nt":
             import ctypes
             buf = ctypes.create_unicode_buffer(32768)
-            n = ctypes.windll.kernel32.GetShortPathNameW(profile, buf, len(buf))
+            n = ctypes.windll.kernel32.GetShortPathNameW(ancestor, buf, len(buf))
             if n > 0:
-                profile = buf.value
-        self.assertEqual(self._shell(f'rm -rf "{profile}"', child), "policy")
+                ancestor = buf.value
+        self.assertEqual(self._shell(f'rm -rf "{ancestor}"', child), "policy")
         self.assertEqual(self._shell("Remove-Item -Recurse sub\\pkg~1", child), "policy")
         self.assertEqual(self._shell("TMP=..; rm -rf $TMP", child), "policy")
         self.assertEqual(self._shell('export APPDATA=..; rm -rf "$APPDATA"', child), "policy")
@@ -246,6 +265,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Copy-Item -Recurse sub D:\\out", child))
 
     def test_recursive_flag_and_glob_delete_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("Copy-Item -Rec:$true .. D:\\out", child), "policy")
@@ -265,6 +285,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_wildcard_bracket_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -295,6 +316,8 @@ class GuardTreeOperations(unittest.TestCase):
     def test_existing_short_prefix_is_not_a_policy_name(self):
         """An 8.3 profile directory (`RUNNER~1`) is not `.pbz`. A missing `pkg~1` still is refused."""
         import ctypes
+        if not hasattr(ctypes, "windll"):
+            self.skipTest("requires Windows ctypes.windll for 8.3 short names")
         parent = tempfile.mkdtemp(prefix="longname_workspace_")
         self.addCleanup(lambda: __import__("shutil").rmtree(parent, ignore_errors=True))
         buf = ctypes.create_unicode_buffer(32768)
@@ -335,6 +358,80 @@ class GuardTreeOperations(unittest.TestCase):
             [call[0] for call in calls.mock_calls],
             ["reset", "check_shell"] * 3,
         )
+
+
+class WindowsPrerequisiteProbeTests(unittest.TestCase):
+    """T28-1: Windows-only guard cases skip explicitly without a drive."""
+
+    GATED = (
+        "test_drive_root_delete_denied",
+        "test_msys_drive_root_forms",
+        "test_dotted_workspace_and_parent_forms",
+        "test_home_and_environment_expansion",
+        "test_recursive_flag_and_glob_delete_forms",
+        "test_wildcard_and_ancestor_patterns",
+        "test_wildcard_bracket_forms",
+    )
+
+    def test_drive_letter_predicate_is_platform_independent(self):
+        self.assertTrue(_has_drive_letter("C:\\ws"))
+        self.assertFalse(_has_drive_letter("\\\\server\\share\\ws"))
+        self.assertFalse(_has_drive_letter("/tmp/ws"))
+
+    def test_gated_methods_skip_without_drive_letter(self):
+        probe = GuardTreeOperations("test_subtree_remove_allowed")
+        probe.setUp()
+        self.addCleanup(probe.doCleanups)
+        if _has_drive_letter(probe.root):
+            for name in self.GATED:
+                self.assertTrue(hasattr(GuardTreeOperations, name), name)
+            return
+        for name in self.GATED:
+            case = GuardTreeOperations(name)
+            case.setUp()
+            try:
+                with self.assertRaises(unittest.SkipTest, msg=name):
+                    getattr(case, name)()
+            finally:
+                case.doCleanups()
+        # The short-prefix case gates on ctypes.windll alone, not on a
+        # drive letter: it skips only when windll is absent.
+        import ctypes
+        if not hasattr(ctypes, "windll"):
+            case = GuardTreeOperations("test_existing_short_prefix_is_not_a_policy_name")
+            case.setUp()
+            try:
+                with self.assertRaises(unittest.SkipTest):
+                    case.test_existing_short_prefix_is_not_a_policy_name()
+            finally:
+                case.doCleanups()
+
+    def test_host_independent_method_runs_without_drive(self):
+        case = GuardTreeOperations("test_recursive_pbz_copy_and_root_delete_denied")
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertEqual(result.skipped, [])
+
+
+class DriveLiteralProbeTests(unittest.TestCase):
+    """T28-2: drive literals derive from the workspace, not hardcoded."""
+
+    def test_no_hardcoded_drive_root_literals(self):
+        import ast
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            source = handle.read()
+        tree = ast.parse(source)
+        segments = [ast.get_source_segment(source, node)
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.ClassDef) and node.name in (
+                        "DriveLiteralProbeTests", "WindowsPrerequisiteProbeTests")]
+        for segment in segments:
+            source = source.replace(segment, "", 1)
+        banned = ("Remove-Item " + "C:", "rd /s -x " + "/c", "del /s -x " + "/c")
+        for literal in banned:
+            self.assertNotIn(literal, source)
+        self.assertNotIn("expand" + "user", source)
 
 
 if __name__ == "__main__":

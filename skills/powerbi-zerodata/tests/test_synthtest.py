@@ -74,6 +74,19 @@ def offline(fails: list) -> None:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
+    # T29-3 probe: every UNSAFE refusal snapshots stub calls before it
+    # and asserts the count unchanged immediately after it.
+    import inspect
+    lines = inspect.getsource(offline).splitlines()
+    for i, line in enumerate(lines):
+        if 'code="UNSAFE"' in line and line.strip().startswith("refused("):
+            before = "\n".join(lines[max(0, i - 2):i])
+            after = "\n".join(lines[i + 1:i + 3])
+            check("calls_before = len(stub.calls)" in before,
+                  f"UNSAFE refusal at offline line {i} has no prior call snapshot")
+            check("len(stub.calls) == calls_before" in after,
+                  f"UNSAFE refusal at offline line {i} has no immediate no-query check")
+
     tmp = tempfile.mkdtemp(prefix="pbzsynthtest-")
     os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
     root = os.path.join(tmp, "ws")
@@ -85,7 +98,9 @@ def offline(fails: list) -> None:
     stub = Stub()
     synthtest.QUERY = stub
 
+    calls_before = len(stub.calls)
     refused(synthtest.save, ws, project, "before-build", measures=["[Total Sales]"], code="UNSAFE")
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
     sroot = synth.synth_project(ws, project).ws.root  # a stand-in synthetic folder (no Desktop offline)
     os.makedirs(os.path.join(sroot, ".pbz"))
     with open(os.path.join(sroot, ".pbz", "policy.json"), "w", encoding="utf-8") as f:
@@ -237,10 +252,12 @@ def offline(fails: list) -> None:
     refused(synthtest.remove, ws, "positional", code="NOT_FOUND")
     refused(synthtest.run, ws, project, "nope", code="NOT_FOUND")
     os.remove(os.path.join(sroot, ".pbz", "policy.json"))
+    calls_before = len(stub.calls)
     refused(synthtest.run, ws, project, "sales", code="UNSAFE")
-    calls = len(stub.calls)
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
+    calls_before = len(stub.calls)
     refused(synthtest.save, ws, project, "again", measures=["[Total Sales]"], code="UNSAFE")
-    check(len(stub.calls) == calls, "a query ran although the synthetic folder is not marked")
+    check(len(stub.calls) == calls_before, "a query ran although the synthetic folder is not marked")
     check(len(stub.bound) == len(stub.calls) and stub.bound_to(ws, project, synthtest.MAX_ROWS),
           "a stubbed query got another workspace, project or row cap")
     synthtest.QUERY = synth.query
