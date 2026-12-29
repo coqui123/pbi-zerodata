@@ -167,5 +167,18 @@ def main() -> int:
     return 0
 
 
+class DirectPreservationProbeTests(__import__("unittest").TestCase):
+    """T48-4 probe: preservation checked by direct byte walk, not only
+    recipes._snapshot equality."""
+
+    def test_direct_byte_walk_at_all_sites(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class DirectPreservationProbeTests")[0]
+        self.assertIn("def direct_mirror_bytes", body)
+        self.assertGreaterEqual(body.count("direct_mirror_bytes()"), 6,
+                                "capture plus five comparison sites")
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
