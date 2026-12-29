@@ -799,5 +799,17 @@ class MonolithHygieneProbeTests(__import__("unittest").TestCase):
         self.assertTrue("TemporaryDirectory" in body, "workspace unmanaged")
 
 
+class ModelingContentProbeTests(__import__("unittest").TestCase):
+    """T46-2 probe: modeling edits assert stored content, not presence."""
+
+    def test_content_assertions_present(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        body = src.split("class ModelingContentProbeTests")[0]
+        self.assertIn("def stored_body", body)
+        self.assertIn('{"Segment": "Segment", "Order": "SortOrder", "Customer": "Name"}', body)
+        self.assertIn("amount * 1.2", body.split("stored_body")[1])
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
