@@ -892,5 +892,18 @@ class PreviewRegionFillTests(unittest.TestCase):
         self.assertNotIn('REGION_UNDERUSED', codes)
 
 
+class TemporaryOutputNameProbeTests(unittest.TestCase):
+    """T51-1 probe: symlink test ties temp name to the real svg name."""
+
+    def test_symlink_test_asserts_svg_name(self):
+        src = Path(__file__).resolve().read_text(encoding='utf-8')
+        body = src.split('def test_temporary_output_symlink_cannot_truncate_external_file')[1]
+        body = body.split('\n    def test_')[0]
+        self.assertIn("result=preview.run", body.replace(' ', ''),
+                      'symlink test discards the preview result')
+        self.assertIn("['svg']", body, 'symlink test never reads the svg record')
+        self.assertIn(".name", body, 'symlink test never compares the svg file name')
+
+
 if __name__ == '__main__':
     unittest.main()
