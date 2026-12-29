@@ -733,11 +733,48 @@ class LifecycleTests(CheckCase):
         cls.addClassCleanup(patcher.stop)
         cls.before = {rel: text for rel, text in mirror.mirror_texts(cls.ws, cls.project).items()}
         cls.original = {rel: open(os.path.join(cls.root, *rel.split("/")), "rb").read() for rel in cls.before}
+        cls.original_files = {}
+        for base, dirs, files in os.walk(cls.root):
+            if os.path.relpath(base, cls.root).split(os.sep)[0] == "pbz-workspace":
+                dirs[:] = []
+                continue
+            for name in files:
+                path = os.path.join(base, name)
+                rel = os.path.relpath(path, cls.root).replace(os.sep, "/")
+                if rel.split("/")[0] == "pbz-workspace":
+                    continue
+                with open(path, "rb") as handle:
+                    cls.original_files[rel] = handle.read()
+
+    def _snapshot_root(self, exclude_workspace=False):
+        """Every file under the root as {relative path: bytes}.
+
+        Immediate dry-run/conflict pairs use no exclusion: neither
+        operation legitimately writes anywhere under the root. The
+        final round-trip comparison excludes pbz-workspace/ only,
+        where restore points are legitimately recorded.
+        """
+        snapshot = {}
+        for base, dirs, files in os.walk(self.root):
+            rel_base = os.path.relpath(base, self.root)
+            if exclude_workspace and rel_base.split(os.sep)[0] == "pbz-workspace":
+                dirs[:] = []
+                continue
+            for name in files:
+                path = os.path.join(base, name)
+                rel = os.path.relpath(path, self.root).replace(os.sep, "/")
+                if exclude_workspace and rel.split("/")[0] == "pbz-workspace":
+                    continue
+                with open(path, "rb") as handle:
+                    snapshot[rel] = handle.read()
+        return snapshot
 
     def test_lifecycle_remove_push_cascade_restore_chain(self):
         ws, project, check = self.ws, self.project, self.check
+        root_before_dry = self._snapshot_root()
         dry = unused.remove(ws, project, dry_run=True)
         check(dry["result"] == "DRY_RUN" and mirror.mirror_texts(ws, project) == self.before, "dry run changed files")
+        check(self._snapshot_root() == root_before_dry, "dry run changed project files")
         rm = unused.remove(ws, project)
         gone = set(rm["removed"])
         check("measure [Sales Copy]" in gone, f"translated measure not removed: {rm['skipped']}")
@@ -771,8 +808,13 @@ class LifecycleTests(CheckCase):
         check("measure [Base Unused]" in casc.get("removed", []) and "column Sales[DueDateKey]" in casc.get("removed", []),
               f"cascade: {casc.get('removed')}")
         check_no_secrets(check, casc)
+        root_before_conflict = self._snapshot_root()
+        mirror_before_conflict = mirror.mirror_texts(ws, project)
         rs = unused.restore(ws, project, rm["restore_point"])
         check(rs["result"] == "CONFLICT", "restore must refuse while later edits sit on top of its files")
+        check(self._snapshot_root() == root_before_conflict, "conflict restore changed project files")
+        check(mirror.mirror_texts(ws, project) == mirror_before_conflict,
+              "conflict restore changed mirror contents")
         rs = unused.restore(ws, project, casc["restore_point"])
         check(rs["result"] == "RESTORED", f"restore: {rs}")
         rs = unused.restore(ws, project, rm["restore_point"])
@@ -781,6 +823,11 @@ class LifecycleTests(CheckCase):
         check(pushed["result"] == "PUSHED", f"push of the restore: {pushed.get('result')}")
         real = {rel: open(os.path.join(self.root, *rel.split("/")), "rb").read() for rel in self.before}
         check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
+        final_files = self._snapshot_root(exclude_workspace=True)
+        check(set(final_files) == set(self.original_files),
+              f"project file set changed after round trip: {sorted(set(final_files) ^ set(self.original_files))}")
+        check(all(final_files[rel] == self.original_files[rel] for rel in self.original_files),
+              "project files not byte-identical after round trip")
 
 
 
