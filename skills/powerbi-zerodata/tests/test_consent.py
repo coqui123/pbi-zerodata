@@ -7,6 +7,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -47,6 +48,28 @@ def png(metadata=True, broken_pixels=False):
     return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',2,1,8,2,0,0,0))+
             (chunk(b'tEXt',b'CANARY_PNG_METADATA') if metadata else b'')+
             chunk(b'IDAT',b'bad-zlib' if broken_pixels else zlib.compress(b'\x00\x25\x32\x60\x25\x32\x60'))+chunk(b'IEND',b''))
+
+
+def _link_matrix_outcomes(hardlink_available, symlink_available):
+    hardlink_alias = "test_hardlink_alias_is_never_approved"
+    symlink_alias = "test_symlink_alias_is_never_approved"
+    request_swap = "test_request_handle_swap_is_refused_before_content"
+    hardlink_handle = "test_hardlink_handle_is_refused_before_content"
+    approved_swap = "test_approved_read_handle_swap_is_refused_before_content"
+    executed = ("executed", "")
+    hardlink = executed if hardlink_available else ("named-skip", "Hard links unavailable")
+    symlink = executed if symlink_available else ("silent-return", "")
+    approved = executed
+    # The coupled composites skip before their later segments if hardlink creation fails.
+    if not hardlink_available:
+        symlink = approved = ("not-reached", "")
+    return (
+        (hardlink_alias, *hardlink),
+        (symlink_alias, *symlink),
+        (request_swap, *executed),
+        (hardlink_handle, *hardlink),
+        (approved_swap, *approved),
+    )
 
 
 class ConsentTests(unittest.TestCase):
@@ -248,6 +271,93 @@ class ConsentTests(unittest.TestCase):
         private=self.private/'anything.txt';private.write_text('FAKE',encoding='utf-8')
         with self.assertRaises(PbzError) as e:consent.request(self.ws,str(private))
         self.assertEqual(e.exception.code,'PROTECTED_SOURCE')
+
+    def test_link_matrix_both_available_control(self):
+        self.assertEqual(_link_matrix_outcomes(True, True), (
+            ("test_hardlink_alias_is_never_approved", "executed", ""),
+            ("test_symlink_alias_is_never_approved", "executed", ""),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "executed", ""),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_symlink_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(True, False), (
+            ("test_hardlink_alias_is_never_approved", "executed", ""),
+            ("test_symlink_alias_is_never_approved", "named-skip", "Symlinks unavailable"),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "executed", ""),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_hardlink_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(False, True), (
+            ("test_hardlink_alias_is_never_approved", "named-skip", "Hard links unavailable"),
+            ("test_symlink_alias_is_never_approved", "executed", ""),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "named-skip", "Hard links unavailable"),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+
+    def test_link_matrix_both_unavailable(self):
+        self.assertEqual(_link_matrix_outcomes(False, False), (
+            ("test_hardlink_alias_is_never_approved", "named-skip", "Hard links unavailable"),
+            ("test_symlink_alias_is_never_approved", "named-skip", "Symlinks unavailable"),
+            ("test_request_handle_swap_is_refused_before_content", "executed", ""),
+            ("test_hardlink_handle_is_refused_before_content", "named-skip", "Hard links unavailable"),
+            ("test_approved_read_handle_swap_is_refused_before_content", "executed", ""),
+        ))
+
+    def _assert_consent_child(self, checks):
+        script = """
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+test_file = Path(sys.argv[1])
+tests_dir = str(test_file.parent)
+check = unittest.TestCase()
+check.assertNotIn(tests_dir, sys.path)
+spec = importlib.util.spec_from_file_location("consent_child", test_file)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script + checks, str(Path(__file__).resolve())],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_consent_tests_dir_present_at_import(self):
+        self._assert_consent_child("""
+check.assertIn(tests_dir, sys.path, "Import must add the tests directory")
+""")
+
+    def test_canonical_private_alias_leaves_sys_path_unchanged(self):
+        self._assert_consent_child("""
+from types import ModuleType
+from unittest.mock import Mock, patch
+
+junction = ModuleType("_junction")
+junction.make_junction = Mock(side_effect=unittest.SkipTest("Synthetic junction unavailable"))
+case = module.ConsentTests("test_canonical_private_alias_cannot_receive_consent")
+try:
+    case.setUp()
+    with patch.dict(sys.modules, {"_junction": junction}), patch(
+        "os.symlink", side_effect=OSError("Synthetic symlink unavailable")
+    ):
+        before = sys.path.copy()
+        with check.assertRaisesRegex(unittest.SkipTest, "Synthetic junction unavailable"):
+            case.test_canonical_private_alias_cannot_receive_consent()
+        junction.make_junction.assert_called_once()
+        check.assertEqual(sys.path, before, "Junction fallback changed sys.path")
+finally:
+    case.doCleanups()
+""")
 
     def test_canonical_private_alias_cannot_receive_consent(self):
         real = self.private
