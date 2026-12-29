@@ -343,56 +343,7 @@ def tools_hygiene_witness(check) -> None:
     check("TemporaryDirectory" in src, "T44-1 witness: workspace unmanaged")
 
 
-def main() -> int:
-    tmp_obj = tempfile.TemporaryDirectory(prefix="pbztools-")
-    tmp = tmp_obj.name
-    root = os.path.join(tmp, "ws")
-    build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")  # keep test secrets out of the real store
-    project = ws.project()
-    fails, outputs = [], []
-
-    def check(cond, msg):
-        if not cond:
-            fails.append(msg)
-
-    tools_hygiene_witness(check)
-
-    def keep(obj):
-        outputs.append(json.dumps(obj, ensure_ascii=False))
-        return obj
-
-    res = mirror.pull(ws, project)
-    check(not res["lossy_files"], f"lossy files: {res['lossy_files']}")
-    blob = "\n".join(mirror.mirror_texts(ws, project).values())
-    for s in SECRETS:
-        check(s not in blob, f"secret visible in mirror (test setup): {s!r}")
-
-    # ---- similar
-    sim = keep(similar.run(ws, project))
-    ident = [set(g["measures"]) for g in sim["identical"]]
-    check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
-    check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]"} in sim["aliases"],
-          f"alias: {sim['aliases']}")
-    shape = next((g for g in sim["same_shape"] if {"[Hours 2025]", "[Hours 2026]"} <= set(g["measures"])), None)
-    check(shape is not None and any("literal differs" in d["slots"] for d in shape["differences"]),
-          f"same shape: {sim['same_shape']}")
-    near = next((p for p in sim["pairs"] if {p["a"], p["b"]} == {"[Avg Hours]", "[Average Hours]"}), None)
-    check(near is not None and near["class"] == "near_duplicate", f"near duplicate: {sim['pairs']}")
-    check(not any({p["a"], p["b"]} == {"[Total Hours]", "[Total Hours Copy]"} for p in sim["pairs"]),
-          "identical measures also listed as a fuzzy pair")
-    check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
-          "dependent pair listed")
-    check_calculate_wrap_alias(tmp, check)
-
-    # ---- pa: latency bands
-    check_pa_band_overflow(ws, project, tmp, check)
-
-    # ---- changes: nothing pending right after pull
-    ch = keep(changes.run(ws, project))
-    check(ch.get("result") == "NO_CHANGES", f"fresh pull not clean: {ch}")
-
+def apply_changes(ws, project):
     mdef = os.path.join(project.mirror_model, "definition")
     hours = os.path.join(mdef, "tables", "Hours.tmdl")
     edit(hours, "MAX(Hours[Hours]) RETURN x * 2", "MAX(Hours[Hours]) RETURN x * 3 + [Total Hours]")   # logic
@@ -410,101 +361,191 @@ def main() -> int:
           json.dumps({**{k: v for k, v in PAGE.items() if k != "filterConfig"}, "name": "p2", "displayName": "Detail"}, indent=2))
     edit(os.path.join(rdef, "pages", "pages.json"), '"p1"\n  ]', '"p1",\n    "p2"\n  ]')                 # added page
 
-    ch = keep(changes.run(ws, project, "last", "mirror"))
-    check(ch.get("result") == "CHANGED", f"changes result: {ch.get('result')}")
-    model = {(r["kind"], r["name"]): r for r in ch.get("model", [])}
-    report = ch.get("report", [])
 
-    def expr_class(kind, name):
-        r = model.get((kind, name), {})
-        return [e.get("class") for e in r.get("expressions", [])], r
-
-    cls, r = expr_class("measure", "Weird")
-    check(cls == ["logic"] and "[Total Hours]" in r["expressions"][0].get("refs_added", []) and
-          r["expressions"][0].get("literals_changed") == 1, f"logic change: {r}")
-    cls, r = expr_class("measure", "Hours 2025")
-    check(cls == ["literal_only"] and r["expressions"][0].get("literals_changed") == 1, f"literal-only change: {r}")
-    cls, r = expr_class("measure", "Total Hours Copy")
-    check(cls == ["format_only"], f"format-only change: {r}")
-    r = model.get(("measure", "Avg Hours"), {})
-    check({"prop": "formatString", "from": "0.0", "to": "0.00"} in r.get("props", []), f"property change: {r}")
-    r = model.get(("measure", "Odd Ratio 2"), {})
-    check(r.get("status") == "renamed" and r.get("renamed_from") == "Odd Ratio", f"rename: {r}")
-    cls, r = expr_class("partition", "Hours")
-    check(cls == ["logic"], f"M change: {r}")
-    tot = model.get(("measure", "Total Hours"))
-    check(tot is None, f"untouched measure reported: {tot}")
-    w = model.get(("measure", "Weird"), {})
-    check(not impact_problems(w), f"impact shape: {w}")
-    w2 = {"impact": {"visuals": 5}}
-    check(impact_problems(w2), "T44-12 witness: fabricated impact.visuals count must be flagged")
-    check(impact_problems({"impact": {"visuals": False}}),
-          "T44-12 witness: a boolean impact.visuals must be flagged")
-    check(any(x["kind"] == "visual" and x["id"] == "card1" and x["status"] == "moved" for x in report),
-          f"moved visual: {report}")
-    check(any(x["kind"] == "page" and x["id"] == "Detail" and x["status"] == "added" for x in report),
-          f"added page: {report}")
-    check(any(x["kind"] == "page order" and x["status"] == "modified" for x in report), f"page order: {report}")
-    r = model.get(("measure", "Hours 2025"), {})
-    check(r.get("impact", {}).get("visuals") == 1, f"impact of a measure on one visual: {r}")
-
-    # push, then the same changes appear between the pull and push snapshots
-    # report validator needs a Desktop-made report; covered in e2e
+def push_changes(ws, project, check):
     with patch.object(validate, "run_stage", return_value=[]):
         out = mirror.push(ws, project)
     check(out.get("result") == "PUSHED", f"push failed: {out}")
-    snaps = keep(changes.list_snapshots(ws, project))["snapshots"]
-    check([s["event"] for s in snaps][-2:] == ["pull", "push"], f"snapshots: {snaps}")
-    ch2 = keep(changes.run(ws, project, "previous", "last"))
-    check({(r["kind"], r["name"], r["status"]) for r in ch2.get("model", [])} ==
-          {(r["kind"], r["name"], r["status"]) for r in ch.get("model", [])}, "previous -> last differs from pending")
 
-    def normalized(records, drop=()):
-        return sorted(json.dumps({k: v for k, v in r.items() if k not in drop}, sort_keys=True, default=str)
-                      for r in records)
 
-    # changes.run attaches "impact" to model records only when the comparison target is
-    # the live mirror (b_name == "mirror" in pbz/changes.py), so ch carries it and ch2
-    # never does; that one field is excluded on model records. Every other field of
-    # every record, and every report record in full, must match exactly, with
-    # multiplicity preserved (sorted lists, not sets).
-    check(normalized(ch2.get("model", []), {"impact"}) == normalized(ch.get("model", []), {"impact"}),
-          "previous -> last model records differ from pending beyond impact")
-    check(normalized(ch2.get("report", [])) == normalized(ch.get("report", [])),
-          "previous -> last report records differ from pending")
-    check(keep(changes.run(ws, project))["result"] == "NO_CHANGES", "pending changes after push")
+class ToolsTests(unittest.TestCase):
+    def setUp(self):
+        tmp_dir = tempfile.TemporaryDirectory(prefix="pbztools-")
+        self.addCleanup(tmp_dir.cleanup)
+        self.tmp = tmp_dir.name
+        self.root = os.path.join(self.tmp, "ws")
+        build(self.root)
+        self.ws = common.Workspace(self.root)
+        self.ws.private = os.path.join(self.tmp, "private")  # keep test secrets out of the real store
+        self.project = self.ws.project()
+        self.fails = []
+        self.outputs = []
 
-    # ---- docs
-    for fmt in ("md", "html", "json"):
-        d = keep(docs.run(ws, project, fmt))
-        path = os.path.join(root, *d["file"].split("/"))
-        check(os.path.exists(path), f"docs {fmt} not written")
-        with open(path, encoding="utf-8") as handle:
+        tools_hygiene_witness(self.check)
+        res = mirror.pull(self.ws, self.project)
+        self.check(not res["lossy_files"], f"lossy files: {res['lossy_files']}")
+        blob = self._mirror_blob()
+        for s in SECRETS:
+            self.check(s not in blob, f"secret visible in mirror (test setup): {s!r}")
+
+    def check(self, cond, msg):
+        if not cond:
+            self.fails.append(msg)
+
+    def keep(self, obj):
+        self.outputs.append(json.dumps(obj, ensure_ascii=False))
+        return obj
+
+    def _mirror_blob(self):
+        return "\n".join(mirror.mirror_texts(self.ws, self.project).values())
+
+    def _assert_checks(self):
+        seen = "\n".join([*self.outputs, self._mirror_blob()])
+        for s in SECRETS:
+            self.check(s not in seen, f"SECRET LEAK: {s!r}")
+        self.assertFalse(self.fails, "\n".join(self.fails))
+
+    def test_similar(self):
+        ws, project = self.ws, self.project
+        check, keep = self.check, self.keep
+        sim = keep(similar.run(ws, project))
+        ident = [set(g["measures"]) for g in sim["identical"]]
+        check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
+        check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]"} in sim["aliases"],
+              f"alias: {sim['aliases']}")
+        shape = next((g for g in sim["same_shape"] if {"[Hours 2025]", "[Hours 2026]"} <= set(g["measures"])), None)
+        check(shape is not None and any("literal differs" in d["slots"] for d in shape["differences"]),
+              f"same shape: {sim['same_shape']}")
+        near = next((p for p in sim["pairs"] if {p["a"], p["b"]} == {"[Avg Hours]", "[Average Hours]"}), None)
+        check(near is not None and near["class"] == "near_duplicate", f"near duplicate: {sim['pairs']}")
+        check(not any({p["a"], p["b"]} == {"[Total Hours]", "[Total Hours Copy]"} for p in sim["pairs"]),
+              "identical measures also listed as a fuzzy pair")
+        check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
+              "dependent pair listed")
+        check_calculate_wrap_alias(self.tmp, check)
+        self._assert_checks()
+
+    def test_pa_bands(self):
+        check_pa_band_overflow(self.ws, self.project, self.tmp, self.check)
+        self._assert_checks()
+
+    def test_changes_lifecycle(self):
+        ws, project = self.ws, self.project
+        check, keep = self.check, self.keep
+
+        # Nothing pending right after pull
+        ch = keep(changes.run(ws, project))
+        check(ch.get("result") == "NO_CHANGES", f"fresh pull not clean: {ch}")
+
+        apply_changes(ws, project)
+
+        ch = keep(changes.run(ws, project, "last", "mirror"))
+        check(ch.get("result") == "CHANGED", f"changes result: {ch.get('result')}")
+        model = {(r["kind"], r["name"]): r for r in ch.get("model", [])}
+        report = ch.get("report", [])
+
+        def expr_class(kind, name):
+            r = model.get((kind, name), {})
+            return [e.get("class") for e in r.get("expressions", [])], r
+
+        cls, r = expr_class("measure", "Weird")
+        check(cls == ["logic"] and "[Total Hours]" in r["expressions"][0].get("refs_added", []) and
+              r["expressions"][0].get("literals_changed") == 1, f"logic change: {r}")
+        cls, r = expr_class("measure", "Hours 2025")
+        check(cls == ["literal_only"] and r["expressions"][0].get("literals_changed") == 1, f"literal-only change: {r}")
+        cls, r = expr_class("measure", "Total Hours Copy")
+        check(cls == ["format_only"], f"format-only change: {r}")
+        r = model.get(("measure", "Avg Hours"), {})
+        check({"prop": "formatString", "from": "0.0", "to": "0.00"} in r.get("props", []), f"property change: {r}")
+        r = model.get(("measure", "Odd Ratio 2"), {})
+        check(r.get("status") == "renamed" and r.get("renamed_from") == "Odd Ratio", f"rename: {r}")
+        cls, r = expr_class("partition", "Hours")
+        check(cls == ["logic"], f"M change: {r}")
+        tot = model.get(("measure", "Total Hours"))
+        check(tot is None, f"untouched measure reported: {tot}")
+        w = model.get(("measure", "Weird"), {})
+        check(not impact_problems(w), f"impact shape: {w}")
+        w2 = {"impact": {"visuals": 5}}
+        check(impact_problems(w2), "T44-12 witness: fabricated impact.visuals count must be flagged")
+        check(impact_problems({"impact": {"visuals": False}}),
+              "T44-12 witness: a boolean impact.visuals must be flagged")
+        check(any(x["kind"] == "visual" and x["id"] == "card1" and x["status"] == "moved" for x in report),
+              f"moved visual: {report}")
+        check(any(x["kind"] == "page" and x["id"] == "Detail" and x["status"] == "added" for x in report),
+              f"added page: {report}")
+        check(any(x["kind"] == "page order" and x["status"] == "modified" for x in report), f"page order: {report}")
+        r = model.get(("measure", "Hours 2025"), {})
+        check(r.get("impact", {}).get("visuals") == 1, f"impact of a measure on one visual: {r}")
+
+        # push, then the same changes appear between the pull and push snapshots
+        # report validator needs a Desktop-made report; covered in e2e
+        push_changes(ws, project, check)
+        snaps = keep(changes.list_snapshots(ws, project))["snapshots"]
+        check([s["event"] for s in snaps][-2:] == ["pull", "push"], f"snapshots: {snaps}")
+        ch2 = keep(changes.run(ws, project, "previous", "last"))
+        check({(r["kind"], r["name"], r["status"]) for r in ch2.get("model", [])} ==
+              {(r["kind"], r["name"], r["status"]) for r in ch.get("model", [])}, "previous -> last differs from pending")
+
+        def normalized(records, drop=()):
+            return sorted(json.dumps({k: v for k, v in r.items() if k not in drop}, sort_keys=True, default=str)
+                          for r in records)
+
+        # changes.run attaches "impact" to model records only when the comparison target is
+        # the live mirror (b_name == "mirror" in pbz/changes.py), so ch carries it and ch2
+        # never does; that one field is excluded on model records. Every other field of
+        # every record, and every report record in full, must match exactly, with
+        # multiplicity preserved (sorted lists, not sets).
+        check(normalized(ch2.get("model", []), {"impact"}) == normalized(ch.get("model", []), {"impact"}),
+              "previous -> last model records differ from pending beyond impact")
+        check(normalized(ch2.get("report", [])) == normalized(ch.get("report", [])),
+              "previous -> last report records differ from pending")
+        check(keep(changes.run(ws, project))["result"] == "NO_CHANGES", "pending changes after push")
+        self._assert_checks()
+
+    def _collect_docs(self):
+        ws, project = self.ws, self.project
+        check, keep = self.check, self.keep
+        root, outputs = self.root, self.outputs
+
+        # Include the edited mirror and push changelog in the generated docs.
+        apply_changes(ws, project)
+        push_changes(ws, project, check)
+
+        for fmt in ("md", "html", "json"):
+            d = keep(docs.run(ws, project, fmt))
+            path = os.path.join(root, *d["file"].split("/"))
+            check(os.path.exists(path), f"docs {fmt} not written")
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+            outputs.append(text)
+            check("«" not in text, f"token in docs without --dax ({fmt})")
+            check("Total Hours" in text and "Overview" in text, f"docs {fmt} missing names")
+            if fmt == "html":
+                check("<script" not in text.lower() and "http" not in text.replace("http-equiv", ""),
+                      "html docs has scripts or external links")
+            if fmt == "md":
+                check("erDiagram" in text and "OData.Feed" in text and "Kept" in text, "md docs missing ER diagram or M summary")
+        d = keep(docs.run(ws, project, "md", dax=True))
+        with open(os.path.join(root, *d["file"].split("/")), encoding="utf-8") as handle:
             text = handle.read()
         outputs.append(text)
-        check("«" not in text, f"token in docs without --dax ({fmt})")
-        check("Total Hours" in text and "Overview" in text, f"docs {fmt} missing names")
-        if fmt == "html":
-            check("<script" not in text.lower() and "http" not in text.replace("http-equiv", ""),
-                  "html docs has scripts or external links")
-        if fmt == "md":
-            check("erDiagram" in text and "OData.Feed" in text and "Kept" in text, "md docs missing ER diagram or M summary")
-    d = keep(docs.run(ws, project, "md", dax=True))
-    with open(os.path.join(root, *d["file"].split("/")), encoding="utf-8") as handle:
-        text = handle.read()
-    outputs.append(text)
-    check("SUM(Hours[Hours])" in text and "«" in text, "docs --dax missing DAX or tokens")
+        check("SUM(Hours[Hours])" in text and "«" in text, "docs --dax missing DAX or tokens")
 
-    # ---- no planted secret anywhere an agent can see
-    seen = "\n".join(outputs)
-    for s in SECRETS:
-        check(s not in seen, f"SECRET LEAK: {s!r}")
+    def test_docs(self):
+        self._collect_docs()
+        self._assert_checks()
 
-    tmp_obj.cleanup()
-    for f in fails:
-        print("FAIL", f)
-    print("ok" if not fails else f"{len(fails)} failure(s)")
-    return 1 if fails else 0
+    def test_secret_redaction(self):
+        self._collect_docs()
+        self._assert_checks()
+
+
+def main() -> int:
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)
+                               for case in (ToolsTests, ToolsDiscoverabilityProbeTests))
+    result = unittest.TextTestRunner().run(suite)
+    return 0 if result.wasSuccessful() else 1
 
 
 class ToolsDiscoverabilityProbeTests(unittest.TestCase):
