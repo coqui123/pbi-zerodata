@@ -252,7 +252,9 @@ class PreviewTests(unittest.TestCase):
             if made.returncode!=0:
                 self.skipTest('Creating symlinks is unavailable')
             outside=holder/'kept.txt'
-        preview.run(self.ws,self.project)
+        result=preview.run(self.ws,self.project)
+        self.assertEqual(Path(result['pages'][0]['svg']).name,
+                         hashlib.sha256(b'p1').hexdigest()[:20]+'.svg')
         self.assertEqual(outside.read_text(encoding='utf-8'),'KEEP')
         self.assertTrue(link.exists())
 
