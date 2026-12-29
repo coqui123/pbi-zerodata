@@ -305,6 +305,8 @@ class InteractionsStatic(unittest.TestCase):
         # T52-1 probe: behavioral boundary tests supplement source bans.
         import inspect
         source = inspect.getsource(InteractionsStatic)
+        own = inspect.getsource(InteractionsStatic.test_behavioral_boundary_probe_present)
+        source = source.replace(own, "", 1)
         self.assertIn("test_interactions_never_touch_network_or_engine", source)
         self.assertIn("test_static_evidence_does_not_satisfy_requirements", source)
 
