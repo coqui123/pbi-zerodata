@@ -543,5 +543,16 @@ class CioutTruncationAndSeverityDisclosureTests(unittest.TestCase):
                                  f"Report truncated: 500 of {count} findings shown ({count - 500} omitted)")
 
 
+class BaselinePreservationProbeTests(unittest.TestCase):
+    """T48-3: preservation compares exact bytes and contents, not length."""
+
+    def test_preservation_asserts_exact_bytes_and_contents(self):
+        import inspect
+        source = inspect.getsource(
+            CioutJUnitFingerprintingTests.test_baseline_size_boundary_and_preservation)
+        self.assertIn("bytes_before", source)
+        self.assertIn("assertEqual(reloaded, loaded)", source)
+
+
 if __name__ == "__main__":
     unittest.main()
