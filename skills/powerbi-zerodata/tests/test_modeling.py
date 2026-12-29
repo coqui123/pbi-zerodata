@@ -569,6 +569,18 @@ def check_lint_unknown_ref(check):
         ("VAR a = VAR v = NOT Return[Nope] RETURN Not VAR b = 1 RETURN a", "'Return'[Nope]"),
         ("VAR a = VAR v = NOT Return[Nope] RETURN In VAR b = 1 RETURN a", "'Return'[Nope]"),
         ("VAR a = NOT VAR b = Not RETURN [Amount] VAR c = Not VAR d = 1 RETURN 1", None),
+        ("VAR a = VAR b = 1 RETURN In VAR c = 1 RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = VAR b = 1 RETURN And VAR c = 1 RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = VAR b = 1 RETURN Or VAR c = 1 RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = VAR b = 1 RETURN Not VAR c = 1 RETURN NOT Return[Nope]", "'Return'[Nope]"),
+        ("VAR a = NOT VAR b = 1 RETURN b RETURN [Amount] + VAR c = VAR d = 1 RETURN In VAR e = 1 RETURN 1", None),
+        ("VAR a = NOT VAR b = 1 RETURN b RETURN [Amount] + VAR c = Not VAR d = 1 RETURN 1", None),
+        ("VAR v = Not Return [Amount] RETURN v", "'Return'[Amount]"),
+        ("VAR v = NOT Return [Amount] RETURN v", "'Return'[Amount]"),
+        ("VAR a = Not Return [Amount] RETURN [Amount]", "'Return'[Amount]"),
+        ("VAR a = Not Return [Amount] RETURN Return [Amount]",
+         ["'Return'[Amount]", "'Return'[Amount]"]),
+        ("VAR t = NOT RETURN [Nope] + NOT RETURN[Amount]", "'RETURN'[Amount]"),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
@@ -580,8 +592,9 @@ def check_lint_unknown_ref(check):
         hits = [f for f in lint.run(model) if f["code"] == "UNKNOWN_REF"]
         expected = []
         if reference:
-            expected.append({"severity": "warning", "code": "UNKNOWN_REF", "where": "Sales[M]",
-                             "message": f"reference {reference} not found in the model"})
+            for ref in reference if isinstance(reference, list) else [reference]:
+                expected.append({"severity": "warning", "code": "UNKNOWN_REF", "where": "Sales[M]",
+                                 "message": f"reference {ref} not found in the model"})
         check(hits == expected, f"unknown reference for {expression}: {hits} (want {expected})")
 
 
