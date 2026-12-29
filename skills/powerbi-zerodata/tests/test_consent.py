@@ -19,6 +19,7 @@ import zlib
 
 SKILL=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SKILL))
+sys.path.insert(0, str(SKILL / "tests"))
 from pbz import consent, guard  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
@@ -58,17 +59,13 @@ def _link_matrix_outcomes(hardlink_available, symlink_available):
     approved_swap = "test_approved_read_handle_swap_is_refused_before_content"
     executed = ("executed", "")
     hardlink = executed if hardlink_available else ("named-skip", "Hard links unavailable")
-    symlink = executed if symlink_available else ("silent-return", "")
-    approved = executed
-    # The coupled composites skip before their later segments if hardlink creation fails.
-    if not hardlink_available:
-        symlink = approved = ("not-reached", "")
+    symlink = executed if symlink_available else ("named-skip", "Symlinks unavailable")
     return (
         (hardlink_alias, *hardlink),
         (symlink_alias, *symlink),
         (request_swap, *executed),
         (hardlink_handle, *hardlink),
-        (approved_swap, *approved),
+        (approved_swap, *executed),
     )
 
 
@@ -368,7 +365,6 @@ finally:
         try:
             os.symlink(real, alias, target_is_directory=True)
         except OSError:
-            sys.path.insert(0, str(SKILL / "tests"))
             from _junction import make_junction
             make_junction(self, str(alias), str(real))
         self.ws.private = str(alias)
@@ -382,15 +378,25 @@ finally:
             self.assertTrue(guard.global_denied(guard.norm(str(note))))
             self.assertFalse(guard.global_denied(guard.norm(str(self.root / "requirements.txt"))))
 
-    def test_symlink_and_hardlink_aliases_are_never_approved(self):
-        p=self.source();link=self.root/'alias.txt'
-        try:os.link(p,link)
-        except OSError:self.skipTest('Hard links unavailable')
-        with self.assertRaises(PbzError):consent.request(self.ws,str(link))
-        link.unlink()
-        try:link.symlink_to(p)
-        except OSError:return  # Windows may not grant symlink creation; hard-link branch still tested.
-        with self.assertRaises(PbzError):consent.request(self.ws,str(link))
+    def test_hardlink_alias_is_never_approved(self):
+        p = self.source()
+        link = self.root / 'alias.txt'
+        try:
+            os.link(p, link)
+        except OSError:
+            self.skipTest('Hard links unavailable')
+        with self.assertRaises(PbzError):
+            consent.request(self.ws, str(link))
+
+    def test_symlink_alias_is_never_approved(self):
+        p = self.source()
+        link = self.root / 'alias.txt'
+        try:
+            link.symlink_to(p)
+        except OSError:
+            self.skipTest('Symlinks unavailable')
+        with self.assertRaises(PbzError):
+            consent.request(self.ws, str(link))
 
     def test_bad_ids_purpose_and_network_path_refused(self):
         with self.assertRaises(PbzError) as e:consent.status(self.ws,'../key')
@@ -445,13 +451,8 @@ finally:
                     self._status_page(offset=bad)
                 self.assertEqual(raised.exception.code, 'BAD_REQUEST')
 
-    def test_swapped_handle_is_refused_before_content(self):
-        p = self.source(data=b'SYNTHETIC')
-        other = self.source('other.txt', b'CANARY_SWAPPED')
-        reads = []
-        closed = []
+    def _swap_open(self, p, other):
         real_open = os.open
-        real_fdopen = os.fdopen
 
         def _same_file(path) -> bool:
             try:
@@ -465,6 +466,13 @@ finally:
             if _same_file(path):
                 return real_open(str(other), flags)
             return real_open(path, flags, mode)
+
+        return swap
+
+    def _track_fdopen(self):
+        reads = []
+        closed = []
+        real_fdopen = os.fdopen
 
         def wrap_fdopen(fd, mode='r', *args, **kwargs):
             handle = real_fdopen(fd, mode, *args, **kwargs)
@@ -482,6 +490,14 @@ finally:
             handle.read = tracked
             handle.close = track_close
             return handle
+
+        return wrap_fdopen, reads, closed
+
+    def test_request_handle_swap_is_refused_before_content(self):
+        p = self.source(data=b'SYNTHETIC')
+        other = self.source('other.txt', b'CANARY_SWAPPED')
+        swap = self._swap_open(p, other)
+        wrap_fdopen, reads, closed = self._track_fdopen()
 
         # Positive control: wrapping fdopen observes a real content read.
         with patch('os.fdopen', wrap_fdopen):
@@ -504,22 +520,28 @@ finally:
         self.assertEqual(reads, [])
         self.assertTrue(closed)
         self.assertFalse(store.exists())
+
+    def test_hardlink_handle_is_refused_before_content(self):
+        other = self.source('other.txt', b'CANARY_SWAPPED')
         link = self.root / 'linked.txt'
         try:
             os.link(other, link)
         except OSError:
             self.skipTest('Hard links unavailable')
-        reads.clear()
-        closed.clear()
+        wrap_fdopen, reads, _ = self._track_fdopen()
         with patch('os.fdopen', wrap_fdopen):
             with self.assertRaises(PbzError) as raised:
                 consent.request(self.ws, str(link))
         self.assertEqual(raised.exception.code, 'UNSAFE_PATH')
         self.assertEqual(reads, [])
+
+    def test_approved_read_handle_swap_is_refused_before_content(self):
+        p = self.source(data=b'SYNTHETIC')
+        other = self.source('other.txt', b'CANARY_SWAPPED')
         approved = consent.request(self.ws, str(p))
         self.approve(approved)
-        reads.clear()
-        closed.clear()
+        swap = self._swap_open(p, other)
+        wrap_fdopen, reads, closed = self._track_fdopen()
         with patch('os.open', swap), patch('os.fdopen', wrap_fdopen):
             with self.assertRaises(PbzError) as raised:
                 consent.read(self.ws, approved['id'])
