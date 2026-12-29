@@ -824,6 +824,8 @@ class LifecycleTests(CheckCase):
         real = {rel: open(os.path.join(self.root, *rel.split("/")), "rb").read() for rel in self.before}
         check(all(real[rel] == self.original[rel] for rel in self.before), "real files not byte-identical after remove/push/restore/push")
         final_files = self._snapshot_root(exclude_workspace=True)
+        # Push legitimately appends its log under .pbz during the chain.
+        final_files.pop(".pbz/push-log.jsonl", None)
         check(set(final_files) == set(self.original_files),
               f"project file set changed after round trip: {sorted(set(final_files) ^ set(self.original_files))}")
         check(all(final_files[rel] == self.original_files[rel] for rel in self.original_files),
