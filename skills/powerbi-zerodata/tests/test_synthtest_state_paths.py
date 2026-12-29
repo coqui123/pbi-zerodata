@@ -193,5 +193,26 @@ class SynthtestStatePathTests(unittest.TestCase):
         self.assertEqual(self.queries, 0)
 
 
+class PrivateRootRestoreProbeTests(unittest.TestCase):
+    """T30-1: fixture setup must restore the caller's PBZ_PRIVATE_ROOT."""
+
+    def _run_one_case(self):
+        case = SynthtestStatePathTests("test_absent_name_is_not_found")
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+
+    def test_prior_private_root_value_is_restored(self):
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": "sentinel-private-root"}):
+            self._run_one_case()
+            self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "sentinel-private-root")
+
+    def test_unset_private_root_stays_unset(self):
+        with patch.dict(os.environ):
+            os.environ.pop("PBZ_PRIVATE_ROOT", None)
+            self._run_one_case()
+            self.assertNotIn("PBZ_PRIVATE_ROOT", os.environ)
+
+
 if __name__ == "__main__":
     unittest.main()
