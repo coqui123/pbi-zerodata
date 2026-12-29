@@ -4,6 +4,8 @@ Run: python tests/test_requirements_honesty.py
 """
 from __future__ import annotations
 
+import builtins
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -27,32 +29,144 @@ CHECK = {"id": "c1", "kind": "compiles", "expr": "1"}
 CANARY = b"CANARY-LEDGER-SECRET"
 
 
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _write_flags(flags):
+    mask = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    tmpfile = getattr(os, "O_TMPFILE", 0)
+    return bool(flags & mask or (tmpfile and flags & tmpfile == tmpfile))
+
+
+class _Handle:
+    _reads = {"read", "readline", "readlines", "readinto", "readinto1", "read1", "peek"}
+
+    def __init__(self, handle, observe, retire, closefd):
+        self._handle = handle
+        self._observe = observe
+        self._retire = retire
+        self._closefd = closefd
+        self._fd = handle.fileno()
+
+    def __getattr__(self, name):
+        method = getattr(self._handle, name)
+        if name not in self._reads:
+            return method
+
+        def read(*args, **kwargs):
+            self._observe(name)
+            return method(*args, **kwargs)
+
+        return read
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self._observe("next")
+        return next(self._handle)
+
+    def __enter__(self):
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            return self._handle.__exit__(*exc)
+        finally:
+            self._retire_closed()
+
+    def close(self):
+        try:
+            self._handle.close()
+        finally:
+            self._retire_closed()
+
+    def _retire_closed(self):
+        if self._closefd and self._handle.closed:
+            self._retire(self._fd)
+
+
+@contextmanager
 def _ledger_read_detector(path, reads, secret=None, *, hits=None):
-    requested = Path(os.path.abspath(path))
-    real_open = open
+    requested = Path(os.fsdecode(path)).absolute()
+    identities = {_identity(os.stat(candidate)) for candidate in (path, secret) if candidate is not None}
+    descriptors = {}
 
-    def watch(file, mode="r", *args, **kwargs):
-        matches = not isinstance(file, int) and os.path.abspath(os.fsdecode(file)) == str(requested)
-        substitute = matches and secret is not None and "b" in mode
-        if substitute:
-            handle = real_open(secret, "rb")
-            if hits is not None:
-                hits.append(requested)
+    def retire(fd):
+        descriptors.pop(fd, None)
+
+    def observe(method, fd):
+        try:
+            identity = _identity(os.fstat(fd))
+        except OSError:
+            retire(fd)
+            return
+        known = descriptors.get(fd)
+        if known is not None and known[0] != identity:
+            retire(fd)
+            known = None
+        if identity in identities or (known is not None and known[1] == requested):
+            reads.append(method)
+
+    def substitute(file, location, writing):
+        if secret is not None and location == requested and not writing:
+            return os.path.abspath(secret)
+        return file
+
+    def remember(fd, location, replaced):
+        if location is not None:
+            descriptors[fd] = (_identity(os.fstat(fd)), location)
+        if replaced and hits is not None:
+            hits.append(requested)
+
+    def wrap_open(real, close_index):
+        def open_file(file, mode="r", *args, **kwargs):
+            location = None if isinstance(file, int) else Path(os.fsdecode(file)).absolute()
+            target = substitute(file, location, any(flag in mode for flag in "wax+"))
+            handle = real(target, mode, *args, **kwargs)
+            fd = handle.fileno()
+            remember(fd, location, target is not file)
+            closefd = kwargs.get("closefd", args[close_index] if len(args) > close_index else True)
+            return _Handle(handle, lambda method: observe(method, fd), retire, closefd)
+
+        return open_file
+
+    real_open, real_read, real_close = os.open, os.read, os.close
+
+    def open_fd(path, flags, mode=0o777, *, dir_fd=None):
+        location = Path(os.fsdecode(path))
+        if location.is_absolute() or dir_fd is None:
+            location = location.absolute()
         else:
-            handle = real_open(file, mode, *args, **kwargs)
-        if matches and (secret is None or substitute):
-            original_read = handle.read
+            directory = descriptors.get(dir_fd)
+            if directory is not None and directory[0] == _identity(os.fstat(dir_fd)):
+                location = directory[1].resolve() / location
+            else:
+                location = None
+        target = substitute(path, location, _write_flags(flags))
+        fd = real_open(target, flags, mode, dir_fd=dir_fd)
+        remember(fd, location, target is not path)
+        return fd
 
-            def tracked(*read_args, **read_kwargs):
-                reads.append("read")
-                if substitute:
-                    raise AssertionError("substituted ledger was read")
-                return original_read(*read_args, **read_kwargs)
+    def read_fd(fd, count):
+        observe("os.read", fd)
+        return real_read(fd, count)
 
-            handle.read = tracked
-        return handle
+    def close_fd(fd):
+        real_close(fd)
+        retire(fd)
 
-    return patch("builtins.open", watch)
+    with (
+        patch.object(builtins, "open", wrap_open(builtins.open, 4)),
+        patch.object(io, "open", wrap_open(io.open, 4)),
+        patch.object(io, "FileIO", wrap_open(io.FileIO, 0)),
+        patch.object(os, "open", open_fd),
+        patch.object(os, "read", read_fd),
+        patch.object(os, "close", close_fd),
+    ):
+        yield
 
 
 def _substituting_open(path, secret, reads, hits):
@@ -60,7 +174,12 @@ def _substituting_open(path, secret, reads, hits):
 
 
 def _substitution_problems(reads, hits, expected):
-    return ["ledger or substitute was read"] if reads else []
+    problems = []
+    if reads:
+        problems.append("ledger or substitute was read")
+    if hits != [expected]:
+        problems.append("expected exactly one substitution hit for this invocation")
+    return problems
 
 
 class LedgerDetectorTests(unittest.TestCase):
@@ -450,55 +569,73 @@ class RequirementsHonestyTests(unittest.TestCase):
         self.assertNotEqual(row["status"], "ACCEPTED")
 
     def test_hardlinked_ledger_is_not_read(self):
-        self._import([self._task()])
-        path = requirements._path(self.ws, self.project)
-        extra = path + ".link"
+        self._import([self._task(checks=[CHECK])])
+        path = Path(requirements._path(self.ws, self.project))
+        extra = path.with_suffix(".json.link")
         try:
             os.link(path, extra)
-        except OSError:
-            self.skipTest("hard links unavailable")
-        secret = os.path.join(self.tmp.name, "secret.txt")
-        with open(secret, "wb") as f:
-            f.write(CANARY)
-        reads = []
-        with _ledger_read_detector(path, reads), patch("pbz.requirements._human_terminal", return_value=True):
-            for call in (
-                lambda: requirements.status(self.ws, self.project),
-                lambda: requirements.verify(self.ws, self.project, "R1"),
-                lambda: requirements.accept(self.ws, self.project, "R1", human=True),
+        except OSError as exc:
+            self.skipTest(f"hardlink unavailable: {exc}")
+        identity = _identity(path.stat())
+        self.assertEqual(_identity(extra.stat()), identity)
+        self.assertGreater(path.stat().st_nlink, 1)
+        secret = Path(self.tmp.name) / "secret.txt"
+        secret.write_bytes(CANARY)
+        before = path.read_bytes()
+        self.ran = []
+        with (
+            patch("pbz.checks.run_checks", self._pass()),
+            patch("pbz.requirements._human_terminal", return_value=True),
+        ):
+            for invocation, call in (
+                ("status", lambda: requirements.status(self.ws, self.project)),
+                ("verify", lambda: requirements.verify(self.ws, self.project, "R1")),
+                ("accept", lambda: requirements.accept(self.ws, self.project, "R1", human=True)),
             ):
-                with self.assertRaises(PbzError) as caught:
-                    call()
-                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-                self.assertNotIn("CANARY", str(caught.exception))
-        self.assertEqual(reads, [])
-        self.assertEqual(open(secret, "rb").read(), CANARY)
+                with self.subTest(invocation=invocation):
+                    reads = []
+                    with _ledger_read_detector(path, reads), self.assertRaises(PbzError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+                    self.assertNotIn("CANARY", str(caught.exception))
+                    self.assertEqual(reads, [])
+        self.assertEqual(self.ran, [])
+        self.assertEqual(_identity(path.stat()), identity)
+        self.assertEqual(_identity(extra.stat()), identity)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(secret.read_bytes(), CANARY)
 
     def test_substituted_ledger_handle_is_not_read(self):
         self._import([self._task(checks=[CHECK])])
-        path = requirements._path(self.ws, self.project)
-        secret = os.path.join(self.tmp.name, "other-ledger.json")
-        with open(secret, "wb") as f:
-            f.write(CANARY)
-        reads = []
-
-        before = self._ledger_text()
+        path = Path(requirements._path(self.ws, self.project))
+        secret = Path(self.tmp.name) / "other-ledger.json"
+        secret.write_bytes(CANARY)
+        identity = _identity(path.stat())
+        secret_identity = _identity(secret.stat())
+        self.assertNotEqual(identity, secret_identity)
+        before = path.read_bytes()
         self.ran = []
-        with _substituting_open(path, secret, reads, None), patch("pbz.checks.run_checks", self._pass()), \
-                patch("pbz.requirements._human_terminal", return_value=True):
-            for call in (
-                lambda: requirements.status(self.ws, self.project),
-                lambda: requirements.verify(self.ws, self.project, "R1"),
-                lambda: requirements.accept(self.ws, self.project, "R1", human=True),
+        with (
+            patch("pbz.checks.run_checks", self._pass()),
+            patch("pbz.requirements._human_terminal", return_value=True),
+        ):
+            for invocation, call in (
+                ("status", lambda: requirements.status(self.ws, self.project)),
+                ("verify", lambda: requirements.verify(self.ws, self.project, "R1")),
+                ("accept", lambda: requirements.accept(self.ws, self.project, "R1", human=True)),
             ):
-                with self.assertRaises(PbzError) as caught:
-                    call()
-                self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-                self.assertNotIn("CANARY", str(caught.exception))
-        self.assertEqual(_substitution_problems(reads, None, path), [])
+                with self.subTest(invocation=invocation):
+                    reads, hits = [], []
+                    with _substituting_open(path, secret, reads, hits), self.assertRaises(PbzError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+                    self.assertNotIn("CANARY", str(caught.exception))
+                    self.assertEqual(_substitution_problems(reads, hits, path), [])
         self.assertEqual(self.ran, [])
-        self.assertEqual(self._ledger_text(), before)
-        self.assertEqual(open(secret, "rb").read(), CANARY)
+        self.assertEqual(_identity(path.stat()), identity)
+        self.assertEqual(_identity(secret.stat()), secret_identity)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(secret.read_bytes(), CANARY)
 
     def test_refused_import_writes_no_private_config_and_failed_save_keeps_ledger(self):
         secret = os.path.join(self.ws.pbz_dir, "spec.json")
