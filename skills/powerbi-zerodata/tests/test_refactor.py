@@ -46,6 +46,20 @@ class RefactorTests(unittest.TestCase):
         mirror.pull(ws, project)
         return ws, project
 
+    def _assert_pushed_matches_mirror(self, ws, project):
+        # T47-11: the pushed source tree on disk, not only the result.
+        for pushed_base, mirror_base in ((project.model_dir, project.mirror_model),
+                                         (project.report_dir, project.mirror_report)):
+            for cur, _dirs, files in os.walk(os.path.join(pushed_base, "definition")):
+                for name in files:
+                    pushed = os.path.join(cur, name)
+                    rel = os.path.relpath(pushed, pushed_base)
+                    with open(pushed, "rb") as handle:
+                        pushed_bytes = handle.read()
+                    with open(os.path.join(mirror_base, rel), "rb") as handle:
+                        self.assertEqual(pushed_bytes, handle.read(),
+                                         f"pushed tree differs from mirror: {rel}")
+
     def setUp(self):
         # Schema validator needs a Desktop-made report; TOM still runs.
         author = patch.object(validate, "report_author", return_value=[])
@@ -76,6 +90,14 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after rename: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
+        pushed_tables = os.path.join(project.model_dir, "definition", "tables")
+        self.assertTrue(os.path.exists(os.path.join(pushed_tables, "Client Accounts.tmdl")))
+        self.assertFalse(os.path.exists(os.path.join(pushed_tables, "Customer.tmdl")))
+        mirror.pull(ws, project)
+        pulled = "\n".join(mirror.mirror_texts(ws, project).values())
+        self.assertIsNone(re.search(r"\u00ab[^\u00bb]*Customer", pulled),
+                          "token labels still carry the old table name after pull")
 
     def test_rename_then_move(self):
         ws, project = self.fixture()
@@ -84,6 +106,7 @@ class RefactorTests(unittest.TestCase):
         res = mirror.push(ws, project)
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])))
+        self._assert_pushed_matches_mirror(ws, project)
         sp = os.path.join(ws.mirror, "Parity.SemanticModel", "definition", "tables", "Sales.tmdl")
         with open(sp, encoding="utf-8", newline="") as f:
             text = f.read()
@@ -92,6 +115,11 @@ class RefactorTests(unittest.TestCase):
         with open(sp, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         r = move.move_measure(ws, project, "Ship Sales", "Client Accounts")
+        self.assertEqual({k: r[k] for k in ("verb", "measure", "from", "to", "next")},
+                         {"verb": "move", "measure": "Ship Sales", "from": "Sales",
+                          "to": "Client Accounts",
+                          "next": "pbz diff, pbz validate, then pbz push"})
+        self.assertTrue(r["files"], f"move files: {r}")
         mt = mirror.mirror_texts(ws, project)
         sales = mt["Parity.SemanticModel/definition/tables/Sales.tmdl"]
         client = mt["Parity.SemanticModel/definition/tables/Client Accounts.tmdl"]
@@ -107,6 +135,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after move: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
 
     def test_invalid_move(self):
         for bad, code in ((("Nope", "Sales"), "NOT_FOUND"), (("Total Sales", "Sales"), "BAD_REQUEST"),
@@ -155,7 +184,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(mirror.mirror_texts(ws, project), before, "fix dry run wrote files")
         res = fix.run(ws, project, want)
         self.assertEqual(res["result"], "FIXED")
-        self.assertEqual(len(res["fixed"]), len(dry["fixed"]))
+        self.assertEqual(res["fixed"], dry["fixed"])
         again = {f["rule"] for f in bpa.run(ws, project, "model")["findings"]}
         self.assertTrue(not ({"HIDE_FOREIGN_KEYS", "NUMERIC_COLUMN_SUMMARIZE_BY"} & again), "rules still fire after the fix")
         self.assertTrue(fix.run(ws, project, want)["result"] == "NOTHING_TO_FIX", "fix is not idempotent")
@@ -163,6 +192,7 @@ class RefactorTests(unittest.TestCase):
         self.assertEqual(res["result"], "PUSHED")
         self.assertFalse(any(f["severity"] == "error" for f in res.get("findings", [])),
               f"push after fix: {res.get('result')} {res.get('findings')}")
+        self._assert_pushed_matches_mirror(ws, project)
 
     def test_fix_unsupported(self):
         ws, project = self.fixture()
