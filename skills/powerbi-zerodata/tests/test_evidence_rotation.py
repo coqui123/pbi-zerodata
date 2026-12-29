@@ -142,6 +142,33 @@ def _waiting_writer(root, private, ready, completed):
     completed.set()
 
 
+def _install_private_root(test_case, tmp_name):
+    private_root = os.path.join(tmp_name, "private")
+    os.environ["PBZ_PRIVATE_ROOT"] = private_root
+    test_case.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+    return private_root
+
+
+class PrivateRootInstallTests(unittest.TestCase):
+    def test_private_root_install_restores_preset_value(self):
+        sentinel = "synthetic-private-root-sentinel"
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(
+            os.environ, {"PBZ_PRIVATE_ROOT": sentinel}
+        ):
+            child = unittest.TestCase()
+            _install_private_root(child, tmp_name)
+            child.doCleanups()
+            self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+
+    def test_private_root_install_unset_control(self):
+        with tempfile.TemporaryDirectory() as tmp_name, patch.dict(os.environ):
+            os.environ.pop("PBZ_PRIVATE_ROOT", None)
+            child = unittest.TestCase()
+            _install_private_root(child, tmp_name)
+            child.doCleanups()
+            self.assertNotIn("PBZ_PRIVATE_ROOT", os.environ)
+
+
 class EvidenceRotationTests(unittest.TestCase):
     def setUp(self):
         clock = patch.object(evidence.dt, "date", _FixedDate)
@@ -149,8 +176,7 @@ class EvidenceRotationTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_PRIVATE_ROOT"] = os.path.join(self.tmp.name, "private")
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        _install_private_root(self, self.tmp.name)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(self.root)
         open(os.path.join(self.root, "Canary.pbip"), "w", encoding="utf-8").close()
