@@ -195,8 +195,8 @@ class DirectPreservationProbeTests(__import__("unittest").TestCase):
             src = handle.read()
         body = src.split("class DirectPreservationProbeTests")[0]
         self.assertIn("def direct_mirror_bytes", body)
-        self.assertGreaterEqual(body.count("direct_mirror_bytes()"), 6,
-                                "capture plus five comparison sites")
+        self.assertEqual(body.count("check(direct_mirror_bytes() == direct_before"), 5,
+                         "five direct comparison sites")
 
 
 if __name__ == "__main__":

@@ -75,12 +75,23 @@ class RefactorTests(unittest.TestCase):
                         self.assertEqual(pushed_bytes, mirror_bytes,
                                          f"pushed tree differs from mirror: {rel}")
                     else:
-                        pos = 0
-                        for segment in segments:
+                        # Anchored: pushed bytes start and end with the
+                        # literal segments, segments occur in order, each
+                        # substituted span is nonempty and token-free.
+                        self.assertNotIn(b"\xc2\xab", pushed_bytes,
+                                         f"pushed tree retains a token: {rel}")
+                        self.assertTrue(pushed_bytes.startswith(segments[0]),
+                                        f"pushed tree prefix differs: {rel}")
+                        self.assertTrue(pushed_bytes.endswith(segments[-1]),
+                                        f"pushed tree suffix differs: {rel}")
+                        pos = len(segments[0])
+                        for segment in segments[1:-1]:
                             found = pushed_bytes.find(segment, pos) if segment else pos
-                            self.assertGreaterEqual(found, 0,
-                                                    f"pushed tree missing mirror segment: {rel}")
+                            self.assertGreater(found, pos,
+                                               f"pushed tree segment order: {rel}")
                             pos = found + len(segment)
+                        self.assertGreater(len(pushed_bytes) - len(segments[-1]), pos,
+                                           f"pushed tree last span empty: {rel}")
 
     def setUp(self):
         # Schema validator needs a Desktop-made report; TOM still runs.
@@ -120,6 +131,11 @@ class RefactorTests(unittest.TestCase):
         pulled = "\n".join(mirror.mirror_texts(ws, project).values())
         self.assertIsNone(re.search(r"\u00ab[^\u00bb]*Customer", pulled),
                           "token labels still carry the old table name after pull")
+        mirror_tables = os.path.join(project.mirror_model, "definition", "tables")
+        self.assertTrue(os.path.exists(os.path.join(mirror_tables, "Client Accounts.tmdl")),
+                        "renamed table missing in refreshed mirror")
+        self.assertFalse(os.path.exists(os.path.join(mirror_tables, "Customer.tmdl")),
+                         "old table file still in refreshed mirror")
 
     def test_rename_then_move(self):
         ws, project = self.fixture()

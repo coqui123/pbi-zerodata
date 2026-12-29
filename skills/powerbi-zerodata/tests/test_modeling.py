@@ -753,6 +753,8 @@ def _main_scenario() -> int:
     lst = md.function_list(ws, project)
     check({f["function"]: f["calls"] for f in lst["functions"]}.get("AddTax") == 1, f"list: {lst}")
     r = md.function_update(ws, project, "AddTax", None, "amount * 1.2")
+    check(stored_signature(model().functions["AddTax"]) == "function AddTax =",
+          f"stored updated AddTax signature: {stored_signature(model().functions['AddTax'])!r}")
     check(stored_body(model().functions["AddTax"]) == "(amount : NUMERIC) => amount * 1.2",
           f"stored updated AddTax body: {stored_body(model().functions['AddTax'])!r} update: {r}")
     r = md.function_rename(ws, project, "AddTax", "WithTax")
@@ -859,6 +861,14 @@ class ModelingContentProbeTests(__import__("unittest").TestCase):
         self.assertIn("def stored_body", body)
         self.assertIn('{"Segment": "Segment", "Order": "SortOrder", "Customer": "Name"}', body)
         self.assertIn("amount * 1.2", body.split("stored_body", 1)[1])
+        self.assertGreaterEqual(body.count("stored_body(model()"), 5,
+                                "format and function stored-body comparisons")
+        self.assertGreaterEqual(body.count("stored_signature(model()"), 3,
+                                "function signature comparisons")
+        for expected in ('"(amount : NUMERIC) => amount * 1.1"',
+                         '"(amount : NUMERIC) => amount * 1.2"',
+                         '"function AddTax ="', '"function SafeRatio ="'):
+            self.assertIn(expected, body)
 
 
 if __name__ == "__main__":
