@@ -74,6 +74,19 @@ def offline(fails: list) -> None:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
+    # T29-3 probe: every UNSAFE refusal snapshots stub calls before it
+    # and asserts the count unchanged immediately after it.
+    import inspect
+    lines = inspect.getsource(offline).splitlines()
+    for i, line in enumerate(lines):
+        if 'code="UNSAFE"' in line and line.strip().startswith("refused("):
+            before = "\n".join(lines[max(0, i - 2):i])
+            after = "\n".join(lines[i + 1:i + 3])
+            check("calls_before = len(stub.calls)" in before,
+                  f"UNSAFE refusal at offline line {i} has no prior call snapshot")
+            check("len(stub.calls) == calls_before" in after,
+                  f"UNSAFE refusal at offline line {i} has no immediate no-query check")
+
     tmp = tempfile.mkdtemp(prefix="pbzsynthtest-")
     os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
     root = os.path.join(tmp, "ws")
