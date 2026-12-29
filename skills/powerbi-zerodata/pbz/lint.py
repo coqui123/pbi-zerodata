@@ -138,10 +138,14 @@ def run(model) -> list[dict]:
                 return False
             if i + 1 == len(sig) or sig[i + 1].text in (")", "}", ","):
                 return True
+            if not uniform_case(sig[i]) and word(i + 1) == "RETURN":
+                return True
             if word(i + 1) in ("IN", "AND", "OR"):
-                # A word operator needs a right operand across this boundary.
+                # A word operator needs a right operand. A mixed-case word
+                # can instead be the result value before a VAR assignment.
                 return (i + 2 < len(sig) and sig[i + 2].text not in (")", "}", ",")
-                        and word(i + 2) != "RETURN")
+                        and sig[i + 2].text != "=" and word(i + 2) != "RETURN"
+                        and (word(i + 2) != "VAR" or uniform_case(sig[i + 1])))
             if not infix_operator(i + 1):
                 return False
             # A sign can start the result expression if this group still needs a RETURN.
@@ -153,6 +157,12 @@ def run(model) -> list[dict]:
         def negated_return_ref(i):
             return (word(i - 1) == "NOT" and i + 1 < len(sig)
                     and sig[i + 1].kind == "bracket" and sig[i].end == sig[i + 1].start)
+
+        # In an infix operand, mixed-case Return can qualify even a spaced bracket.
+        def negated_infix_ref(i):
+            return (i >= 2 and word(i - 1) == "NOT" and not uniform_case(sig[i])
+                    and i + 1 < len(sig) and sig[i + 1].kind == "bracket"
+                    and (infix_operator(i - 2) or word(i - 2) == "IN"))
 
         @lru_cache(maxsize=None)
         def bounded_returns(start, base_nest):
@@ -195,6 +205,7 @@ def run(model) -> list[dict]:
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
                         and (n - 1) != last_counted and not trailing_negated_return(n) \
+                        and not negated_infix_ref(n) \
                         and not ((n - 2 == last_counted or n - 2 in return_keywords)
                                  and negated_return_ref(n)) \
                         and stacked is not True and (
@@ -224,7 +235,9 @@ def run(model) -> list[dict]:
                                           c.name.lower() == sig[n + 1].value.lower()
                                           for c in tbl.columns.values())
                                           for tname, tbl in model.tables.items()))
-                                 or not (model.measure(sig[n + 1].value)
+                                 or not (uniform_case(t) and not uniform_not(sig[n - 1])
+                                         and var_assignment(n - 2))
+                                 and not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns()))
                                  or sig[n].end == sig[n + 1].start)):
@@ -356,7 +369,7 @@ def run(model) -> list[dict]:
                                 elif not sibling_var:
                                     groups += 1
                                 continue
-                            if (stacked is True or trailing_negated_return(
+                            if (stacked is True or negated_infix_ref(k) or trailing_negated_return(
                                     k, nest, groups)
                                     or (k - 2 == last_counted and negated_return_ref(k))):
                                 continue
