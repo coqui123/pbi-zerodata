@@ -640,6 +640,30 @@ def check_lint_unknown_ref(check):
         ("VAR v = TRUE() OR NOT Return[Other] RETURN [Amount]", None),
         ("VAR v = VAR v = Not return NOT Sales[Nope] RETURN Not RETURN[Nope]", ["'Sales'[Nope]", "'RETURN'[Nope]"]),
         ("VAR v = Not Return v + VAR v = Sales [Amount] return Not return[Nope]", "'return'[Nope]"),
+        ("VAR a = And IN Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = Or IN Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = And OR Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = Or AND Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = NOT And IN Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = And IN VAR b = {1} RETURN b RETURN [Amount]", None),
+        ("VAR a = NOT VAR b = And IN Return[Other] RETURN b RETURN [Amount]", None),
+        ("VAR a = 1 OR In IN Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = 1 AND In IN Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = 1 OR In IN VAR b = {1} RETURN b RETURN [Amount]", None),
+        ("VAR a = NOT VAR b = 1 OR In IN Return[Other] RETURN b RETURN [Amount]", None),
+        ("VAR a = NOT Not Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR t = Not RETURN [Amount] + NOT Return + 1", None),
+        ("VAR a = In AND Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = And AND Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = Or OR Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = 1 + In AND Return[Nope] RETURN [Amount]", "'Return'[Nope]"),
+        ("VAR a = In AND Return[Other] RETURN [Amount]", None),
+        ("VAR c = 1 = Not VAR d = NOT Return[Nope] RETURN d", "'Return'[Nope]"),
+        ("VAR c = 1 > Not VAR d = NOT Return[Nope] RETURN d", "'Return'[Nope]"),
+        ("VAR c = 1 + Not VAR d = NOT Return[Nope] RETURN d", "'Return'[Nope]"),
+        ("TRUE() AND [Amount]", None),
+        ("TRUE() OR [Amount]", None),
+        ("1 IN [Amount]", None),
     ]
     for expression, reference in cases:
         model = tmdl.load_model("", {
@@ -647,6 +671,9 @@ def check_lint_unknown_ref(check):
                                  f"\tmeasure M = {expression}\n",
             "tables/Return.tmdl": "table Return\n\tcolumn Other\n\t\tdataType: int64\n",
             "tables/Not.tmdl": "table Not\n\tcolumn Other\n\t\tdataType: int64\n",
+            "tables/And.tmdl": "table And\n\tcolumn Other\n\t\tdataType: int64\n",
+            "tables/Or.tmdl": "table Or\n\tcolumn Other\n\t\tdataType: int64\n",
+            "tables/In.tmdl": "table In\n\tcolumn Other\n\t\tdataType: int64\n",
         })
         hits = [f for f in lint.run(model) if f["code"] == "UNKNOWN_REF"]
         expected = []
