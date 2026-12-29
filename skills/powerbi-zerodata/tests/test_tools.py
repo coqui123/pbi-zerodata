@@ -405,7 +405,7 @@ class ToolsTests(unittest.TestCase):
             self.check(s not in seen, f"SECRET LEAK: {s!r}")
         self.assertFalse(self.fails, "\n".join(self.fails))
 
-    def test_similar(self):
+    def _collect_similar(self):
         ws, project = self.ws, self.project
         check, keep = self.check, self.keep
         sim = keep(similar.run(ws, project))
@@ -423,6 +423,9 @@ class ToolsTests(unittest.TestCase):
         check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
               "dependent pair listed")
         check_calculate_wrap_alias(self.tmp, check)
+
+    def test_similar(self):
+        self._collect_similar()
         self._assert_checks()
 
     def test_pa_bands(self):
@@ -536,9 +539,10 @@ class ToolsTests(unittest.TestCase):
         self._assert_checks()
 
     def test_secret_redaction(self):
-        # Scan outputs collected across similar and docs in one workspace,
-        # as the old single outputs list did, plus the mirror blob.
-        self.test_similar()
+        # Scan similar and docs outputs collected in one workspace,
+        # plus the mirror blob. Changes outputs are scanned in their
+        # own case.
+        self._collect_similar()
         self._collect_docs()
         self._assert_checks()
 
