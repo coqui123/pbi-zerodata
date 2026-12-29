@@ -160,9 +160,10 @@ def run(model) -> list[dict]:
                     or bounded_returns(i + 1, nest) >= groups)
 
         # After a RETURN delimiter, NOT Return[Column] starts the result expression.
-        def negated_return_ref(i):
+        def negated_return_ref(i, *, allow_space=False):
             return (word(i - 1) == "NOT" and i + 1 < len(sig)
-                    and sig[i + 1].kind == "bracket" and sig[i].end == sig[i + 1].start)
+                    and sig[i + 1].kind == "bracket"
+                    and (allow_space or sig[i].end == sig[i + 1].start))
 
         def negated_infix_bracket(i):
             return (i >= 2 and word(i - 1) == "NOT"
@@ -328,7 +329,8 @@ def run(model) -> list[dict]:
                 groups = len({f[2] for f in var_frames if f[0] == nest})
                 # A mixed-case Not can be the inner result. Reserve a delimiter
                 # for the outer group when the bracket resolves on its own.
-                if j - 2 in return_keywords and negated_return_ref(j) and (
+                if j - 2 in return_keywords and negated_return_ref(
+                        j, allow_space=uniform_not(prev_tok) and not uniform_case(tok)) and (
                         not uniform_case(tok) or uniform_not(prev_tok)
                         or bounded_returns(j + 2, nest) >= groups
                         or not (model.measure(sig[j + 1].value)
