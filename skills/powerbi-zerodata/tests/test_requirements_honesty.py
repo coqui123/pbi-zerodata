@@ -5,12 +5,14 @@ Run: python tests/test_requirements_honesty.py
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +25,166 @@ from pbz.common import PbzError, Workspace  # noqa: E402
 SRC = {"file": "Tasks.xlsx", "sheet": "Tasks", "cells": ["A1"]}
 CHECK = {"id": "c1", "kind": "compiles", "expr": "1"}
 CANARY = b"CANARY-LEDGER-SECRET"
+
+
+def _ledger_read_detector(path, reads, secret=None, *, hits=None):
+    requested = Path(os.path.abspath(path))
+    real_open = open
+
+    def watch(file, mode="r", *args, **kwargs):
+        matches = not isinstance(file, int) and os.path.abspath(os.fsdecode(file)) == str(requested)
+        substitute = matches and secret is not None and "b" in mode
+        if substitute:
+            handle = real_open(secret, "rb")
+            if hits is not None:
+                hits.append(requested)
+        else:
+            handle = real_open(file, mode, *args, **kwargs)
+        if matches and (secret is None or substitute):
+            original_read = handle.read
+
+            def tracked(*read_args, **read_kwargs):
+                reads.append("read")
+                if substitute:
+                    raise AssertionError("substituted ledger was read")
+                return original_read(*read_args, **read_kwargs)
+
+            handle.read = tracked
+        return handle
+
+    return patch("builtins.open", watch)
+
+
+def _substituting_open(path, secret, reads, hits):
+    return _ledger_read_detector(path, reads, secret, hits=hits)
+
+
+def _substitution_problems(reads, hits, expected):
+    return ["ledger or substitute was read"] if reads else []
+
+
+class LedgerDetectorTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.space = Path(temp.name)
+        self.root = self.space / "workspace"
+        self.root.mkdir()
+        self.ledger = self.root / "ledger"
+        self.data = b"synthetic\nsecond\n"
+        self.ledger.write_bytes(self.data)
+        self.external = self.space / "outside"
+        self.external.write_bytes(b"synthetic outside")
+
+    def observe(self, method, *args):
+        reads = []
+        with _ledger_read_detector(self.ledger, reads):
+            with open(self.ledger, "rb") as stream:
+                getattr(stream, method)(*args)
+        self.assertEqual(reads, [method.removeprefix("__").removesuffix("__")], method)
+
+    def test_ledger_detector_observes_builtins_read_control(self):
+        self.observe("read")
+
+    def test_ledger_detector_observes_io_open_read(self):
+        reads = []
+        with _ledger_read_detector(self.ledger, reads):
+            with io.open(self.ledger, "rb") as stream:
+                self.assertEqual(stream.read(), self.data)
+        self.assertEqual(reads, ["read"], "io.open read")
+
+    def test_ledger_detector_observes_readline(self):
+        self.observe("readline")
+
+    def test_ledger_detector_observes_iteration(self):
+        reads = []
+        with _ledger_read_detector(self.ledger, reads):
+            with open(self.ledger, "rb") as stream:
+                for line in stream:
+                    self.assertEqual(line, b"synthetic\n")
+                    break
+        self.assertEqual(reads, ["next"], "iteration")
+
+    def test_ledger_detector_observes_os_open_read(self):
+        reads = []
+        with _ledger_read_detector(self.ledger, reads):
+            fd = os.open(self.ledger, os.O_RDONLY)
+            try:
+                self.assertEqual(os.read(fd, len(self.data)), self.data)
+            finally:
+                os.close(fd)
+        self.assertEqual(reads, ["os.read"], "os.open/os.read")
+
+    def test_ledger_detector_observes_fileio_read(self):
+        reads = []
+        with _ledger_read_detector(self.ledger, reads):
+            with io.FileIO(self.ledger, "rb") as stream:
+                self.assertEqual(stream.read(), self.data)
+        self.assertEqual(reads, ["read"], "io.FileIO read")
+
+    def test_ledger_detector_observes_buffered_read_methods(self):
+        for method, args in (
+            ("readlines", ()), ("readinto", (bytearray(4),)), ("read1", (4,)),
+            ("peek", (1,)), ("__next__", ()),
+        ):
+            with self.subTest(method=method):
+                self.observe(method, *args)
+
+    def test_ledger_detector_tracks_fd_close_and_reuse(self):
+        # Bypass open tracking on replacement so a stale mapping would produce a false read.
+        outside_open = os.open
+        for close in ("os.close", "fdopen.close", "fdopen.context"):
+            with self.subTest(close=close):
+                reads = []
+                with _ledger_read_detector(self.ledger, reads):
+                    fd = os.open(self.ledger, os.O_RDONLY)
+                    self.assertEqual(os.read(fd, 1), self.data[:1])
+                    if close == "os.close":
+                        os.close(fd)
+                    elif close == "fdopen.close":
+                        os.fdopen(fd, "rb").close()
+                    else:
+                        with os.fdopen(fd, "rb"):
+                            pass
+                    other = outside_open(self.external, os.O_RDONLY)
+                    try:
+                        if other != fd:
+                            os.dup2(other, fd)
+                        self.assertEqual(os.read(fd, 1), b"s")
+                    finally:
+                        if other != fd:
+                            os.close(fd)
+                        os.close(other)
+                self.assertEqual(reads, ["os.read"], close)
+
+    def test_substitution_problems_require_hit_each_invocation(self):
+        ws = SimpleNamespace(mirror=str(self.root))
+        project = SimpleNamespace(name="Synthetic")
+        calls = (
+            ("status", lambda: requirements.status(ws, project)),
+            ("verify", lambda: requirements.verify(ws, project, "R1")),
+            ("accept", lambda: requirements.accept(ws, project, "R1", human=True)),
+        )
+        with (
+            patch("pbz.requirements._path", return_value=str(self.ledger)),
+            patch("pbz.requirements.anchor_mirror"),
+            patch("pbz.requirements._human_terminal", return_value=True),
+        ):
+            for invocation, call in calls:
+                with self.subTest(invocation=invocation):
+                    reads, hits = [], []
+                    with _substituting_open(self.ledger, self.external, reads, hits):
+                        with self.assertRaises(PbzError) as caught:
+                            call()
+                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+                    self.assertEqual(_substitution_problems(reads, hits, self.ledger), [])
+                    for case, case_reads, case_hits in (
+                        ("no hit", reads, []),
+                        ("duplicate hit", reads, hits * 2),
+                        ("read", ["read"], hits),
+                    ):
+                        with self.subTest(case=case):
+                            self.assertTrue(_substitution_problems(case_reads, case_hits, self.ledger), case)
 
 
 class RequirementsHonestyTests(unittest.TestCase):
@@ -299,21 +461,7 @@ class RequirementsHonestyTests(unittest.TestCase):
         with open(secret, "wb") as f:
             f.write(CANARY)
         reads = []
-        real_open = open
-
-        def watch(target, *args, **kwargs):
-            handle = real_open(target, *args, **kwargs)
-            if os.path.abspath(str(target)) == os.path.abspath(path):
-                orig = handle.read
-
-                def tracked(*a, **k):
-                    reads.append(b"read")
-                    return orig(*a, **k)
-
-                handle.read = tracked
-            return handle
-
-        with patch("builtins.open", watch), patch("pbz.requirements._human_terminal", return_value=True):
+        with _ledger_read_detector(path, reads), patch("pbz.requirements._human_terminal", return_value=True):
             for call in (
                 lambda: requirements.status(self.ws, self.project),
                 lambda: requirements.verify(self.ws, self.project, "R1"),
@@ -333,23 +481,10 @@ class RequirementsHonestyTests(unittest.TestCase):
         with open(secret, "wb") as f:
             f.write(CANARY)
         reads = []
-        real_open = open
-
-        def swap(target, *args, **kwargs):
-            if os.path.abspath(str(target)) == os.path.abspath(path) and "b" in str(args[:1] or kwargs.get("mode", "")):
-                handle = real_open(secret, "rb")
-
-                def tracked(*a, **k):
-                    reads.append(b"read")
-                    raise AssertionError("substituted ledger was read")
-
-                handle.read = tracked
-                return handle
-            return real_open(target, *args, **kwargs)
 
         before = self._ledger_text()
         self.ran = []
-        with patch("builtins.open", swap), patch("pbz.checks.run_checks", self._pass()), \
+        with _substituting_open(path, secret, reads, None), patch("pbz.checks.run_checks", self._pass()), \
                 patch("pbz.requirements._human_terminal", return_value=True):
             for call in (
                 lambda: requirements.status(self.ws, self.project),
@@ -360,7 +495,7 @@ class RequirementsHonestyTests(unittest.TestCase):
                     call()
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
                 self.assertNotIn("CANARY", str(caught.exception))
-        self.assertEqual(reads, [])
+        self.assertEqual(_substitution_problems(reads, None, path), [])
         self.assertEqual(self.ran, [])
         self.assertEqual(self._ledger_text(), before)
         self.assertEqual(open(secret, "rb").read(), CANARY)
