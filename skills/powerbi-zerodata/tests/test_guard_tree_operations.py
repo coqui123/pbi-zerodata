@@ -337,5 +337,48 @@ class GuardTreeOperations(unittest.TestCase):
         )
 
 
+class WindowsPrerequisiteProbeTests(unittest.TestCase):
+    """T28-1: Windows-only guard cases skip explicitly without a drive."""
+
+    GATED = (
+        "test_drive_root_delete_denied",
+        "test_msys_drive_root_forms",
+        "test_dotted_workspace_and_parent_forms",
+        "test_home_and_environment_expansion",
+        "test_recursive_flag_and_glob_delete_forms",
+        "test_wildcard_and_ancestor_patterns",
+        "test_wildcard_bracket_forms",
+        "test_existing_short_prefix_is_not_a_policy_name",
+    )
+
+    def test_drive_letter_predicate_is_platform_independent(self):
+        self.assertTrue(_has_drive_letter("C:\\ws"))
+        self.assertFalse(_has_drive_letter("\\\\server\\share\\ws"))
+        self.assertFalse(_has_drive_letter("/tmp/ws"))
+
+    def test_gated_methods_skip_without_drive_letter(self):
+        probe = GuardTreeOperations("test_subtree_remove_allowed")
+        probe.setUp()
+        self.addCleanup(probe.doCleanups)
+        if _has_drive_letter(probe.root):
+            for name in self.GATED:
+                self.assertTrue(hasattr(GuardTreeOperations, name), name)
+            return
+        for name in self.GATED:
+            case = GuardTreeOperations(name)
+            case.setUp()
+            try:
+                with self.assertRaises(unittest.SkipTest, msg=name):
+                    getattr(case, name)()
+            finally:
+                case.doCleanups()
+
+    def test_host_independent_method_runs_without_drive(self):
+        case = GuardTreeOperations("test_recursive_pbz_copy_and_root_delete_denied")
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+
+
 if __name__ == "__main__":
     unittest.main()
