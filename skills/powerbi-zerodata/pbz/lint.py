@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from . import lexers
 
@@ -153,6 +154,7 @@ def run(model) -> list[dict]:
             return (word(i - 1) == "NOT" and i + 1 < len(sig)
                     and sig[i + 1].kind == "bracket" and sig[i].end == sig[i + 1].start)
 
+        @lru_cache(maxsize=None)
         def bounded_returns(start, base_nest):
             depth = base_nest
             count = 0
@@ -185,7 +187,10 @@ def run(model) -> list[dict]:
                                                                        and sig[n - 2].text == "="
                                                                        and not var_assignment(n - 2)))
                                                           or (sig[n - 2].kind == "ident"
-                                                              and sig[n - 2].value.upper() == "IN"))))))):
+                                                              and sig[n - 2].value.upper() == "IN"
+                                                              and (word(n - 1) != "NOT"
+                                                                   or (not uniform_not(sig[n - 1])
+                                                                       and bounded_returns(n + 1, base_nest) <= 1))))))))):
                     count -= 1
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
@@ -202,7 +207,9 @@ def run(model) -> list[dict]:
                                      or (n - 2) == last_counted
                                      or (n > 1 and (sig[n - 2].text in ("=", "(", ",") or sig[n - 2].kind == "op"
                                                     or (sig[n - 2].kind == "ident"
-                                                        and sig[n - 2].value.upper() == "IN")))))) and not (
+                                                        and sig[n - 2].value.upper() == "IN")
+                                                    or (word(n - 1) == "RETURN"
+                                                        and word(n - 2) in ("AND", "OR"))))))) and not (
                             stacked is not False and not stacked_return_candidate(n)
                             and n + 1 < len(sig) and sig[n + 1].kind == "bracket"
                             and sig[n - 1].kind == "ident"
@@ -243,8 +250,7 @@ def run(model) -> list[dict]:
                                     and (sig[j - 1].value.upper() in ("AND", "OR", "IN")
                                           and not ((j - 2) in return_keywords
                                                    or sig[j - 2].text == "=" or sig[j - 2].kind == "op"
-                                                   or (sig[j - 2].kind == "ident"
-                                                          and sig[j - 2].value.upper() == "IN"))
+                                                   or word(j - 2) == "IN")
                                          or (sig[j - 1].value.upper() == "NOT"
                                              and j > 1 and not (
                                                  sig[j - 2].kind in ("num", "str", "bracket", "table")
@@ -253,11 +259,10 @@ def run(model) -> list[dict]:
                                                      and sig[j - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
                                              and not ((((j - 2) in return_keywords and not uniform_not(sig[j - 1])
-                                                       or word(j - 2) in ("NOT", "AND", "OR"))
+                                                       or word(j - 2) in ("NOT", "AND", "OR")
+                                                       or word(j - 2) == "IN" and not uniform_not(sig[j - 1]))
                                                       and bounded_returns(j + 1, nest) <= len(
                                                           {f[2] for f in var_frames if f[0] == nest}))
-                                                      or (sig[j - 2].kind == "ident"
-                                                          and sig[j - 2].value.upper() == "IN")
                                                       or (infix_operator(j - 2)
                                                           and (sig[j - 2].text != "=" or not uniform_not(sig[j - 1]))
                                                           and bounded_returns(j + 1, nest) <= len(
@@ -285,13 +290,20 @@ def run(model) -> list[dict]:
                         prev2_tok.text in ("=", "(", ",") or prev2_tok.kind == "op"
                         or word(j - 2) == "IN")))
                 negated_qualifier = False
-                if j - 2 in return_keywords and negated_return_ref(j):
+                groups = len({f[2] for f in var_frames if f[0] == nest})
+                # A mixed-case Not can be the inner result. Reserve a delimiter
+                # for the outer group when the bracket resolves on its own.
+                if j - 2 in return_keywords and negated_return_ref(j) and (
+                        not uniform_case(tok) or uniform_not(prev_tok)
+                        or bounded_returns(j + 2, nest) >= groups
+                        or not (model.measure(sig[j + 1].value)
+                                or any(c.name.lower() == sig[j + 1].value.lower()
+                                       for c in model.all_columns()))):
                     continue
                 if stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig):
                     scan_nest = nest
                     returns_after = 0
                     last_counted = -1
-                    groups = len({f[2] for f in var_frames if f[0] == nest})
                     initial_groups = groups
                     for k in range(j + 2 if sig[j + 1].kind == "bracket" else j + 1, len(sig)):
                         if sig[k].text in ("(", "{"):
@@ -323,12 +335,11 @@ def run(model) -> list[dict]:
                                                  or (sig[k - 2].kind == "ident"
                                                      and sig[k - 2].value.upper() not in
                                                      ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
-                                             and not ((sig[k - 2].kind == "ident"
-                                                       and sig[k - 2].value.upper() == "IN")
-                                                      or ((((k - 2) == last_counted or k - 2 in return_keywords)
-                                                           and not uniform_not(sig[k - 1])
-                                                           or word(k - 2) in ("NOT", "AND", "OR"))
-                                                          and bounded_returns(k + 1, nest) <= groups)
+                                             and not ((((k - 2 == last_counted or k - 2 in return_keywords
+                                                         or word(k - 2) == "IN")
+                                                        and not uniform_not(sig[k - 1])
+                                                        or word(k - 2) in ("NOT", "AND", "OR"))
+                                                       and bounded_returns(k + 1, nest) <= groups)
                                                       or (infix_operator(k - 2)
                                                           and (sig[k - 2].text != "=" or not uniform_not(sig[k - 1]))
                                                           and bounded_returns(k + 1, nest) <= groups)
@@ -384,7 +395,9 @@ def run(model) -> list[dict]:
                                                      or (sig[k - 1].value.upper() == "NOT"
                                                          and (uniform_not(sig[k - 1])
                                                               or sig[k].end == sig[k + 1].start))))
-                                               or (sig[k - 2].text == "=" and not var_assignment(k - 2)))
+                                               or (sig[k - 2].text == "=" and not var_assignment(k - 2)
+                                                   and (word(k - 1) != "NOT" or uniform_not(sig[k - 1])
+                                                        or sig[k].end == sig[k + 1].start)))
                                              and not (sig[k - 2].kind == "ident"
                                                       and sig[k - 2].value.upper() == "RETURN"))
                                          or ((sig[k - 1].text == sig[k - 1].text.upper()
@@ -412,6 +425,7 @@ def run(model) -> list[dict]:
                         prev_tok.kind in ("num", "str", "bracket", "ident", "table")
                         or prev_tok.text in (")", "}")):
                     return_keywords.add(j)
+                    bounded_returns.cache_clear()
                     group = var_frames[-1][2]
                     var_frames = [f for f in var_frames if f[2] != group]
         for i, t in enumerate(sig):
