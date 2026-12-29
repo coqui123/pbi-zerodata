@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,11 @@ from unittest import mock
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 from pbz import guard  # noqa: E402
+
+
+def _has_drive_letter(root):
+    """True only for a drive-letter root; UNC and POSIX roots are False."""
+    return re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(root)[0] or "") is not None
 
 
 class GuardTreeOperations(unittest.TestCase):
@@ -34,6 +41,10 @@ class GuardTreeOperations(unittest.TestCase):
             guard._POL.clear()
         return guard.check_shell(cmd, self.root if cwd is None else cwd)
 
+    def _require_drive_letter(self):
+        if not _has_drive_letter(self.root):
+            self.skipTest("requires a Windows drive-letter workspace root")
+
     def test_recursive_pbz_copy_and_root_delete_denied(self):
         self.assertEqual(self._shell("Copy-Item -Recurse .pbz ..\\backup"), "policy")
         self.assertEqual(self._shell("Copy-Item . ..\\backup -Recurse"), "policy")
@@ -43,6 +54,9 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Remove-Item -Recurse .\\*"), "policy")
         self.assertEqual(self._shell("rm -rf ."), "policy")
         self.assertEqual(self._shell("rm -fr ."), "policy")
+
+    def test_drive_root_delete_denied(self):
+        self._require_drive_letter()
         self.assertEqual(self._shell("Remove-Item C:\\ -Recurse"), "policy")
         self.assertEqual(self._shell("Remove-Item C:\\* -Recurse"), "policy")
         child = os.path.join(self.root, "sub")
@@ -68,6 +82,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item pbz-workspace\\node_modules\\pkg"))
 
     def test_msys_drive_root_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         drive = os.path.splitdrive(self.root)[0][0].lower()
@@ -106,6 +121,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_wildcard_and_ancestor_patterns(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -184,6 +200,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Copy-Item -Recurse .`. D:\\out", child), "policy")
 
     def test_dotted_workspace_and_parent_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -193,6 +210,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse " + os.path.join(parent, "workspace-old.")))
 
     def test_home_and_environment_expansion(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -246,6 +264,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Copy-Item -Recurse sub D:\\out", child))
 
     def test_recursive_flag_and_glob_delete_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("Copy-Item -Rec:$true .. D:\\out", child), "policy")
@@ -265,6 +284,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_wildcard_bracket_forms(self):
+        self._require_drive_letter()
         child = os.path.join(self.root, "sub")
         os.makedirs(child, exist_ok=True)
         parent = os.path.dirname(self.root)
@@ -295,6 +315,8 @@ class GuardTreeOperations(unittest.TestCase):
     def test_existing_short_prefix_is_not_a_policy_name(self):
         """An 8.3 profile directory (`RUNNER~1`) is not `.pbz`. A missing `pkg~1` still is refused."""
         import ctypes
+        if not hasattr(ctypes, "windll"):
+            self.skipTest("requires Windows ctypes.windll for 8.3 short names")
         parent = tempfile.mkdtemp(prefix="longname_workspace_")
         self.addCleanup(lambda: __import__("shutil").rmtree(parent, ignore_errors=True))
         buf = ctypes.create_unicode_buffer(32768)
