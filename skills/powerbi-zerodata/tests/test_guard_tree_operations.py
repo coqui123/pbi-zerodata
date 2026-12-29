@@ -410,11 +410,12 @@ class DriveLiteralProbeTests(unittest.TestCase):
         with open(os.path.abspath(__file__), encoding="utf-8") as handle:
             source = handle.read()
         tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name in (
-                    "DriveLiteralProbeTests", "WindowsPrerequisiteProbeTests"):
-                segment = ast.get_source_segment(source, node)
-                source = source.replace(segment, "", 1)
+        segments = [ast.get_source_segment(source, node)
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.ClassDef) and node.name in (
+                        "DriveLiteralProbeTests", "WindowsPrerequisiteProbeTests")]
+        for segment in segments:
+            source = source.replace(segment, "", 1)
         banned = ("Remove-Item " + "C:", "rd /s -x " + "/c", "del /s -x " + "/c")
         for literal in banned:
             self.assertNotIn(literal, source)
