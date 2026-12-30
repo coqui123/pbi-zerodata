@@ -993,7 +993,7 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
     try:
         records = json.loads(listing[1] or "[]")
     except ValueError:
-        return listing
+        return (1, listing[1], listing[2] or "malformed process enumeration JSON")
     if isinstance(records, dict):
         records = [records]
     desktop_ids = [r["ProcessId"] for r in records
@@ -1002,15 +1002,23 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
                   if r.get("Name") == "msmdsrv.exe" and r.get("ParentProcessId") in desktop_ids]
     status = listing
     for pid in engine_ids + desktop_ids:
-        status = ps(f"Stop-Process -Id {int(pid)} -Force")
+        result = ps(f"Stop-Process -Id {int(pid)} -Force")
+        if result[0] != 0 and status[0] == 0:
+            status = result
     time.sleep(3)
     return status
 
 
 def close_desktop(r: Runner) -> dict:
-    res = r.pbz("desktop", "close", timeout=300)
+    try:
+        res = r.pbz("desktop", "close", timeout=300)
+    except BaseException:
+        kill_instance(r.ws)
+        raise
     if res.get("open") is not False or res.get("action") not in ("closed", "not_open"):
-        kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
+        status = kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
+        if status[0] != 0:
+            raise RuntimeError(f"Desktop cleanup failed: {status[2] or status[1]}")
     return res
 
 
@@ -1100,6 +1108,43 @@ def desktop_cleanup_witness(expect) -> None:
            f"T54-8 witness: kill_instance must stop only the matched Desktop and its engine child, got {commands[1:]!r}")
     expect(not re.search(r"\s-(?:[ci])?like\b", "\n".join(commands), re.IGNORECASE),
            "T54-8 witness: kill_instance must avoid wildcard matching")
+
+    class RaisingRunner:
+        ws = base
+
+        def pbz(self, *args, **kwargs):
+            raise RuntimeError("close exploded")
+
+    kill_calls.clear()
+    kill_instance = kill_calls.append
+    try:
+        try:
+            close_desktop(RaisingRunner())
+            expect(False, "T54-8 witness: close exception must propagate")
+        except RuntimeError:
+            pass
+        expect(kill_calls == [base],
+               "T54-8 witness: kill fallback must run after a close exception")
+    finally:
+        kill_instance = real_kill_instance
+
+    def malformed_ps(command):
+        return (0, "not json", "")
+
+    ps, time.sleep = malformed_ps, lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0,
+               "T54-8 witness: malformed enumeration JSON must report failure")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    stop_results = iter([(0, json.dumps(records), ""), (5, "", "child stop failed"), (0, "", "")])
+    ps, time.sleep = lambda command: next(stop_results), lambda _: None
+    try:
+        expect(kill_instance(ws)[0] == 5,
+               "T54-8 witness: first stop failure must survive a later success")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
 
     def fake_run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 7, b"out", b"err")
