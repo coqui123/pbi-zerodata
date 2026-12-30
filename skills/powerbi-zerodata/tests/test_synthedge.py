@@ -379,6 +379,17 @@ def offline(fails: list) -> None:
     if not _T29_1_WITNESS_ACTIVE:
         _check_t29_1_cleanup(check)
 
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynthedge-"))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        _offline_body(fails, tmp, stack)
+
+
+def _offline_body(fails: list, tmp: str, stack: ExitStack) -> None:
+    def check(cond, msg):
+        if not cond:
+            fails.append(msg)
+
     _generate_units(check)
 
     def refused(fn, *args, code, **kw):
@@ -388,8 +399,6 @@ def offline(fails: list) -> None:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzsynthedge-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -445,7 +454,7 @@ def offline(fails: list) -> None:
 
     # ---------------------------------------------------------------- profile drift in synth tests
     stub = Stub([("SUMMARIZECOLUMNS", [["Retail", 1.0]])])
-    synthtest.QUERY = stub
+    stack.enter_context(patch.object(synthtest, "QUERY", stub))
     sroot = sp.ws.root
     with open(os.path.join(sroot, ".pbz", "synth.json"), encoding="utf-8") as f:
         sj = json.load(f)
@@ -506,9 +515,11 @@ def offline(fails: list) -> None:
         {"id": "nc", "kind": "unique"}]}
     refused_root = sp.ws.root + "-gone"
     os.rename(sp.ws.root, refused_root)
-    refused(synthtest.check, ws, project, spec, code="UNSAFE")
-    check(not stub.calls, "a query ran before the synthetic folder was verified")
-    os.rename(refused_root, sp.ws.root)
+    try:
+        refused(synthtest.check, ws, project, spec, code="UNSAFE")
+        check(not stub.calls, "a query ran before the synthetic folder was verified")
+    finally:
+        os.rename(refused_root, sp.ws.root)
     res = synthtest.check(ws, project, json.dumps(spec))
     # T29-4: complete accounting. Expected counts derived from the spec and
     # the per-id statuses pinned below: FAIL eq/nb/uq/fk/sg/ad/bk/fi/ne (9),
@@ -550,8 +561,6 @@ def offline(fails: list) -> None:
     refused(synthtest.check, ws, project, {"checks": [{"id": "e", "kind": "executes", "expr": "[Ship Sales]"}]},
             code="ENGINE_UNAVAILABLE")
     check(stub.bound_to(ws, project, synthtest.MAX_ROWS), "the aborting query got another workspace, project or row cap")
-    synthtest.QUERY = synth.query
-    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def check_spec_shapes(fails: list) -> None:
@@ -606,6 +615,23 @@ def _desktop_running() -> bool:
     return "PBIDesktop.exe" in out
 
 
+def _close_desktop(sp, kill) -> None:
+    first_error = None
+    try:
+        if desktop.find_instance(sp):
+            desktop.close(sp, wait=30)
+    except BaseException as exc:
+        first_error = exc
+    try:
+        if desktop.find_instance(sp):
+            kill(sp.ws.root)
+    except BaseException as exc:
+        if first_error is None:
+            first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def live(fails: list) -> None:
     from test_synth import _kill
 
@@ -615,16 +641,19 @@ def live(fails: list) -> None:
 
     if _desktop_running():
         raise RuntimeError("live tests require an idle Desktop session; refusing to skip")
-    tmp = tempfile.mkdtemp(prefix="pbzsynthedgelive-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
-    ws_dir = os.path.join(tmp, "ws")
-    shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
-    ws = common.Workspace(ws_dir)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    sp = synth.synth_project(ws, project)
+    sp = None
+    stack = ExitStack()
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="pbzsynthedgelive-", ignore_cleanup_errors=True))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        ws_dir = os.path.join(tmp, "ws")
+        shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
+        ws = common.Workspace(ws_dir)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        sp = synth.synth_project(ws, project)
+        mirror.pull(ws, project)
         b = synth.build(ws, project, rows=60, seed=3, edge=True)
         check(b["valid"] and b["profile"] == "edge" and b.get("edge_cases", {}).get("Hours"), f"edge build: {b}")
         op = synth.open_(ws, project, wait=480)
@@ -648,12 +677,12 @@ def live(fails: list) -> None:
         check(r["sum"]["status"] == "PASS", f"live equal: {r['sum']}")
         check(r["neg"]["status"] == "FAIL" and r["neg"]["sign"] == "NEG", f"live negative amount: {r['neg']}")
     finally:
-        if desktop.find_instance(sp):
-            desktop.close(sp, wait=30)
-        if desktop.find_instance(sp):
-            _kill(sp.ws.root)
-    check(not desktop.find_instance(sp), "the synthetic Desktop instance stayed open")
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            if sp is not None:
+                _close_desktop(sp, _kill)
+                check(not desktop.find_instance(sp), "the synthetic Desktop instance stayed open")
+        finally:
+            stack.close()
 
 
 def main() -> int:

@@ -56,7 +56,9 @@ class SynthtestHonestyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        os.environ["PBZ_SYNTH_ROOT"] = os.path.join(self.tmp.name, "synth")
+        env_patch = patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(self.tmp.name, "synth"))
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         root = os.path.join(self.tmp.name, "ws")
         test_parity.build(root)
         self.ws = common.Workspace(root)
