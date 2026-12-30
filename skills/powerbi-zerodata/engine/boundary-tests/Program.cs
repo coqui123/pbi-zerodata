@@ -371,6 +371,75 @@ var E = Row("Other", "Extra");
     Check("bounded-cleanup-skips-null-stages", stages.SequenceEqual(new[] { 1, 2 }));
 }
 
+{
+    static Exception? Capture(Action action)
+    {
+        try { action(); return null; }
+        catch (Exception ex) { return ex; }
+    }
+
+    static bool NoTempFiles(string path) => !Directory.EnumerateFiles(path, "*.tmp").Any();
+
+    const string sample = "Synthetic vault test\n";
+    var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")));
+    try
+    {
+        string atomicFailure = root.CreateSubdirectory("atomic-failure").FullName;
+        string atomicDest = Directory.CreateDirectory(Path.Combine(atomicFailure, "dest")).FullName;
+        var atomicError = Capture(() => Vault.WriteAtomic(atomicDest, sample));
+        bool atomicClean = NoTempFiles(atomicFailure);
+        bool atomicDestIntact = Directory.Exists(atomicDest);
+        Check("vault-writeatomic-move-failure-cleans-tmp",
+            (atomicError is IOException or UnauthorizedAccessException) && atomicClean && atomicDestIntact,
+            $"exception={atomicError?.GetType().Name ?? "none"} noTmp={atomicClean} directoryIntact={atomicDestIntact}");
+
+        string atomicSuccess = root.CreateSubdirectory("atomic-success").FullName;
+        string atomicFile = Path.Combine(atomicSuccess, "sample.txt");
+        var atomicSuccessError = Capture(() => Vault.WriteAtomic(atomicFile, sample));
+        bool exactContent = File.Exists(atomicFile) && File.ReadAllText(atomicFile) == sample;
+        bool atomicSuccessClean = NoTempFiles(atomicSuccess);
+        Check("vault-writeatomic-success-no-tmp",
+            atomicSuccessError == null && exactContent && atomicSuccessClean,
+            $"exception={atomicSuccessError?.GetType().Name ?? "none"} exactContent={exactContent} noTmp={atomicSuccessClean}");
+
+        string protectedFailure = root.CreateSubdirectory("protected-failure").FullName;
+        string protectedDest = Directory.CreateDirectory(Path.Combine(protectedFailure, "dest")).FullName;
+        var protectedError = Capture(() => Vault.WriteProtected(protectedDest, sample));
+        bool protectedClean = NoTempFiles(protectedFailure);
+        Check("vault-writeprotected-move-failure-cleans-tmp",
+            (protectedError is IOException or UnauthorizedAccessException) && protectedClean,
+            $"exception={protectedError?.GetType().Name ?? "none"} noTmp={protectedClean}");
+
+        string openFailure = root.CreateSubdirectory("open-failure").FullName;
+        Directory.CreateDirectory(Path.Combine(openFailure, "key.bin"));
+        var openError = Capture(() => Vault.Open(openFailure));
+        bool openClean = NoTempFiles(openFailure);
+        Check("vault-open-noncreator-move-failure-rethrows",
+            (openError is IOException or UnauthorizedAccessException) && openClean,
+            $"exception={openError?.GetType().Name ?? "none"} noTmp={openClean}");
+
+        string openSuccess = root.CreateSubdirectory("open-success").FullName;
+        bool keyCreated = false;
+        bool sameHmac = false;
+        var openSuccessError = Capture(() =>
+        {
+            var first = Vault.Open(openSuccess);
+            keyCreated = File.Exists(Path.Combine(openSuccess, "key.bin"));
+            var second = Vault.Open(openSuccess);
+            sameHmac = first.Hmac(sample) == second.Hmac(sample);
+        });
+        bool openSuccessClean = NoTempFiles(openSuccess);
+        Check("vault-open-success-no-tmp", openSuccessError == null && keyCreated && sameHmac && openSuccessClean,
+            $"exception={openSuccessError?.GetType().Name ?? "none"} keyCreated={keyCreated} sameHmac={sameHmac} noTmp={openSuccessClean}");
+    }
+    finally
+    {
+        try { root.Delete(recursive: true); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
@@ -389,4 +458,16 @@ sealed class Counting : IEnumerable<object?[]>
         }
     }
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+// Test-only stub for LinkGuard.
+namespace PbzEngine
+{
+    public enum ErrorClass { OTHER }
+
+    public sealed class EngineException : Exception
+    {
+        public ErrorClass Class { get; }
+        public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner) { Class = cls; }
+    }
 }

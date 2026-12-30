@@ -14,6 +14,8 @@
     <Compile Include="../Bounded.cs" Link="Bounded.cs" />
     <Compile Include="../Scrub.cs" Link="Scrub.cs" />
     <Compile Include="../MessageProjection.cs" Link="MessageProjection.cs" />
+    <Compile Include="../Vault.cs" Link="Vault.cs" />
+    <Compile Include="../LinkGuard.cs" Link="LinkGuard.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="tmdl\**" />
