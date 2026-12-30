@@ -16,6 +16,7 @@ Run: python tests/test_images.py
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import zlib
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1546,6 +1548,30 @@ class SvgDimensionTests(unittest.TestCase):
     def test_round_half_even_dimensions(self):
         self.assertEqual(images.sniff(b'<svg width="1.5" height="2.5"/>'),
                          ("svg", 2, 2))
+
+class ImageCleanupProbeTests(unittest.TestCase):
+    def test_source_cleanup(self):
+        source = Path(__file__).read_text(encoding="utf-8")
+        with self.subTest(clause="no mk" "dtemp"):
+            self.assertFalse("mk" "dtemp" in source, "Use TemporaryDirectory for image fixtures")
+        with self.subTest(clause="image fixtures use TemporaryDirectory"):
+            self.assertIn("TemporaryDirectory(", inspect.getsource(ImageTests.setUp))
+            self.assertIn("TemporaryDirectory(", inspect.getsource(N08Tests.setUp))
+        with self.subTest(clause="MAX_BYTES patch is scoped"):
+            self.assertRegex(source, r"""patch\.object\(\s*images,\s*['"]MAX_BYTES['"],\s*100\s*\)""")
+            self.assertNotRegex(source, r"(?m)^\s*images\.MAX_BYTES\s*=(?!=)")
+        with self.subTest(clause="no direct report_author assignment"):
+            self.assertNotRegex(source, r"(?m)^\s*validate\.report_author\s*=(?!=)")
+        with self.subTest(clause="no bare open read or write"):
+            self.assertNotRegex(source, r"\bopen\s*\([^\n]*\)\s*\.\s*(?:read|write)\s*\(")
+
+    def test_max_bytes_restored_after_exception(self):
+        original = images.MAX_BYTES
+        with self.assertRaisesRegex(RuntimeError, "^synthetic probe$"):
+            with patch.object(images, "MAX_BYTES", 100):
+                self.assertEqual(images.MAX_BYTES, 100)
+                raise RuntimeError("synthetic probe")
+        self.assertEqual(images.MAX_BYTES, original)
 
 
 if __name__ == "__main__":
