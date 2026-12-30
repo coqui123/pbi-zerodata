@@ -861,6 +861,21 @@ assert peak < 2000000, peak
         self.assertEqual(bounded.call_args.args[-1], mid)
 
 
+class NotificationTests(unittest.TestCase):
+    def test_tool_call_without_id_does_not_execute(self):
+        msg = call(1, "status")
+        del msg["id"]
+        with patch.object(mcp, "call_tool") as call_tool:
+            self.assertIsNone(mcp.handle(msg, os.getcwd(), None))
+        call_tool.assert_not_called()
+
+    def test_other_requests_without_id_return_none(self):
+        for method in ("ping", "tools/list", "initialize"):
+            with self.subTest(method=method):
+                msg = {"jsonrpc": "2.0", "method": method}
+                self.assertIsNone(mcp.handle(msg, os.getcwd(), None))
+
+
 class InputBudgetTests(unittest.TestCase):
     """A-mcp-3: one incoming line is bounded by INPUT_LIMIT payload bytes (terminator excluded); an
     oversized line is answered with one -32600 (id null), its remainder discarded in bounded memory, and
@@ -3269,7 +3284,8 @@ def main() -> int:
             fails.append(msg)
 
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                                for cls in (OutputBudgetTests, InputBudgetTests, GitHookTests, InstallerTransactionTests,
+                                for cls in (OutputBudgetTests, NotificationTests, InputBudgetTests,
+                                            GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
                                             RewriteStrictForwardingTests, LifecycleReportTests,
                                             ProtectedWriteLifecycleTests, HarnessHonestyClassTests,
