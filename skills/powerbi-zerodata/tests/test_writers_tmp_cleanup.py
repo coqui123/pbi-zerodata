@@ -4,6 +4,7 @@ Run: python tests/test_writers_tmp_cleanup.py
 """
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
@@ -599,6 +600,40 @@ class SwappedTempProofProbeTests(unittest.TestCase):
                 case.test_metadata_failure_does_not_delete_swapped_temp()
         self.assertIn("swap", str(caught.exception).lower(),
                       "failure is not the swap assertion")
+
+
+class AssertionHandleProbeTests(unittest.TestCase):
+    def setUp(self):
+        with open(__file__, encoding="utf-8") as source:
+            self.tree = ast.parse(source.read(), filename=__file__)
+
+    def test_no_bare_open_reads_or_writes(self):
+        lines = []
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            receiver = node.func.value
+            if (
+                node.func.attr in {"read", "write"}
+                and isinstance(receiver, ast.Call)
+                and isinstance(receiver.func, ast.Name)
+                and receiver.func.id == "open"
+            ):
+                lines.append(node.lineno)
+        self.assertFalse(
+            lines,
+            f"Found {len(lines)} bare open(...).read() or .write() calls on lines "
+            + ", ".join(map(str, sorted(lines))),
+        )
+
+    def test_green_only_guard_keeps_race_hook_opens_explicit(self):
+        count = sum(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "real_open"
+            for node in ast.walk(self.tree)
+        )
+        self.assertGreaterEqual(count, 3, "Keep the explicit real_open race hooks")
 
 
 if __name__ == "__main__":
