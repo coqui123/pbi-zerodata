@@ -674,6 +674,15 @@ def _read_bounded_stdout(stdout, max_bytes: int) -> bytearray:
     return payload
 
 
+def _read_bounded_stderr(stream, cap=65536) -> bytes:
+    payload = bytearray()
+    read = getattr(stream, "read1", None) or stream.read
+    while chunk := read(65536):
+        if len(payload) < cap:
+            payload.extend(chunk[:cap - len(payload)])
+    return bytes(payload)
+
+
 def _api_get_bytes(
     slug: str | None, path: str, cwd: Path | None = None, timeout: int = 5, *,
     max_bytes: int | None = None,
@@ -718,7 +727,7 @@ def _api_get_bytes(
                     # Drain stderr concurrently so a full pipe cannot block stdout.
                     with ThreadPoolExecutor(max_workers=2) as readers:
                         try:
-                            stderr_result = readers.submit(proc.stderr.read)
+                            stderr_result = readers.submit(_read_bounded_stderr, proc.stderr)
                             stdout_result = readers.submit(_read_bounded_stdout, proc.stdout, max_bytes)
                             payload = stdout_result.result(timeout=deadline - time.monotonic())
                             if len(payload) > max_bytes and proc.poll() in (None, 0):
