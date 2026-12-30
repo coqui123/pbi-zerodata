@@ -862,6 +862,8 @@ def handle(msg, workspace: str | None, project: str | None) -> dict | None:
     if not isinstance(method, str):
         return _error(mid, -32600, "invalid request")
     notification = "id" not in msg
+    if notification and not method.startswith("notifications/"):
+        return None
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
     if method.startswith("notifications/"):
         return None
