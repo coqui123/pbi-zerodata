@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -115,8 +116,7 @@ def check_pbircheck_roots(check) -> None:
     """A-pbircheck-1: non-object roots of definition.pbir, page.json and visual.json are named error
     findings and the run continues; missing and unreadable documents keep today's results; a PbzError
     from a read propagates unchanged; _tooltip_sections is total."""
-    import shutil
-    tmp = tempfile.mkdtemp(prefix="pbzvis-pbircheck-")
+    stack = ExitStack()
     page_where, visual_where = "definition/pages/p1", "definition/pages/p1/visuals/v1"
     # Page and visual roots include truthy non-objects: amendment 1 brings images.scan's
     # `(doc or {}).get` reads of the same documents into this finding's scope.
@@ -148,6 +148,7 @@ def check_pbircheck_roots(check) -> None:
         return [{k: f[k] for k in ("severity", "code", "where", "message")} for f in found if f["code"] == code]
 
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzvis-pbircheck-"))
         named = {"PBIR_NO_DATASET_REFERENCE", "PAGE_JSON_MISSING", "VISUAL_JSON_MISSING", "TOOLTIP_PAGE_MISSING"}
         control = run(fresh(), "well-formed control")
         if control is not None:
@@ -243,7 +244,7 @@ def check_pbircheck_roots(check) -> None:
         except Exception as e:  # noqa: BLE001
             check(False, f"A-pbircheck-1 _tooltip_sections raised {type(e).__name__}")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        stack.close()
 
 
 class VisualTests(unittest.TestCase):
