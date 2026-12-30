@@ -1148,5 +1148,27 @@ class EngineConcurrencyHarnessTests(unittest.TestCase):
             self.fail('concurrency harness produced no verdict; output tail:\n' + output_tail)
 
 
+class StatePathContainmentTests(unittest.TestCase):
+    """A-core-10: pbz_state_path containment applies before .pbz exists."""
+
+    def test_escape_parts_refused_on_fresh_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "ws")
+            os.makedirs(root)
+            with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": os.path.join(td, "private")}):
+                ws = common.Workspace(root)
+            self.assertFalse(os.path.lexists(os.path.join(root, ".pbz")))
+            outside = os.path.join(td, "outside.json")
+            for parts in (("..", "x"), ("..", "..", "x"), (outside,)):
+                with self.subTest(parts=parts):
+                    with self.assertRaises(common.PbzError) as caught:
+                        common.pbz_state_path(ws, *parts)
+                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertEqual(common.pbz_state_path(ws), os.path.join(root, ".pbz"))
+            self.assertEqual(
+                common.pbz_state_path(ws, "evidence.d", "seg.jsonl"),
+                os.path.join(root, ".pbz", "evidence.d", "seg.jsonl"))
+
+
 if __name__ == '__main__':
     unittest.main()
