@@ -76,7 +76,7 @@ def run(model) -> list[dict]:
         sig = lexers.significant(lexers.lex_dax(m.expression))
 
         def var_assignment(i):
-            return (i >= 2 and sig[i].text == "=" and sig[i - 1].kind == "ident"
+            return (2 <= i < len(sig) and sig[i].text == "=" and sig[i - 1].kind == "ident"
                     and sig[i - 2].kind == "ident" and sig[i - 2].value.upper() == "VAR")
 
         def infix_operator(i):
@@ -199,9 +199,7 @@ def run(model) -> list[dict]:
                     depth -= 1
                 elif depth == base_nest and t.text == ",":
                     break
-                elif depth == base_nest and t.kind == "ident" \
-                        and t.value.upper() == "VAR" and not (
-                            n + 1 < len(sig) and sig[n + 1].kind == "bracket") and not (
+                elif depth == base_nest and var_assignment(n + 2) and not (
                             n > 0 and stacked is not True
                             and ((stacked is False and word(n - 1) != "NOT")
                                  or sig[n - 1].kind in ("num", "str", "bracket", "table")
@@ -282,8 +280,7 @@ def run(model) -> list[dict]:
             elif tok.text in (")", "}"):
                 nest -= 1
                 var_frames = [f for f in var_frames if f[0] <= nest]
-            elif tok.kind == "ident" and tok.value.upper() == "VAR" and not (
-                    j + 1 < len(sig) and sig[j + 1].kind == "bracket"):
+            elif var_assignment(j + 2):
                 stacked = stacked_operator(j - 1, j - 3 in return_keywords)
                 sibling = (stacked is not True and var_frames
                            and var_frames[-1][0] == nest and var_frames[-1][1] and j > 0 and (j - 1) not in return_keywords
@@ -366,10 +363,7 @@ def run(model) -> list[dict]:
                             scan_nest -= 1
                         elif scan_nest == nest and sig[k].text == ",":
                             break
-                        elif scan_nest == nest and sig[k].kind == "ident" \
-                                and sig[k].value.upper() in ("RETURN", "VAR") \
-                                and not (k + 1 < len(sig) and sig[k + 1].kind == "bracket"
-                                         and sig[k].value.upper() == "VAR"):
+                        elif scan_nest == nest and (word(k) == "RETURN" or var_assignment(k + 2)):
                             stacked = stacked_operator(
                                 k - 1, k - 3 == last_counted or k - 3 in return_keywords)
                             if sig[k].value.upper() == "VAR":
