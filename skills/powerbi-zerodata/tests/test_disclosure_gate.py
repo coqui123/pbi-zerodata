@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import subprocess
 from contextlib import nullcontext, redirect_stdout
@@ -850,6 +851,133 @@ with patch("pbz.checks.policy_mod.load", return_value={}), patch("pbz.checks.des
                 self.run_index(self.b)
         self.assertEqual(index_store.load(self.ws.private, "A"), before)
         self.assertIsNone(index_store.load(self.ws.private, "B"))
+
+
+class IndexPublishLockTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.private = Path(tmp.name)
+        self.lock = self.private / "index-publish.lock"
+        self.manifest = self.private / "index-current.json"
+        self.blobs = {"index.json": b"{}", "categories.bin": b"cats"}
+        self.worker_blobs = {"index.json": b'{"columns": {}}', "categories.bin": b"other cats"}
+        self.worker = None
+        self.worker_errors = []
+
+    def publish(self, **kwargs):
+        kwargs.setdefault("blobs", self.blobs)
+        return index_store.publish(str(self.private), "A", {}, **kwargs)
+
+    def stage_blobs(self):
+        for name, raw in self.blobs.items():
+            (self.private / name).write_bytes(raw)
+
+    def start_worker(self):
+        def run():
+            try:
+                self.publish(blobs=self.worker_blobs)
+            except Exception as exc:
+                self.worker_errors.append(exc)
+
+        self.worker = threading.Thread(target=run, daemon=True)
+        self.worker.start()
+        self.addCleanup(self.worker.join, 2)
+
+    def worker_finished_during_hook(self):
+        self.start_worker()
+        self.worker.join(1)
+        return not self.worker.is_alive()
+
+    def assert_worker_completed(self):
+        self.assertIsNotNone(self.worker, "The competing publisher was never started")
+        self.worker.join(2)
+        self.assertFalse(self.worker.is_alive(), "The competing publisher did not finish")
+        self.assertEqual(self.worker_errors, [])
+
+    def assert_current_generation_exists(self):
+        generation = json.loads(self.manifest.read_text(encoding="utf-8"))["generation"]
+        self.assertTrue((self.private / generation).is_dir(), generation)
+
+    def test_lock_held_through_manifest_write(self):
+        write_text = index_store.write_text
+        finished = []
+
+        def write_with_competitor(*args, **kwargs):
+            if self.worker is None:
+                finished.append(self.worker_finished_during_hook())
+            return write_text(*args, **kwargs)
+
+        with patch.object(index_store, "write_text", side_effect=write_with_competitor):
+            self.publish()
+
+        self.assert_worker_completed()
+        self.assertEqual(finished, [False], "Second publish finished during the manifest hook")
+        self.assert_current_generation_exists()
+        self.assertEqual(index_store.load(str(self.private), "A"),
+                         {**self.worker_blobs, "index-summary.json": b"{}"})
+        self.assertTrue(self.lock.is_file())
+
+    def test_lock_acquired_before_staging_reads(self):
+        self.stage_blobs()
+        read_checked = index_store.read_checked
+        finished = []
+
+        def read_with_competitor(*args, **kwargs):
+            if self.worker is None:
+                finished.append(self.worker_finished_during_hook())
+            return read_checked(*args, **kwargs)
+
+        with patch.object(index_store, "read_checked", side_effect=read_with_competitor):
+            self.publish(blobs=None)
+
+        self.assert_worker_completed()
+        self.assertEqual(finished, [False], "Second publish finished during the staging read hook")
+        self.assertTrue(self.lock.is_file())
+
+    def test_lock_held_through_cleanup(self):
+        self.publish()
+        rmtree = index_store.shutil.rmtree
+        finished = []
+
+        def remove_with_competitor(*args, **kwargs):
+            if self.worker is None:
+                finished.append(self.worker_finished_during_hook())
+            return rmtree(*args, **kwargs)
+
+        with patch.object(index_store.shutil, "rmtree", side_effect=remove_with_competitor):
+            self.publish()
+
+        self.assert_worker_completed()
+        self.assertEqual(finished, [False], "Third publish finished during the cleanup hook")
+        self.assert_current_generation_exists()
+        self.assertTrue(self.lock.is_file())
+
+    def test_acquire_failure_never_enters_publish_body(self):
+        self.lock.mkdir()
+        self.stage_blobs()
+
+        with patch.object(index_store, "read_checked", wraps=index_store.read_checked) as read_checked:
+            with self.assertRaises((OSError, PbzError)):
+                self.publish(blobs=None)
+
+        read_checked.assert_not_called()
+        self.assertFalse(self.manifest.exists())
+        self.assertEqual([path for path in self.private.glob("index-*")
+                          if path.is_dir() and path != self.lock], [])
+
+    def test_release_guard_after_success_and_failure_keeps_lock_file(self):
+        self.publish()
+        self.assertTrue(self.lock.is_file())
+
+        with self.assertRaises(PbzError) as refused:
+            self.publish(expected={"index.json": hashlib.sha256(b'{"changed": true}').hexdigest()})
+        self.assertEqual(refused.exception.code, "REFUSED")
+        self.assertTrue(self.lock.is_file())
+
+        self.start_worker()
+        self.assert_worker_completed()
+        self.assertTrue(self.lock.is_file())
 
 
 class IndexPortabilityTests(unittest.TestCase):
