@@ -313,12 +313,16 @@ def run(ws, project, target: str | None = None, sets: list[str] | None = None, u
         parsed.append(("unset", u.strip(), None))
     if not parsed:
         raise PbzError("BAD_REQUEST", "pass --set prop=value or --unset prop")
+    by_prop = {}
+    for op, prop, raw in parsed:
+        if by_prop.setdefault(prop, (op, raw)) != (op, raw):
+            raise PbzError("BAD_REQUEST", f"{prop}: conflicting edits in one request")
     objs = _objects(model, target, kind, table, match, folder)
     edits: dict[str, list] = {}
     changed, skipped = [], []
     for k, label, node in objs:
         done = []
-        for op, prop, raw in parsed:
+        for prop, (op, raw) in by_prop.items():
             kinds = PROPS[prop][0]
             if k not in kinds:
                 if target:
