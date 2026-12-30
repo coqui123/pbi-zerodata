@@ -963,38 +963,30 @@ def generic_spelling_isolation(check):
                 check(normalize(published[legacy_name]) == normalize(legacy_control),
                       "2.10.0 twin content stays identical in a mixed pull")
 
-    def check_mixed_pair(files, published_name, published_src, withheld_name):
-        # Twin behavior (verified at 2.10.0): both spellings decode to one literal value and
-        # share one record holding the first-processed file's spelling; the other file does
-        # not round-trip and pull withholds it as lossy. Pull processes names in order, so
-        # the a_* file is the one that publishes.
+    def check_mixed_pair(files):
+        # The spellings decode to the same value, but raw spelling keys each literal token.
+        # Both spellings publish and round-trip in either file order.
         with ledger_workspace(files) as (_, ws, project):
             result = mirror.pull(ws, project)
-            path = Path(ws.mirror) / scoped_rel(published_name)
-            check(path.is_file(), f"{published_name}: first spelling publishes")
-            if path.is_file():
-                text = published_visual(ws, published_name)
+            check(not result["lossy_files"], f"{list(files)}: lossy files: {result['lossy_files']}")
+            for name, source in files.items():
+                path = Path(ws.mirror) / scoped_rel(name)
+                if not path.is_file():
+                    check(False, f"{name}: missing published visual")
+                    continue
+                text = published_visual(ws, name)
                 check("«Ledger[Account]#" in text and "@2130" not in text,
-                      f"{published_name}: Account literal is the standard bound token")
+                      f"{name}: Account literal is the standard bound token")
                 check(LEDGER_CANARY not in text and (r"\u0070" + LEDGER_CANARY[1:]) not in text,
-                      f"{published_name}: neither spelling of the canary is readable")
-                check(scoped_round_trip(ws, text, published_src),
-                      f"{published_name}: first spelling restored byte-identically")
-            check(any(scoped_rel(withheld_name).as_posix() in entry
-                      for entry in result["lossy_files"]),
-                  f"{withheld_name}: second spelling withheld as lossy: {result['lossy_files']}")
-            check(not (Path(ws.mirror) / scoped_rel(withheld_name)).is_file(),
-                  f"{withheld_name}: lossy visual not published to the mirror")
+                      f"{name}: neither spelling of the canary is readable")
+                check(scoped_round_trip(ws, text, source),
+                      f"{name}: source spelling restored byte-identically")
 
-    check_mixed_pair({"a_scoped": authored, "z_legacy": escaped_legacy},
-                     "a_scoped", authored, "z_legacy")
-    check_mixed_pair({"z_scoped": escaped, "a_legacy": legacy},
-                     "a_legacy", legacy, "z_scoped")
+    check_mixed_pair({"a_scoped": authored, "z_legacy": escaped_legacy})
+    check_mixed_pair({"z_scoped": escaped, "a_legacy": legacy})
 
-    check_mixed_pair({"a_scoped": authored, "z_scoped": escaped},
-                     "a_scoped", authored, "z_scoped")
-    check_mixed_pair({"a_scoped": escaped, "z_scoped": authored},
-                     "a_scoped", escaped, "z_scoped")
+    check_mixed_pair({"a_scoped": authored, "z_scoped": escaped})
+    check_mixed_pair({"a_scoped": escaped, "z_scoped": authored})
 
     with ledger_workspace({"k_tbl": authored}) as (root, ws, project):
         mirror.pull(ws, project)
@@ -1004,13 +996,14 @@ def generic_spelling_isolation(check):
         check(scoped_round_trip(ws, first, authored), "first pull round-trips through the reopened map")
         write(str(root / scoped_rel()), escaped)
         result = mirror.pull(ws, project)
-        # Twin behavior (verified at 2.10.0): the changed spelling decodes to the recorded
-        # value but does not round-trip, so pull withholds the file as lossy and removes
-        # the mirror copy.
-        check(any(scoped_rel().as_posix() in entry for entry in result["lossy_files"]),
-              f"second pull withholds the changed spelling as lossy: {result['lossy_files']}")
-        check(not (Path(ws.mirror) / scoped_rel()).is_file(),
-              "second pull removes the withheld visual from the mirror")
+        # The changed spelling has its own token key in the reopened map.
+        check(not result["lossy_files"],
+              f"second pull publishes without loss: {result['lossy_files']}")
+        path = Path(ws.mirror) / scoped_rel()
+        check(path.is_file(), "second pull publishes the visual to the mirror")
+        if path.is_file():
+            check(scoped_round_trip(ws, published_visual(ws), escaped),
+                  "second pull restores the escaped source byte-identically")
 
 
 def scoped_visual_scenarios(check):
