@@ -216,5 +216,41 @@ class PrivateRootRestoreProbeTests(unittest.TestCase):
             self.assertNotIn("PBZ_PRIVATE_ROOT", os.environ)
 
 
+class HardlinkRefusalProbeTests(unittest.TestCase):
+    # T30-3 RED: the original case passes even when either defect is present.
+
+    def test_detects_nested_temp_residue(self):
+        case = SynthtestStatePathTests("test_hardlink_refuses_before_build_and_is_unreadable")
+        try:
+            case.setUp()
+            golden_dir = Path(case.ws.pbz_dir) / "synth-tests"
+            golden_dir.mkdir(parents=True, exist_ok=True)
+            (golden_dir / "planted.pbz-tmp").touch()
+            with self.assertRaises(
+                AssertionError, msg="T30-3: hardlink case did not detect nested .pbz-tmp residue"
+            ):
+                case.test_hardlink_refuses_before_build_and_is_unreadable()
+        finally:
+            case.doCleanups()
+
+    def test_detects_hardlink_replacement(self):
+        def fake(ws, name):
+            leaf = Path(os.path.join(ws.pbz_dir, "synth-tests", "golden.json"))
+            leaf.unlink()
+            # Path.write_bytes bypasses the case's builtins.open watcher.
+            leaf.write_bytes(b"CANARY")
+            raise PbzError("UNSAFE_PATH", "simulated refusal after replacing the hardlink")
+
+        case = SynthtestStatePathTests("test_hardlink_refuses_before_build_and_is_unreadable")
+        try:
+            case.setUp()
+            with patch.object(synthtest, "remove", fake), self.assertRaises(
+                AssertionError, msg="T30-3: hardlink case did not detect replacement with identical bytes"
+            ):
+                case.test_hardlink_refuses_before_build_and_is_unreadable()
+        finally:
+            case.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
