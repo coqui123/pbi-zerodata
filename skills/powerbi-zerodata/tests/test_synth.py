@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -392,11 +392,11 @@ def offline(fails: list) -> None:
             check(False, f"invalid generated artifact: {name}")
         return None
 
-    previous_root = os.environ.get("PBZ_SYNTH_ROOT")
-    tmp = tempfile.mkdtemp(prefix="pbzsynth-")
+    stack = ExitStack()
     fixture_ready = False
     try:
-        os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynth-"))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
         root = os.path.join(tmp, "ws")
         test_parity.build(root)
         ws = common.Workspace(root)
@@ -519,19 +519,21 @@ def offline(fails: list) -> None:
             # the marker can never be pushed into a real model
             mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
             mtext = open(mp, encoding="utf-8", newline="").read()
-            open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {marker_match.group(1)}\n\nref table Sales", 1))
-            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
-            stage = os.path.join(tmp, "stage")
-            shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
-            smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
-            staged_text = open(smp, encoding="utf-8").read()
-            marker = f"\nannotation PBZ_SYNTHETIC = {marker_match.group(1)}\n"
-            open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
-            check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
-            with patch.object(validate, "report_author", return_value=[]):
-                found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
-            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f.get("severity") == "error" for f in found), "push stage misses the marker")
-            open(mp, "w", encoding="utf-8", newline="").write(mtext)
+            try:
+                open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {marker_match.group(1)}\n\nref table Sales", 1))
+                check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
+                stage = os.path.join(tmp, "stage")
+                shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
+                smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
+                staged_text = open(smp, encoding="utf-8").read()
+                marker = f"\nannotation PBZ_SYNTHETIC = {marker_match.group(1)}\n"
+                open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
+                check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
+                with patch.object(validate, "report_author", return_value=[]):
+                    found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
+                check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f.get("severity") == "error" for f in found), "push stage misses the marker")
+            finally:
+                open(mp, "w", encoding="utf-8", newline="").write(mtext)
 
         if marker_ok and policy_ok and info is not None:
             removed = synth.remove(ws, project)
@@ -544,11 +546,7 @@ def offline(fails: list) -> None:
             if fixture_ready:
                 _check_unmarked_remove(ws, project, tmp, check)
         finally:
-            if previous_root is None:
-                os.environ.pop("PBZ_SYNTH_ROOT", None)
-            else:
-                os.environ["PBZ_SYNTH_ROOT"] = previous_root
-            shutil.rmtree(tmp)
+            stack.close()
 
 
 def _kill(path_fragment: str) -> None:
@@ -567,22 +565,39 @@ def _kill(path_fragment: str) -> None:
     time.sleep(3)
 
 
+def _close_desktop_projects(projects) -> None:
+    first_error = None
+    for proj in projects:
+        try:
+            if desktop.find_instance(proj):
+                desktop.close(proj, wait=30)
+            if desktop.find_instance(proj):
+                _kill(proj.ws.root)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def live(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
-    tmp = tempfile.mkdtemp(prefix="pbzsynthlive-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
-    ws_dir = os.path.join(tmp, "ws")
-    shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
-    ws = common.Workspace(ws_dir)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    res = synth.build(ws, project, rows=60, seed=11)
-    check(res["valid"], f"canary synthetic build invalid: {res}")
+    stack = ExitStack()
+    ws = project = None
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynthlive-", ignore_cleanup_errors=True))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        ws_dir = os.path.join(tmp, "ws")
+        shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
+        ws = common.Workspace(ws_dir)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        res = synth.build(ws, project, rows=60, seed=11)
+        check(res["valid"], f"canary synthetic build invalid: {res}")
         op = synth.open_(ws, project, wait=480)
         check(op.get("open") and op.get("engine") == "READY", f"synth open: {op}")
         q = synth.query(ws, project, "EVALUATE ROW(\"n\", COUNTROWS('Hours'))")
@@ -604,14 +619,13 @@ def live(fails: list) -> None:
         check(op.get("open") and not r.get("ok") and r.get("class") == "BAD_REQUEST" and "rows" not in r,
               f"non-synthetic model not refused: {r}")
     finally:
-        for proj in (synth.synth_project(ws, project), project):
-            if desktop.find_instance(proj):
-                desktop.close(proj, wait=30)
-            if desktop.find_instance(proj):
-                _kill(proj.ws.root)
-    check(not desktop.find_instance(synth.synth_project(ws, project)) and not desktop.find_instance(project),
-          "a Desktop instance stayed open")
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            if project is not None:
+                _close_desktop_projects((synth.synth_project(ws, project), project))
+                check(not desktop.find_instance(synth.synth_project(ws, project)) and not desktop.find_instance(project),
+                      "a Desktop instance stayed open")
+        finally:
+            stack.close()
 
 
 # These fixtures compile and execute the production C# manifest and buffering code on Windows.
