@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -100,17 +101,29 @@ def _svg_size(data: bytes) -> tuple[int | None, int | None]:
             if k.rsplit("}", 1)[-1].lower().startswith("on") or "javascript:" in v.lower():
                 raise PbzError("BAD_IMAGE", "an SVG with event handlers or script links is not accepted")
 
+    def dimension(raw: str | None) -> int | None:
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+            if not math.isfinite(value) or value <= 0:
+                return None
+            rounded = round(value)
+        except (ValueError, OverflowError):
+            return None
+        return rounded if rounded > 0 else None
+
     def num(v):
         m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(px)?\s*$", v or "")
-        return round(float(m.group(1))) if m else None
+        return dimension(m.group(1) if m else None)
 
     w, h = num(root.get("width")), num(root.get("height"))
     box = re.split(r"[\s,]+", (root.get("viewBox") or "").strip())
-    if (w is None or h is None) and len(box) == 4:
-        try:
-            w, h = w or round(float(box[2])), h or round(float(box[3]))
-        except ValueError:
-            pass
+    if len(box) == 4:
+        if w is None:
+            w = dimension(box[2])
+        if h is None:
+            h = dimension(box[3])
     return w, h
 
 
