@@ -4910,5 +4910,60 @@ def _record_launcher_origin():
                     self.assertEqual(result["reason"], "PARSE_ERROR")
 
 
+class BoundedStderrTests(unittest.TestCase):
+    """A-doctor-5: bounded API reads must not drain stderr without a bound."""
+
+    def test_stderr_drained_in_bounded_reads_and_fully_consumed(self):
+        head = b"gh: Not Found (HTTP 404)\n"
+        payload = head + b"x" * 300000
+
+        class TrackingStream(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.read_sizes = []
+
+            def read(self, size=-1):
+                self.read_sizes.append(size)
+                return super().read(size)
+
+            def read1(self, size=-1):
+                self.read_sizes.append(size)
+                return super().read(size)
+
+        stderr = TrackingStream(payload)
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"{}")
+                self.stderr = stderr
+                self.returncode = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+        with patch.object(doctor.shutil, "which", return_value="/usr/bin/gh"), \
+             patch.object(doctor.subprocess, "Popen", return_value=FakeProc()):
+            code, body, reason = doctor._api_get_bytes(
+                "owner/repo", "branches/main/protection", max_bytes=1024)
+        self.assertEqual((code, body, reason), (404, b"", "NOT_FOUND"))
+        self.assertTrue(stderr.read_sizes, "stderr was never read")
+        self.assertTrue(
+            all(0 < size <= 65536 for size in stderr.read_sizes),
+            f"unbounded stderr read sizes: {stderr.read_sizes}")
+        self.assertEqual(stderr.tell(), len(payload), "stderr not drained to EOF")
+
+
 if __name__ == "__main__":
     unittest.main()
