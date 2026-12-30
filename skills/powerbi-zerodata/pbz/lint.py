@@ -131,7 +131,7 @@ def run(model) -> list[dict]:
                         or previous != "NOT" and i >= 2
                         and (after_return or sig[i - 2].text in ("=", "(", ",")
                              or sig[i - 2].kind == "op")
-                        and (word(i + 1) not in ("RETURN", "VAR")
+                        and (word(i + 1) != "RETURN" and not var_assignment(i + 3)
                              or word(i + 1) == "RETURN" and i + 2 < len(sig)
                              and sig[i + 2].kind == "bracket")):
                 return True
@@ -155,7 +155,7 @@ def run(model) -> list[dict]:
                 # can instead be the result value before a VAR assignment.
                 return (i + 2 < len(sig) and sig[i + 2].text not in (")", "}", ",")
                         and sig[i + 2].text != "=" and word(i + 2) != "RETURN"
-                        and (word(i + 2) != "VAR" or uniform_case(sig[i + 1])))
+                        and (not var_assignment(i + 4) or uniform_case(sig[i + 1])))
             if not infix_operator(i + 1):
                 return False
             # A sign can start the result expression if this group still needs a RETURN.
@@ -163,15 +163,13 @@ def run(model) -> list[dict]:
                     or (i >= 2 and infix_operator(i - 2) and uniform_not(sig[i - 1]))
                     or bounded_returns(i + 1, nest) >= groups)
 
-        # After a RETURN delimiter, NOT Return[Column] starts the result expression.
-        def negated_return_ref(i, *, allow_space=False):
+        # Detect the ambiguous NOT RETURN[Column] token sequence.
+        def negated_return_ref(i):
             return (word(i - 1) == "NOT" and i + 1 < len(sig)
-                    and sig[i + 1].kind == "bracket"
-                    and (allow_space or sig[i].end == sig[i + 1].start))
+                    and sig[i + 1].kind == "bracket")
 
         def negated_infix_bracket(i):
-            return (i >= 2 and word(i - 1) == "NOT"
-                    and i + 1 < len(sig) and sig[i + 1].kind == "bracket"
+            return (i >= 2 and negated_return_ref(i)
                     and (infix_operator(i - 2) or word(i - 2) == "IN"))
 
         # Preserve the delimiter candidate when a bare bracket resolves on its own.
@@ -179,12 +177,11 @@ def run(model) -> list[dict]:
             return (negated_infix_bracket(i)
                     and (not uniform_case(sig[i]) or not bracket_resolves(i)))
 
-        def spaced_infix_return(i):
-            return (negated_infix_bracket(i) and not uniform_not(sig[i - 1])
-                    and sig[i].end != sig[i + 1].start)
+        def mixed_not_infix_return(i):
+            return negated_infix_bracket(i) and not uniform_not(sig[i - 1])
 
         @lru_cache(maxsize=None)
-        def bounded_returns(start, base_nest, count_spaced_infix=False):
+        def bounded_returns(start, base_nest, count_infix_delimiters=False):
             depth = base_nest
             count = 0
             last_counted = -1
@@ -206,7 +203,7 @@ def run(model) -> list[dict]:
                                        or sig[n - 1].text in (")", "}")
                                        or (sig[n - 1].kind == "ident" and (
                                            sig[n - 1].value.upper() not in
-                                           ("VAR", "RETURN", "NOT", "AND", "OR", "IN")
+                                           ("RETURN", "NOT", "AND", "OR", "IN")
                                            or (n > 1 and ((n - 2) == last_counted
                                                           or ((sig[n - 2].text == "=" or sig[n - 2].kind == "op")
                                                               and not (sig[n - 1].value.upper() == "NOT"
@@ -219,17 +216,19 @@ def run(model) -> list[dict]:
                                                                    or (not uniform_not(sig[n - 1])
                                                                        and bounded_returns(n + 1, base_nest) <= 1))))))))):
                     count -= 1
-                # A spaced bracket after infix Not can be the enclosing VAR's result.
-                elif (depth == base_nest and count_spaced_infix and last_counted >= 0
-                      and word(n) == "RETURN" and spaced_infix_return(n) and negated_infix_ref(n)):
+                # A bracket after infix Not can be the enclosing VAR's result.
+                elif (depth == base_nest and count_infix_delimiters and last_counted >= 0
+                      and word(n) == "RETURN" and mixed_not_infix_return(n) and negated_infix_ref(n)):
                     count += 1
                     last_counted = n
                 elif depth == base_nest and t.kind == "ident" \
                         and t.value.upper() == "RETURN" and n > 0 \
+                        and not var_assignment(n + 1) \
                         and (n - 1) != last_counted and not trailing_negated_return(n) \
                         and not negated_infix_ref(n) \
                         and not ((n - 2 == last_counted or n - 2 in return_keywords)
                                  and negated_return_ref(n)
+                                 and (uniform_not(sig[n - 1]) or not uniform_case(t))
                                  and (not uniform_case(t) or not bracket_resolves(n))) \
                         and stacked is not True and (
                             stacked is False
@@ -237,7 +236,7 @@ def run(model) -> list[dict]:
                             or sig[n - 1].text in (")", "}")
                             or (sig[n - 1].kind == "ident"
                                 and (sig[n - 1].value.upper() not in
-                                     ("VAR", "RETURN", "AND", "OR", "IN")
+                                     ("RETURN", "AND", "OR", "IN")
                                      or (n - 2) == last_counted
                                      or (n > 1 and (sig[n - 2].text in ("=", "(", ",") or sig[n - 2].kind == "op"
                                                     or (sig[n - 2].kind == "ident"
@@ -261,12 +260,10 @@ def run(model) -> list[dict]:
                                           for tname, tbl in model.tables.items()))
                                  or not (uniform_case(t) and not uniform_not(sig[n - 1])
                                          and var_assignment(n - 2))
-                                 and not (model.measure(sig[n + 1].value)
-                                     or any(c.name.lower() == sig[n + 1].value.lower()
-                                            for c in model.all_columns()))
-                                 or (sig[n].end == sig[n + 1].start
-                                     and not (uniform_case(t) and not uniform_not(sig[n - 1])
-                                              and bracket_resolves(n))))):
+                                 and not bracket_resolves(n)
+                                 # A following RETURN with a non-bracket result can close this group.
+                                 or (uniform_not(sig[n - 1]) and word(n + 2) == "RETURN"
+                                     and n + 3 < len(sig) and sig[n + 3].kind != "bracket"))):
                     count += 1
                     last_counted = n
             return count
@@ -295,20 +292,20 @@ def run(model) -> list[dict]:
                                                  or sig[j - 2].text in (")", "}")
                                                  or (sig[j - 2].kind == "ident"
                                                      and sig[j - 2].value.upper() not in
-                                                     ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
+                                                     ("RETURN", "NOT", "AND", "OR", "IN")))
                                              and not ((((j - 2) in return_keywords and not uniform_not(sig[j - 1])
                                                        or word(j - 2) in ("NOT", "AND", "OR")
                                                        or word(j - 2) == "IN" and not uniform_not(sig[j - 1]))
-                                                      and bounded_returns(j + 1, nest, count_spaced_infix=True) <= len(
+                                                      and bounded_returns(j + 1, nest, count_infix_delimiters=True) <= len(
                                                           {f[2] for f in var_frames if f[0] == nest}))
                                                       or (infix_operator(j - 2)
                                                           and (sig[j - 2].text != "=" or not uniform_not(sig[j - 1]))
-                                                          and bounded_returns(j + 1, nest, count_spaced_infix=True) <= len(
+                                                          and bounded_returns(j + 1, nest, count_infix_delimiters=True) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest}))
                                                       or (var_assignment(j - 2)
                                                           and bounded_returns(
-                                                              j + 1, nest, count_spaced_infix=True) <= len(
+                                                              j + 1, nest, count_infix_delimiters=True) <= len(
                                                               {f[2] for f in var_frames
                                                                if f[0] == nest})))))))
                            and (sig[j - 1].kind in ("num", "str", "bracket", "ident", "table")
@@ -330,15 +327,12 @@ def run(model) -> list[dict]:
                         or word(j - 2) == "IN")))
                 negated_qualifier = False
                 groups = len({f[2] for f in var_frames if f[0] == nest})
-                # A bare NOT can be the inner result. Reserve a delimiter
-                # for the outer group when the bracket resolves on its own.
-                if j - 2 in return_keywords and negated_return_ref(
-                        j, allow_space=uniform_not(prev_tok)) and (
-                        tok.end == sig[j + 1].start or not uniform_case(tok)
-                        or not bracket_resolves(j)) and (
-                        not uniform_case(tok)
-                        or bounded_returns(j + 2, nest) >= groups
-                        or not bracket_resolves(j)):
+                # Mixed-case Not can be the inner result before a uniform RETURN.
+                # Preserve a qualifier when the inner delimiter itself followed NOT.
+                if (j - 2 in return_keywords and negated_return_ref(j)
+                        and (uniform_not(prev_tok) or not uniform_case(tok) or word(j - 3) == "NOT")
+                        and (not uniform_case(tok) or bounded_returns(j + 2, nest) >= groups
+                             or not bracket_resolves(j))):
                     continue
                 # A literal or qualified column can start the result after a bare Not value.
                 if (stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig)
@@ -383,24 +377,24 @@ def run(model) -> list[dict]:
                                                  or sig[k - 2].text in (")", "}")
                                                  or (sig[k - 2].kind == "ident"
                                                      and sig[k - 2].value.upper() not in
-                                                     ("VAR", "RETURN", "NOT", "AND", "OR", "IN")))
+                                                     ("RETURN", "NOT", "AND", "OR", "IN")))
                                              and not ((((k - 2 == last_counted or k - 2 in return_keywords
                                                          or word(k - 2) == "IN")
                                                         and not uniform_not(sig[k - 1])
                                                         or word(k - 2) in ("NOT", "AND", "OR"))
-                                                       and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
+                                                       and bounded_returns(k + 1, nest, count_infix_delimiters=True) <= groups)
                                                       or (infix_operator(k - 2)
                                                           and (not uniform_not(sig[k - 1])
                                                                or sig[k - 2].text != "=" and not bracket_result)
-                                                          and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)
+                                                          and bounded_returns(k + 1, nest, count_infix_delimiters=True) <= groups)
                                                       or (var_assignment(k - 2)
-                                                          and bounded_returns(k + 1, nest, count_spaced_infix=True) <= groups)))))) and (
+                                                          and bounded_returns(k + 1, nest, count_infix_delimiters=True) <= groups)))))) and (
                                     sig[k - 1].kind in ("num", "str", "bracket", "ident", "table")
                                     or sig[k - 1].text in (")", "}")))
                                 preceding_var_is_sibling = sibling_var
                                 if sibling_var and returns_after == 0 and groups == initial_groups:
                                     # Another assignment in this group keeps the current
-                                    # RETURN in the value expression, even before a spaced bracket.
+                                    # RETURN in the value expression before a bracket.
                                     if groups == 1:
                                         negated_qualifier = True
                                         break
@@ -409,8 +403,8 @@ def run(model) -> list[dict]:
                                 continue
                             # A sibling assignment can use NOT RETURN[Column]
                             # as its value when another delimiter follows.
-                            spaced_delimiter = last_counted >= 0 and spaced_infix_return(k)
-                            if not spaced_delimiter and (
+                            infix_delimiter = last_counted >= 0 and mixed_not_infix_return(k)
+                            if not infix_delimiter and (
                                     stacked is True or negated_infix_ref(k)
                                     or (preceding_var_is_sibling and var_assignment(k - 2)
                                         and uniform_not(sig[k - 1]) and k + 1 < len(sig)
@@ -422,7 +416,7 @@ def run(model) -> list[dict]:
                                         and negated_infix_bracket(k) and bracket_resolves(k))):
                                 continue
                             if (k - 1) != last_counted and (
-                                    spaced_delimiter or stacked is False or stacked_return_candidate(k) or (not (
+                                    infix_delimiter or stacked is False or stacked_return_candidate(k) or (not (
                                     sig[k - 1].kind == "ident"
                                     and sig[k - 1].value.upper() in ("AND", "OR", "IN")
                                     and not ((k - 2) == last_counted
@@ -450,12 +444,9 @@ def run(model) -> list[dict]:
                                                    for tname, tbl in model.tables.items())))
                                          or (((sig[k - 2].text not in ("=", "(", ",")
                                                 and (sig[k - 2].kind != "op"
-                                                     or (sig[k - 1].value.upper() == "NOT"
-                                                         and (uniform_not(sig[k - 1])
-                                                              or sig[k].end == sig[k + 1].start))))
+                                                     or uniform_not(sig[k - 1])))
                                                or (sig[k - 2].text == "=" and not var_assignment(k - 2)
-                                                   and (word(k - 1) != "NOT" or uniform_not(sig[k - 1])
-                                                        or sig[k].end == sig[k + 1].start)))
+                                                   and (word(k - 1) != "NOT" or uniform_not(sig[k - 1]))))
                                              and not (sig[k - 2].kind == "ident"
                                                       and sig[k - 2].value.upper() == "RETURN"))
                                          or ((sig[k - 1].text == sig[k - 1].text.upper()
@@ -484,13 +475,14 @@ def run(model) -> list[dict]:
                         and bounded_returns(j + 2, nest) < groups):
                     continue
                 # A bare Return value before the inner delimiter can leave a
-                # spaced RETURN bracket for the enclosing group if it still needs a delimiter.
+                # bracketed RETURN for an enclosing group that still needs a delimiter.
                 outer_delimiter = (word(j - 2) == "RETURN" and j + 1 < len(sig)
-                                   and sig[j + 1].kind == "bracket" and tok.end != sig[j + 1].start
+                                   and sig[j + 1].kind == "bracket"
                                    and bounded_returns(j + 2, nest) < groups)
                 if (((j - 1) not in return_keywords or outer_delimiter)
                         and not operator_prev and not negated_qualifier
-                        and not (negated_return_ref(j, allow_space=uniform_not(prev_tok))
+                        and not (negated_return_ref(j)
+                                 and (uniform_not(prev_tok) or not bracket_resolves(j))
                                  and not uniform_case(tok)
                                  and bounded_returns(j + 2, nest) > 0)
                         and not trailing_negated_return(
