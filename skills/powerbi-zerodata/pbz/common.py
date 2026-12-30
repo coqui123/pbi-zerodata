@@ -71,6 +71,7 @@ class Workspace:
         configured = os.environ.get("PBZ_PRIVATE_ROOT")
         if configured:
             _reject_private_root(configured, self.root, self.mirror)
+            configured = os.path.expanduser(configured)
         self.private = os.path.join(configured or PRIVATE_ROOT, self.id)
 
     @property
