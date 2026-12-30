@@ -1303,7 +1303,8 @@ class TypedSensitivityTests(unittest.TestCase):
                 json.dumps(page), "definition/pages/p1/page.json", model, clf, tm,
             )
             sites = self._m2_values(json.loads(output))
-            self.assertTrue(sites[0][1].startswith("«"), sites)
+            for _, site in sites:
+                self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(site), sites)
             self.assertNotEqual(sites[0][1], sites[1][1])
             restored, unknown = tokens.detokenize_pbir(output, tm)
             self.assertEqual(unknown, [])
@@ -2366,9 +2367,10 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
         first, second = [f["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
                          for f in filters]
         self.assertNotEqual(first, second)
-        self.assertTrue(first.startswith("«Ledger[Account]#"), first)
-        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(first), first)
-        self.assertEqual(self.tm.get(first)["kind"], "lit")
+        for token in (first, second):
+            self.assertTrue(token.startswith("«Ledger[Account]#"), token)
+            self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(token), token)
+            self.assertEqual(self.tm.get(token)["kind"], "lit")
         self.assertNotIn(LEDGER_CANARY, output)
         restored, missing = tokens.detokenize_pbir(output, self.tm)
         twin_restored, _ = tokens.detokenize_pbir(twin_output, self.tm)

@@ -1002,7 +1002,12 @@ def generic_spelling_isolation(check):
         path = Path(ws.mirror) / scoped_rel()
         check(path.is_file(), "second pull publishes the visual to the mirror")
         if path.is_file():
-            check(scoped_round_trip(ws, published_visual(ws), escaped),
+            second = published_visual(ws)
+            check("«Ledger[Account]#" in second and "@2130" not in second,
+                  "second pull publishes the standard bound token")
+            check(LEDGER_CANARY not in second and (r"\u0070" + LEDGER_CANARY[1:]) not in second,
+                  "second pull masks both spellings of the canary")
+            check(scoped_round_trip(ws, second, escaped),
                   "second pull restores the escaped source byte-identically")
 
 
