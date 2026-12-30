@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -689,6 +690,20 @@ class GuardLogEscapeTests(unittest.TestCase):
         guard.log(self.root, "agent", "tool", "deny")
 
         self.assertEqual(self._read(target), "original\n")
+
+
+class PolicyIntegrityWitnessTests(unittest.TestCase):
+    def test_allow_list_asserts_exact_policy_bytes(self):
+        source = inspect.getsource(GuardFalsePositives.test_allow_list)
+        self.assertIn("_policy_bytes", source)
+        self.assertIn("assertEqual", source)
+
+        inner = GuardFalsePositives("test_allow_list")
+        inner.setUp()
+        self.addCleanup(inner.doCleanups)
+        policy = os.path.join(inner.root, ".pbz", "policy.json")
+        with open(policy, "rb") as handle:
+            self.assertEqual(inner._policy_bytes(), handle.read())
 
 
 if __name__ == "__main__":

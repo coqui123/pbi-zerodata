@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import ntpath
 import os
@@ -432,6 +433,31 @@ class DriveLiteralProbeTests(unittest.TestCase):
         for literal in banned:
             self.assertNotIn(literal, source)
         self.assertNotIn("expand" + "user", source)
+
+
+class TreeDedupWitnessTests(unittest.TestCase):
+    def _source_without_witnesses(self):
+        with open(__file__, encoding="utf-8") as handle:
+            return handle.read().split("\nclass TreeDedupWitnessTests(", 1)[0]
+
+    def test_duplicate_tree_cases_and_child_creation_deduped(self):
+        source = self._source_without_witnesses()
+        robocopy = r'self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR"))'
+        remove = r'self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))'
+        self.assertEqual(source.count(robocopy), 1)
+        self.assertEqual(source.count(remove), 1)
+        drive_source = inspect.getsource(GuardTreeOperations.test_drive_root_delete_denied)
+        self.assertEqual(drive_source.count('child = os.path.join(self.root, "sub")'), 1)
+        integrity_source = inspect.getsource(
+            GuardTreeOperations.test_recursive_pbz_copy_and_root_delete_denied
+        )
+        self.assertIn("_policy_bytes", integrity_source)
+        self.assertIn("assertEqual", integrity_source)
+
+    def test_distinct_same_literal_cases_retained_green_guard(self):
+        source = self._source_without_witnesses()
+        self.assertEqual(source.count('"rm -rf {notes}"'), 2)
+        self.assertEqual(source.count(r'"Remove-Item -Recurse sub\\pkg~1"'), 2)
 
 
 if __name__ == "__main__":

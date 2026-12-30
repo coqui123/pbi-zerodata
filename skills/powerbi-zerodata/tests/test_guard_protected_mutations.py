@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -120,6 +121,41 @@ class GuardProtectedMutations(unittest.TestCase):
         self.assertIsNone(self._shell("Add-Content notes.md more"))
         self.assertIsNone(self._shell("tee notes{1,2}.txt"))
         self.assertIsNone(self._shell("New-Item notes{1,2}.txt"))
+
+
+class PolicyIntegrityWitnessTests(unittest.TestCase):
+    def test_exact_policy_bytes_detect_change_beyond_first_character(self):
+        inner = GuardProtectedMutations("test_content_writes_denied")
+        inner.setUp()
+        self.addCleanup(inner.doCleanups)
+        before = inner._policy_bytes()
+        with open(inner.policy, "rb") as handle:
+            self.assertEqual(before, handle.read())
+        inner._assert_policy_unchanged(before)
+
+        for changed in (b'{"version": 2}', b"{"):
+            with self.subTest(changed=changed):
+                with open(inner.policy, "wb") as handle:
+                    handle.write(changed)
+                with self.assertRaises(AssertionError):
+                    inner._assert_policy_unchanged(before)
+
+    def test_policy_assertions_are_exact_context_managed_and_deduped(self):
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read().split("\nclass PolicyIntegrityWitnessTests(", 1)[0]
+
+        self.assertNotRegex(source, r"(?<!with )\bopen\s*\(\s*self\.policy\b")
+        self.assertNotIn("from pbz.common import Workspace", source)
+        self.assertEqual(source.count('"Add-Content .pbz/policy.json x"'), 1)
+        for name in (
+            "test_content_writes_denied",
+            "test_wildcard_content_writes_denied",
+            "test_short_names_denied",
+        ):
+            with self.subTest(method=name):
+                method_source = inspect.getsource(getattr(GuardProtectedMutations, name))
+                self.assertIn("_policy_bytes", method_source)
+                self.assertIn("_assert_policy_unchanged", method_source)
 
 
 if __name__ == "__main__":
