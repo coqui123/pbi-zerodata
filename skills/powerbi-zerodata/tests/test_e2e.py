@@ -1037,7 +1037,7 @@ def desktop_cleanup_witness(expect) -> None:
     ws = r"C:\tmp\pbz-e2e-a[b]*?'x"
     kill_calls = []
     real_kill_instance = kill_instance
-    kill_instance = kill_calls.append
+    kill_instance = lambda target: kill_calls.append(target) or (0, "", "")
     try:
         for label, response, should_kill in (
                 ("unparsed", {"_unparsed": True, "_rc": 1}, True),
@@ -1116,7 +1116,7 @@ def desktop_cleanup_witness(expect) -> None:
             raise RuntimeError("close exploded")
 
     kill_calls.clear()
-    kill_instance = kill_calls.append
+    kill_instance = lambda target: kill_calls.append(target) or (0, "", "")
     try:
         try:
             close_desktop(RaisingRunner())
