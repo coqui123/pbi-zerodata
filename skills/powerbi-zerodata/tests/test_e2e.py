@@ -920,24 +920,29 @@ def outcome_witness(expect) -> None:
         expect(not payload_ok(res, checks), f"T54-3 witness: payload_ok {label} mismatch must fail")
 
 
-def ps(cmd: str) -> str:
-    return subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=120).stdout.decode(
-        "utf-8", errors="replace")
+def ps(cmd: str) -> tuple[int, str, str]:
+    result = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=120)
+    return result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")
 
 
-def kill_instance(ws: str) -> None:
+def kill_instance(ws: str) -> tuple[int, str, str]:
     """Test harness only: end the Desktop instance holding THIS temp copy (and its engine child)."""
-    pat = ws.replace("\\", "\\\\")
-    ps("$procs = Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | Where-Object { $_.CommandLine -like '*"
-       + ws.replace("'", "''") + "*' }; foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
-       "Where-Object { $_.ParentProcessId -eq $p.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; "
-       "Stop-Process -Id $p.ProcessId -Force }")
+    escaped_ws = ws.replace("'", "''")
+    status = ps(
+        "$procs = Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | "
+        "Where-Object { $_.CommandLine -and "
+        f"$_.CommandLine.IndexOf('{escaped_ws}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 "
+        "}; foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
+        "Where-Object { $_.ParentProcessId -eq $p.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; "
+        "Stop-Process -Id $p.ProcessId -Force }"
+    )
     time.sleep(3)
+    return status
 
 
 def close_desktop(r: Runner) -> dict:
     res = r.pbz("desktop", "close", timeout=300)
-    if res.get("open"):
+    if res.get("open") is not False or res.get("action") not in ("closed", "not_open"):
         kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
     return res
 
