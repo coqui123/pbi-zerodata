@@ -340,6 +340,23 @@ var E = Row("Other", "Extra");
         $"truncated={zeroEmptyTruncated} pulls={zeroEmptyIt.Pulls} edges={zeroEmptyEdges.Count}");
 }
 
+{
+    var scrub = new Scrubber(new[] { "Sample Table" });
+    const string lineText = "measure HiddenSample = 42";
+    var syntax = MessageProjection.Project(scrub,
+        $"Invalid syntax in 'Sample Table' {lineText}\r\nDocument - Sample.tmdl\r\nLine Number - 12\r\nLine - {lineText}",
+        lineText);
+    Check("message-projection-syntax", syntax.Contains("Invalid syntax") && syntax.Contains("'Sample Table'")
+        && !syntax.Contains("HiddenSample") && !syntax.Contains("Document") && !syntax.Contains("Line"),
+        $"got {syntax}");
+
+    var resolution = MessageProjection.Project(scrub,
+        "Cannot resolve table 'Sample Table'.\nLine - table HiddenSample", null);
+    Check("message-projection-resolution", resolution.Contains("Cannot resolve") && resolution.Contains("'Sample Table'")
+        && !resolution.Contains("HiddenSample") && !resolution.Contains("Line"),
+        $"got {resolution}");
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
