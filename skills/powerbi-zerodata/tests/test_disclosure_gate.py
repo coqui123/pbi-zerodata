@@ -3550,6 +3550,14 @@ class DescribeFieldUsageTests(unittest.TestCase):
         })
 
 
+class E05_5MessageProjectionTests(unittest.TestCase):
+    def test_e05_5_tmdl_validate_projects_all_error_messages(self):
+        source = (SKILL / "engine" / "TmdlValidate.cs").read_text(encoding="utf-8")
+        self.assertNotIn("scrub.Scrub(e.Error", source)
+        self.assertNotIn("scrub.Scrub(", source)
+        self.assertEqual(source.count("MessageProjection.Project("), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
 
