@@ -696,6 +696,7 @@ class SkipSidecarHandleTests(unittest.TestCase):
             '    def __init__(self, handle): self.handle = handle; self.writes = 0\n'
             '    def fileno(self):\n'
             f"        if {mode!r} == 'identity': raise OSError('no fd')\n"
+            f"        if {mode!r} == 'identity-none': return None\n"
             '        return self.handle.fileno()\n'
             '    def __enter__(self): return self\n'
             '    def __exit__(self, *exc): self.close(); return False\n'
@@ -841,6 +842,19 @@ class SkipSidecarHandleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sidecar = Path(tmp, 'missing', 'skips.jsonl')
             source = self._wrapper_source('identity') + 'raise SystemExit(3)\n'
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('identity-none'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+            self.assertTrue(sidecar.read_text().splitlines()[-1]
+                            .startswith('PBZ_TELEMETRY_ERROR'))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            source = self._wrapper_source('identity-none') + 'raise SystemExit(3)\n'
             proc = self._run(tmp, source, sidecar)
             self.assertEqual(proc.returncode, 3, proc.stderr)
             self.assertIn('SidecarIdentityUnverified', proc.stderr)
