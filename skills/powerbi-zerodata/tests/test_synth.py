@@ -332,7 +332,7 @@ def _check_t11_2_cleanup(check) -> None:
                 patch.object(synth, "open_", side_effect=RuntimeError(open_fault)) as open_project, \
                 patch.object(desktop, "find_instance", return_value={"pid": 1}), \
                 patch.object(desktop, "close", side_effect=RuntimeError(close_fault)) as close, \
-                patch.object(sys.modules[__name__], "_kill", return_value=None):
+                patch.object(sys.modules[__name__], "_kill", return_value=None) as kill:
             propagated = saw_fault(live, inner_fails, open_fault, close_fault)
             # Green guards on base.
             check(open_project.called, "T11-2 live open: open fault was not reached")
@@ -343,6 +343,7 @@ def _check_t11_2_cleanup(check) -> None:
             real_project = build.call_args.args[1]
             check({real_project.name, real_project.name + "Synth"} <= close_names,
                   "T11-2 live open: Desktop close was not attempted for both projects")
+            check(kill.called, "T11-2 live open: kill escalation was not attempted after close fault")
             check(os.environ.get("PBZ_SYNTH_ROOT") == sentinel, "T11-2 live open: PBZ_SYNTH_ROOT was not restored")
             check(tmp_removed(allocated), "T11-2 live open: temporary workspace was not removed")
     finally:
@@ -572,6 +573,10 @@ def _close_desktop_projects(projects) -> None:
         try:
             if desktop.find_instance(proj):
                 desktop.close(proj, wait=30)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        try:
             if desktop.find_instance(proj):
                 _kill(proj.ws.root)
         except BaseException as exc:

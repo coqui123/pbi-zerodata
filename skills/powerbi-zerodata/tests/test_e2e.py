@@ -986,7 +986,7 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
     """
     listing = ps(
         "Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe' OR Name='msmdsrv.exe'\" | "
-        "Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress"
+        "Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
     )
     if listing[0] != 0:
         return listing
