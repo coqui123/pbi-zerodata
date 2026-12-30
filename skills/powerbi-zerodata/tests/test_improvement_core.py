@@ -456,9 +456,9 @@ class TransactionTests(unittest.TestCase):
         stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
             'synthetic-backup-mismatch'
         journal_path = stamp_dir / 'journal.json'
-        if journal_path.exists():
-            journal = json.loads(journal_path.read_text(encoding='utf-8'))
-            self.assertNotEqual(journal.get('state'), 'PREPARED')
+        self.assertTrue(journal_path.exists())
+        journal = json.loads(journal_path.read_text(encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
         self.assertFalse((stamp_dir / 'before').exists())
         # A target that vanished after authorization is refused the same way.
         (self.root / rel).unlink()
@@ -471,9 +471,9 @@ class TransactionTests(unittest.TestCase):
         stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
             'synthetic-backup-vanished'
         journal_path = stamp_dir / 'journal.json'
-        if journal_path.exists():
-            journal = json.loads(journal_path.read_text(encoding='utf-8'))
-            self.assertNotEqual(journal.get('state'), 'PREPARED')
+        self.assertTrue(journal_path.exists())
+        journal = json.loads(journal_path.read_text(encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
         self.assertFalse((stamp_dir / 'before').exists())
         # On success the persisted backup is exactly the verified bytes.
         (self.root / rel).write_text('{"old":true}', encoding='utf-8')
@@ -483,6 +483,13 @@ class TransactionTests(unittest.TestCase):
             authorized_before={rel: authorized})
         backup = Path(directory) / 'before' / journal['entries'][0]['backup']
         self.assertEqual(backup.read_bytes(), b'{"old":true}')
+        self.assertEqual(
+            Path(directory),
+            Path(mirror._transaction_dir(self.ws, self.project)) /
+            'synthetic-backup-exact')
+        saved = json.loads((Path(directory) / 'journal.json').read_text(
+            encoding='utf-8'))
+        self.assertEqual(saved.get('state'), 'PREPARED')
 
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}

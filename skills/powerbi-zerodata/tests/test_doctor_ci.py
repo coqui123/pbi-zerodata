@@ -4974,6 +4974,14 @@ class BoundedStderrTests(unittest.TestCase):
         self.assertEqual(retained, payload[:65536])
         self.assertEqual(stream.tell(), len(payload))
 
+        class ShortReadStream(io.BytesIO):
+            def read1(self, size=-1):
+                return super().read1(min(size, 40000) if size > 0 else 40000)
+
+        short = ShortReadStream(payload)
+        self.assertEqual(doctor._read_bounded_stderr(short), payload[:65536])
+        self.assertEqual(short.tell(), len(payload))
+
 
 if __name__ == "__main__":
     unittest.main()
