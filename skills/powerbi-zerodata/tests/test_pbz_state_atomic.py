@@ -1288,5 +1288,141 @@ class StateAtomicTests(unittest.TestCase):
         self._assert_memory_run_refuses_before_desktop(setup)
 
 
+class FakeProcess:
+    def __init__(self, *, ignore_terminate=False, ignore_kill=False, terminate_raises=False):
+        self.pid = id(self)
+        self.exitcode = None
+        self.alive = False
+        self.calls = []
+        self.ignore_terminate = ignore_terminate
+        self.ignore_kill = ignore_kill
+        self.terminate_raises = terminate_raises
+
+    def start(self):
+        self.calls.append("start")
+        self.alive = True
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.terminate_raises:
+            raise RuntimeError("injected terminate failure")
+        if not self.ignore_terminate:
+            self.alive = False
+            self.exitcode = -15
+
+    def kill(self):
+        self.calls.append("kill")
+        if not self.ignore_kill:
+            self.alive = False
+            self.exitcode = -9
+
+    def is_alive(self):
+        return self.alive
+
+
+class ChildCleanupWitnessTests(unittest.TestCase):
+    def test_start_helper_registers_cleanup_immediately_and_joins_second_after_first_failure(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        first = FakeProcess()
+        second = FakeProcess()
+        self.assertIs(inner._start_process(first), first)
+        self.assertIs(inner._start_process(second), second)
+        self.assertTrue(second.is_alive())
+        first.exitcode = 3
+        first.alive = False
+
+        with self.assertRaises(AssertionError):
+            inner._join_process(first)
+
+        self.assertTrue(inner.doCleanups())
+        self.assertFalse(second.is_alive())
+        self.assertIn("join", second.calls[second.calls.index("terminate") + 1:])
+
+    def test_join_process_escalates_terminate_to_kill_and_verifies_death(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        for ignore_kill in (False, True):
+            with self.subTest(ignore_kill=ignore_kill):
+                child = FakeProcess(ignore_terminate=True, ignore_kill=ignore_kill)
+                child.start()
+                with self.assertRaises(AssertionError):
+                    inner._join_process(child)
+
+                self.assertIn("kill", child.calls)
+                if not ignore_kill:
+                    terminate = child.calls.index("terminate")
+                    kill = child.calls.index("kill")
+                    self.assertIn("join", child.calls[terminate + 1:kill])
+                    self.assertIn("join", child.calls[kill + 1:])
+                self.assertEqual(child.is_alive(), ignore_kill)
+
+    def test_cleanup_joins_every_child_even_if_first_terminate_raises(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        first = FakeProcess(terminate_raises=True)
+        second = FakeProcess()
+        # TestCase runs cleanups in reverse registration order.
+        inner._start_process(second)
+        inner._start_process(first)
+
+        self.assertTrue(inner.doCleanups())
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertIn("join", first.calls[first.calls.index("kill") + 1:])
+        self.assertIn("join", second.calls[second.calls.index("terminate") + 1:])
+
+    def test_class_level_env_tmp_stub_and_child_restored_after_injected_failure(self):
+        key = "PBZ_T212_CLASS"
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        original_token_map = tokens.TokenMap
+        stub = object()
+        child = FakeProcess()
+        with patch.dict(os.environ, {key: "sentinel"}):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "^injected failure$"):
+                    inner.enterContext(patch.dict(os.environ, {key: "inner"}))
+                    directory = Path(inner.enterContext(tempfile.TemporaryDirectory()))
+                    marker = directory / "marker"
+                    marker.write_text("inside", encoding="utf-8")
+                    inner.enterContext(patch.object(tokens, "TokenMap", stub))
+                    inner._start_process(child)
+                    self.assertEqual(os.environ[key], "inner")
+                    self.assertEqual(marker.read_text(encoding="utf-8"), "inside")
+                    self.assertIs(tokens.TokenMap, stub)
+                    self.assertTrue(child.is_alive())
+                    raise RuntimeError("injected failure")
+            finally:
+                cleaned = inner.doCleanups()
+
+            self.assertTrue(cleaned)
+            self.assertEqual(os.environ[key], "sentinel")
+            self.assertFalse(directory.exists())
+            self.assertIs(tokens.TokenMap, original_token_map)
+            self.assertFalse(child.is_alive())
+            self.assertIn("join", child.calls[child.calls.index("terminate") + 1:])
+
+    def test_all_process_starts_use_cleanup_helper(self):
+        import ast
+        import inspect
+
+        state_atomic = ast.parse(inspect.getsource(StateAtomicTests)).body[0]
+        methods = {node.name: node for node in state_atomic.body if isinstance(node, ast.FunctionDef)}
+        for name in (
+            "test_parallel_workspace_allocations_roundtrip_after_restart",
+            "test_checks_reload_allocator_after_engine_and_concurrent_pull",
+            "test_allocator_lock_released_on_process_death",
+            "test_kill_after_map_save_before_publication",
+        ):
+            with self.subTest(method=name):
+                calls = [
+                    node.func.attr
+                    for node in ast.walk(methods[name])
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                ]
+                self.assertIn("_start_process", calls)
+                self.assertNotIn("start", calls)
+
+
 if __name__ == "__main__":
     unittest.main()
