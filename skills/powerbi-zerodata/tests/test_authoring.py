@@ -7,12 +7,14 @@ Run: python tests/test_authoring.py
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -498,6 +500,48 @@ class AuthoringDiscoverabilityProbeTests(unittest.TestCase):
                 names.add(case._testMethodName)
         for required in ('test_scaffolds', 'test_relationships', 'test_pages_and_visuals', 'test_repair', 'test_geometry', 'test_missing_page_order'):
             self.assertIn(required, names)
+
+
+class CleanupWitnessTests(unittest.TestCase):
+    def _source_before_witness(self):
+        return Path(__file__).read_text(encoding="utf-8").split(
+            "\nclass CleanupWitnessTests(", 1
+        )[0]
+
+    def test_no_bare_open_calls(self):
+        nodes = list(ast.walk(ast.parse(self._source_before_witness())))
+        managed = {
+            expression
+            for node in nodes
+            if isinstance(node, ast.With)
+            for item in node.items
+            for expression in ast.walk(item.context_expr)
+        }
+        bare_lines = sorted(
+            node.lineno
+            for node in nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+            and node not in managed
+        )
+        self.assertFalse(bare_lines, f"Bare open() calls at lines {bare_lines}")
+
+    def test_temporary_directory_cleanup_is_exception_safe_green_guard(self):
+        source = self._source_before_witness()
+        self.assertIn("enterContext(tempfile.TemporaryDirectory", source)
+        self.assertNotIn("mkdtemp", source)
+        self.assertNotIn("rmtree", source)
+
+        inner = unittest.TestCase()
+        directory = inner.enterContext(tempfile.TemporaryDirectory())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                self.assertTrue(os.path.isdir(directory))
+                raise RuntimeError("injected failure")
+        finally:
+            inner.doCleanups()
+        self.assertFalse(os.path.exists(directory))
 
 
 if __name__ == "__main__":
