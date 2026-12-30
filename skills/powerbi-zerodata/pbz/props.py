@@ -227,11 +227,17 @@ def _detail_block(node, raw: str, eol: str) -> str:
     if TOKEN_RE.search(raw):
         raise PbzError("BAD_REQUEST", "mirror tokens cannot be written into new text")
     body = raw.strip()
-    if not body or "\x00" in body:
+    if not body or "\x00" in raw:
         raise PbzError("BAD_REQUEST", "detailRowsExpression needs a DAX expression")
     ind = "\t" * (node.indent + 1)
     if "\n" in body or "\r" in body:
-        inner = eol.join(ind + "\t" + ln.strip() for ln in body.splitlines() if ln.strip())
+        lines = re.split(r"\r\n|\n|\r", raw)
+        start = next(i for i, line in enumerate(lines) if line.strip())
+        while not lines[-1].strip():
+            lines.pop()
+        lines = lines[start:]
+        prefix = os.path.commonprefix([line[:len(line) - len(line.lstrip())] for line in lines if line.strip()])
+        inner = eol.join(ind + "\t" + line[len(prefix):] if line.strip() else "" for line in lines)
         return f"{ind}detailRowsDefinition ={eol}{inner}{eol}"
     return f"{ind}detailRowsDefinition = {body}{eol}"
 
@@ -385,7 +391,8 @@ def _read_block(doc, node, typ: str) -> str | None:
         first, _, rest = doc.text[s:e].partition("\n")
         inline = first.partition("=")[2].strip()
         indent = "\t" * (child.indent + 1)
-        body = [line.removeprefix(indent) for line in rest.splitlines()]
+        lines = rest.splitlines() if inline else re.split(r"\r\n|\n|\r", rest)
+        body = [line.removeprefix(indent) for line in lines]
         while body and not body[-1].strip():
             body.pop()
         if inline.startswith("```"):
@@ -395,6 +402,9 @@ def _read_block(doc, node, typ: str) -> str | None:
                     break
                 lines.append(line)
             return "\n".join(lines).strip() or None
+        if not inline:
+            start = next((i for i, line in enumerate(body) if line.strip()), len(body))
+            return "\n".join(body[start:]) or None
         parts = ([inline] if inline else []) + body
         return "\n".join(parts).strip() or None
     summarization = child.prop("summarization")
