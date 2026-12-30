@@ -1019,11 +1019,17 @@ def _begin_transaction(ws, project, stamp, targets, authorized_before: dict | No
             entry["before"] = authorized_before[rel]
         else:
             entry["before"] = file_sha(target)
-        if entry["before"] is not None and file_sha(target) == entry["before"]:
+        if entry["before"] is not None:
+            try:
+                with open(target, "rb") as f:
+                    content = f.read()
+            except FileNotFoundError as exc:
+                raise PbzError("RECOVERY_REQUIRED", "file changed during backup capture") from exc
+            if sha(content) != entry["before"]:
+                raise PbzError("RECOVERY_REQUIRED", "file changed during backup capture")
             backup = os.path.join(directory, "before", str(index))
             os.makedirs(os.path.dirname(backup), exist_ok=True)
-            with open(target, "rb") as f:
-                replace_bytes(backup, f.read(), root=ws.private)
+            replace_bytes(backup, content, root=ws.private)
             entry["backup"] = str(index)
         entries.append(entry)
     journal = {"version": 1, "state": "PREPARED", "entries": entries}
