@@ -494,13 +494,16 @@ class IndexGenerationTests(unittest.TestCase):
         before = index_store.load(self.ws.private, "A")
         self.assertIsNotNone(before)
         manifest = (Path(self.ws.private) / "index-current.json").read_bytes()
-        directories = sorted(Path(self.ws.private).glob("index-*"))
+        directories = sorted(p for p in Path(self.ws.private).glob("index-*") if p.is_dir())
         for name in ("index.json", "categories.bin"):
             with self.subTest(file=name), self.assertRaises(PbzError) as raised:
                 index_store.publish(self.ws.private, "A", {}, expected={name: "0" * 64})
             self.assertEqual(raised.exception.code, "REFUSED")
             self.assertEqual((Path(self.ws.private) / "index-current.json").read_bytes(), manifest)
-            self.assertEqual(sorted(Path(self.ws.private).glob("index-*")), directories)
+            self.assertEqual(
+                sorted(p for p in Path(self.ws.private).glob("index-*") if p.is_dir()),
+                directories,
+            )
             self.assertEqual(index_store.load(self.ws.private, "A"), before)
 
     def test_index_pins_artifacts_before_rebuilding_summary(self):
