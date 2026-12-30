@@ -327,5 +327,28 @@ class SynthtestHonestyTests(unittest.TestCase):
                         self.assertNotIn(needle, surface)
 
 
+class SynthRootRestoreProbeTests(unittest.TestCase):
+    def _run_honesty_case(self):
+        # DPAPI can fail in setUp on Linux. Observe the env after unittest cleanups either way.
+        case = SynthtestHonestyTests("test_identical_errors_are_not_same")
+        case.run(unittest.TestResult())
+
+    def test_restores_existing_synth_root(self):
+        sentinel = "T29-1 honesty synth root sentinel"
+        with patch.dict(os.environ, PBZ_SYNTH_ROOT=sentinel):
+            self._run_honesty_case()
+            # RED on base.
+            self.assertEqual(os.environ.get("PBZ_SYNTH_ROOT"), sentinel,
+                             "T29-1 honesty: previous PBZ_SYNTH_ROOT was not restored")
+
+    def test_restores_unset_synth_root(self):
+        with patch.dict(os.environ):
+            os.environ.pop("PBZ_SYNTH_ROOT", None)
+            self._run_honesty_case()
+            # RED on base.
+            self.assertFalse("PBZ_SYNTH_ROOT" in os.environ,
+                             "T29-1 honesty: initially unset PBZ_SYNTH_ROOT was left set")
+
+
 if __name__ == "__main__":
     unittest.main()
