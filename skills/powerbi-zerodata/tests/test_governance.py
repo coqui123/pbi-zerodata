@@ -134,6 +134,15 @@ def main() -> int:
     gv.culture_add(ws, project, "fr-FR")
     refused(gv.culture_add, ws, project, "fr-FR", code="NAME_TAKEN")
     refused(gv.culture_add, ws, project, "nope!", code="BAD_REQUEST")
+    refused(gv.culture_add, ws, project, "de-DE\n", code="BAD_REQUEST")
+    refused(gv.culture_add, ws, project, 123, code="BAD_REQUEST")
+    import_path = os.path.join(root, "translations.json")
+    with open(import_path, "w", encoding="utf-8") as fh:
+        json.dump({"version": 1, "translations": [
+            {"culture": "de-DE\n", "objectType": "table", "table": "Sales", "object": "Sales",
+             "property": "caption", "value": "Verkauf"},
+        ]}, fh)
+    refused(gv.translation_import, ws, project, import_path, code="BAD_REQUEST")
     for tgt, kw in (("Sales", {"caption": "Ventes"}), ("[Total Sales]", {"caption": "Ventes totales", "folder": "Mesures"}),
                     ("'Sales'[Region]", {"caption": "Region FR"}), ("'Date'[Calendar]", {"caption": "Calendrier"}),
                     ("[Ship Sales]", {"caption": "Ventes expediees"})):

@@ -429,6 +429,33 @@ def check_regex_compile_refusal(check):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_ruleset_flags(check):
+    """A-ruleset-4: ruleset views honor explicit false and bare or true TMDL flags."""
+    from pbz import ruleset, tmdl
+    tmp = tempfile.mkdtemp(prefix="pbzbpa-flags-")
+    try:
+        mdef = os.path.join(tmp, "definition")
+        write(os.path.join(mdef, "model.tmdl"), "model Model\n\tculture: en-US\n\nref table Sales\n")
+        write(os.path.join(mdef, "database.tmdl"), "database\n\tcompatibilityLevel: 1600\n")
+        write(os.path.join(mdef, "tables", "Sales.tmdl"),
+              table("Sales", meas("Shown", "1", "isHidden: false") + meas("Hidden", "2", "isHidden: true")
+                    + col("NonKey", "int64", "isKey: false") + col("Key", "int64", "isKey")))
+        model = tmdl.load_model(mdef)
+        document = ruleset.load_document(json.dumps({"Rules": [
+            {"ID": "NON_KEY", "Name": "non-key column", "Scope": "Column", "Expression": "IsKey = false"},
+            {"ID": "KEY", "Name": "key column", "Scope": "Column", "Expression": "IsKey = true"},
+            {"ID": "SHOWN", "Name": "visible measure", "Scope": "Measure", "Expression": "IsHidden = false"},
+            {"ID": "HIDDEN", "Name": "hidden measure", "Scope": "Measure", "Expression": "IsHidden = true"},
+        ]}))
+        result = ruleset.evaluate(model, document)
+        check(result["executed"] == 4, f"A-ruleset-4: executed {result['executed']} rules")
+        check([(f["rule"], f["object"]) for f in result["findings"]]
+              == [("NON_KEY", "NonKey"), ("KEY", "Key"), ("SHOWN", "Shown"), ("HIDDEN", "Hidden")],
+              f"A-ruleset-4: flag findings {result['findings']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def check_nonascii_literals(check):
     """A-ruleset-1: string literals in rule expressions keep their non-ASCII characters
     (the lexer must not reinterpret UTF-8 bytes as code points), ASCII escapes decode
@@ -1088,6 +1115,7 @@ def main() -> int:
             ("report bindings", check_report_bindings, (root,)),
             ("omitted probes", check_omitted_probes, ()),
             ("regex compile refusal", check_regex_compile_refusal, ()),
+            ("ruleset flags", check_ruleset_flags, ()),
             ("non-ASCII literals", check_nonascii_literals, ()),
             ("threshold bounds", check_threshold_bounds, ()),
             ("excessive relationship union", check_excessive_union, ()),

@@ -490,7 +490,7 @@ def _views(model):
         for column in table.columns.values():
             view = Obj("column", {
                 "Name": column.name, "Table": table.name, "DataType": column.data_type,
-                "IsHidden": column.hidden, "IsKey": bool(column.node and "isKey" in column.node.props),
+                "IsHidden": column.hidden, "IsKey": bool(column.node and column.node.flag("isKey")),
                 "SourceColumn": column.source_column, "Expression": "",
                 "Description": (column.node.props.get("description", "") if column.node else ""),
             })
@@ -499,7 +499,7 @@ def _views(model):
             if column.calculated:
                 calculated.append(view)
         for measure in table.measures.values():
-            hidden = bool(measure.node and "isHidden" in measure.node.props)
+            hidden = bool(measure.node and measure.node.flag("isHidden"))
             view = Obj("measure", {
                 "Name": measure.name, "Table": measure.table, "Expression": measure.expression,
                 "IsHidden": hidden, "DisplayFolder": measure.folder, "FormatString": measure.format_string,

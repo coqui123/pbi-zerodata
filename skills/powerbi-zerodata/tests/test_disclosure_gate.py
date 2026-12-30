@@ -72,6 +72,47 @@ class InputGateTests(unittest.TestCase):
         self.tm = tokens.TokenMap(self.tmp.name)
         self.clf = _Heuristic()
 
+    def test_lit_preserves_distinct_spellings(self):
+        first = self.tm.lit("lit", 1.0, "number", "tmdl", "1.0")
+        second = self.tm.lit("lit", 1.0, "number", "tmdl", "1e0")
+        self.assertNotEqual(first, second)
+        self.assertEqual(tokens.detokenize_tmdl(f"{first} + {second}", self.tm), ("1.0 + 1e0", []))
+        self.assertEqual(self.tm.lit("lit", 1.0, "number", "tmdl", "1.0"), first)
+        self.assertEqual(self.tm.lit("lit", 1.0, "number", "other", "1.0"), first)
+        self.assertEqual(self.tm.get(first)["raws"]["other"], "1.0")
+
+    def _legacy_lit(self, tm, raws):
+        legacy = "«lit#1»"
+        tm.data["keys"]["lit\0lit\0number\0" + "1.0"] = legacy
+        tm.data["tokens"][legacy] = {
+            "label": "lit", "kind": "lit", "value": 1.0, "vtype": "number", "raws": raws,
+        }
+        tm.data["next"]["lit"] = 1
+        return legacy
+
+    def test_lit_reuses_legacy_token_for_matching_spelling(self):
+        for contexts in (("tmdl", "other"), ("other", "tmdl")):
+            with self.subTest(contexts=contexts):
+                tm = tokens.TokenMap(self.tmp.name)
+                legacy = self._legacy_lit(tm, {"tmdl": "1.0"})
+                for ctx in contexts:
+                    self.assertEqual(tm.lit("lit", 1.0, "number", ctx, "1.0"), legacy)
+                    self.assertEqual(tm.get(legacy)["raws"][ctx], "1.0")
+                self.assertEqual(tm.data["keys"][tm.lit_key("lit", 1.0, "number", "1.0")], legacy)
+                self.assertNotEqual(tm.lit("lit", 1.0, "number", "tmdl", "1e0"), legacy)
+
+    def test_lit_keeps_mixed_legacy_token_out_of_new_keys(self):
+        for spellings in (("1.0", "1e0"), ("1e0", "1.0")):
+            with self.subTest(spellings=spellings):
+                tm = tokens.TokenMap(self.tmp.name)
+                legacy = self._legacy_lit(tm, {"tmdl": "1.0", "other": "1e0"})
+                first, second = [tm.lit("lit", 1.0, "number", "tmdl", raw) for raw in spellings]
+                self.assertEqual(len({legacy, first, second}), 3)
+                for raw, tok in zip(spellings, (first, second)):
+                    self.assertEqual(tokens.detokenize_tmdl(tok, tm), (raw, []))
+                    self.assertEqual(tm.lit("lit", 1.0, "number", "tmdl", raw), tok)
+                self.assertEqual(tm.get(legacy)["raws"], {"tmdl": "1.0", "other": "1e0"})
+
     def test_unknown_tmdl_property_is_not_left_visible(self):
         text = "\ttable Sales\n\t\tdataType: string\n\t\tnote: salary note for the team\n"
         out = tokens.tokenize_tmdl(text, "tables/Sales.tmdl", None, self.clf, self.tm)
@@ -1251,7 +1292,7 @@ class TypedSensitivityTests(unittest.TestCase):
             if isinstance(value, str) and column in (("Events", "SecretDate"), ("Events", "SecretStamp")):
                 self.assertEqual(vtype, "datetime")
 
-    def test_raw_sharing_limit(self):
+    def test_raw_spellings_round_trip(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
             self._m2_workspace(root, private, {})
             model = tmdl.load_model(str(Path(root) / self._m2_definition))
@@ -1262,12 +1303,13 @@ class TypedSensitivityTests(unittest.TestCase):
                 json.dumps(page), "definition/pages/p1/page.json", model, clf, tm,
             )
             sites = self._m2_values(json.loads(output))
-            self.assertTrue(sites[0][1].startswith("«"), sites)
-            self.assertEqual(sites[0][1], sites[1][1])
+            for _, site in sites:
+                self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(site), sites)
+            self.assertNotEqual(sites[0][1], sites[1][1])
             restored, unknown = tokens.detokenize_pbir(output, tm)
             self.assertEqual(unknown, [])
             self.assertEqual(
-                self._m2_values(json.loads(restored)), [("SecretFlag", "true"), ("SecretFlag", "true")],
+                self._m2_values(json.loads(restored)), [("SecretFlag", "true"), ("SecretFlag", "true\n")],
             )
 
 
@@ -1840,7 +1882,7 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
         self.assertIsInstance(result, tuple)
         self.assertEqual(len(result[1]), 1)
 
-    def test_spelling_variant_limit_pin(self):
+    def test_spelling_variants_round_trip(self):
         model = self._m3_events()
         forms = (
             '#table({"Amount"}, {{1.5}, {1.50}})',
@@ -1852,10 +1894,9 @@ class EmbeddedRowConstructorTests(unittest.TestCase):
                 output, tm = self._m3_tok(source, model)
                 sites = self._m3_tokens_in(self._m3_source_line(output))
                 self.assertEqual(len(sites), 2)
-                self.assertEqual(sites[0], sites[1])
+                self.assertNotEqual(sites[0], sites[1])
                 restored, unknown = tokens.detokenize_tmdl(output, tm)
-                self.assertNotEqual(restored, source)
-                self.assertEqual(restored, source.replace("1.50", "1.5"))
+                self.assertEqual(restored, source)
                 self.assertEqual(unknown, [])
 
     def test_controls_unchanged(self):
@@ -2310,11 +2351,6 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
             self.tm.save()
 
     def test_2130_two_literal_spellings_match_twin(self):
-        # Twin behavior (verified at 2.10.0): both spellings decode to one value and share
-        # the first spelling's bound literal record, so detokenizing restores the second
-        # site with the first spelling (the lossy outcome pull withholds, as at 2.10.0).
-        # The tokenizer output itself is byte-identical to the twin's, so this test calls
-        # the tokenizer directly instead of the round-trip-asserting helper.
         body = ledger_visual()
         body["filterConfig"] = {"filters": [
             ledger_filter("Account", "'sentinel-a'"), ledger_filter("Account", "'sentinel-b'"),
@@ -2330,16 +2366,17 @@ class VisualContainer2130DisclosureTests(unittest.TestCase):
         filters = doc["filterConfig"]["filters"]
         first, second = [f["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"]
                          for f in filters]
-        self.assertEqual(first, second)
-        self.assertTrue(first.startswith("«Ledger[Account]#"), first)
-        self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(first), first)
-        self.assertEqual(self.tm.get(first)["kind"], "lit")
+        self.assertNotEqual(first, second)
+        for token in (first, second):
+            self.assertTrue(token.startswith("«Ledger[Account]#"), token)
+            self.assertIsNotNone(tokens.TOKEN_RE.fullmatch(token), token)
+            self.assertEqual(self.tm.get(token)["kind"], "lit")
         self.assertNotIn(LEDGER_CANARY, output)
         restored, missing = tokens.detokenize_pbir(output, self.tm)
         twin_restored, _ = tokens.detokenize_pbir(twin_output, self.tm)
         self.assertEqual(missing, [])
         self.assertEqual(restored, twin_restored.replace("/2.10.0/", "/2.13.0/", 1))
-        self.assertNotEqual(restored, original)
+        self.assertEqual(restored, original)
 
     def test_2130_ending_quote_matches_legacy_raw_screening(self):
         for spelling, masked in ((r'prefix\"textRuns', True), (r'prefix\u0022textRuns', False)):

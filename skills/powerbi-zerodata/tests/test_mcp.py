@@ -861,6 +861,62 @@ assert peak < 2000000, peak
         self.assertEqual(bounded.call_args.args[-1], mid)
 
 
+class NotificationTests(unittest.TestCase):
+    def test_tool_call_without_id_does_not_execute(self):
+        msg = call(1, "status")
+        del msg["id"]
+        with patch.object(mcp, "call_tool") as call_tool:
+            self.assertIsNone(mcp.handle(msg, os.getcwd(), None))
+        call_tool.assert_not_called()
+
+    def test_other_requests_without_id_return_none(self):
+        for method in ("ping", "tools/list", "initialize"):
+            with self.subTest(method=method):
+                msg = {"jsonrpc": "2.0", "method": method}
+                self.assertIsNone(mcp.handle(msg, os.getcwd(), None))
+
+    def test_notification_method_ignores_invalid_id_and_params(self):
+        self.assertIsNone(mcp.handle(rpc([], "notifications/x", []), os.getcwd(), None))
+
+
+class RequestValidationTests(unittest.TestCase):
+    def test_invalid_ids_are_sanitized(self):
+        for mid in ([], {}, True, None, float("inf")):
+            with self.subTest(mid=mid):
+                response = mcp.handle(rpc(mid, "ping"), os.getcwd(), None)
+                self.assertEqual(response["error"]["code"], -32600)
+                self.assertIsNone(response["id"])
+        response = mcp.handle({**rpc([], "ping"), "jsonrpc": "1.0"}, os.getcwd(), None)
+        self.assertEqual(response["error"]["code"], -32600)
+        self.assertIsNone(response["id"])
+
+    def test_client_response_requires_valid_version(self):
+        msg = {"id": "client", "result": {}}
+        for invalid in (msg, {**msg, "jsonrpc": "1.0"}):
+            with self.subTest(msg=invalid):
+                response = mcp.handle(invalid, os.getcwd(), None)
+                self.assertEqual(response["error"]["code"], -32600)
+                self.assertEqual(response["id"], "client")
+        self.assertIsNone(mcp.handle({**msg, "jsonrpc": "2.0"}, os.getcwd(), None))
+
+    def test_non_object_params_are_rejected_before_dispatch(self):
+        with patch.object(mcp, "call_tool") as call_tool:
+            for method in ("ping", "tools/call"):
+                for params in ([], "x", None):
+                    with self.subTest(method=method, params=params):
+                        msg = {**rpc(1, method), "params": params}
+                        response = mcp.handle(msg, os.getcwd(), None)
+                        self.assertEqual(response["error"]["code"], -32602)
+                        self.assertEqual(response["id"], 1)
+        call_tool.assert_not_called()
+
+    def test_valid_ids_and_object_params(self):
+        for mid in ("request", 1, 1.5):
+            with self.subTest(mid=mid):
+                response = mcp.handle(rpc(mid, "ping", {}), os.getcwd(), None)
+                self.assertEqual(response, {"jsonrpc": "2.0", "id": mid, "result": {}})
+
+
 class InputBudgetTests(unittest.TestCase):
     """A-mcp-3: one incoming line is bounded by INPUT_LIMIT payload bytes (terminator excluded); an
     oversized line is answered with one -32600 (id null), its remainder discarded in bounded memory, and
@@ -3269,7 +3325,8 @@ def main() -> int:
             fails.append(msg)
 
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                                for cls in (OutputBudgetTests, InputBudgetTests, GitHookTests, InstallerTransactionTests,
+                                for cls in (OutputBudgetTests, NotificationTests, RequestValidationTests, InputBudgetTests,
+                                            GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
                                             RewriteStrictForwardingTests, LifecycleReportTests,
                                             ProtectedWriteLifecycleTests, HarnessHonestyClassTests,

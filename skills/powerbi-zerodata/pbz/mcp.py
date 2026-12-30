@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import os
 import subprocess
 import signal
@@ -853,18 +854,29 @@ def handle(msg, workspace: str | None, project: str | None) -> dict | None:
     """One incoming message -> response (None for notifications and client responses)."""
     if isinstance(msg, list):
         return _error(None, -32600, "batch requests are not supported")
-    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-        return _error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
-    method = msg.get("method")
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "invalid request")
     mid = msg.get("id")
+    if not (isinstance(mid, str)
+            or (isinstance(mid, int) and not isinstance(mid, bool))
+            or (isinstance(mid, float) and math.isfinite(mid))):
+        mid = None
+    if msg.get("jsonrpc") != "2.0":
+        return _error(mid, -32600, "invalid request")
+    method = msg.get("method")
     if method is None:  # a response to a server request (this server sends none) or junk
         return None if ("result" in msg or "error" in msg) else _error(mid, -32600, "invalid request")
     if not isinstance(method, str):
         return _error(mid, -32600, "invalid request")
-    notification = "id" not in msg
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
     if method.startswith("notifications/"):
         return None
+    if "id" in msg and mid is None:
+        return _error(None, -32600, "invalid request")
+    if "id" not in msg:
+        return None
+    params = msg.get("params", {})
+    if not isinstance(params, dict):
+        return _error(mid, -32602, "params must be an object")
     if method == "initialize":
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
@@ -878,14 +890,14 @@ def handle(msg, workspace: str | None, project: str | None) -> dict | None:
         name = params.get("name")
         args = params.get("arguments") if params.get("arguments") is not None else {}
         if not isinstance(name, str) or not isinstance(args, dict):
-            return None if notification else _error(mid, -32602, "tools/call needs name and an arguments object")
+            return _error(mid, -32602, "tools/call needs name and an arguments object")
         try:
             result = call_tool(name, args, workspace, project, mid)
         except ToolError as e:
-            return None if notification else _error(mid, -32602, str(e))
+            return _error(mid, -32602, str(e))
     else:
-        return None if notification else _error(mid, -32601, f"method not found: {method}")
-    return None if notification else _wire_response(
+        return _error(mid, -32601, f"method not found: {method}")
+    return _wire_response(
         {"jsonrpc": "2.0", "id": mid, "result": result},
         BY_NAME.get(params.get("name")) if method == "tools/call" else None)
 
