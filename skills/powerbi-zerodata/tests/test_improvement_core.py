@@ -441,6 +441,101 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(mirror.pending_recovery(self.ws, self.project))
         self.assert_state_equal(conflicted, self.state_snapshot())
 
+    def test_backup_capture_refuses_bytes_that_differ_from_baseline(self):
+        # A-mirror-7: captured backup bytes must hash to the authorized
+        # baseline; a target changed after authorization is not registered.
+        rel = self.paths[0]
+        authorized = common.sha('{"old":true}')
+        (self.root / rel).write_text('{"external":true}', encoding='utf-8')
+        with self.assertRaises(common.PbzError) as caught:
+            mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-mismatch',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-mismatch'
+        journal_path = stamp_dir / 'journal.json'
+        self.assertTrue(journal_path.exists())
+        journal = json.loads(journal_path.read_text(encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
+        self.assertFalse((stamp_dir / 'before').exists())
+        # A target that vanished after authorization is refused the same way.
+        (self.root / rel).unlink()
+        with self.assertRaises(common.PbzError) as caught:
+            mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-vanished',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-vanished'
+        journal_path = stamp_dir / 'journal.json'
+        self.assertTrue(journal_path.exists())
+        journal = json.loads(journal_path.read_text(encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
+        self.assertFalse((stamp_dir / 'before').exists())
+        # On success the persisted backup is exactly the verified bytes.
+        (self.root / rel).write_text('{"old":true}', encoding='utf-8')
+        directory, journal = mirror._begin_transaction(
+            self.ws, self.project, 'synthetic-backup-exact',
+            [('workspace', rel, common.sha('{"new":true}'))],
+            authorized_before={rel: authorized})
+        backup = Path(directory) / 'before' / journal['entries'][0]['backup']
+        self.assertEqual(backup.read_bytes(), b'{"old":true}')
+        self.assertEqual(
+            Path(directory),
+            Path(mirror._transaction_dir(self.ws, self.project)) /
+            'synthetic-backup-exact')
+        saved = json.loads((Path(directory) / 'journal.json').read_text(
+            encoding='utf-8'))
+        self.assertEqual(saved.get('state'), 'PREPARED')
+        # Capture reads the target exactly once: a second read would see
+        # different bytes, and the backup must hold the verified bytes.
+        import builtins
+        import io
+        real_open = builtins.open
+        target_path = str(self.root / rel)
+        reads = []
+
+        def counting_open(file, mode='r', *args, **kwargs):
+            if str(file) == target_path and 'b' in mode:
+                reads.append(1)
+                data = b'{"old":true}' if len(reads) == 1 else b'{"raced":true}'
+                return io.BytesIO(data)
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch('builtins.open', side_effect=counting_open):
+            directory, journal = mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-single-read',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(len(reads), 1)
+        backup = Path(directory) / 'before' / journal['entries'][0]['backup']
+        self.assertEqual(backup.read_bytes(), b'{"old":true}')
+        # Fallback branch: with no authorized baseline, the recorded before
+        # digest is file_sha at entry; a change before capture is refused.
+        real_file_sha = mirror.file_sha
+
+        def racing_file_sha(path):
+            digest = real_file_sha(path)
+            if str(path) == target_path:
+                (self.root / rel).write_text('{"raced":true}', encoding='utf-8')
+            return digest
+
+        with patch.object(mirror, 'file_sha', side_effect=racing_file_sha):
+            with self.assertRaises(common.PbzError) as caught:
+                mirror._begin_transaction(
+                    self.ws, self.project, 'synthetic-backup-fallback-race',
+                    [('workspace', rel, common.sha('{"new":true}'))])
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-fallback-race'
+        journal = json.loads((stamp_dir / 'journal.json').read_text(
+            encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
+        self.assertFalse((stamp_dir / 'before').exists())
+
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}
         self.assertEqual(mirror.push(self.ws, self.project)['result'], 'PUSHED')
@@ -1146,6 +1241,43 @@ class EngineConcurrencyHarnessTests(unittest.TestCase):
             if labels:
                 self.fail('concurrency harness failures:\n' + '\n'.join(labels))
             self.fail('concurrency harness produced no verdict; output tail:\n' + output_tail)
+
+
+class StatePathContainmentTests(unittest.TestCase):
+    """A-core-10: pbz_state_path containment applies before .pbz exists."""
+
+    def test_escape_parts_refused_on_fresh_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "ws")
+            os.makedirs(root)
+            with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": os.path.join(td, "private")}):
+                ws = common.Workspace(root)
+            self.assertFalse(os.path.lexists(os.path.join(root, ".pbz")))
+            outside = os.path.join(td, "outside.json")
+            for parts in (("..", "x"), ("..", "..", "x"), (outside,)):
+                with self.subTest(parts=parts):
+                    with self.assertRaises(common.PbzError) as caught:
+                        common.pbz_state_path(ws, *parts)
+                    self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+            self.assertEqual(common.pbz_state_path(ws), os.path.join(root, ".pbz"))
+            self.assertEqual(
+                common.pbz_state_path(ws, "evidence.d", "seg.jsonl"),
+                os.path.join(root, ".pbz", "evidence.d", "seg.jsonl"))
+
+    def test_private_root_tilde_expanded_for_storage(self):
+        # A-core-11: PBZ_PRIVATE_ROOT is validated expanded but stored raw.
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "ws")
+            os.makedirs(root)
+            env = {"PBZ_PRIVATE_ROOT": "~/pbz-private-test", "HOME": td,
+                   "USERPROFILE": td}
+            with patch.dict(os.environ, env):
+                ws = common.Workspace(root)
+            self.assertNotIn("~", os.path.normpath(ws.private).split(os.sep))
+            self.assertTrue(
+                os.path.normpath(ws.private).startswith(
+                    os.path.join(td, "pbz-private-test") + os.sep),
+                ws.private)
 
 
 if __name__ == '__main__':

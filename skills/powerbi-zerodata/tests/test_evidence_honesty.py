@@ -334,7 +334,7 @@ class EvidenceHonestyTests(unittest.TestCase):
 
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value=changes or {"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value=changes or {"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", side_effect=accepted), \
@@ -343,6 +343,35 @@ class EvidenceHonestyTests(unittest.TestCase):
 
     def _rendered(self, out) -> str:
         return json.dumps(out, ensure_ascii=False) + "\n".join(self.packets)
+
+    def test_returned_no_history_marks_edits_unknown(self):
+        # A-evidence-3: a returned NO_HISTORY result is not a clean state.
+        out = self._review(changes={"result": "NO_HISTORY"})
+        self.assertTrue(out["edits_unknown"])
+        self.assertFalse(out["pending_edits"])
+        clean = self._review(changes={"result": "UNCHANGED", "model": [], "report": []})
+        self.assertFalse(clean["edits_unknown"])
+        self.assertFalse(clean["pending_edits"])
+
+    def test_newest_event_follows_ledger_order_not_dict_position(self):
+        # A-evidence-4: scope order A, B, A must display the last A as newest.
+        health = {"health_errors": 0, "unprocessed_tables": 0,
+                  "outcome": "PASS", "executed": True}
+        check = {"checks": {"PASS": 1}, "ids": [], "outcome": "PASS",
+                 "executed": True}
+        lines = [
+            _line("health", "EXECUTED", "health", health,
+                  ts="2026-01-02T03:04:05"),
+            _line("check", "EXECUTED", "check", check,
+                  ts="2026-01-02T03:06:05"),
+            _line("health", "EXECUTED", "health", health,
+                  ts="2026-01-02T03:05:05"),
+        ]
+        self._write_log("\n".join(lines) + "\n")
+        out = self._review()
+        executed = next(e for e in out["evidence"] if e["stage"] == "EXECUTED")
+        self.assertEqual(executed["verb"], "health")
+        self.assertEqual(executed["when"], "2026-01-02T03:05:05")
 
     def test_missing_log_is_not_run_and_accept_creates_it(self):
         out = self._review()
@@ -1502,7 +1531,7 @@ class LegacyMigrationTests(unittest.TestCase):
             return "pbz-workspace/REVIEW.md"
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", return_value=False), \
@@ -2817,7 +2846,7 @@ class LegacyMigrationTests(unittest.TestCase):
         with patch("pbz.cli._is_human", return_value=True), \
              patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry",
                    return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
@@ -2851,7 +2880,7 @@ class LegacyMigrationTests(unittest.TestCase):
         with patch("pbz.cli._is_human", return_value=True), \
              patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry",
                    return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
@@ -2962,7 +2991,7 @@ class UnsafeEvidenceTests(unittest.TestCase):
         import inspect
         if unsafe is not None and "unsafe" not in inspect.signature(evidence.review).parameters:
             self.fail("evidence.review() does not accept unsafe parameter yet")
-        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "NO_HISTORY"}
+        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "UNCHANGED", "model": [], "report": []}
         kwargs = {"accept": accept}
         if unsafe is not None:
             kwargs["unsafe"] = unsafe
@@ -2982,7 +3011,7 @@ class UnsafeEvidenceTests(unittest.TestCase):
         err_buf = io.StringIO()
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
                    side_effect=lambda ws, alias, text, folder:
@@ -3315,7 +3344,7 @@ class BoundRefreshTests(unittest.TestCase):
         def packet(ws, alias, text, folder):
             self.packets.append(text)
             return "pbz-workspace/REVIEW.md"
-        with patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+        with patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet):
             return evidence.review(self.ws, self.project, **kwargs)
@@ -3980,7 +4009,7 @@ class BoundRefreshTests(unittest.TestCase):
         buf = io.StringIO()
         with self._preflight_stub(), \
              patch("pbz.cli._is_human", return_value=False), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
                    side_effect=lambda ws, alias, text, folder:
