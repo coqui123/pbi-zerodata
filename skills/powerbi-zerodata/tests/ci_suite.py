@@ -19,9 +19,11 @@ import unittest
 def main():
     sidecar = os.environ.get('PBZ_SKIP_SIDECAR')
     failures = []
+    handle = None
+    need_newline = False
     if sidecar:
         try:
-            open(sidecar, 'a', encoding='utf-8').close()
+            handle = open(sidecar, 'a', encoding='utf-8')
         except Exception as exc:
             failures.append({'channel': 'sidecar-startup', 'error': type(exc).__name__})
     original = unittest.TestResult.addSkip
@@ -33,12 +35,26 @@ def main():
         except Exception as exc:
             failures.append({'channel': 'stdout', 'error': type(exc).__name__})
         if sidecar:
+            nonlocal handle, need_newline
             try:
-                with open(sidecar, 'a', encoding='utf-8') as handle:
-                    handle.write(json.dumps({'suite': os.environ.get('PBZ_SKIP_SUITE', ''),
-                                             'test': test.id(), 'reason': reason}) + '\n')
+                if handle is None:
+                    handle = open(sidecar, 'a', encoding='utf-8')
+                if need_newline:
+                    handle.write('\n')
+                    need_newline = False
+                handle.write(json.dumps({'suite': os.environ.get('PBZ_SKIP_SUITE', ''),
+                                         'test': test.id(), 'reason': reason}) + '\n')
+                handle.flush()
             except Exception as exc:
                 failures.append({'channel': 'sidecar-append', 'error': type(exc).__name__})
+                if handle is not None:
+                    need_newline = True
+                    try:
+                        handle.close()
+                    except Exception as close_exc:
+                        failures.append({'channel': 'sidecar-close',
+                                         'error': type(close_exc).__name__})
+                    handle = None
         return outcome
 
     unittest.TestResult.addSkip = add_skip
@@ -50,6 +66,13 @@ def main():
     except SystemExit as exc:
         code, system_exit = exc.code, exc
     finally:
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception as exc:
+                failures.append({'channel': 'sidecar-close-final',
+                                 'error': type(exc).__name__})
+            handle = None
         channels = {failure['channel'] for failure in failures}
         if failures:
             line = 'PBZ_TELEMETRY_ERROR ' + json.dumps(
@@ -58,15 +81,19 @@ def main():
                 print(line, file=sys.stderr, flush=True)
             except Exception:
                 pass
-            if 'sidecar-append' in channels:  # a record was lost; the runner rejects this line
+            if channels & {'sidecar-append', 'sidecar-close-final'}:
+                # A record was lost or final durability unproven; runner rejects this line.
                 try:
-                    with open(sidecar, 'a', encoding='utf-8') as handle:
-                        handle.write(line + '\n')
+                    with open(sidecar, 'a', encoding='utf-8') as trailer:
+                        if need_newline:
+                            trailer.write('\n')
+                        trailer.write(line + '\n')
                 except Exception:
                     pass
     # None, False and 0 mean passed (bool is an int); a non-integer payload is re-raised untouched.
     passed = code is None or (isinstance(code, int) and code == 0)
     incomplete = ('stdout' in channels or 'sidecar-append' in channels or
+                  'sidecar-close-final' in channels or
                   ('sidecar-startup' in channels and not os.path.isfile(sidecar)))
     if passed and incomplete:
         raise SystemExit(70)
