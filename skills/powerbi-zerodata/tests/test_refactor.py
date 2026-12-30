@@ -281,5 +281,32 @@ class RefactorOutcomeProbeTests(unittest.TestCase):
         self.assertIn("project.report_dir", body)
 
 
+class RefactorPrivateRootProbeTests(unittest.TestCase):
+    # T47-1 checks fixture state and restoration of patched globals.
+    def test_private_root_and_cleanup(self):
+        sentinel = os.path.abspath("pbz-t47-1-sentinel")
+        original_report_author = validate.report_author
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": sentinel}):
+            case = RefactorTests()
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+            with self.subTest(clause="stub report author"):
+                self.assertIsNot(validate.report_author, original_report_author)
+                self.assertEqual(validate.report_author(None, None, None), [])
+            with patch.object(mirror, "pull", return_value={}):
+                ws, _ = case.fixture()
+
+            with self.subTest(clause="private root during fixture"):
+                self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], ws.private)
+
+            case.doCleanups()
+            with self.subTest(clause="restore sentinel"):
+                self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+            with self.subTest(clause="restore report author"):
+                self.assertIs(validate.report_author, original_report_author)
+            with self.subTest(clause="remove fixture root"):
+                self.assertFalse(os.path.exists(ws.root))
+
+
 if __name__ == "__main__":
     unittest.main()

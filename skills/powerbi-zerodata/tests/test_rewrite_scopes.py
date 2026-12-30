@@ -111,5 +111,17 @@ class RewriteScopeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'REFUSED')
 
 
+class RewriteScopesGreenGuardProbeTests(unittest.TestCase):
+    # T47-1 guards against adding fixture state that needs cleanup.
+    def test_source_has_no_fixture_state_to_restore(self):
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read()
+
+        # Split search strings so this guard does not match itself.
+        self.assertNotIn("mkd" + "temp", source)
+        self.assertNotRegex(source, r"\breport_" + r"author\s*=(?!=)")
+        self.assertNotIn("PBZ_PRIVATE_" + "ROOT", source)
+
+
 if __name__ == '__main__':
     unittest.main()
