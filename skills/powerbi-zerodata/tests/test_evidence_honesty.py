@@ -344,6 +344,15 @@ class EvidenceHonestyTests(unittest.TestCase):
     def _rendered(self, out) -> str:
         return json.dumps(out, ensure_ascii=False) + "\n".join(self.packets)
 
+    def test_returned_no_history_marks_edits_unknown(self):
+        # A-evidence-3: a returned NO_HISTORY result is not a clean state.
+        out = self._review()
+        self.assertTrue(out["edits_unknown"])
+        self.assertFalse(out["pending_edits"])
+        clean = self._review(changes={"result": "UNCHANGED", "model": [], "report": []})
+        self.assertFalse(clean["edits_unknown"])
+        self.assertFalse(clean["pending_edits"])
+
     def test_missing_log_is_not_run_and_accept_creates_it(self):
         out = self._review()
         self.assertTrue(out["evidence"])
