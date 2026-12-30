@@ -1002,7 +1002,10 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
                   if r.get("Name") == "msmdsrv.exe" and r.get("ParentProcessId") in desktop_ids]
     status = listing
     for pid in engine_ids + desktop_ids:
-        result = ps(f"Stop-Process -Id {int(pid)} -Force")
+        try:
+            result = ps(f"Stop-Process -Id {int(pid)} -Force")
+        except Exception as exc:
+            result = (1, "", f"Stop-Process -Id {int(pid)} raised: {exc}")
         if result[0] != 0 and status[0] == 0:
             status = result
     time.sleep(3)
@@ -1012,8 +1015,13 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
 def close_desktop(r: Runner) -> dict:
     try:
         res = r.pbz("desktop", "close", timeout=300)
-    except BaseException:
-        kill_instance(r.ws)
+    except BaseException as close_error:
+        try:
+            status = kill_instance(r.ws)
+            if status[0] != 0:
+                close_error.add_note(f"Desktop cleanup also failed: {status[2] or status[1]}")
+        except Exception as kill_error:
+            close_error.add_note(f"Desktop cleanup also raised: {kill_error}")
         raise
     if res.get("open") is not False or res.get("action") not in ("closed", "not_open"):
         status = kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
@@ -1143,6 +1151,34 @@ def desktop_cleanup_witness(expect) -> None:
                "T54-8 witness: malformed enumeration JSON must report failure")
     finally:
         ps, time.sleep = real_ps, real_sleep
+
+    attempts = []
+
+    def raising_ps(command):
+        attempts.append(command)
+        if "ConvertTo-Json" in command:
+            return (0, json.dumps(records), "")
+        if "-Id 21" in command:
+            raise subprocess.TimeoutExpired(command, 120)
+        return (0, "", "")
+
+    ps, time.sleep = raising_ps, lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0 and len(attempts) == 3,
+               "T54-8 witness: a raising child stop must not skip the Desktop stop")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    kill_instance = lambda target: (5, "", "enumeration failed")
+    try:
+        try:
+            close_desktop(RaisingRunner())
+            expect(False, "T54-8 witness: close exception must propagate with cleanup failure")
+        except RuntimeError as exc:
+            expect(any("enumeration failed" in note for note in getattr(exc, "__notes__", [])),
+                   "T54-8 witness: cleanup failure must be noted on the close exception")
+    finally:
+        kill_instance = real_kill_instance
 
     stop_results = iter([(0, json.dumps(records), ""), (5, "", "child stop failed"), (0, "", "")])
     ps, time.sleep = lambda command: next(stop_results), lambda _: None
