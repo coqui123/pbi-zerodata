@@ -53,7 +53,7 @@ def _commit_texts(mdef: str, planned: dict) -> None:
 
 
 def _require_code(code: str) -> str:
-    if not isinstance(code, str) or not CODE_RE.match(code):
+    if not isinstance(code, str) or not CODE_RE.fullmatch(code):
         raise PbzError("BAD_REQUEST", "culture code like de-DE or fr-FR")
     return code
 
@@ -325,7 +325,7 @@ def perspective_edits_move(mdef: str, src: str, dst: str, measure: str) -> list[
 
 
 def culture_add(ws, project, code: str) -> dict:
-    if not CODE_RE.match(code):
+    if not isinstance(code, str) or not CODE_RE.fullmatch(code):
         raise PbzError("BAD_REQUEST", "culture code like de-DE or fr-FR")
     mdef = os.path.join(project.mirror_model, "definition")
     _require_model_tmdl(mdef)
@@ -585,7 +585,7 @@ def translation_import(ws, project, path: str) -> dict:
             raise PbzError("BAD_REQUEST", "each translation is an object")
         code, kind, table, obj = row.get("culture"), row.get("objectType"), row.get("table"), row.get("object")
         prop, value = row.get("property"), row.get("value")
-        if not isinstance(code, str) or not CODE_RE.match(code):
+        if not isinstance(code, str) or not CODE_RE.fullmatch(code):
             raise PbzError("BAD_REQUEST", "culture code like de-DE or fr-FR")
         if kind not in ("table", "column", "measure", "hierarchy"):
             raise PbzError("BAD_REQUEST", "objectType is table, column, measure or hierarchy")
