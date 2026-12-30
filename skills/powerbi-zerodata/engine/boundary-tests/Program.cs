@@ -369,6 +369,21 @@ var E = Row("Other", "Extra");
     stages.Clear();
     Bounded.Cleanup(null, () => stages.Add(1), null, () => stages.Add(2), null);
     Check("bounded-cleanup-skips-null-stages", stages.SequenceEqual(new[] { 1, 2 }));
+
+    var release = new ManualResetEventSlim(false);
+    var laterRan = new ManualResetEventSlim(false);
+    try
+    {
+        var cleanup = Task.Run(() => Bounded.Cleanup(
+            () => release.Wait(),
+            () => laterRan.Set()));
+        bool returned = cleanup.Wait(TimeSpan.FromSeconds(10));
+        Check("bounded-cleanup-continues-after-hang", returned && laterRan.IsSet);
+    }
+    finally
+    {
+        release.Set();
+    }
 }
 
 {

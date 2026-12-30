@@ -257,6 +257,10 @@ class StateAtomicTests(unittest.TestCase):
             process.kill()
         with suppress(Exception):
             process.join(5)
+        with suppress(Exception):
+            if not process.is_alive():
+                return
+        raise AssertionError(f"child process {process.pid} survived terminate and kill")
 
     def _join_process(self, process, expected=0):
         process.join(30)
@@ -1379,6 +1383,15 @@ class ChildCleanupWitnessTests(unittest.TestCase):
                     self.assertIn("join", child.calls[terminate + 1:kill])
                     self.assertIn("join", child.calls[kill + 1:])
                 self.assertEqual(child.is_alive(), ignore_kill)
+
+    def test_cleanup_reports_surviving_child_and_cleans_others(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        survivor = FakeProcess(ignore_terminate=True, ignore_kill=True)
+        other = FakeProcess()
+        inner._start_process(other)
+        inner._start_process(survivor)
+        self.assertFalse(inner.doCleanups())
+        self.assertFalse(other.is_alive())
 
     def test_cleanup_joins_every_child_even_if_first_terminate_raises(self):
         inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
