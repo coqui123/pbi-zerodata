@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -969,9 +970,9 @@ def _workspace_matches(command_line: str | None, ws: str) -> bool:
     """True only when a complete argument is the workspace path or a descendant of it."""
     if not command_line:
         return False
-    root = ws.replace("/", "\\").rstrip("\\").casefold()
+    root = ntpath.normpath(ws.replace("/", "\\")).casefold()
     for arg in _command_line_args(command_line):
-        path = arg.replace("/", "\\").rstrip("\\").casefold()
+        path = ntpath.normpath(arg.replace("/", "\\")).casefold()
         if path == root or path.startswith(root + "\\"):
             return True
     return False
@@ -1056,6 +1057,10 @@ def desktop_cleanup_witness(expect) -> None:
             ("sibling quoted space", f'PBIDesktop.exe "{base} backup\\report.pbip"', False),
             ("quoted prefix concatenated", f'PBIDesktop.exe "{base}"-other\\report.pbix', False),
             ("nonmatching then valid", f'PBIDesktop.exe "{base}-other" "{base}\\report.pbip"', True),
+            ("traversal quoted", f'PBIDesktop.exe "{base}\\..\\other\\report.pbip"', False),
+            ("traversal unquoted", f"PBIDesktop.exe {base}\\..\\other\\report.pbip", False),
+            ("traversal mixed separators", f'PBIDesktop.exe "{base}/../other/report.pbip"', False),
+            ("dot descendant", f'PBIDesktop.exe "{base}\\.\\report.pbip"', True),
             ("missing command line", None, False),
             ("empty command line", "", False)):
         expect(_workspace_matches(command_line, base) is expected,
