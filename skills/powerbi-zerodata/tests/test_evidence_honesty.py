@@ -353,6 +353,26 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertFalse(clean["edits_unknown"])
         self.assertFalse(clean["pending_edits"])
 
+    def test_newest_event_follows_ledger_order_not_dict_position(self):
+        # A-evidence-4: scope order A, B, A must display the last A as newest.
+        health = {"health_errors": 0, "unprocessed_tables": 0,
+                  "outcome": "PASS", "executed": True}
+        check = {"checks": {"PASS": 1}, "ids": [], "outcome": "PASS",
+                 "executed": True}
+        lines = [
+            _line("health", "EXECUTED", "health", health,
+                  ts="2026-01-02T03:04:05"),
+            _line("check", "EXECUTED", "check", check,
+                  ts="2026-01-02T03:05:05"),
+            _line("health", "EXECUTED", "health", health,
+                  ts="2026-01-02T03:06:05"),
+        ]
+        self._write_log("\n".join(lines) + "\n")
+        out = self._review()
+        executed = next(e for e in out["evidence"] if e["stage"] == "EXECUTED")
+        self.assertEqual(executed["verb"], "health")
+        self.assertEqual(executed["when"], "2026-01-02T03:06:05")
+
     def test_missing_log_is_not_run_and_accept_creates_it(self):
         out = self._review()
         self.assertTrue(out["evidence"])
