@@ -13,7 +13,6 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
 from pbz import guard  # noqa: E402
-from pbz.common import Workspace  # noqa: E402
 
 
 class GuardProtectedMutations(unittest.TestCase):
@@ -28,6 +27,13 @@ class GuardProtectedMutations(unittest.TestCase):
         with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
 
+    def _policy_bytes(self):
+        with open(self.policy, "rb") as handle:
+            return handle.read()
+
+    def _assert_policy_unchanged(self, before):
+        self.assertEqual(self._policy_bytes(), before)
+
     def _shell(self, cmd, cwd=None):
         if hasattr(guard, "_reset"):
             guard._reset()
@@ -38,12 +44,12 @@ class GuardProtectedMutations(unittest.TestCase):
         return guard.check_shell(cmd, self.root if cwd is None else cwd)
 
     def test_content_writes_denied(self):
+        before = self._policy_bytes()
         for cmd in (
             "Set-Content .pbz\\policy.json x",
             "Add-Content .pbz/policy.json x",
             'Set-Content -Path ".pbz\\policy.json" x',
             "Set-Content -Path:.pbz\\policy.json -Value x",
-            "Add-Content .pbz/policy.json x",
             "Out-File .pbz\\policy.json",
             "Clear-Content .pbz\\policy.json",
             "Tee-Object .pbz\\policy.json",
@@ -60,9 +66,10 @@ class GuardProtectedMutations(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self._shell(cmd), "policy", cmd)
-        self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
+        self._assert_policy_unchanged(before)
 
     def test_wildcard_content_writes_denied(self):
+        before = self._policy_bytes()
         for cmd in (
             "Set-Content -Path '.pb[z]\\policy.jso[n]' -Value '{}'",
             "Add-Content -Path '.pb[z]\\policy.jso[n]' -Value x",
@@ -80,9 +87,10 @@ class GuardProtectedMutations(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self._shell(cmd), "policy", cmd)
-        self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
+        self._assert_policy_unchanged(before)
 
     def test_short_names_denied(self):
+        before = self._policy_bytes()
         for cmd in (
             "Set-Content PBZ~1\\POLICY~1.JSO '{}'",
             "Remove-Item -Recurse -Force PBZ~1",
@@ -95,7 +103,7 @@ class GuardProtectedMutations(unittest.TestCase):
         inside = os.path.join(self.root, ".pbz")
         self.assertEqual(self._shell("Set-Content POLICY~1.JSO x", inside), "policy")
         self.assertIsNone(self._shell("Set-Content notes.txt x"))
-        self.assertEqual(open(self.policy, encoding="utf-8").read()[:1], "{")
+        self._assert_policy_unchanged(before)
 
     def test_stream_write_inside_pbz_denied(self):
         inside = os.path.join(self.root, ".pbz")

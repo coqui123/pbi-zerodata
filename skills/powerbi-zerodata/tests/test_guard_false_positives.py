@@ -42,7 +42,12 @@ class GuardFalsePositives(ShellChecks, unittest.TestCase):
         with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
 
+    def _policy_bytes(self):
+        with open(os.path.join(self.root, ".pbz", "policy.json"), "rb") as handle:
+            return handle.read()
+
     def test_allow_list(self):
+        before = self._policy_bytes()
         allowed = [
             "git status", "git diff", "git log -1", "git show HEAD", "git branch",
             "pbz status", "pbz validate", "pbz describe", "pbz docs", "pbz review",
@@ -72,6 +77,7 @@ class GuardFalsePositives(ShellChecks, unittest.TestCase):
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self._shell(cmd), cmd)
+        self.assertEqual(self._policy_bytes(), before)
 
     def test_legitimate_tool_payload_variants_remain_allowed(self):
         variants = [
