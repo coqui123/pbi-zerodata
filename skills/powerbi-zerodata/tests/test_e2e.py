@@ -1000,6 +1000,8 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
                    if r.get("Name") == "PBIDesktop.exe" and _workspace_matches(r.get("CommandLine"), ws)]
     engine_ids = [r["ProcessId"] for r in records
                   if r.get("Name") == "msmdsrv.exe" and r.get("ParentProcessId") in desktop_ids]
+    if not desktop_ids:
+        return (1, listing[1], "no Desktop process matched the workspace")
     status = listing
     for pid in engine_ids + desktop_ids:
         try:
@@ -1177,6 +1179,23 @@ def desktop_cleanup_witness(expect) -> None:
         except RuntimeError as exc:
             expect(any("enumeration failed" in note for note in getattr(exc, "__notes__", [])),
                    "T54-8 witness: cleanup failure must be noted on the close exception")
+    finally:
+        kill_instance = real_kill_instance
+
+    ps, time.sleep = lambda command: (0, "[]", ""), lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0,
+               "T54-8 witness: zero matched Desktop processes must report failure")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    kill_instance = lambda target: (5, "", "stop failed")
+    try:
+        try:
+            close_desktop(FakeRunner(base, {"open": True, "action": "WAITING_ON_DIALOG"}))
+            expect(False, "T54-8 witness: unsuccessful fallback cleanup must raise")
+        except RuntimeError:
+            pass
     finally:
         kill_instance = real_kill_instance
 
