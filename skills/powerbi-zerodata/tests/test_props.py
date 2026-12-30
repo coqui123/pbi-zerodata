@@ -63,6 +63,15 @@ def _block_and_cap_body(check, tmp) -> None:
         r = props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={g['detailRowsExpression']}"])
         check(r["result"] == "NOTHING_TO_CHANGE", f"detailRowsExpression read-back re-applies as a no-op: {r}")
 
+    detail = " \r\n    FILTER(\r\n        Sales,  \n  \r        Sales[Amount] > 0\r\n    )  \n\t"
+    props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={detail}"])
+    detail = props.get(ws, project, "[Total Sales]")["objects"][0].get("detailRowsExpression")
+    check(detail == "FILTER(\n    Sales,  \n\n    Sales[Amount] > 0\n)  ",
+          f"get multiline detailRowsExpression: {detail!r}")
+    if isinstance(detail, str):
+        r = props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={detail}"])
+        check(r["result"] == "NOTHING_TO_CHANGE", f"multiline detailRowsExpression read-back re-applies as a no-op: {r}")
+
     props.run(ws, project, "[Sales Copy]", ["alternateOf=sum: 'Sales'[Amount]"])
     alt = props.get(ws, project, "[Sales Copy]")["objects"][0].get("alternateOf")
     check(isinstance(alt, str) and alt.lower().startswith("sum:") and "[Amount]" in alt,
@@ -152,6 +161,10 @@ def _props_contract_body(check, tmp) -> None:
         check(_tree_bytes(mdef) == before, f"refusal {args[2:]} {kw} changed model files")
 
     # every refusal of the main flow leaves the model files byte-identical
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["description=First", "description=Second"],
+                      code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["description=First"], unsets=["description"],
+                      code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[MonthNo]", ["sortByColumn=Month"], code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Month"], code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Nope"], code="NOT_FOUND")
@@ -709,7 +722,7 @@ def _run_checks(check) -> None:
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
     r = props.run(ws, project, "[Total Sales]", ["description=Sales amount\nexcluding returns", "formatString=#,0.00",
-                                                 "displayFolder=KPIs\\Sales"])
+                                                 "displayFolder=KPIs\\Sales", "description=Sales amount\nexcluding returns"])
     check(r["result"] == "CHANGED" and r["changed"][0]["changes"] == ["description", "formatString", "displayFolder"], f"set: {r}")
     g = props.get(ws, project, "[Total Sales]")["objects"][0]
     check(g.get("description") == "Sales amount\nexcluding returns" and g.get("formatString") == "#,0.00"
