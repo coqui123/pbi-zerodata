@@ -1501,5 +1501,52 @@ class N08Tests(unittest.TestCase):
         check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
 
 
+class SvgDimensionTests(unittest.TestCase):
+    def test_sub_half_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="0.4" height="0.5"/>'),
+                         ("svg", None, None))
+
+    def test_sub_half_width_falls_back_to_viewbox(self):
+        self.assertEqual(images.sniff(b'<svg width="0.4" viewBox="0 0 300 150"/>'),
+                         ("svg", 300, 150))
+
+    def test_nonpositive_viewbox_dimensions(self):
+        for viewbox, expected in (
+            (b"0 0 -300 150", ("svg", None, 150)),
+            (b"0 0 300 -150", ("svg", 300, None)),
+            (b"0 0 0 0", ("svg", None, None)),
+        ):
+            with self.subTest(viewbox=viewbox):
+                self.assertEqual(images.sniff(b'<svg viewBox="' + viewbox + b'"/>'),
+                                 expected)
+
+    def test_nonfinite_viewbox_dimensions(self):
+        for viewbox, expected in (
+            (b"0 0 nan inf", ("svg", None, None)),
+            (b"0 0 nan 150", ("svg", None, 150)),
+            (b"0 0 inf 150", ("svg", None, 150)),
+            (b"0 0 1e999 150", ("svg", None, 150)),
+        ):
+            with self.subTest(viewbox=viewbox):
+                self.assertEqual(images.sniff(b'<svg viewBox="' + viewbox + b'"/>'),
+                                 expected)
+
+    def test_overflowing_width(self):
+        data = b'<svg width="' + b"9" * 400 + b'" height="40"/>'
+        self.assertEqual(images.sniff(data), ("svg", None, 40))
+
+    def test_negative_viewbox_origin(self):
+        self.assertEqual(images.sniff(b'<svg viewBox="-10 -20 300 150"/>'),
+                         ("svg", 300, 150))
+
+    def test_pixel_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="120px" height="40"/>'),
+                         ("svg", 120, 40))
+
+    def test_round_half_even_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="1.5" height="2.5"/>'),
+                         ("svg", 2, 2))
+
+
 if __name__ == "__main__":
     unittest.main()
