@@ -468,6 +468,13 @@ class TransactionTests(unittest.TestCase):
                 [('workspace', rel, common.sha('{"new":true}'))],
                 authorized_before={rel: authorized})
         self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-vanished'
+        journal_path = stamp_dir / 'journal.json'
+        if journal_path.exists():
+            journal = json.loads(journal_path.read_text(encoding='utf-8'))
+            self.assertNotEqual(journal.get('state'), 'PREPARED')
+        self.assertFalse((stamp_dir / 'before').exists())
         # On success the persisted backup is exactly the verified bytes.
         (self.root / rel).write_text('{"old":true}', encoding='utf-8')
         directory, journal = mirror._begin_transaction(

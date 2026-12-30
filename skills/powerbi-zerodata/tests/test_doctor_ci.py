@@ -4968,7 +4968,7 @@ class BoundedStderrTests(unittest.TestCase):
         # A-doctor-5: retention is capped independently of read size; the
         # retained bytes are exactly the first 65536 and EOF is reached.
         import io
-        payload = bytes(range(256)) * 1000
+        payload = b"A" * 65536 + b"B" * 190464
         stream = io.BytesIO(payload)
         retained = doctor._read_bounded_stderr(stream)
         self.assertEqual(retained, payload[:65536])
