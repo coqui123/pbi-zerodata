@@ -930,11 +930,16 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
     escaped_ws = ws.replace("'", "''")
     status = ps(
         "$procs = Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | "
-        "Where-Object { $_.CommandLine -and "
-        f"($i = $_.CommandLine.IndexOf('{escaped_ws}', [System.StringComparison]::OrdinalIgnoreCase)) -ge 0 -and "
-        f"($e = $i + {len(ws)}) -ge 0 -and "
-        "($e -ge $_.CommandLine.Length -or '\"\'\\/ \t'.IndexOf($_.CommandLine[$e]) -ge 0) "
-        "}; foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
+        "Where-Object { $c = $_.CommandLine; $ok = $false; if ($c) { $i = 0; "
+        f"while (($i = $c.IndexOf('{escaped_ws}', $i, [System.StringComparison]::OrdinalIgnoreCase)) -ge 0) {{ "
+        f"$e = $i + {len(ws)}; "
+        "$b = if ($i -eq 0) { '' } else { $c[$i - 1] }; "
+        "$a = if ($e -ge $c.Length) { '' } else { $c[$e] }; "
+        "if (($b -eq '\"' -and ($a -eq '' -or '\"\\/'.IndexOf($a) -ge 0)) -or "
+        "(($b -eq '' -or $b -eq ' ' -or $b -eq \"`t\") -and "
+        "($a -eq '' -or '\"\\/ '.IndexOf($a) -ge 0 -or $a -eq \"`t\"))) { $ok = $true; break }; "
+        "$i++ } }; $ok }; "
+        "foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
         "Where-Object { $_.ParentProcessId -eq $p.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; "
         "Stop-Process -Id $p.ProcessId -Force }"
     )
@@ -1009,7 +1014,7 @@ def desktop_cleanup_witness(expect) -> None:
            "T54-8 witness: kill_instance must stop processes by ID only")
     expect(not re.search(r"\s-(?:[ci])?like\b", command, re.IGNORECASE),
            "T54-8 witness: kill_instance must avoid wildcard matching")
-    expect("CommandLine[$e]" in command and "$e -ge $_.CommandLine.Length" in command,
+    expect("$c[$i - 1]" in command and "$c[$e]" in command and "$ok = $true" in command,
            "T54-8 witness: kill_instance must require a path boundary after the workspace "
            "(exact or descendant, never a sibling-prefix collision)")
 
