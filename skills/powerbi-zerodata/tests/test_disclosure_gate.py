@@ -3558,6 +3558,42 @@ class E05_5MessageProjectionTests(unittest.TestCase):
         self.assertEqual(source.count("MessageProjection.Project("), 5)
 
 
+class E06_8E13_3CleanupTests(unittest.TestCase):
+    def test_E06_8_E13_3_finally_uses_independent_cleanup_stages(self):
+        for filename in ("Perf.cs", "Refresh.cs"):
+            source = (SKILL / "engine" / filename).read_text(encoding="utf-8")
+            with self.subTest(file=filename):
+                block = re.search(r"(?ms)^([ \t]*)finally\b.*?^\1}", source)
+                self.assertIsNotNone(block, "Expected a finally block")
+                cleanup = block.group()
+
+                with self.subTest(check="trace disposal"):
+                    self.assertNotRegex(cleanup, r"(?m)^\s*trace\?\.Dispose\(\);\s*$")
+
+                with self.subTest(check="server cleanup"):
+                    for run in re.finditer(r"\bBounded\.Run\(\s*\(\)\s*=>\s*", cleanup):
+                        start = run.end()
+                        if cleanup[start] == "{":
+                            depth = 0
+                            for end in range(start, len(cleanup)):
+                                if cleanup[end] == "{":
+                                    depth += 1
+                                elif cleanup[end] == "}":
+                                    depth -= 1
+                                    if depth == 0:
+                                        break
+                            body = cleanup[start:end + 1]
+                        else:
+                            body = re.split(r"[,;]", cleanup[start:], maxsplit=1)[0]
+                        self.assertFalse(
+                            "Disconnect" in body and "Dispose" in body,
+                            "Disconnect and Dispose share a Bounded.Run lambda",
+                        )
+
+                with self.subTest(check="stage count"):
+                    self.assertGreaterEqual(len(re.findall(r"\(\)\s*=>", cleanup)), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
 
