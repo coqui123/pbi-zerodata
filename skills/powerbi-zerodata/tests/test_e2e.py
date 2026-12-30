@@ -925,24 +925,83 @@ def ps(cmd: str) -> tuple[int, str, str]:
     return result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")
 
 
+def _command_line_args(command_line: str) -> list[str]:
+    """Split a Windows command line into arguments (quotes group, adjacent quoted and
+    unquoted segments concatenate into one argument, backslash escapes a quote)."""
+    args, current, in_quotes, started = [], [], False, False
+    i = 0
+    while i < len(command_line):
+        ch = command_line[i]
+        if ch == "\\":
+            run = 0
+            while i < len(command_line) and command_line[i] == "\\":
+                run += 1
+                i += 1
+            if i < len(command_line) and command_line[i] == '"':
+                current.append("\\" * (run // 2))
+                if run % 2:
+                    current.append('"')
+                else:
+                    in_quotes = not in_quotes
+                started = True
+                i += 1
+            else:
+                current.append("\\" * run)
+                started = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            started = True
+        elif ch in " \t" and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(ch)
+            started = True
+        i += 1
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _workspace_matches(command_line: str | None, ws: str) -> bool:
+    """True only when a complete argument is the workspace path or a descendant of it."""
+    if not command_line:
+        return False
+    root = ws.replace("/", "\\").rstrip("\\").casefold()
+    for arg in _command_line_args(command_line):
+        path = arg.replace("/", "\\").rstrip("\\").casefold()
+        if path == root or path.startswith(root + "\\"):
+            return True
+    return False
+
+
 def kill_instance(ws: str) -> tuple[int, str, str]:
-    """Test harness only: end the Desktop instance holding THIS temp copy (and its engine child)."""
-    escaped_ws = ws.replace("'", "''")
-    status = ps(
-        "$procs = Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | "
-        "Where-Object { $c = $_.CommandLine; $ok = $false; if ($c) { $i = 0; "
-        f"while (($i = $c.IndexOf('{escaped_ws}', $i, [System.StringComparison]::OrdinalIgnoreCase)) -ge 0) {{ "
-        f"$e = $i + {len(ws)}; "
-        "$b = if ($i -eq 0) { '' } else { $c[$i - 1] }; "
-        "$a = if ($e -ge $c.Length) { '' } else { $c[$e] }; "
-        "if (($b -eq '\"' -and ($a -eq '' -or '\"\\/'.IndexOf($a) -ge 0)) -or "
-        "(($b -eq '' -or $b -eq ' ' -or $b -eq \"`t\") -and "
-        "($a -eq '' -or '\"\\/ '.IndexOf($a) -ge 0 -or $a -eq \"`t\"))) { $ok = $true; break }; "
-        "$i++ } }; $ok }; "
-        "foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
-        "Where-Object { $_.ParentProcessId -eq $p.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; "
-        "Stop-Process -Id $p.ProcessId -Force }"
+    """Test harness only: end the Desktop instance holding THIS temp copy (and its engine child).
+
+    Process selection happens in Python on complete command-line arguments, so a
+    sibling-prefix workspace can never match; PowerShell only enumerates and stops by ID.
+    """
+    listing = ps(
+        "Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe' OR Name='msmdsrv.exe'\" | "
+        "Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress"
     )
+    if listing[0] != 0:
+        return listing
+    try:
+        records = json.loads(listing[1] or "[]")
+    except ValueError:
+        return listing
+    if isinstance(records, dict):
+        records = [records]
+    desktop_ids = [r["ProcessId"] for r in records
+                   if r.get("Name") == "PBIDesktop.exe" and _workspace_matches(r.get("CommandLine"), ws)]
+    engine_ids = [r["ProcessId"] for r in records
+                  if r.get("Name") == "msmdsrv.exe" and r.get("ParentProcessId") in desktop_ids]
+    status = listing
+    for pid in engine_ids + desktop_ids:
+        status = ps(f"Stop-Process -Id {int(pid)} -Force")
     time.sleep(3)
     return status
 
@@ -987,11 +1046,41 @@ def desktop_cleanup_witness(expect) -> None:
     finally:
         kill_instance = real_kill_instance
 
+    base = r"C:\tmp\pbz-e2e-123"
+    for label, command_line, expected in (
+            ("exact quoted", f'PBIDesktop.exe "{base}"', True),
+            ("descendant quoted", f'PBIDesktop.exe "{base}\\report.pbip"', True),
+            ("exact unquoted", f"PBIDesktop.exe {base}", True),
+            ("descendant unquoted", f"PBIDesktop.exe {base}\\report.pbip", True),
+            ("sibling unquoted", f"PBIDesktop.exe {base}-other\\report.pbip", False),
+            ("sibling quoted space", f'PBIDesktop.exe "{base} backup\\report.pbip"', False),
+            ("quoted prefix concatenated", f'PBIDesktop.exe "{base}"-other\\report.pbix', False),
+            ("nonmatching then valid", f'PBIDesktop.exe "{base}-other" "{base}\\report.pbip"', True),
+            ("missing command line", None, False),
+            ("empty command line", "", False)):
+        expect(_workspace_matches(command_line, base) is expected,
+               f"T54-8 witness: workspace match {label} expected {expected}")
+    uni = "C:\\tmp\\\U0001F4C1\U0001F4C1 a"
+    expect(_workspace_matches(f'PBIDesktop.exe "{uni}\\report.pbip"', uni),
+           "T54-8 witness: supplementary Unicode workspace must match")
+    expect(not _workspace_matches(f'PBIDesktop.exe "{uni} backup\\report.pbip"', uni),
+           "T54-8 witness: supplementary Unicode sibling must not match")
+
     commands = []
     sentinel = (7, "kill stdout", "kill stderr")
+    records = [
+        {"ProcessId": 11, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+         "CommandLine": f'PBIDesktop.exe "{ws}\\report.pbip"'},
+        {"ProcessId": 12, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+         "CommandLine": f'PBIDesktop.exe "{ws}-other\\report.pbip"'},
+        {"ProcessId": 21, "ParentProcessId": 11, "Name": "msmdsrv.exe", "CommandLine": "msmdsrv.exe"},
+        {"ProcessId": 22, "ParentProcessId": 12, "Name": "msmdsrv.exe", "CommandLine": "msmdsrv.exe"},
+    ]
 
     def fake_ps(command):
         commands.append(command)
+        if "ConvertTo-Json" in command:
+            return (0, json.dumps(records), "")
         return sentinel
 
     real_ps, real_sleep = ps, time.sleep
@@ -1001,22 +1090,11 @@ def desktop_cleanup_witness(expect) -> None:
     finally:
         ps, time.sleep = real_ps, real_sleep
 
-    command = "\n".join(commands)
-    escaped_ws = re.escape(ws.replace("'", "''"))
     expect(status is sentinel, "T54-8 witness: kill_instance must return the ps status tuple")
-    expect("Name='PBIDesktop.exe'" in command, "T54-8 witness: kill_instance must filter Desktop by name")
-    expect(re.search(rf"\.IndexOf\(\s*'{escaped_ws}'\s*,[^()\n]*\bOrdinalIgnoreCase\s*\)", command),
-           "T54-8 witness: kill_instance must match the literal workspace with IndexOf and OrdinalIgnoreCase")
-    expect(re.search(r"Name='msmdsrv\.exe'[^;]*ParentProcessId\s+-eq\s+\$p\.ProcessId\b", command),
-           "T54-8 witness: kill_instance must scope the engine to the Desktop parent PID")
-    expect(re.search(r"\bStop-Process\s+-Id\b", command, re.IGNORECASE)
-           and not re.search(r"\bStop-Process\b[^;\n}]*\s-Name\b|\btaskkill\b", command, re.IGNORECASE),
-           "T54-8 witness: kill_instance must stop processes by ID only")
-    expect(not re.search(r"\s-(?:[ci])?like\b", command, re.IGNORECASE),
+    expect(commands[1:] == ["Stop-Process -Id 21 -Force", "Stop-Process -Id 11 -Force"],
+           f"T54-8 witness: kill_instance must stop only the matched Desktop and its engine child, got {commands[1:]!r}")
+    expect(not re.search(r"\s-(?:[ci])?like\b", "\n".join(commands), re.IGNORECASE),
            "T54-8 witness: kill_instance must avoid wildcard matching")
-    expect("$c[$i - 1]" in command and "$c[$e]" in command and "$ok = $true" in command,
-           "T54-8 witness: kill_instance must require a path boundary after the workspace "
-           "(exact or descendant, never a sibling-prefix collision)")
 
     def fake_run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 7, b"out", b"err")
