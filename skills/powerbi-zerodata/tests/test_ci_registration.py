@@ -28149,6 +28149,70 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                    if not step.get('name', '').strip()]
         self.assertEqual(unnamed, [], f'unnamed steps: {unnamed!r}')
 
+    def test_w02_8_aggregate_runs_on_linux_without_pwsh(self):
+        # W02-8: aggregate uses Linux and explicit Bash for the result steps.
+        lines = self._shadow_text().splitlines()
+        job_lines = lines[lines.index('jobs:') + 1:]
+        blocks = _workflow_blocks(job_lines, r'^(?:\S|  \S)')
+        block = next(body for header, body in blocks if header.rstrip() == '  aggregate:')
+        properties = dict(line[4:].split(':', 1) for line in block
+                          if re.match(r'^    [\w-]+:', line))
+        self.assertEqual(properties.get('runs-on', '').strip(), 'ubuntu-latest')
+        self.assertNotIn('defaults', properties)
+        for token in ('pwsh', 'Write-Host', 'throw', 'defaults:'):
+            self.assertNotIn(token, '\n'.join(block))
+
+        steps = self._shadow_jobs()['aggregate']
+        for name in ('Report upstream job results', 'Reject unsuccessful or cancelled jobs'):
+            with self.subTest(step=name):
+                step = self._one(steps, lambda s: s.get('name') == name, name)
+                self.assertEqual(step.get('shell'), 'bash')
+
+    def test_w02_8_aggregate_bash_report_reject_harness(self):
+        # W02-8: run the workflow bodies with each upstream result.
+        import shutil
+
+        if os.name == 'nt':
+            self.skipTest('bash harness executes on POSIX hosted check')
+        self.assertIsNotNone(shutil.which('bash'), 'bash is required on POSIX')
+
+        steps = self._shadow_jobs()['aggregate']
+        report_name = 'Report upstream job results'
+        reject_name = 'Reject unsuccessful or cancelled jobs'
+        report = self._one(steps, lambda s: s.get('name') == report_name, report_name)['run']
+        reject = self._one(steps, lambda s: s.get('name') == reject_name, reject_name)['run']
+        cases = (
+            ('serial', 'success', 'skipped', 0, None),
+            ('serial', 'failure', 'skipped', 1, 'reference'),
+            ('serial', 'cancelled', 'skipped', 1, 'reference'),
+            ('serial', 'skipped', 'skipped', 1, 'reference'),
+            ('sharded', 'skipped', 'success', 0, None),
+            ('sharded', 'skipped', 'failure', 1, 'shard'),
+            ('sharded', 'skipped', 'cancelled', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 1, 'shard'),
+        )
+        for mode, reference, shard, expect_rc, expect_name in cases:
+            with self.subTest(mode=mode, reference=reference, shard=shard):
+                report_body, reject_body = (
+                    re.sub(r'^\|[+-]?\n', '', body)
+                        .replace('${{ inputs.mode }}', mode)
+                        .replace('${{ needs.reference.result }}', reference)
+                        .replace('${{ needs.shard.result }}', shard)
+                    for body in (report, reject)
+                )
+                reported = subprocess.run(['bash', '-c', report_body], capture_output=True, text=True)
+                self.assertEqual(reported.returncode, 0, reported.stderr)
+                self.assertEqual(reported.stdout.splitlines(), [
+                    f'reference job result: {reference}',
+                    f'shard job result: {shard}',
+                ])
+                rejected = subprocess.run(['bash', '-c', reject_body], capture_output=True, text=True)
+                output = rejected.stdout + rejected.stderr
+                self.assertEqual(rejected.returncode, expect_rc, output)
+                if expect_name:
+                    result = {'reference': reference, 'shard': shard}[expect_name]
+                    self.assertIn(f'{expect_name} job result: {result}', output)
+
 
 _POSIX_WITNESS_DRIVER = r'''
 import json
