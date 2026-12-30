@@ -281,12 +281,20 @@ class TokenMap:
         return tok
 
     @staticmethod
-    def lit_key(label: str, value, vtype: str) -> str:
-        # exact value, not the case-folded HMAC form: spelling variants keep their own raw text
-        return f"lit\0{label}\0{vtype}\0{json.dumps(value, ensure_ascii=False)}"
+    def lit_key(label: str, value, vtype: str, raw: str) -> str:
+        # Include the raw spelling so equal values can restore distinct source text.
+        return f"lit\0{label}\0{vtype}\0{json.dumps(value, ensure_ascii=False)}\0{raw}"
 
     def lit(self, label: str, value, vtype: str, ctx: str, raw: str) -> str:
-        tok = self._new(label, self.lit_key(label, value, vtype), {"kind": "lit", "value": value, "vtype": vtype, "raws": {}})
+        key = self.lit_key(label, value, vtype, raw)
+        keys = self.data["keys"]
+        if key not in keys:
+            legacy = keys.get(key.removesuffix(f"\0{raw}"))
+            record = self.data["tokens"].get(legacy)
+            if record is not None and all(spelling == raw for spelling in record.get("raws", {}).values()):
+                keys[key] = legacy
+                self.dirty = True
+        tok = self._new(label, key, {"kind": "lit", "value": value, "vtype": vtype, "raws": {}})
         raws = self.data["tokens"][tok].setdefault("raws", {})
         if ctx not in raws:
             raws[ctx] = raw
