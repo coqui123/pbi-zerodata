@@ -31,22 +31,34 @@ def main() -> int:
         if not cond:
             fails.append(msg)
 
-    tmp = tempfile.mkdtemp(prefix="pbzflow-")
-    root = os.path.join(tmp, "ws")
-    test_parity.build(root)
-    ws = common.Workspace(root)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    validate.report_author = lambda *a, **k: []
-    orig_find = common.find_workspace
+    with tempfile.TemporaryDirectory(prefix="pbzflow-") as tmp:
+        root = os.path.join(tmp, "ws")
+        test_parity.build(root)
+        ws = common.Workspace(root)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        orig_find = common.find_workspace
 
-    def find(start=None):  # CLI calls in this process use the temp private store
-        w = orig_find(start)
-        w.private = ws.private
-        return w
-    cli.find_workspace = find
+        def find(start=None):  # CLI calls in this process use the temp private store
+            w = orig_find(start)
+            w.private = ws.private
+            return w
 
+        with (
+            patch.object(validate, "report_author", new=lambda *a, **k: []),
+            patch.object(cli, "find_workspace", new=find),
+        ):
+            _run_scenario(ws, project, root, check)
+
+    if fails:
+        print("\n".join("FAIL " + f for f in fails))
+        return 1
+    print("ok")
+    return 0
+
+
+def _run_scenario(ws, project, root, check):
     def pbz(*args):
         rc, out = recipes._call(ws, project, args[0], list(args[1:]))
         return out
@@ -183,12 +195,6 @@ def main() -> int:
     check(any(b"Guarded" in data for data in target_snapshot().values()),
           "Guarded edit present in target after marker removal and PUSHED")
 
-    if fails:
-        print("\n".join("FAIL " + f for f in fails))
-        return 1
-    print("ok")
-    return 0
-
 
 class DirectPreservationProbeTests(__import__("unittest").TestCase):
     """T48-4 probe: preservation checked by direct byte walk, not only
@@ -257,8 +263,9 @@ class WorkflowCleanupProbeTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    import unittest
-
-    probe = unittest.TextTestRunner(verbosity=1).run(
-        unittest.TestLoader().loadTestsFromTestCase(DirectPreservationProbeTests))
+    probes = unittest.TestSuite(
+        unittest.defaultTestLoader.loadTestsFromTestCase(case)
+        for case in (DirectPreservationProbeTests, WorkflowCleanupProbeTests)
+    )
+    probe = unittest.TextTestRunner(verbosity=1).run(probes)
     raise SystemExit(main() if probe.wasSuccessful() else 1)
