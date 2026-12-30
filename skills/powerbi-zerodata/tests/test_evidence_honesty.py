@@ -363,15 +363,15 @@ class EvidenceHonestyTests(unittest.TestCase):
             _line("health", "EXECUTED", "health", health,
                   ts="2026-01-02T03:04:05"),
             _line("check", "EXECUTED", "check", check,
-                  ts="2026-01-02T03:05:05"),
-            _line("health", "EXECUTED", "health", health,
                   ts="2026-01-02T03:06:05"),
+            _line("health", "EXECUTED", "health", health,
+                  ts="2026-01-02T03:05:05"),
         ]
         self._write_log("\n".join(lines) + "\n")
         out = self._review()
         executed = next(e for e in out["evidence"] if e["stage"] == "EXECUTED")
         self.assertEqual(executed["verb"], "health")
-        self.assertEqual(executed["when"], "2026-01-02T03:06:05")
+        self.assertEqual(executed["when"], "2026-01-02T03:05:05")
 
     def test_missing_log_is_not_run_and_accept_creates_it(self):
         out = self._review()

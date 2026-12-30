@@ -490,6 +490,29 @@ class TransactionTests(unittest.TestCase):
         saved = json.loads((Path(directory) / 'journal.json').read_text(
             encoding='utf-8'))
         self.assertEqual(saved.get('state'), 'PREPARED')
+        # Capture reads the target exactly once: a second read would see
+        # different bytes, and the backup must hold the verified bytes.
+        import builtins
+        import io
+        real_open = builtins.open
+        target_path = str(self.root / rel)
+        reads = []
+
+        def counting_open(file, mode='r', *args, **kwargs):
+            if str(file) == target_path and 'b' in mode:
+                reads.append(1)
+                data = b'{"old":true}' if len(reads) == 1 else b'{"raced":true}'
+                return io.BytesIO(data)
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch('builtins.open', side_effect=counting_open):
+            directory, journal = mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-single-read',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(len(reads), 1)
+        backup = Path(directory) / 'before' / journal['entries'][0]['backup']
+        self.assertEqual(backup.read_bytes(), b'{"old":true}')
 
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}
