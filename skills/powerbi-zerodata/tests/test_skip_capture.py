@@ -606,9 +606,41 @@ class SkipSidecarHandleTests(unittest.TestCase):
             sidecar = Path(tmp, 'skips.jsonl')
             proc = self._run(tmp, source, sidecar)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn('EXTRA_OPENS 0', proc.stdout)
+            self.assertIn('EXTRA_OPENS 1', proc.stdout)
             self.assertEqual(len(sidecar.read_text().splitlines()), 3)
             self.assertNotIn('PBZ_TELEMETRY_ERROR', proc.stderr)
+
+    def test_zero_skips_open_sidecar_once_at_startup_only(self):
+        source = (
+            'import atexit, builtins, os\n'
+            'count = [0]\nreal = builtins.open\n'
+            'def counting(file, *a, **k):\n'
+            "    if str(file) == os.environ['PBZ_SKIP_SIDECAR']: count[0] += 1\n"
+            '    return real(file, *a, **k)\n'
+            'builtins.open = counting\n'
+            "atexit.register(lambda: print('EXTRA_OPENS', count[0]))\n"
+            'pass\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(tmp, source, Path(tmp, 'skips.jsonl'))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('EXTRA_OPENS 0', proc.stdout)
+
+    def test_sidecar_replaced_after_first_skip_fails_closed(self):
+        source = self._skips('r1') + (
+            'import os\n'
+            "path = os.environ['PBZ_SKIP_SIDECAR']\n"
+            'os.unlink(path)\n'
+            'os.mkdir(path)\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            if os.name == 'nt':
+                # Unlink of the retained handle may raise in the fixture;
+                # either way the suite must not report clean telemetry.
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 70, proc.stderr)
+                self.assertIn('SidecarReplaced', proc.stderr)
 
     def test_record_readable_after_flush_without_teardown(self):
         # Parity pin: record is on disk immediately after addSkip returns.

@@ -23,19 +23,19 @@ def main():
     need_newline = False
     if sidecar:
         try:
-            handle = open(sidecar, 'a', encoding='utf-8')
+            open(sidecar, 'a', encoding='utf-8').close()
         except Exception as exc:
             failures.append({'channel': 'sidecar-startup', 'error': type(exc).__name__})
     original = unittest.TestResult.addSkip
 
     def add_skip(result, test, reason):
+        nonlocal handle, need_newline
         outcome = original(result, test, reason)
         try:
             print('PBZ_SKIP ' + json.dumps({'test': test.id(), 'reason': reason}), flush=True)
         except Exception as exc:
             failures.append({'channel': 'stdout', 'error': type(exc).__name__})
         if sidecar:
-            nonlocal handle, need_newline
             try:
                 if handle is None:
                     handle = open(sidecar, 'a', encoding='utf-8')
@@ -67,6 +67,14 @@ def main():
         code, system_exit = exc.code, exc
     finally:
         if handle is not None:
+            try:
+                path_stat = os.stat(sidecar)
+                handle_stat = os.fstat(handle.fileno())
+                if (path_stat.st_ino, path_stat.st_dev) != (handle_stat.st_ino, handle_stat.st_dev):
+                    failures.append({'channel': 'sidecar-append', 'error': 'SidecarReplaced'})
+                    need_newline = False
+            except (OSError, AttributeError, ValueError):
+                pass
             try:
                 handle.close()
             except Exception as exc:
