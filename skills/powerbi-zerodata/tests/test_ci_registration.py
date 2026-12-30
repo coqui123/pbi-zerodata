@@ -27973,7 +27973,7 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
 
         def prints_both(step):
             lines = step.get('run', '').splitlines()
-            return all(any(e in line and 'Write-Host' in line for line in lines) for e in expressions)
+            return all(any(e in line and line.strip().startswith('echo ') for line in lines) for e in expressions)
 
         reporters = [s for s in steps[:min(equivalence)]
                      if s.get('if') == 'always()' and prints_both(s)]
@@ -27985,20 +27985,15 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                          'reject step')
         self.assertEqual(step.get('if'), 'always()')
         run = step.get('run', '')
-        mode = re.search(r"'\$\{\{ inputs\.mode \}\}' -eq '(serial|sharded)'", run)
-        self.assertIsNotNone(mode, run)
-        split = run.find('} else', mode.end())
-        self.assertGreater(split, mode.end(), run)
-        jobs = {'serial': 'reference', 'sharded': 'shard'}
-        first = mode.group(1)
-        second = 'sharded' if first == 'serial' else 'serial'
-        for branch_mode, branch in ((first, run[mode.end():split]), (second, run[split:])):
-            job = jobs[branch_mode]
-            other = jobs[second if branch_mode == first else first]
+        run = run.removeprefix('|\n')
+        mode = 'if [ "${{ inputs.mode }}" = "serial" ]; then'
+        self.assertTrue(run.startswith(mode + '\n'), run)
+        serial, separator, sharded = run[len(mode):].partition('\nelif ')
+        self.assertTrue(separator, run)
+        for job, other, branch in (('reference', 'shard', serial), ('shard', 'reference', sharded)):
             expression = '${{ needs.%s.result }}' % job
-            self.assertIn(f"'{expression}' -ne 'success'", branch, run)
-            messages = [m.group(2) for m in re.finditer(r"""throw\s+(['"])([^\n]*?)\1""", branch)]
-            self.assertTrue(any(expression in message for message in messages), messages)
+            self.assertIn(f'[ "{expression}" != "success" ]; then', branch, run)
+            self.assertRegex(branch, rf'(?m)^ *echo "{job} job result: {re.escape(expression)}" >&2\n *exit 1$')
             self.assertNotIn(f'needs.{other}.result', branch, run)
 
     def test_shadow_prerequisites_do_not_continue_on_error(self):

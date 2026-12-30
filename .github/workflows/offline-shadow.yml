@@ -116,7 +116,7 @@ jobs:
   aggregate:
     if: always()
     needs: [reference, shard]
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
@@ -133,10 +133,10 @@ jobs:
           path: evidence
       - name: Report upstream job results
         if: always()
-        shell: pwsh
+        shell: bash
         run: |
-          Write-Host "reference job result: ${{ needs.reference.result }}"
-          Write-Host "shard job result: ${{ needs.shard.result }}"
+          echo "reference job result: ${{ needs.reference.result }}"
+          echo "shard job result: ${{ needs.shard.result }}"
       - name: Equivalence check (serial)
         if: inputs.mode == 'serial'
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence
@@ -145,8 +145,14 @@ jobs:
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only evidence
       - name: Reject unsuccessful or cancelled jobs
         if: always()
-        shell: pwsh
+        shell: bash
         run: |
-          if ('${{ inputs.mode }}' -eq 'serial') {
-            if ('${{ needs.reference.result }}' -ne 'success') { throw 'reference job result: ${{ needs.reference.result }}' }
-          } elseif ('${{ needs.shard.result }}' -ne 'success') { throw 'shard job result: ${{ needs.shard.result }}' }
+          if [ "${{ inputs.mode }}" = "serial" ]; then
+            if [ "${{ needs.reference.result }}" != "success" ]; then
+              echo "reference job result: ${{ needs.reference.result }}" >&2
+              exit 1
+            fi
+          elif [ "${{ needs.shard.result }}" != "success" ]; then
+            echo "shard job result: ${{ needs.shard.result }}" >&2
+            exit 1
+          fi
