@@ -4964,6 +4964,16 @@ class BoundedStderrTests(unittest.TestCase):
             f"unbounded stderr read sizes: {stderr.read_sizes}")
         self.assertEqual(stderr.tell(), len(payload), "stderr not drained to EOF")
 
+    def test_retained_stderr_capped_at_first_65536_bytes(self):
+        # A-doctor-5: retention is capped independently of read size; the
+        # retained bytes are exactly the first 65536 and EOF is reached.
+        import io
+        payload = bytes(range(256)) * 1000
+        stream = io.BytesIO(payload)
+        retained = doctor._read_bounded_stderr(stream)
+        self.assertEqual(retained, payload[:65536])
+        self.assertEqual(stream.tell(), len(payload))
+
 
 if __name__ == "__main__":
     unittest.main()

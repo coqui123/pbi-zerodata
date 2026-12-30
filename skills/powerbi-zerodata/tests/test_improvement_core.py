@@ -453,11 +453,29 @@ class TransactionTests(unittest.TestCase):
                 [('workspace', rel, common.sha('{"new":true}'))],
                 authorized_before={rel: authorized})
         self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
-        journal_path = Path(mirror._transaction_dir(self.ws, self.project)) / \
-            'synthetic-backup-mismatch' / 'journal.json'
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-mismatch'
+        journal_path = stamp_dir / 'journal.json'
         if journal_path.exists():
             journal = json.loads(journal_path.read_text(encoding='utf-8'))
             self.assertNotEqual(journal.get('state'), 'PREPARED')
+        self.assertFalse((stamp_dir / 'before').exists())
+        # A target that vanished after authorization is refused the same way.
+        (self.root / rel).unlink()
+        with self.assertRaises(common.PbzError) as caught:
+            mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-vanished',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        # On success the persisted backup is exactly the verified bytes.
+        (self.root / rel).write_text('{"old":true}', encoding='utf-8')
+        directory, journal = mirror._begin_transaction(
+            self.ws, self.project, 'synthetic-backup-exact',
+            [('workspace', rel, common.sha('{"new":true}'))],
+            authorized_before={rel: authorized})
+        backup = Path(directory) / 'before' / journal['entries'][0]['backup']
+        self.assertEqual(backup.read_bytes(), b'{"old":true}')
 
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}

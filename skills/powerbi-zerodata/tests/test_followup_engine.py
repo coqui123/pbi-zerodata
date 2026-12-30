@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -339,50 +340,57 @@ class CalendarTests(unittest.TestCase):
     def test_calendar_write_verification_checks_written_properties(self):
         # A-calendars-3: existence of the calendar node is not verification;
         # the written column/unit must match what was requested.
-        ws, project = self._project({"Date.tmdl": DATE})
-        before = self._bytes(project, "Date.tmdl")
-        real_load = tmdl.load_model
-        calls = []
+        for prop, wrong in (("unit", "Year"), ("column", "Other")):
+            with self.subTest(prop=prop):
+                shutil.rmtree(Path(self.tmp.name) / "ws", ignore_errors=True)
+                ws, project = self._project({"Date.tmdl": DATE})
+                before = self._bytes(project, "Date.tmdl")
+                real_load = tmdl.load_model
+                calls = []
 
-        def tampered(*args, **kwargs):
-            model = real_load(*args, **kwargs)
-            calls.append(1)
-            if len(calls) > 1:
-                calendar = next(node for node in model.tables["Date"].node.children
-                                if node.kind == "calendar")
-                group = next(node for node in calendar.children
-                             if node.kind == "calendarColumnGroup")
-                group.props["unit"] = "Year"
-            return model
+                def tampered(*args, **kwargs):
+                    model = real_load(*args, **kwargs)
+                    calls.append(1)
+                    if len(calls) > 1:
+                        calendar = next(node for node in model.tables["Date"].node.children
+                                        if node.kind == "calendar")
+                        group = next(node for node in calendar.children
+                                     if node.kind == "calendarColumnGroup")
+                        group.props[prop] = wrong
+                    return model
 
-        with patch.object(calendars.tmdl, "load_model", side_effect=tampered):
-            with self.assertRaises(PbzError) as caught:
-                calendars.add_calendar(ws, project, "Date", "Order", "Date", unit="Day")
-        self.assertEqual(caught.exception.code, "BAD_REQUEST")
-        self.assertEqual(self._bytes(project, "Date.tmdl"), before)
+                with patch.object(calendars.tmdl, "load_model", side_effect=tampered):
+                    with self.assertRaises(PbzError) as caught:
+                        calendars.add_calendar(ws, project, "Date", "Order", "Date", unit="Day")
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertEqual(self._bytes(project, "Date.tmdl"), before)
 
     def test_kpi_write_verification_checks_written_expressions(self):
         # A-calendars-3: a kpi node under a same-named parent is not
         # verification; the written expressions must match the request.
-        ws, project = self._project({"Sales.tmdl": SALES})
-        before = self._bytes(project, "Sales.tmdl")
-        real_load = tmdl.load_model
-        calls = []
+        for prop, value in (("targetExpression", "1"), ("statusExpression", "2"),
+                            ("trendExpression", "3")):
+            with self.subTest(prop=prop):
+                shutil.rmtree(Path(self.tmp.name) / "ws", ignore_errors=True)
+                ws, project = self._project({"Sales.tmdl": SALES})
+                before = self._bytes(project, "Sales.tmdl")
+                real_load = tmdl.load_model
+                calls = []
 
-        def tampered(*args, **kwargs):
-            model = real_load(*args, **kwargs)
-            calls.append(1)
-            if len(calls) > 1:
-                for doc in model.docs.values():
-                    doc.text = doc.text.replace(
-                        "targetExpression = 1", "targetExpression = 9")
-            return model
+                def tampered(*args, **kwargs):
+                    model = real_load(*args, **kwargs)
+                    calls.append(1)
+                    if len(calls) > 1:
+                        for doc in model.docs.values():
+                            doc.text = doc.text.replace(
+                                f"{prop} = {value}", f"{prop} = 9")
+                    return model
 
-        with patch.object(calendars.tmdl, "load_model", side_effect=tampered):
-            with self.assertRaises(PbzError) as caught:
-                calendars.set_kpi(ws, project, "[Total Sales]", "1", "2", None)
-        self.assertEqual(caught.exception.code, "BAD_REQUEST")
-        self.assertEqual(self._bytes(project, "Sales.tmdl"), before)
+                with patch.object(calendars.tmdl, "load_model", side_effect=tampered):
+                    with self.assertRaises(PbzError) as caught:
+                        calendars.set_kpi(ws, project, "[Total Sales]", "1", "2", "3")
+                self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                self.assertEqual(self._bytes(project, "Sales.tmdl"), before)
 
 
 class CalendarPrivateRootProbeTests(unittest.TestCase):
