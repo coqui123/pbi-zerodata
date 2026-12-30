@@ -41,7 +41,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
         self.boom = boom
 
     def _assert_clean(self):
-        self.assertEqual(open(self.path, "rb").read(), b"KEEP")
+        self.assertEqual(Path(self.path).read_bytes(), b"KEEP")
         self.assertEqual(list(Path(self.tmp.name).rglob("*.pbz-tmp")), [])
 
     def test_write_text_replace_failure_drops_tmp(self):
@@ -84,13 +84,13 @@ class WriterTmpCleanupTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             write_text(dest, "NEW")
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(open(kept, "rb").read(), b"KEEP")
+        self.assertEqual(Path(kept).read_bytes(), b"KEEP")
         sibling = self.path + ".pbz-tmp"
         self._junction(sibling, real)
         write_text(self.path, "NEW")
-        self.assertEqual(open(self.path, "rb").read(), b"NEW")
+        self.assertEqual(Path(self.path).read_bytes(), b"NEW")
         self.assertTrue(os.path.isdir(sibling))
-        self.assertEqual(open(kept, "rb").read(), b"KEEP")
+        self.assertEqual(Path(kept).read_bytes(), b"KEEP")
 
     def test_close_failure_still_drops_owned_temp(self):
         real_close = os.close
@@ -111,7 +111,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
         self.assertTrue(seen["closed"])
         with self.assertRaises(OSError):
             os.fstat(seen["fd"])
-        self.assertEqual(open(self.path, "rb").read(), b"KEEP")
+        self.assertEqual(Path(self.path).read_bytes(), b"KEEP")
         self._assert_clean()
 
     def test_metadata_failure_does_not_delete_swapped_temp(self):
@@ -155,9 +155,9 @@ class WriterTmpCleanupTests(unittest.TestCase):
                 write_text(self.path, "NEW", root=self.tmp.name)
         self.assertTrue(swapped["done"], "swap did not execute")
         self.assertFalse(os.path.exists(foreign), "original foreign path still exists")
-        self.assertEqual(open(names["tmp"], "rb").read(), b"FOREIGN")
+        self.assertEqual(Path(names["tmp"]).read_bytes(), b"FOREIGN")
         self.assertNotIn(os.path.abspath(names["tmp"]), removed)
-        self.assertEqual(open(self.path, "rb").read(), b"KEEP")
+        self.assertEqual(Path(self.path).read_bytes(), b"KEEP")
         held = [p for p in Path(self.tmp.name).rglob("*") if p.is_file() and p.read_bytes() == b"FOREIGN"]
         self.assertTrue(held)
         self.assertFalse(any(os.path.abspath(p) in removed for p in held))
@@ -169,7 +169,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
         with patch("os.fstat", fail):
             with self.assertRaises(OSError):
                 write_text(self.path, "NEW", root=self.tmp.name)
-        self.assertEqual(open(self.path, "rb").read(), b"KEEP")
+        self.assertEqual(Path(self.path).read_bytes(), b"KEEP")
         self.assertEqual(list(Path(self.tmp.name).rglob("*.pbz-tmp")), [])
 
     def test_malformed_ops_leave_the_file_map_unchanged(self):
@@ -178,7 +178,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
                     for p in Path(self.tmp.name).rglob("*") if p.is_file()}
 
         before_map = file_map()
-        before = open(self.path, "rb").read()
+        before = Path(self.path).read_bytes()
         opened = []
         real_open = open
 
@@ -198,7 +198,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "BAD_REQUEST")
                 self.assertEqual(file_map(), before_map)
                 self.assertEqual(opened, [])
-        self.assertEqual(open(self.path, "rb").read(), before)
+        self.assertEqual(Path(self.path).read_bytes(), before)
         self.assertEqual(opened, [])
 
     def test_parent_junction_below_root_refuses_before_read(self):
@@ -230,7 +230,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
                 commit_bytes([("write", target, "NEW", b"")], root=root)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertNotIn(secret_id, opened)
-        self.assertEqual(open(secret, "rb").read(), b"CANARY-SECRET")
+        self.assertEqual(Path(secret).read_bytes(), b"CANARY-SECRET")
 
     def test_callers_refuse_parent_junction_before_content(self):
         root = os.path.join(self.tmp.name, "caller-root")
@@ -263,7 +263,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
                         out[os.path.relpath(full, path)] = f.read()
             return out
 
-        before_out, before_src = dump(outside), open(src, "rb").read()
+        before_out, before_src = dump(outside), Path(src).read_bytes()
         opened = []
         real_open = open
         secret_ids = {(os.stat(secret).st_dev, os.stat(secret).st_ino),
@@ -290,7 +290,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertFalse(secret_ids & set(opened))
         self.assertEqual(dump(outside), before_out)
-        self.assertEqual(open(src, "rb").read(), before_src)
+        self.assertEqual(Path(src).read_bytes(), before_src)
         self.assertFalse(any(b"CANARY" in blob for blob in dump(backup).values()))
 
     def test_junction_above_workspace_root_still_writes(self):
@@ -302,7 +302,7 @@ class WriterTmpCleanupTests(unittest.TestCase):
         os.makedirs(root)
         path = os.path.join(root, "note.txt")
         commit_bytes([("write", path, "OK", b"")], root=root)
-        self.assertEqual(open(path, encoding="utf-8").read(), "OK")
+        self.assertEqual(Path(path).read_text(encoding="utf-8"), "OK")
 
     def test_snapshot_rechecks_later_path_before_read(self):
         root = os.path.join(self.tmp.name, "snap-root")
@@ -415,8 +415,8 @@ class WriterTmpCleanupTests(unittest.TestCase):
         secret = os.path.join(outside, "note.txt")
         with open(secret, "wb") as f:
             f.write(b"CANARY-PRIVATE")
-        before = open(path, "rb").read()
-        before_out = open(secret, "rb").read()
+        before = Path(path).read_bytes()
+        before_out = Path(secret).read_bytes()
         real_open = open
         external_reads = []
 
@@ -440,8 +440,8 @@ class WriterTmpCleanupTests(unittest.TestCase):
                 commit_bytes([("write", path, "NEW", b"")], root=root)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(external_reads, [])
-        self.assertEqual(open(path, "rb").read(), before)
-        self.assertEqual(open(secret, "rb").read(), before_out)
+        self.assertEqual(Path(path).read_bytes(), before)
+        self.assertEqual(Path(secret).read_bytes(), before_out)
         self.assertEqual(list(Path(root).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
 
