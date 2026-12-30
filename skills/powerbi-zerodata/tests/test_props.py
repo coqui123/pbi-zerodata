@@ -152,6 +152,10 @@ def _props_contract_body(check, tmp) -> None:
         check(_tree_bytes(mdef) == before, f"refusal {args[2:]} {kw} changed model files")
 
     # every refusal of the main flow leaves the model files byte-identical
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["description=First", "description=Second"],
+                      code="BAD_REQUEST")
+    refused_unchanged(props.run, ws, project, "[Total Sales]", ["description=First"], unsets=["description"],
+                      code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[MonthNo]", ["sortByColumn=Month"], code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Month"], code="BAD_REQUEST")
     refused_unchanged(props.run, ws, project, "'Date'[Month]", ["sortByColumn=Nope"], code="NOT_FOUND")
@@ -709,7 +713,7 @@ def _run_checks(check) -> None:
     model = lambda: tmdl.load_model(mdef)  # noqa: E731
 
     r = props.run(ws, project, "[Total Sales]", ["description=Sales amount\nexcluding returns", "formatString=#,0.00",
-                                                 "displayFolder=KPIs\\Sales"])
+                                                 "displayFolder=KPIs\\Sales", "description=Sales amount\nexcluding returns"])
     check(r["result"] == "CHANGED" and r["changed"][0]["changes"] == ["description", "formatString", "displayFolder"], f"set: {r}")
     g = props.get(ws, project, "[Total Sales]")["objects"][0]
     check(g.get("description") == "Sales amount\nexcluding returns" and g.get("formatString") == "#,0.00"
