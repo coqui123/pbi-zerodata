@@ -1985,7 +1985,9 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
     latest: dict = {}
     for e in entries:
         # Latest validated record wins per stage+scope. Superseded outcomes are dropped.
-        latest[(e["stage"], e.get("scope") or e.get("verb", e["stage"]))] = e
+        key = (e["stage"], e.get("scope") or e.get("verb", e["stage"]))
+        latest.pop(key, None)
+        latest[key] = e
     evidence = []
     for stage in STAGES:
         scoped = [e for (st, _scope), e in latest.items() if st == stage]
