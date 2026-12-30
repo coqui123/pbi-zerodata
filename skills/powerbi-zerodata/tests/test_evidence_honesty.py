@@ -334,7 +334,7 @@ class EvidenceHonestyTests(unittest.TestCase):
 
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value=changes or {"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value=changes or {"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", side_effect=accepted), \
@@ -346,7 +346,7 @@ class EvidenceHonestyTests(unittest.TestCase):
 
     def test_returned_no_history_marks_edits_unknown(self):
         # A-evidence-3: a returned NO_HISTORY result is not a clean state.
-        out = self._review()
+        out = self._review(changes={"result": "NO_HISTORY"})
         self.assertTrue(out["edits_unknown"])
         self.assertFalse(out["pending_edits"])
         clean = self._review(changes={"result": "UNCHANGED", "model": [], "report": []})
