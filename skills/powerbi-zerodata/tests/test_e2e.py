@@ -13,6 +13,7 @@ Run: python tests/test_e2e.py     (opens a Desktop instance on a temp copy; seve
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -941,6 +942,81 @@ def close_desktop(r: Runner) -> dict:
     return res
 
 
+def desktop_cleanup_witness(expect) -> None:
+    """T54-8: verify Desktop cleanup with synthetic responses and process stubs."""
+    global kill_instance, ps
+
+    class FakeRunner:
+        def __init__(self, ws, response):
+            self.ws = ws
+            self.response = response
+
+        def pbz(self, *args, **kwargs):
+            return self.response
+
+    ws = r"C:\tmp\pbz-e2e-a[b]*?'x"
+    kill_calls = []
+    real_kill_instance = kill_instance
+    kill_instance = kill_calls.append
+    try:
+        for label, response, should_kill in (
+                ("unparsed", {"_unparsed": True, "_rc": 1}, True),
+                ("empty", {}, True),
+                ("waiting", {"open": True, "action": "WAITING_ON_DIALOG"}, True),
+                ("no action", {"open": False}, True),
+                ("missing open", {"action": "closed"}, True),
+                ("closed", {"open": False, "action": "closed"}, False),
+                ("not open", {"open": False, "action": "not_open"}, False)):
+            kill_calls.clear()
+            close_desktop(FakeRunner(ws, response))
+            expected_calls = [ws] if should_kill else []
+            expect(kill_calls == expected_calls,
+                   f"T54-8 witness: close_desktop {label} expected kill calls {expected_calls!r}, got {kill_calls!r}")
+    finally:
+        kill_instance = real_kill_instance
+
+    commands = []
+    sentinel = (7, "kill stdout", "kill stderr")
+
+    def fake_ps(command):
+        commands.append(command)
+        return sentinel
+
+    real_ps, real_sleep = ps, time.sleep
+    ps, time.sleep = fake_ps, lambda _: None
+    try:
+        status = kill_instance(ws)
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    command = "\n".join(commands)
+    escaped_ws = re.escape(ws.replace("'", "''"))
+    expect(status is sentinel, "T54-8 witness: kill_instance must return the ps status tuple")
+    expect("Name='PBIDesktop.exe'" in command, "T54-8 witness: kill_instance must filter Desktop by name")
+    expect(re.search(rf"\.IndexOf\(\s*'{escaped_ws}'\s*,\s*[^,()\n]*\bOrdinalIgnoreCase\s*\)", command),
+           "T54-8 witness: kill_instance must match the literal workspace with IndexOf and OrdinalIgnoreCase")
+    expect(re.search(r"Name='msmdsrv\.exe'[^;]*ParentProcessId\s+-eq\s+\$p\.ProcessId\b", command),
+           "T54-8 witness: kill_instance must scope the engine to the Desktop parent PID")
+    expect(re.search(r"\bStop-Process\s+-Id\b", command, re.IGNORECASE)
+           and not re.search(r"\bStop-Process\b[^;\n}]*\s-Name\b|\btaskkill\b", command, re.IGNORECASE),
+           "T54-8 witness: kill_instance must stop processes by ID only")
+    expect(not re.search(r"\s-(?:[ci])?like\b", command, re.IGNORECASE),
+           "T54-8 witness: kill_instance must avoid wildcard matching")
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 7, b"out", b"err")
+
+    real_run = subprocess.run
+    subprocess.run = fake_run
+    try:
+        expect(ps("x") == (7, "out", "err"), "T54-8 witness: ps must return exit code, stdout, and stderr")
+    finally:
+        subprocess.run = real_run
+
+    expect(not re.search(r"^\s*pat\s*=", inspect.getsource(kill_instance), re.MULTILINE),
+           "T54-8 witness: kill_instance still has a dead pat assignment")
+
+
 def corpus_sources(r: Runner) -> list[tuple[str, str, str]]:
     """Everything an agent can see, as (kind, label, text): pbz output, mirror, .pbz/ and synth."""
     out = list(r.records)
@@ -961,6 +1037,7 @@ def main() -> int:
     scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     outcome_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     utf8_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    desktop_cleanup_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]
