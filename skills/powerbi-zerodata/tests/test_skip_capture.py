@@ -694,6 +694,9 @@ class SkipSidecarHandleTests(unittest.TestCase):
             'real = builtins.open\n'
             'class Wrap:\n'
             '    def __init__(self, handle): self.handle = handle; self.writes = 0\n'
+            '    def fileno(self):\n'
+            f"        if {mode!r} == 'identity': raise OSError('no fd')\n"
+            '        return self.handle.fileno()\n'
             '    def __enter__(self): return self\n'
             '    def __exit__(self, *exc): self.close(); return False\n'
             '    def write(self, data):\n'
@@ -766,6 +769,10 @@ class SkipSidecarHandleTests(unittest.TestCase):
             proc = self._run(tmp, source, sidecar)
             self.assertEqual(proc.returncode, 70, proc.stderr)
             self.assertIn('sidecar-close-final', proc.stderr)
+            error = [line for line in proc.stderr.splitlines()
+                     if line.startswith('PBZ_TELEMETRY_ERROR')][0]
+            channels = [f['channel'] for f in json.loads(error.split(' ', 1)[1])['failures']]
+            self.assertNotIn('sidecar-append', channels)
             lines = sidecar.read_text().splitlines()
             self.assertIn('first', lines[0])
             self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
@@ -822,6 +829,21 @@ class SkipSidecarHandleTests(unittest.TestCase):
                 lines = sidecar.read_text().splitlines()
                 self.assertEqual(lines[0], 'replacement')
                 self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_identity_unverified_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('identity'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+            self.assertTrue(sidecar.read_text().splitlines()[-1]
+                            .startswith('PBZ_TELEMETRY_ERROR'))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            source = self._wrapper_source('identity') + 'raise SystemExit(3)\n'
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
 
     def test_failing_suite_exit_preserved_with_telemetry_loss(self):
         # Parity pin: original nonzero exit wins over exit 70.

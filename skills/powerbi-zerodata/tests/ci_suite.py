@@ -71,6 +71,9 @@ def main():
                 handle_stat = os.fstat(handle.fileno())
             except (OSError, AttributeError, ValueError):
                 handle_stat = None
+                failures.append({'channel': 'sidecar-append',
+                                 'error': 'SidecarIdentityUnverified'})
+                need_newline = False
             if handle_stat is not None:
                 try:
                     path_stat = os.stat(sidecar)
