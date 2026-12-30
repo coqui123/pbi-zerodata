@@ -970,9 +970,9 @@ def _workspace_matches(command_line: str | None, ws: str) -> bool:
     """True only when a complete argument is the workspace path or a descendant of it."""
     if not command_line:
         return False
-    root = ntpath.normpath(ws.replace("/", "\\")).casefold()
+    root = ntpath.normcase(ntpath.normpath(ws.replace("/", "\\")))
     for arg in _command_line_args(command_line):
-        path = ntpath.normpath(arg.replace("/", "\\")).casefold()
+        path = ntpath.normcase(ntpath.normpath(arg.replace("/", "\\")))
         if path == root or path.startswith(root + "\\"):
             return True
     return False
@@ -1078,6 +1078,10 @@ def desktop_cleanup_witness(expect) -> None:
            "T54-8 witness: supplementary Unicode workspace must match")
     expect(not _workspace_matches(f'PBIDesktop.exe "{uni} backup\\report.pbip"', uni),
            "T54-8 witness: supplementary Unicode sibling must not match")
+    expect(not _workspace_matches(r'PBIDesktop.exe "C:\tmp\strasse\r.pbip"', r"C:\tmp\straße"),
+           "T54-8 witness: casefold-expansion sibling must not match")
+    expect(not _workspace_matches('PBIDesktop.exe "C:\\tmp\\ﬁx\\r.pbip"', r"C:\tmp\fix"),
+           "T54-8 witness: ligature sibling must not match")
 
     commands = []
     sentinel = (7, "kill stdout", "kill stderr")
@@ -1104,6 +1108,8 @@ def desktop_cleanup_witness(expect) -> None:
         ps, time.sleep = real_ps, real_sleep
 
     expect(status is sentinel, "T54-8 witness: kill_instance must return the ps status tuple")
+    expect("-EscapeHandling EscapeNonAscii" in commands[0],
+           "T54-8 witness: process listing must escape non-ASCII JSON")
     expect(commands[1:] == ["Stop-Process -Id 21 -Force", "Stop-Process -Id 11 -Force"],
            f"T54-8 witness: kill_instance must stop only the matched Desktop and its engine child, got {commands[1:]!r}")
     expect(not re.search(r"\s-(?:[ci])?like\b", "\n".join(commands), re.IGNORECASE),
