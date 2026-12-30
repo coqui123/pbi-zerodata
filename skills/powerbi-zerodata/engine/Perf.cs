@@ -113,12 +113,10 @@ public static class Perf
         }
         finally
         {
-            trace?.Dispose();
-            Bounded.Run(() =>
-            {
-                if (server.Connected) server.Disconnect();
-                server.Dispose();
-            });
+            Bounded.Cleanup(
+                () => trace?.Dispose(),
+                () => { if (server.Connected) server.Disconnect(); },
+                () => server.Dispose());
         }
     }
 

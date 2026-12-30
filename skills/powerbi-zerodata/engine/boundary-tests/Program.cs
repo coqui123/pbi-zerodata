@@ -357,6 +357,20 @@ var E = Row("Other", "Extra");
         $"got {resolution}");
 }
 
+{
+    var stages = new List<int>();
+    Bounded.Cleanup(
+        () => { stages.Add(1); throw new InvalidOperationException("Synthetic cleanup failure"); },
+        () => stages.Add(2),
+        () => stages.Add(3));
+    Check("bounded-cleanup-continues-after-throw", stages.Contains(2) && stages.Contains(3));
+    Check("bounded-cleanup-preserves-order", stages.SequenceEqual(new[] { 1, 2, 3 }));
+
+    stages.Clear();
+    Bounded.Cleanup(null, () => stages.Add(1), null, () => stages.Add(2), null);
+    Check("bounded-cleanup-skips-null-stages", stages.SequenceEqual(new[] { 1, 2 }));
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
