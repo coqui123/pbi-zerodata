@@ -231,7 +231,8 @@ def run(model) -> list[dict]:
                         and (n - 1) != last_counted and not trailing_negated_return(n) \
                         and not negated_infix_ref(n) \
                         and not ((n - 2 == last_counted or n - 2 in return_keywords)
-                                 and negated_return_ref(n)) \
+                                 and negated_return_ref(n)
+                                 and (not uniform_case(t) or not bracket_resolves(n))) \
                         and stacked is not True and (
                             stacked is False
                             or sig[n - 1].kind in ("num", "str", "bracket", "table")
@@ -265,7 +266,9 @@ def run(model) -> list[dict]:
                                  and not (model.measure(sig[n + 1].value)
                                      or any(c.name.lower() == sig[n + 1].value.lower()
                                             for c in model.all_columns()))
-                                 or sig[n].end == sig[n + 1].start)):
+                                 or (sig[n].end == sig[n + 1].start
+                                     and not (uniform_case(t) and not uniform_not(sig[n - 1])
+                                              and bracket_resolves(n))))):
                     count += 1
                     last_counted = n
             return count
@@ -330,17 +333,15 @@ def run(model) -> list[dict]:
                         or word(j - 2) == "IN")))
                 negated_qualifier = False
                 groups = len({f[2] for f in var_frames if f[0] == nest})
-                # A mixed-case Not can be the inner result. Reserve a delimiter
+                # A bare NOT can be the inner result. Reserve a delimiter
                 # for the outer group when the bracket resolves on its own.
                 if j - 2 in return_keywords and negated_return_ref(
                         j, allow_space=uniform_not(prev_tok)) and (
                         tok.end == sig[j + 1].start or not uniform_case(tok)
                         or not bracket_resolves(j)) and (
-                        not uniform_case(tok) or uniform_not(prev_tok)
+                        not uniform_case(tok)
                         or bounded_returns(j + 2, nest) >= groups
-                        or not (model.measure(sig[j + 1].value)
-                                or any(c.name.lower() == sig[j + 1].value.lower()
-                                       for c in model.all_columns()))):
+                        or not bracket_resolves(j)):
                     continue
                 # A literal or qualified column can start the result after a bare Not value.
                 if (stacked is None and word(j - 1) == "NOT" and j + 1 < len(sig)
