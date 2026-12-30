@@ -262,6 +262,22 @@ class StateAtomicTests(unittest.TestCase):
                 return
         raise AssertionError(f"child process {process.pid} survived terminate and kill")
 
+    def _cleanup_children_and_output(self, children, output):
+        first_error = None
+        for child in children:
+            try:
+                self._cleanup_process(child)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        try:
+            output.close()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
+
     def _join_process(self, process, expected=0):
         process.join(30)
         if process.is_alive():
@@ -389,9 +405,7 @@ class StateAtomicTests(unittest.TestCase):
             self.assertTrue(completed.is_set())
             self.assertEqual(output.get(timeout=5), "acquired-after-holder")
         finally:
-            for child in (holder, waiter):
-                self._cleanup_process(child)
-            output.close()
+            self._cleanup_children_and_output((holder, waiter), output)
 
     def test_kill_after_map_save_before_publication(self):
         root, private = self._allocation_projects()
@@ -1392,6 +1406,23 @@ class ChildCleanupWitnessTests(unittest.TestCase):
         inner._start_process(survivor)
         self.assertFalse(inner.doCleanups())
         self.assertFalse(other.is_alive())
+
+    def test_cleanup_children_and_output_survivor_still_cleans_rest(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        survivor = FakeProcess(ignore_terminate=True, ignore_kill=True)
+        other = FakeProcess()
+        survivor.start()
+        other.start()
+        closed = []
+
+        class Output:
+            def close(self):
+                closed.append(True)
+
+        with self.assertRaises(AssertionError):
+            inner._cleanup_children_and_output((survivor, other), Output())
+        self.assertFalse(other.is_alive())
+        self.assertEqual(closed, [True])
 
     def test_cleanup_joins_every_child_even_if_first_terminate_raises(self):
         inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
