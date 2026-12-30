@@ -3019,14 +3019,14 @@ class UnsafeDescribeAndChangesTests(_UnsafeGateTestBase):
         import inspect
         from pbz import changes, evidence
         root, ws, project = self._sales_workspace(
-            "changes", meas_extra=" + 123", cust_a="CANARY_OLD_LIT_111", cust_b="CANARY_NEW_LIT_222",
+            "changes", meas_extra=" + 98765", cust_a="CANARY_OLD_LIT_111", cust_b="CANARY_NEW_LIT_222",
         )
         tm = tokens.TokenMap(ws.private)
         old_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "CANARY_OLD_LIT_111")
         new_tok = next(t for t, rec in tm.data["tokens"].items() if rec.get("value") == "CANARY_NEW_LIT_222")
         sales_mirror = Path(project.mirror_model) / "definition" / "tables" / "Sales.tmdl"
         text = sales_mirror.read_text(encoding="utf-8")
-        edited = text.replace(f'Sales[Customer] = "{old_tok}") + 123', f'Sales[Customer] = "{new_tok}") + 456', 1)
+        edited = text.replace(f'Sales[Customer] = "{old_tok}") + 98765', f'Sales[Customer] = "{new_tok}") + 87654', 1)
         self.assertNotEqual(text, edited)
         sales_mirror.write_text(edited, encoding="utf-8")
 
@@ -3037,7 +3037,7 @@ class UnsafeDescribeAndChangesTests(_UnsafeGateTestBase):
         self.assertEqual(safe_expr["class"], "literal_only")
         self.assertEqual(safe_expr["literals_changed"], 2)
         safe_blob = json.dumps(safe_res)
-        for hidden in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "123", "456"):
+        for hidden in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "98765", "87654"):
             self.assertNotIn(hidden, safe_blob)
 
         rc_safe, safe_cli, err_safe = self._run_cli(
@@ -3061,7 +3061,7 @@ class UnsafeDescribeAndChangesTests(_UnsafeGateTestBase):
         self.assertEqual(un_expr["literals_changed"], 2)
         self.assertGreater(set(un_expr), {"part", "class", "literals_changed"})
         un_blob = json.dumps(un_expr, ensure_ascii=False)
-        for expected in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "123", "456"):
+        for expected in ("CANARY_OLD_LIT_111", "CANARY_NEW_LIT_222", "98765", "87654"):
             self.assertIn(expected, un_blob)
         self.assertNotIn(old_tok, un_blob)
         self.assertNotIn(new_tok, un_blob)
