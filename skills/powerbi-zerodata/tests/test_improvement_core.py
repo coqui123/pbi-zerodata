@@ -1196,9 +1196,10 @@ class StatePathContainmentTests(unittest.TestCase):
                    "USERPROFILE": td}
             with patch.dict(os.environ, env):
                 ws = common.Workspace(root)
-            self.assertNotIn("~", ws.private.split(os.sep))
+            self.assertNotIn("~", os.path.normpath(ws.private).split(os.sep))
             self.assertTrue(
-                ws.private.startswith(os.path.join(td, "pbz-private-test") + os.sep),
+                os.path.normpath(ws.private).startswith(
+                    os.path.join(td, "pbz-private-test") + os.sep),
                 ws.private)
 
 
