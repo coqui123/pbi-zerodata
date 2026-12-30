@@ -513,6 +513,28 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         backup = Path(directory) / 'before' / journal['entries'][0]['backup']
         self.assertEqual(backup.read_bytes(), b'{"old":true}')
+        # Fallback branch: with no authorized baseline, the recorded before
+        # digest is file_sha at entry; a change before capture is refused.
+        real_file_sha = mirror.file_sha
+
+        def racing_file_sha(path):
+            digest = real_file_sha(path)
+            if str(path) == target_path:
+                (self.root / rel).write_text('{"raced":true}', encoding='utf-8')
+            return digest
+
+        with patch.object(mirror, 'file_sha', side_effect=racing_file_sha):
+            with self.assertRaises(common.PbzError) as caught:
+                mirror._begin_transaction(
+                    self.ws, self.project, 'synthetic-backup-fallback-race',
+                    [('workspace', rel, common.sha('{"new":true}'))])
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        stamp_dir = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-fallback-race'
+        journal = json.loads((stamp_dir / 'journal.json').read_text(
+            encoding='utf-8'))
+        self.assertEqual(journal.get('state'), 'PREPARING')
+        self.assertFalse((stamp_dir / 'before').exists())
 
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}
