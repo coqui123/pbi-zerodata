@@ -113,7 +113,8 @@ def _run_t11_3_fault(fault: str) -> int:
 
     def track_tmp(*args, **kwargs):
         path = mkdtemp(*args, **kwargs)
-        if kwargs.get("prefix") == "pbzsynth-":
+        prefix = kwargs.get("prefix", args[1] if len(args) > 1 else None)
+        if prefix == "pbzsynth-":
             tmp_dirs.append(path)
         return path
 
