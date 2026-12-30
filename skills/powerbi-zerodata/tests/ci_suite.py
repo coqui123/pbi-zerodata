@@ -68,13 +68,19 @@ def main():
     finally:
         if handle is not None:
             try:
-                path_stat = os.stat(sidecar)
                 handle_stat = os.fstat(handle.fileno())
-                if (path_stat.st_ino, path_stat.st_dev) != (handle_stat.st_ino, handle_stat.st_dev):
-                    failures.append({'channel': 'sidecar-append', 'error': 'SidecarReplaced'})
-                    need_newline = False
             except (OSError, AttributeError, ValueError):
-                pass
+                handle_stat = None
+            if handle_stat is not None:
+                try:
+                    path_stat = os.stat(sidecar)
+                except OSError:
+                    failures.append({'channel': 'sidecar-append', 'error': 'SidecarMissing'})
+                    need_newline = False
+                else:
+                    if (path_stat.st_ino, path_stat.st_dev) != (handle_stat.st_ino, handle_stat.st_dev):
+                        failures.append({'channel': 'sidecar-append', 'error': 'SidecarReplaced'})
+                        need_newline = False
             try:
                 handle.close()
             except Exception as exc:
