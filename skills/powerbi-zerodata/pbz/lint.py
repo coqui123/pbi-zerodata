@@ -482,9 +482,9 @@ def run(model) -> list[dict]:
                                 if returns_after >= groups:
                                     negated_qualifier = True
                                     break
-                # An inner group's result can contain an infix reference while
-                # its enclosing VAR still awaits a delimiter.
-                if (negated_infix_ref(j) and (uniform_not(prev_tok) or tok.end == sig[j + 1].start)
+                # An inner group's result can contain an infix reference after
+                # a uniform-case NOT while its enclosing VAR awaits a delimiter.
+                if (negated_infix_ref(j) and uniform_not(prev_tok)
                         and any(r > var_frames[-1][2] and depth == nest
                                 for r, depth in return_keywords.items())
                         and bounded_returns(j + 2, nest) < groups):
@@ -496,7 +496,8 @@ def run(model) -> list[dict]:
                                    and bounded_returns(j + 2, nest) < groups)
                 if (((j - 1) not in return_keywords or outer_delimiter)
                         and not operator_prev and not negated_qualifier
-                        and not (negated_return_ref(j) and not uniform_case(tok)
+                        and not (negated_return_ref(j, allow_space=uniform_not(prev_tok))
+                                 and not uniform_case(tok)
                                  and bounded_returns(j + 2, nest) > 0)
                         and not trailing_negated_return(
                             j, nest, len(
