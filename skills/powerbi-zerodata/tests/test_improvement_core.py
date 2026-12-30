@@ -441,6 +441,24 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(mirror.pending_recovery(self.ws, self.project))
         self.assert_state_equal(conflicted, self.state_snapshot())
 
+    def test_backup_capture_refuses_bytes_that_differ_from_baseline(self):
+        # A-mirror-7: captured backup bytes must hash to the authorized
+        # baseline; a target changed after authorization is not registered.
+        rel = self.paths[0]
+        authorized = common.sha('{"old":true}')
+        (self.root / rel).write_text('{"external":true}', encoding='utf-8')
+        with self.assertRaises(common.PbzError) as caught:
+            mirror._begin_transaction(
+                self.ws, self.project, 'synthetic-backup-mismatch',
+                [('workspace', rel, common.sha('{"new":true}'))],
+                authorized_before={rel: authorized})
+        self.assertEqual(caught.exception.code, 'RECOVERY_REQUIRED')
+        journal_path = Path(mirror._transaction_dir(self.ws, self.project)) / \
+            'synthetic-backup-mismatch' / 'journal.json'
+        if journal_path.exists():
+            journal = json.loads(journal_path.read_text(encoding='utf-8'))
+            self.assertNotEqual(journal.get('state'), 'PREPARED')
+
     def test_success_and_repeated_push_noop(self):
         intended = {rel: (Path(self.ws.mirror) / rel).read_bytes() for rel in self.paths}
         self.assertEqual(mirror.push(self.ws, self.project)['result'], 'PUSHED')
