@@ -107,6 +107,7 @@ class SynthtestStatePathTests(unittest.TestCase):
             os.link(outside, leaf)
         except OSError:
             self.skipTest("hardlink is unavailable")
+        original = os.stat(leaf)
         opened = []
         # Watch the leaf alias and the external target spelling alike.
         watch = self._watcher(opened, leaf, outside, os.path.realpath(leaf))
@@ -124,7 +125,10 @@ class SynthtestStatePathTests(unittest.TestCase):
         self.assertEqual(opened, [])
         self.assertEqual(listed["tests"], [{"name": "golden", "error": "unreadable"}])
         self.assertEqual(open(outside, "rb").read(), b"CANARY")
-        self.assertEqual(list(Path(self.ws.pbz_dir).glob("*.pbz-tmp")), [])
+        self.assertEqual(list(Path(self.ws.pbz_dir).rglob("*.pbz-tmp")), [])
+        self.assertTrue(os.path.lexists(leaf))
+        self.assertTrue(os.path.samestat(os.stat(leaf), original))
+        self.assertTrue(os.path.samefile(leaf, outside))
 
     def test_junctioned_pbz_refuses_save(self):
         from _junction import make_junction
