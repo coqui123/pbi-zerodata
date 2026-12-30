@@ -111,8 +111,9 @@ class QualifyRunValidationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzqualify-")
         self.addCleanup(self.tmp.cleanup)
         private = os.path.join(self.tmp.name, "private")
-        os.environ["PBZ_PRIVATE_ROOT"] = private
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.root = os.path.join(self.tmp.name, "ws")
         test_parity.build(self.root)
         self.ws = common.Workspace(self.root)

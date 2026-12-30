@@ -42,6 +42,9 @@ class RefactorTests(unittest.TestCase):
         test_parity.build(root)
         ws = common.Workspace(root)
         ws.private = os.path.join(tmp.name, "private")
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ws.private})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         project = ws.project()
         mirror.pull(ws, project)
         return ws, project
