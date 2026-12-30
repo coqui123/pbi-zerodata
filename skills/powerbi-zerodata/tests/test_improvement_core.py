@@ -1169,6 +1169,20 @@ class StatePathContainmentTests(unittest.TestCase):
                 common.pbz_state_path(ws, "evidence.d", "seg.jsonl"),
                 os.path.join(root, ".pbz", "evidence.d", "seg.jsonl"))
 
+    def test_private_root_tilde_expanded_for_storage(self):
+        # A-core-11: PBZ_PRIVATE_ROOT is validated expanded but stored raw.
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "ws")
+            os.makedirs(root)
+            env = {"PBZ_PRIVATE_ROOT": "~/pbz-private-test", "HOME": td,
+                   "USERPROFILE": td}
+            with patch.dict(os.environ, env):
+                ws = common.Workspace(root)
+            self.assertNotIn("~", ws.private.split(os.sep))
+            self.assertTrue(
+                ws.private.startswith(os.path.join(td, "pbz-private-test") + os.sep),
+                ws.private)
+
 
 if __name__ == '__main__':
     unittest.main()
