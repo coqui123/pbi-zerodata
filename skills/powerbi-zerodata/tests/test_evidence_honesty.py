@@ -1531,7 +1531,7 @@ class LegacyMigrationTests(unittest.TestCase):
             return "pbz-workspace/REVIEW.md"
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", return_value=False), \
@@ -2846,7 +2846,7 @@ class LegacyMigrationTests(unittest.TestCase):
         with patch("pbz.cli._is_human", return_value=True), \
              patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry",
                    return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
@@ -2880,7 +2880,7 @@ class LegacyMigrationTests(unittest.TestCase):
         with patch("pbz.cli._is_human", return_value=True), \
              patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry",
                    return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
@@ -2991,7 +2991,7 @@ class UnsafeEvidenceTests(unittest.TestCase):
         import inspect
         if unsafe is not None and "unsafe" not in inspect.signature(evidence.review).parameters:
             self.fail("evidence.review() does not accept unsafe parameter yet")
-        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "NO_HISTORY"}
+        ch = {"result": "CHANGED", "model": [], "report": []} if pending else {"result": "UNCHANGED", "model": [], "report": []}
         kwargs = {"accept": accept}
         if unsafe is not None:
             kwargs["unsafe"] = unsafe
@@ -3011,7 +3011,7 @@ class UnsafeEvidenceTests(unittest.TestCase):
         err_buf = io.StringIO()
         with patch("pbz.evidence.mirror_rev", return_value=M), \
              patch("pbz.evidence.real_rev", return_value=R), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
                    side_effect=lambda ws, alias, text, folder:
@@ -3344,7 +3344,7 @@ class BoundRefreshTests(unittest.TestCase):
         def packet(ws, alias, text, folder):
             self.packets.append(text)
             return "pbz-workspace/REVIEW.md"
-        with patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+        with patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet", side_effect=packet):
             return evidence.review(self.ws, self.project, **kwargs)
@@ -4009,7 +4009,7 @@ class BoundRefreshTests(unittest.TestCase):
         buf = io.StringIO()
         with self._preflight_stub(), \
              patch("pbz.cli._is_human", return_value=False), \
-             patch("pbz.changes.run", return_value={"result": "NO_HISTORY"}), \
+             patch("pbz.changes.run", return_value={"result": "UNCHANGED", "model": [], "report": []}), \
              patch("pbz.consumers.load_registry", return_value={"consumers": []}), \
              patch("pbz.handoff.write_packet",
                    side_effect=lambda ws, alias, text, folder:
