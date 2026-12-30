@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -233,11 +234,34 @@ class StateAtomicTests(unittest.TestCase):
                 Path(definition, rel).write_bytes(text.encode("utf-8"))
         return root, private
 
+    def _start_process(self, process):
+        process.start()
+        self.addCleanup(self._cleanup_process, process)
+        return process
+
+    def _cleanup_process(self, process):
+        try:
+            if getattr(process, "pid", None) is None:
+                return
+        except Exception:
+            return
+        with suppress(Exception):
+            if process.is_alive():
+                process.terminate()
+        with suppress(Exception):
+            process.join(5)
+        with suppress(Exception):
+            if not process.is_alive():
+                return
+        with suppress(Exception):
+            process.kill()
+        with suppress(Exception):
+            process.join(5)
+
     def _join_process(self, process, expected=0):
         process.join(30)
         if process.is_alive():
-            process.terminate()
-            process.join(5)
+            self._cleanup_process(process)
             self.fail("allocator process deadlocked")
         self.assertEqual(process.exitcode, expected)
 
@@ -279,7 +303,7 @@ class StateAtomicTests(unittest.TestCase):
         processes = [ctx.Process(target=allocation_pull, args=(root, private, name, barrier))
                      for name in ("A", "B")]
         for process in processes:
-            process.start()
+            self._start_process(process)
         for process in processes:
             self._join_process(process)
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
@@ -323,7 +347,7 @@ class StateAtomicTests(unittest.TestCase):
                 # Pull must complete while the engine call is still outstanding.
                 ctx = multiprocessing.get_context("spawn")
                 process = ctx.Process(target=allocation_pull, args=(root, private, "B"))
-                process.start()
+                self._start_process(process)
                 self._join_process(process)
                 return {"ok": True, "checks": [{"id": "c", "status": "PASS",
                         "groups": [{"T[C]": {"hmac": "digest"}}]}]}
@@ -348,10 +372,10 @@ class StateAtomicTests(unittest.TestCase):
         output = ctx.Queue()
         holder = ctx.Process(target=lock_worker, args=(private, ready, None, None, True))
         waiter = ctx.Process(target=lock_worker, args=(private, attempted, completed, output, False))
-        holder.start()
         try:
+            self._start_process(holder)
             self.assertTrue(ready.wait(10), "holder did not acquire lock")
-            waiter.start()
+            self._start_process(waiter)
             self.assertTrue(attempted.wait(10), "waiter did not attempt lock")
             self.assertFalse(completed.wait(0.3), "waiter bypassed live holder")
             self.assertTrue(waiter.is_alive())
@@ -362,16 +386,14 @@ class StateAtomicTests(unittest.TestCase):
             self.assertEqual(output.get(timeout=5), "acquired-after-holder")
         finally:
             for child in (holder, waiter):
-                if child.pid and child.is_alive():
-                    child.terminate()
-                    child.join(5)
+                self._cleanup_process(child)
             output.close()
 
     def test_kill_after_map_save_before_publication(self):
         root, private = self._allocation_projects()
         ctx = multiprocessing.get_context("spawn")
         process = ctx.Process(target=allocation_pull, args=(root, private, "A", None, True))
-        process.start()
+        self._start_process(process)
         self._join_process(process, 77)
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
             ws = Workspace(root)
