@@ -494,14 +494,16 @@ class IndexGenerationTests(unittest.TestCase):
         before = index_store.load(self.ws.private, "A")
         self.assertIsNotNone(before)
         manifest = (Path(self.ws.private) / "index-current.json").read_bytes()
-        directories = sorted(p for p in Path(self.ws.private).glob("index-*") if p.is_dir())
+        directories = sorted(p for p in Path(self.ws.private).glob("index-*")
+                             if p.name != "index-publish.lock")
         for name in ("index.json", "categories.bin"):
             with self.subTest(file=name), self.assertRaises(PbzError) as raised:
                 index_store.publish(self.ws.private, "A", {}, expected={name: "0" * 64})
             self.assertEqual(raised.exception.code, "REFUSED")
             self.assertEqual((Path(self.ws.private) / "index-current.json").read_bytes(), manifest)
             self.assertEqual(
-                sorted(p for p in Path(self.ws.private).glob("index-*") if p.is_dir()),
+                sorted(p for p in Path(self.ws.private).glob("index-*")
+                       if p.name != "index-publish.lock"),
                 directories,
             )
             self.assertEqual(index_store.load(self.ws.private, "A"), before)
