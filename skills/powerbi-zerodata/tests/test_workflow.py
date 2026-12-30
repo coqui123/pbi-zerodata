@@ -6,10 +6,14 @@ Run: python tests/test_workflow.py
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
+import shutil
 import sys
 import tempfile
+import unittest
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -197,6 +201,59 @@ class DirectPreservationProbeTests(__import__("unittest").TestCase):
         self.assertIn("def direct_mirror_bytes", body)
         self.assertEqual(body.count("check(direct_mirror_bytes() == direct_before"), 5,
                          "five direct comparison sites")
+
+
+class WorkflowCleanupProbeTests(unittest.TestCase):
+    def test_main_restores_patches_and_removes_temp_dir_on_error(self):
+        original_report_author = validate.report_author
+        original_find_workspace = cli.find_workspace
+        self.addCleanup(setattr, validate, "report_author", original_report_author)
+        self.addCleanup(setattr, cli, "find_workspace", original_find_workspace)
+
+        def sentinel_report_author(*args, **kwargs):
+            return original_report_author(*args, **kwargs)
+
+        def sentinel_find_workspace(*args, **kwargs):
+            return original_find_workspace(*args, **kwargs)
+
+        validate.report_author = sentinel_report_author
+        cli.find_workspace = sentinel_find_workspace
+
+        def flow_dirs():
+            return {path for path in glob.glob(os.path.join(tempfile.gettempdir(), "pbzflow-*"))
+                    if os.path.isdir(path)}
+
+        before = flow_dirs()
+        during = {}
+
+        def fail_review(*args, **kwargs):
+            during["report_author"] = validate.report_author
+            during["find_workspace"] = cli.find_workspace
+            raise RuntimeError("injected review failure")
+
+        try:
+            with (
+                patch.object(mirror, "pull", return_value={}),
+                patch.object(recipes, "_call", return_value=(0, {})),
+                patch.object(evidence, "review", side_effect=fail_review),
+                self.assertRaisesRegex(RuntimeError, "^injected review failure$"),
+            ):
+                main()
+        finally:
+            leaked = flow_dirs() - before
+            for path in leaked:
+                shutil.rmtree(path)
+
+        with self.subTest("report_author patched during review"):
+            self.assertIsNot(during["report_author"], sentinel_report_author)
+        with self.subTest("find_workspace patched during review"):
+            self.assertIsNot(during["find_workspace"], sentinel_find_workspace)
+        with self.subTest("report_author restored after error"):
+            self.assertIs(validate.report_author, sentinel_report_author)
+        with self.subTest("find_workspace restored after error"):
+            self.assertIs(cli.find_workspace, sentinel_find_workspace)
+        with self.subTest("temp directory removed after error"):
+            self.assertEqual(leaked, set())
 
 
 if __name__ == "__main__":
