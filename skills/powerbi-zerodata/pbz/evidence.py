@@ -1930,12 +1930,11 @@ def review(ws, project, accept: bool = False, current_spec_digest: str | None = 
         if not _is_human():
             raise PbzError("HUMAN_ONLY", "acceptance is the reviewer's: run `pbz review --accept` yourself in a terminal")
     entries, skipped, ledger_state = _review_entries(ws, project)
-    edits_unknown = False
     try:
         ch = changes.run(ws, project, "last", "mirror")
     except PbzError:
         ch = {"result": "NO_HISTORY"}
-        edits_unknown = True
+    edits_unknown = ch.get("result") == "NO_HISTORY"
     model, report = ch.get("model") or [], ch.get("report") or []
     pending = ch.get("result") == "CHANGED"
     rows, by_class = [], {}
