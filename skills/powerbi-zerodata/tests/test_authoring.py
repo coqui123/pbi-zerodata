@@ -26,6 +26,26 @@ from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaff
 from pbz.common import PbzError  # noqa: E402
 
 
+def _read_text(path, newline=None):
+    with open(path, encoding="utf-8", newline=newline) as handle:
+        return handle.read()
+
+
+def _write_text(path, text, newline=None):
+    with open(path, "w", encoding="utf-8", newline=newline) as handle:
+        handle.write(text)
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _dump_json(path, data):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+
+
 def tom_evidence_ok(findings) -> bool:
     return any(f.get("code") == "TOM_PASSED" for f in findings)
 
@@ -51,8 +71,8 @@ def _scaffolds(ctx):
     pushed = ctx.pushed
     scaffold.measure_table(ws, project, "_Measures")
     mp = os.path.join(mdef, "model.tmdl")
-    mtext = open(mp, encoding="utf-8", newline="").read()
-    open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("\tdiscourageImplicitMeasures\n", ""))
+    mtext = _read_text(mp, newline="")
+    _write_text(mp, mtext.replace("\tdiscourageImplicitMeasures\n", ""), newline="")
     cg = scaffold.calc_group(ws, project, "Time Intel", "'Date'[Date]", ["Current", "YTD", "PY", "YoY %"])
     check(cg["precedence"] == 1 and "model_setting" in cg, f"calc group: {cg}")
     fp = scaffold.field_parameter(ws, project, "Metric Picker", ["[Total Sales]", "'Sales'[Amount]"], ["Sales", "Amount"])
@@ -62,7 +82,7 @@ def _scaffolds(ctx):
     for t in ("_Measures", "Time Intel", "Metric Picker"):
         check(model.table(t) is not None, f"scaffold table {t} missing")
     check(set(model.table("Time Intel").calc_items) == {"Current", "YTD", "PY", "YoY %"}, "calc items")
-    fpt = open(os.path.join(mdef, "tables", "Metric Picker.tmdl"), encoding="utf-8").read()
+    fpt = _read_text(os.path.join(mdef, "tables", "Metric Picker.tmdl"))
     check("NAMEOF('Sales'[Total Sales])" in fpt and "ParameterMetadata" in fpt and "groupByColumn: 'Metric Picker Fields'" in fpt,
           "field parameter shape")
     g = usage.build(ws, project)
@@ -121,8 +141,8 @@ def _scaffolds(ctx):
     pushed("scaffolds")
     # unmark the existing date table, then scaffold a new one related to a fact column
     dp = os.path.join(mdef, "tables", "Date.tmdl")
-    text = open(dp, encoding="utf-8", newline="").read()
-    open(dp, "w", encoding="utf-8", newline="").write(text.replace("\tdataCategory: Time\n", ""))
+    text = _read_text(dp, newline="")
+    _write_text(dp, text.replace("\tdataCategory: Time\n", ""), newline="")
     dt = scaffold.date_table(ws, project, "Calendar", 2024, 2026, ["'Sales'[ShipDateKey]"])
     check(dt.get("relationships") == ["Sales[ShipDateKey] -> Calendar[Date]"], f"date table relate: {dt}")
     cal = tmdl.load_model(mdef).table("Calendar")
@@ -169,14 +189,14 @@ def _pages_and_visuals(ctx):
         v = author.add_visual(ws, project, vt, "Sales Review", fields, title=None if vt == "textbox" else "T",
                               text="Notes" if vt == "textbox" else None)
         made[vt] = v
-    card = json.load(open(os.path.join(ws.mirror, made["card"]["files"][0]), encoding="utf-8"))
+    card = _load_json(os.path.join(ws.mirror, made["card"]["files"][0]))
     check("visualContainerObjects" in card["visual"] and "visualContainerObjects" not in card,
           "title must sit in visual.visualContainerObjects (Microsoft's schema rejects it at the root)")
     card_path = os.path.join(ws.mirror, made["card"]["files"][0])
     bad = dict(card, visualContainerObjects=card["visual"]["visualContainerObjects"])
-    json.dump(bad, open(card_path, "w", encoding="utf-8"), indent=2)
+    _dump_json(card_path, bad)
     check(any(f["code"] == "PBIR_MISPLACED_PROPERTY" for f in pbircheck.run(project.mirror_report)), "misplaced root key not flagged")
-    json.dump(card, open(card_path, "w", encoding="utf-8"), indent=2)
+    _dump_json(card_path, card)
     check(made["clusteredColumnChart"]["roles"] == {"Category": 1, "Y": 1}, f"chart roles: {made['clusteredColumnChart']}")
     check(made["pivotTable"]["roles"] == {"Rows": 1, "Columns": 1, "Values": 1}, "matrix roles")
     check(all(v["placement"] == "free_spot" for v in made.values()), "placement")
@@ -201,10 +221,10 @@ def _repair(ctx):
     pushed = ctx.pushed
     d = os.path.join(project.mirror_report, "definition")
     pj = os.path.join(d, "pages", "pages.json")
-    meta = json.load(open(pj, encoding="utf-8"))
+    meta = _load_json(pj)
     meta["pageOrder"].append("ghost")
     meta["activePageName"] = "ghost"
-    json.dump(meta, open(pj, "w", encoding="utf-8"), indent=2)
+    _dump_json(pj, meta)
     os.remove(os.path.join(d, "bookmarks", "BmOrphan.bookmark.json"))
     check(any(f["severity"] == "error" for f in pbircheck.run(project.mirror_report)), "breakage not detected")
     r = repair.run(ws, project)
@@ -212,15 +232,18 @@ def _repair(ctx):
           f"repair: {r}")
     check(not pbircheck.run(project.mirror_report) and repair.run(ws, project)["result"] == "NOTHING_TO_REPAIR", "repair not clean")
     sp = os.path.join(mdef, "tables", "Sales.tmdl")
-    text = open(sp, encoding="utf-8", newline="").read()
-    open(sp, "w", encoding="utf-8", newline="").write(
-        text.replace("10000000-0000-0000-0000-000000000003", "10000000-0000-0000-0000-000000000002"))  # copied tag
+    text = _read_text(sp, newline="")
+    _write_text(
+        sp,
+        text.replace("10000000-0000-0000-0000-000000000003", "10000000-0000-0000-0000-000000000002"),  # copied tag
+        newline="",
+    )
     dup = [f for f in validate.run_mirror(ws, project) if f["code"] == "DUPLICATE_LINEAGE_TAG"]
     check(dup and dup[0]["severity"] == "warning", f"duplicate lineageTag not reported as a warning: {dup}")
     r = repair.run(ws, project, lineage=True)
     check([f["code"] for f in r["fixes"]] == ["DUPLICATE_LINEAGE_TAG"], f"lineage repair: {r['fixes']}")
     check(not [f for f in validate.run_mirror(ws, project) if f["code"] == "DUPLICATE_LINEAGE_TAG"], "lineage still duplicated")
-    check("10000000-0000-0000-0000-000000000002" in open(sp, encoding="utf-8").read(), "the first object lost its tag")
+    check("10000000-0000-0000-0000-000000000002" in _read_text(sp), "the first object lost its tag")
     pushed("repair")
 
 
@@ -249,7 +272,7 @@ def _geometry(ctx):
                            ("Geo Tooltip", {"tooltip": True}, (320, 240)),
                            ("Geo Fractional", {"width": 1000.5, "height": 700.25}, (1000.5, 700.25))):
         made_page = author.add_page(ws, project, name, **kw)
-        doc = json.load(open(os.path.join(ws.mirror, made_page["files"][0]), encoding="utf-8"))
+        doc = _load_json(os.path.join(ws.mirror, made_page["files"][0]))
         check((doc["width"], doc["height"]) == want, f"{name} size: {(doc['width'], doc['height'])} (want {want})")
     base_pos = [10, 10, 220, 120]
     for idx, axis in enumerate(("x", "y", "w", "h")):
@@ -263,7 +286,7 @@ def _geometry(ctx):
                     code="BAD_REQUEST")
     # Control: negative x/y (off-canvas placement) stays accepted.
     neg = author.add_visual(ws, project, "card", "Sales Review", ["[Total Sales]"], "-50,-25,220,120")
-    neg_doc = json.load(open(os.path.join(ws.mirror, neg["files"][0]), encoding="utf-8"))
+    neg_doc = _load_json(os.path.join(ws.mirror, neg["files"][0]))
     check((neg_doc["position"]["x"], neg_doc["position"]["y"]) == (-50, -25),
           f"negative x/y control: {neg_doc['position']}")
 
@@ -274,7 +297,8 @@ def _geometry(ctx):
         for dirpath, _dirs, names in os.walk(project.mirror_report):
             for fname in names:
                 full = os.path.join(dirpath, fname)
-                snap[os.path.relpath(full, project.mirror_report)] = open(full, "rb").read()
+                with open(full, "rb") as handle:
+                    snap[os.path.relpath(full, project.mirror_report)] = handle.read()
         return snap
 
     for label, attempt in (
@@ -313,18 +337,18 @@ def _missing_page_order(ctx):
     # every other entry is undisturbed. Runs last, after the final push, so
     # the deliberately degraded pageOrder cannot pollute staged validation.
     pages_p = os.path.join(project.mirror_report, "definition", "pages", "pages.json")
-    meta = json.load(open(pages_p, encoding="utf-8"))
+    meta = _load_json(pages_p)
     order_before = list(meta["pageOrder"])
     check(len(order_before) >= 2, f"A-author-2 setup: pageOrder too short: {order_before}")
     anchor = order_before[0]
     order_degraded = order_before[1:]
     meta["pageOrder"] = list(order_degraded)
-    json.dump(meta, open(pages_p, "w", encoding="utf-8"), indent=2)
+    _dump_json(pages_p, meta)
     # Control: a genuinely missing anchor still refuses NOT_FOUND and writes
     # nothing (the degraded order is byte-identical afterwards).
     refused(author.add_page, ws, project, "A Author Missing Anchor",
             after="No Such Anchor Page", code="NOT_FOUND")
-    check(json.load(open(pages_p, encoding="utf-8"))["pageOrder"] == order_degraded,
+    check(_load_json(pages_p)["pageOrder"] == order_degraded,
           "A-author-2 control: NOT_FOUND refusal disturbed pageOrder")
     try:
         appended = author.add_page(ws, project, "A Author Appended", after=anchor)
@@ -332,7 +356,7 @@ def _missing_page_order(ctx):
         check(False, f"A-author-2: add_page after unordered anchor raised "
                      f"{type(e).__name__}: {e} (want success, appended at end)")
     else:
-        order_after = json.load(open(pages_p, encoding="utf-8"))["pageOrder"]
+        order_after = _load_json(pages_p)["pageOrder"]
         check(appended["position"] == len(order_degraded),
               f"A-author-2: position {appended['position']} (want append index "
               f"{len(order_degraded)}, after the last existing pageOrder entry)")
@@ -485,6 +509,7 @@ def main() -> int:
     suite = unittest.TestSuite((
         loader.loadTestsFromTestCase(AuthoringTests),
         loader.loadTestsFromTestCase(AuthoringDiscoverabilityProbeTests),
+        loader.loadTestsFromTestCase(CleanupWitnessTests),
     ))
     return int(not unittest.TextTestRunner().run(suite).wasSuccessful())
 
