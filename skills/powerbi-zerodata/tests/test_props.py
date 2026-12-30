@@ -63,6 +63,15 @@ def _block_and_cap_body(check, tmp) -> None:
         r = props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={g['detailRowsExpression']}"])
         check(r["result"] == "NOTHING_TO_CHANGE", f"detailRowsExpression read-back re-applies as a no-op: {r}")
 
+    detail = " \r\n    FILTER(\r\n        Sales,  \n  \r        Sales[Amount] > 0\r\n    )  \n\t"
+    props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={detail}"])
+    detail = props.get(ws, project, "[Total Sales]")["objects"][0].get("detailRowsExpression")
+    check(detail == "FILTER(\n    Sales,  \n\n    Sales[Amount] > 0\n)  ",
+          f"get multiline detailRowsExpression: {detail!r}")
+    if isinstance(detail, str):
+        r = props.run(ws, project, "[Total Sales]", [f"detailRowsExpression={detail}"])
+        check(r["result"] == "NOTHING_TO_CHANGE", f"multiline detailRowsExpression read-back re-applies as a no-op: {r}")
+
     props.run(ws, project, "[Sales Copy]", ["alternateOf=sum: 'Sales'[Amount]"])
     alt = props.get(ws, project, "[Sales Copy]")["objects"][0].get("alternateOf")
     check(isinstance(alt, str) and alt.lower().startswith("sum:") and "[Amount]" in alt,
