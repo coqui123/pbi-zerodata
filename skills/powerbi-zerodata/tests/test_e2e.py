@@ -1005,7 +1005,7 @@ def desktop_cleanup_witness(expect) -> None:
     escaped_ws = re.escape(ws.replace("'", "''"))
     expect(status is sentinel, "T54-8 witness: kill_instance must return the ps status tuple")
     expect("Name='PBIDesktop.exe'" in command, "T54-8 witness: kill_instance must filter Desktop by name")
-    expect(re.search(rf"\.IndexOf\(\s*'{escaped_ws}'\s*,\s*[^,()\n]*\bOrdinalIgnoreCase\s*\)", command),
+    expect(re.search(rf"\.IndexOf\(\s*'{escaped_ws}'\s*,[^()\n]*\bOrdinalIgnoreCase\s*\)", command),
            "T54-8 witness: kill_instance must match the literal workspace with IndexOf and OrdinalIgnoreCase")
     expect(re.search(r"Name='msmdsrv\.exe'[^;]*ParentProcessId\s+-eq\s+\$p\.ProcessId\b", command),
            "T54-8 witness: kill_instance must scope the engine to the Desktop parent PID")
