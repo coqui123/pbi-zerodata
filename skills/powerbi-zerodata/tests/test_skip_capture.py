@@ -564,5 +564,310 @@ class SkipCaptureTests(unittest.TestCase):
         self.assertFalse(report['ok'])
 
 
+class SkipSidecarHandleTests(unittest.TestCase):
+    """R03-7: one retained sidecar append handle, flushed per record, with
+    R03-3 telemetry failure semantics preserved. New-behavior cases are reds
+    on the per-skip reopen implementation; preserved-behavior cases are
+    parity pins."""
+
+    TESTS_DIR = Path(__file__).resolve().parent
+
+    def _run(self, tmp, source, sidecar):
+        fixture = Path(tmp, 'handle_fixture.py')
+        fixture.write_text(source, encoding='utf-8')
+        env = {k: v for k, v in os.environ.items()
+               if k in ('PATH', 'SystemRoot', 'SYSTEMROOT', 'TEMP', 'TMP')}
+        env['PBZ_SKIP_SIDECAR'] = str(sidecar)
+        env['PBZ_SKIP_SUITE'] = 'fixture'
+        return subprocess.run(
+            [sys.executable, str(self.TESTS_DIR / 'ci_suite.py'), str(fixture)],
+            capture_output=True, text=True, env=env, cwd=str(self.TESTS_DIR.parent))
+
+    @staticmethod
+    def _skips(*names):
+        lines = ['import unittest', 'result = unittest.TestResult()',
+                 'class T(unittest.TestCase):',
+                 '    def test_a(self): pass']
+        lines += [f"result.addSkip(T('test_a'), '{name}')" for name in names]
+        return '\n'.join(lines) + '\n'
+
+    def test_clean_run_opens_sidecar_once(self):
+        # Red on base: per-skip reopen counts one open per skip after startup.
+        source = (
+            'import atexit, builtins, os\n'
+            'count = [0]\nreal = builtins.open\n'
+            'def counting(file, *a, **k):\n'
+            "    if str(file) == os.environ['PBZ_SKIP_SIDECAR']: count[0] += 1\n"
+            '    return real(file, *a, **k)\n'
+            'builtins.open = counting\n'
+            "atexit.register(lambda: print('EXTRA_OPENS', count[0]))\n"
+        ) + self._skips('r1', 'r2', 'r3')
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('EXTRA_OPENS 1', proc.stdout.splitlines())
+            self.assertEqual(len(sidecar.read_text().splitlines()), 3)
+            self.assertNotIn('PBZ_TELEMETRY_ERROR', proc.stderr)
+
+    def test_zero_skips_open_sidecar_once_at_startup_only(self):
+        source = (
+            'import atexit, builtins, os\n'
+            'count = [0]\nreal = builtins.open\n'
+            'def counting(file, *a, **k):\n'
+            "    if str(file) == os.environ['PBZ_SKIP_SIDECAR']: count[0] += 1\n"
+            '    return real(file, *a, **k)\n'
+            'builtins.open = counting\n'
+            "atexit.register(lambda: print('EXTRA_OPENS', count[0]))\n"
+            'pass\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(tmp, source, Path(tmp, 'skips.jsonl'))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('EXTRA_OPENS 0', proc.stdout.splitlines())
+            sidecar = Path(tmp, 'skips.jsonl')
+            self.assertTrue(sidecar.is_file())
+            self.assertEqual(sidecar.read_text(), '')
+
+    def test_sidecar_replaced_after_first_skip_fails_closed(self):
+        source = self._skips('r1') + (
+            'import os\n'
+            "path = os.environ['PBZ_SKIP_SIDECAR']\n"
+            'os.unlink(path)\n'
+            'os.mkdir(path)\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            if os.name == 'nt':
+                # Unlink of the retained handle may raise in the fixture;
+                # either way the suite must not report clean telemetry.
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 70, proc.stderr)
+                self.assertIn('SidecarReplaced', proc.stderr)
+
+    def test_record_readable_after_flush_without_teardown(self):
+        # Parity pin: record is on disk immediately after addSkip returns.
+        source = self._skips('r1') + (
+            'import os\n'
+            "print('SIDECAR_NOW', open(os.environ['PBZ_SKIP_SIDECAR']).read().count('r1'))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(tmp, source, Path(tmp, 'skips.jsonl'))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('SIDECAR_NOW 1', proc.stdout)
+
+    def test_startup_failure_recovers_and_mixed_retry_records_loss(self):
+        # Parity pin for channels/exit; retained-handle recovery is new.
+        source = ('import os, unittest\nresult = unittest.TestResult()\n'
+                  'class T(unittest.TestCase):\n    def test_a(self): pass\n'
+                  "result.addSkip(T('test_a'), 'lost')\n"
+                  "os.makedirs(os.path.dirname(os.environ['PBZ_SKIP_SIDECAR']))\n"
+                  "result.addSkip(T('test_a'), 'kept')\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-startup', proc.stderr)
+            self.assertIn('sidecar-append', proc.stderr)
+            lines = sidecar.read_text().splitlines()
+            self.assertIn('kept', lines[0])
+            self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_startup_only_failure_absent_vs_directory(self):
+        # Parity pin: startup failure with no usable sidecar file is incomplete.
+        with tempfile.TemporaryDirectory() as tmp:
+            absent = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, 'pass\n', absent)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-startup', proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            present = Path(tmp, 'skips.jsonl')
+            present.mkdir()  # exists but is not a file and cannot open for append
+            proc = self._run(tmp, 'pass\n', present)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-startup', proc.stderr)
+
+    def _wrapper_source(self, mode):
+        # Startup open fails (missing dir); fixture installs a wrapping open,
+        # creates the dir, then skips so the retained handle is the wrapper.
+        return (
+            'import builtins, os, unittest\n'
+            'real = builtins.open\n'
+            'class Wrap:\n'
+            '    def __init__(self, handle): self.handle = handle; self.writes = 0\n'
+            '    def fileno(self):\n'
+            f"        if {mode!r} == 'identity': raise OSError('no fd')\n"
+            f"        if {mode!r} == 'identity-none': return None\n"
+            '        return self.handle.fileno()\n'
+            '    def __enter__(self): return self\n'
+            '    def __exit__(self, *exc): self.close(); return False\n'
+            '    def write(self, data):\n'
+            '        self.writes += 1\n'
+            f"        if {mode!r} in ('partial', 'partial-close') and self.writes == 1:\n"
+            '            self.handle.write(data[:10]); self.handle.flush()\n'
+            "            raise OSError('partial write')\n"
+            '        return self.handle.write(data)\n'
+            '    def flush(self):\n'
+            f"        if {mode!r} == 'flush': raise OSError('flush failed')\n"
+            '        return self.handle.flush()\n'
+            '    def close(self):\n'
+            f"        if {mode!r} in ('close', 'partial-close'):\n"
+            "            raise OSError('close failed')\n"
+            '        return self.handle.close()\n'
+            'wrapped = [False]\n'
+            'def wrapping(file, *a, **k):\n'
+            "    handle = real(file, *a, **k)\n"
+            "    if str(file) == os.environ['PBZ_SKIP_SIDECAR'] and not wrapped[0]:\n"
+            '        wrapped[0] = True; return Wrap(handle)\n'
+            '    return handle\n'
+            'builtins.open = wrapping\n'
+            "os.makedirs(os.path.dirname(os.environ['PBZ_SKIP_SIDECAR']))\n"
+            'result = unittest.TestResult()\n'
+            'class T(unittest.TestCase):\n    def test_a(self): pass\n'
+            "result.addSkip(T('test_a'), 'first')\n"
+            "result.addSkip(T('test_a'), 'second')\n")
+
+    def test_partial_write_then_reopen_keeps_next_record(self):
+        # Red on base: no newline termination / retained-handle recovery.
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('partial'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-append', proc.stderr)
+            lines = sidecar.read_text().splitlines()
+            records = []
+            for line in lines:
+                try:
+                    records.append(json.loads(line))
+                except ValueError:
+                    pass
+            self.assertEqual([r.get('reason') for r in records], ['second'])
+            self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_flush_failure_records_loss_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('flush'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-append', proc.stderr)
+            lines = sidecar.read_text().splitlines()
+            records = []
+            for line in lines:
+                if not line.strip():
+                    continue  # runner skips blank lines (run_offline.py)
+                try:
+                    records.append(json.loads(line))
+                except ValueError:
+                    pass
+            self.assertEqual([r.get('reason') for r in records], ['first', 'second'])
+            self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'))
+
+    def test_final_close_failure_isolated(self):
+        # Red on base: sidecar-close-final channel does not exist.
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            source = self._wrapper_source('close').replace(
+                "result.addSkip(T('test_a'), 'second')\n", '')
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('sidecar-close-final', proc.stderr)
+            error = [line for line in proc.stderr.splitlines()
+                     if line.startswith('PBZ_TELEMETRY_ERROR')][0]
+            channels = [f['channel'] for f in json.loads(error.split(' ', 1)[1])['failures']]
+            self.assertNotIn('sidecar-append', channels)
+            lines = sidecar.read_text().splitlines()
+            self.assertIn('first', lines[0])
+            self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_recovery_close_failure_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('partial-close'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            error = [line for line in proc.stderr.splitlines()
+                     if line.startswith('PBZ_TELEMETRY_ERROR')][0]
+            channels = [f['channel'] for f in json.loads(error.split(' ', 1)[1])['failures']]
+            self.assertIn('sidecar-append', channels)
+            self.assertIn('sidecar-close', channels)
+            lines = sidecar.read_text().splitlines()
+            records = []
+            for line in lines:
+                try:
+                    records.append(json.loads(line))
+                except ValueError:
+                    pass
+            self.assertEqual([r.get('reason') for r in records], ['second'])
+            self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_sidecar_deleted_after_first_skip_fails_closed(self):
+        source = self._skips('r1') + (
+            'import os\n'
+            "os.unlink(os.environ['PBZ_SKIP_SIDECAR'])\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            if os.name == 'nt':
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 70, proc.stderr)
+                self.assertIn('SidecarMissing', proc.stderr)
+                self.assertTrue(sidecar.read_text().splitlines()[-1]
+                                .startswith('PBZ_TELEMETRY_ERROR'))
+
+    def test_sidecar_replaced_by_file_after_first_skip_fails_closed(self):
+        source = self._skips('r1') + (
+            'import os\n'
+            "path = os.environ['PBZ_SKIP_SIDECAR']\n"
+            'os.unlink(path)\n'
+            "open(path, 'w').write('replacement\\n')\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            if os.name == 'nt':
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 70, proc.stderr)
+                self.assertIn('SidecarReplaced', proc.stderr)
+                lines = sidecar.read_text().splitlines()
+                self.assertEqual(lines[0], 'replacement')
+                self.assertTrue(lines[-1].startswith('PBZ_TELEMETRY_ERROR'), lines)
+
+    def test_identity_unverified_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('identity'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+            self.assertTrue(sidecar.read_text().splitlines()[-1]
+                            .startswith('PBZ_TELEMETRY_ERROR'))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            source = self._wrapper_source('identity') + 'raise SystemExit(3)\n'
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, self._wrapper_source('identity-none'), sidecar)
+            self.assertEqual(proc.returncode, 70, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+            self.assertTrue(sidecar.read_text().splitlines()[-1]
+                            .startswith('PBZ_TELEMETRY_ERROR'))
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            source = self._wrapper_source('identity-none') + 'raise SystemExit(3)\n'
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn('SidecarIdentityUnverified', proc.stderr)
+
+    def test_failing_suite_exit_preserved_with_telemetry_loss(self):
+        # Parity pin: original nonzero exit wins over exit 70.
+        source = self._skips('r1') + 'raise SystemExit(3)\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            sidecar = Path(tmp, 'missing', 'skips.jsonl')
+            proc = self._run(tmp, source, sidecar)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            self.assertIn('PBZ_TELEMETRY_ERROR', proc.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
