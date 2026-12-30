@@ -4930,11 +4930,10 @@ hooks = {{"SetHandleInformation": toggle, "AssignProcessToJobObject": assign}}
                 self.assertEqual(report["outcome"][0], "OTHER")
                 # S1: the save inherits two handles (pair lock and project
                 # guard), so each inheritability pass toggles both. The
-                # clear-once fault lets the cleanup retry clear both handles;
-                # the clear-twice fault stops it on the first handle again.
-                expected_toggles = ([True, True, False, False, False]
-                                    if mode == "toggle-clear-once"
-                                    else [True, True, False, False])
+                # clear-once fault fails the first clear and clear-twice
+                # fails every clear. Both the initial restore and its retry
+                # attempt both handles in either mode.
+                expected_toggles = [True, True, False, False, False, False]
                 self.assertEqual(report["toggles"], expected_toggles)
                 self.assertEqual(len(report["children"]), 1)
                 self.assertIsNotNone(report["returncodes"][0])
