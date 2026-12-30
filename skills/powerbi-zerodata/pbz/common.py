@@ -71,6 +71,7 @@ class Workspace:
         configured = os.environ.get("PBZ_PRIVATE_ROOT")
         if configured:
             _reject_private_root(configured, self.root, self.mirror)
+            configured = os.path.expanduser(configured)
         self.private = os.path.join(configured or PRIVATE_ROOT, self.id)
 
     @property
@@ -541,17 +542,19 @@ def _workspace_root(ws) -> str:
 def pbz_state_path(ws, *parts: str) -> str:
     """A path under `<workspace>/.pbz`.
 
-    Refuse a reparse point on `.pbz` itself and on the leaf. When either already
-    exists, containment is checked against the workspace root, so a junction at
-    `.pbz` is not its own trust root. Ancestors above the workspace stay unchecked.
+    Refuse a reparse point on `.pbz` itself and on the leaf. Always check
+    containment, using `.pbz` as the boundary for paths under it and the
+    workspace root as the boundary for `.pbz` itself.
     """
     root = _workspace_root(ws)
     pbz = os.path.join(root, ".pbz")
     path = os.path.join(pbz, *parts) if parts else pbz
     if _reparse_link(pbz) or (os.path.normcase(path) != os.path.normcase(pbz) and _reparse_link(path)):
         raise PbzError("UNSAFE_PATH", "refusing to write through a link")
-    if os.path.lexists(pbz) or os.path.lexists(path):
-        _contained(path, root)
+    if parts:
+        _contained(path, pbz)
+    else:
+        _contained(pbz, root)
     return path
 
 

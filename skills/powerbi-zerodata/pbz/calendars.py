@@ -78,6 +78,13 @@ def add_calendar(ws, project, table: str, name: str, column: str, unit: str = "D
         found_again = next((t for t in again.tables.values() if t.name.lower() == found.name.lower()), None)
         if found_again is not None and found_again.node is not None:
             node = _named_calendar(found_again.node, name)
+            if node is not None and not any(
+                group.kind == "calendarColumnGroup"
+                and group.prop("column") == col.name
+                and group.prop("unit") == unit
+                for group in node.children
+            ):
+                node = None
     except Exception:
         node = None
     if node is None:
@@ -120,8 +127,21 @@ def set_kpi(ws, project, measure: str, target: str | None, status: str | None, t
     node = None
     try:
         again = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
-        node = next((n for n in again.docs[found.node.file].nodes
-                     if n.kind == "kpi" and n.parent is not None and n.parent.name.lower() == found.name.lower()), None)
+        found_again = again.measure(found.name)
+        if found_again is not None and found_again.node is not None:
+            node = next((child for child in found_again.node.children if child.kind == "kpi"), None)
+        if node is not None:
+            doc = again.docs[found_again.node.file]
+            regions = doc.regions_for(node)
+            for prop, value in (("targetExpression", target), ("statusExpression", status),
+                                ("trendExpression", trend)):
+                if value and not any(
+                    region.kind == "dax" and region.prop == prop
+                    and doc.text[region.start:region.end].strip() == value.strip()
+                    for region in regions
+                ):
+                    node = None
+                    break
     except Exception:
         node = None
     if node is None:

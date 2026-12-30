@@ -1664,7 +1664,7 @@ class MirrorReaderLinks(unittest.TestCase):
             if callers:
                 sha_callers[name] = dict(callers)
         expected_sha = {
-            "mirror.py": {"_begin_transaction": 2, "_pull_body": 2, "_push": 6,
+            "mirror.py": {"_begin_transaction": 1, "_pull_body": 2, "_push": 6,
                           "_restore_transaction": 6, "_staged_inventory": 1},
             "evidence.py": {"_refresh_state": 1},
             "cli.py": {"cmd_status": 1},
