@@ -670,18 +670,19 @@ class ChangesCollisionTests(unittest.TestCase):
                                       deps.Resolver(ma), deps.Resolver(mb))
 
     def test_08c_base_pairing_control(self):
-        # The design pins both pairings: on base behavior the hidden first child
-        # makes A match B first; after the fix only C matches A.
+        # A-changes-2: collapsed B and C share one body key, so the match is
+        # ambiguous and A pairs with neither (both stay added).
         ta = 'table T\n' + self.col(self.fsd('0.0') + self.fsd('9.9'), name='A')
         tb = ('table T\n' + self.col(self.fsd('0.5') + self.fsd('9.9'), name='B')
               + self.col(self.fsd('0.0') + self.fsd('9.9'), name='C'))
         out = self.base_diff(ta, tb, 'tables/T.tmdl')
         by_name = {r['name']: r for r in out if r['kind'] == 'column'}
-        self.assertEqual(by_name['B']['status'], 'renamed')
-        self.assertEqual(by_name['B']['renamed_from'], 'A')
-        self.assertEqual(evidence.classify(by_name['B'], 'model'), 'METADATA_ONLY')
+        self.assertEqual(by_name['B']['status'], 'added')
+        self.assertEqual(evidence.classify(by_name['B'], 'model'), 'REFRESH_REQUIRED')
         self.assertEqual(by_name['C']['status'], 'added')
         self.assertEqual(evidence.classify(by_name['C'], 'model'), 'REFRESH_REQUIRED')
+        self.assertEqual(by_name['A']['status'], 'removed')
+        self.assertEqual(evidence.classify(by_name['A'], 'model'), 'REFRESH_REQUIRED')
 
     def test_09_mixed_edit_class_change(self):
         out = self.diff(self.meas(self.src('a') + self.src('b'), expr='1'),

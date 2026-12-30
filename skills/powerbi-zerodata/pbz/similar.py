@@ -1084,11 +1084,14 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
     # aliases
     aliases = []
     alias_pairs = set()
+    uncertain_names = {lab[id(m)].casefold() for m in ms if canons[id(m)].uncertain}
     for m in ms:
         d = canons[id(m)]
         if len(d.toks) == 1 and d.toks[0][1] == "meas" and d.toks[0][2].lower() != lab[id(m)].lower():
-            aliases.append({"measure": lab[id(m)], "table": m.table, "alias_of": d.toks[0][2]})
-            alias_pairs.add(frozenset((lab[id(m)].lower(), d.toks[0][2].lower())))
+            target = d.toks[0][2]
+            aliases.append({"measure": lab[id(m)], "table": m.table, "alias_of": target,
+                            "uncertain": d.uncertain or target.casefold() in uncertain_names})
+            alias_pairs.add(frozenset((lab[id(m)].lower(), target.lower())))
     # same shape (slots: literals, columns, measures)
     shapes: dict[tuple, list] = {}
     for m in ms:
@@ -1110,6 +1113,7 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
             diffs.append({"measure": lab[id(m)], "vs": lab[id(first)],
                           "slots": _slot_diffs(canons[id(first)], canons[id(m)])})
         same_shape.append({"measures": [lab[id(m)] for m in grp], "differences": diffs,
+                           "uncertain": any(canons[id(m)].uncertain for m in grp),
                            "hint": "same pattern over different inputs: calculation group or parameter candidate"})
     # fuzzy pairs blocked by shared 3-grams
     words = {id(m): disc[id(m)].words("slot") for m in ms}
@@ -1162,7 +1166,8 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
             cls = "similar"
         else:
             continue
-        rec = {"a": lab[pa], "b": lab[pb], "class": cls, "score": round(score, 3), "expr": round(expr, 3)}
+        rec = {"a": lab[pa], "b": lab[pb], "class": cls, "score": round(score, 3), "expr": round(expr, 3),
+               "uncertain": canons[pa].uncertain or canons[pb].uncertain}
         diffs = _slot_diffs(canons[pa], canons[pb]) if canons[pa].words("shape") == canons[pb].words("shape") else []
         if diffs:
             rec["slots"] = diffs

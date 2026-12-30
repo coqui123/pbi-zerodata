@@ -286,7 +286,7 @@ def check_calculate_wrap_alias(tmp, check):
     res = mirror.pull(ws, project)
     check(not res["lossy_files"], f"wrap fixture: lossy files {res['lossy_files']}")
     sim = similar.run(ws, project)
-    check(sim["aliases"] == [{"measure": "[Plain Alias]", "table": "Calc", "alias_of": "[Base]"}],
+    check(sim["aliases"] == [{"measure": "[Plain Alias]", "table": "Calc", "alias_of": "[Base]", "uncertain": False}],
           f"A-similar-2: aliases must be exactly the plain alias: {sim['aliases']}")
     check(not any({p["a"], p["b"]} == {"[CalcWrap]", "[Base]"} for p in sim["pairs"]),
           f"A-similar-2 pin: CalcWrap/Base listed as a fuzzy pair: {sim['pairs']}")
@@ -341,6 +341,22 @@ def tools_hygiene_witness(check) -> None:
     check("patch.object(validate, \"run_stage\"" in src, "T44-1 witness: run_stage not scoped")
     check("mkd" + "temp" not in src, "T44-1 witness: unmanaged temp dir")
     check("TemporaryDirectory" in src, "T44-1 witness: workspace unmanaged")
+
+
+def check_body_matches():
+    old = [changes.Rec("measure", "Items", name, "Items.tmdl", "", ("measure", name),
+                       props={"formatString": "0"}) for name in ("Old A", "Old B")]
+    new = [changes.Rec("measure", "Items", name, "Items.tmdl", "", ("measure", name),
+                       props={"formatString": "0"}) for name in ("New A", "New B")]
+    compared = changes._compare_model(old, new, None, None)
+    assert {(r["status"], r["name"]) for r in compared} == {
+        ("removed", "Old A"), ("removed", "Old B"), ("added", "New A"), ("added", "New B"),
+    }, compared
+
+    body_pass = [(changes.Rec.body, True)]
+    for left, right in ((old, new), (old, new[:1]), (old[:1], new)):
+        assert changes._match(left, right, body_pass) == ([], left, right)
+    assert changes._match(old[:1], new[:1], body_pass) == ([(old[0], new[0])], [], [])
 
 
 def apply_changes(ws, project):
@@ -411,7 +427,7 @@ class ToolsTests(unittest.TestCase):
         sim = keep(similar.run(ws, project))
         ident = [set(g["measures"]) for g in sim["identical"]]
         check({"[Total Hours]", "[Total Hours Copy]"} in ident, f"identical group: {sim['identical']}")
-        check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]"} in sim["aliases"],
+        check({"measure": "[Hours Alias]", "table": "Hours", "alias_of": "[Total Hours]", "uncertain": False} in sim["aliases"],
               f"alias: {sim['aliases']}")
         shape = next((g for g in sim["same_shape"] if {"[Hours 2025]", "[Hours 2026]"} <= set(g["measures"])), None)
         check(shape is not None and any("literal differs" in d["slots"] for d in shape["differences"]),
@@ -423,6 +439,9 @@ class ToolsTests(unittest.TestCase):
         check(not any("[Odd Ratio]" in (p["a"], p["b"]) and "[Hours Alias]" in (p["a"], p["b"]) for p in sim["pairs"]),
               "dependent pair listed")
         check_calculate_wrap_alias(self.tmp, check)
+
+    def test_body_matches(self):
+        check_body_matches()
 
     def test_similar(self):
         self._collect_similar()

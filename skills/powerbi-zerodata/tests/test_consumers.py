@@ -687,12 +687,44 @@ def run(audit, check) -> None:
         check(c not in text, f"canary #{i} leaked in final aggregate")
 
 
+def check_rdl_references(check) -> None:
+    embedded_sources = "<DataSource Name='embedded'><ConnectionProperties/></DataSource>"
+    embedded_datasets = "<DataSet Name='local'><Query><DataSourceName>embedded</DataSourceName></Query></DataSet>"
+    shared_sources = (
+        "<DataSource Name='first'><DataSourceReference>SharedSource</DataSourceReference></DataSource>"
+        "<DataSource Name='second'><DataSourceReference>SharedSource</DataSourceReference></DataSource>"
+    )
+    shared_datasets = (
+        "<DataSet Name='first'><SharedDataSet><SharedDataSetReference>SharedSet</SharedDataSetReference>"
+        "</SharedDataSet></DataSet>"
+        "<DataSet Name='second'><SharedDataSet><SharedDataSetReference>SharedSet</SharedDataSetReference>"
+        "</SharedDataSet></DataSet>"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, sources, datasets, expected_gaps in (
+            ("Embedded", "", "", {}),
+            ("SharedDatasets", "", shared_datasets, {"shared_dataset_reference": 2}),
+            ("SharedSources", shared_sources, "", {"shared_data_source_reference": 2}),
+        ):
+            path = os.path.join(tmp, f"{name}.rdl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("<Report xmlns='http://schemas.microsoft.com/sqlserver/reporting/2016/01/reportdefinition'>"
+                        f"<DataSources>{embedded_sources}{sources}</DataSources>"
+                        f"<DataSets>{embedded_datasets}{datasets}</DataSets></Report>")
+            parsed = consumers._parse_rdl({"path": path, "model_names": ["Synthetic"]}, None)
+            check(parsed["gaps"] == expected_gaps, f"{name} RDL gaps: {parsed['gaps']}")
+            check(parsed["status"] == ("partial" if expected_gaps else "ok"), f"{name} RDL status: {parsed['status']}")
+            check(parsed["coverage"] == ("partial" if expected_gaps else None), f"{name} RDL coverage: {parsed['coverage']}")
+
+
 def main() -> int:
     fails = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check_rdl_references(check)
 
     audit = CanaryAudit(check)
     with audit.capture():
