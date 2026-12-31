@@ -1023,7 +1023,9 @@ static string AggOf(params string[] payloads)
     var hits = new List<EngineTrace.Hit> { Hit("QueryEnd", "EVALUATE {1}") };
     foreach (var p in payloads) hits.Add(Hit("AggregateTableRewriteQuery", p));
     var m = typeof(Perf).GetMethod("Interpret", BindingFlags.NonPublic | BindingFlags.Static)!;
-    var sample = m.Invoke(null, new object[] { hits, "EVALUATE {1}" })!;
+    var normalize = typeof(Perf).GetMethod("NormalizeQuery", BindingFlags.NonPublic | BindingFlags.Static)!;
+    string needle = (string)normalize.Invoke(null, new object[] { "EVALUATE {1}" })!;
+    var sample = m.Invoke(null, new object[] { hits, needle })!;
     return (string)sample.GetType().GetField("Agg")!.GetValue(sample)!;
 }
 var failures = new List<string>();
@@ -2517,7 +2519,7 @@ def test_engine_minor_t245(tmp: Path) -> None:
     dmv_names = {
         name
         for source in (S / "engine").glob("*.cs")
-        for name in re.findall(r'\bDmv\s*\(\s*"([^"]*)"', source.read_text("utf-8"))
+        for name in re.findall(r'\b(?:Visit)?Dmv\s*\(\s*"([^"]*)"', source.read_text("utf-8"))
     }
     expect("E04-4: engine DMV literals match the allowlist",
            dmv_names == {
@@ -4983,8 +4985,8 @@ T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},{\"
 T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"EVALUATE {1}\"},\"x\"]}") == "BAD_REQUEST",
     "E15-4 Smoke.Run non-object element is BAD_REQUEST before open");
 T(SmokeRun("{\"port\":1}") == "BAD_REQUEST", "E15-4 Smoke.Run missing visuals is BAD_REQUEST before open");
-T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"\"}]}") == "ENGINE_UNAVAILABLE",
-    "E15-4 Smoke.Run valid empty-dax batch reaches connection (UNSUPPORTED path preserved)");
+T(SmokeRun("{\"port\":1,\"visuals\":[{\"id\":\"a\",\"dax\":\"\"}]}") == "<returned>",
+    "E15-6 Smoke.Run valid empty-dax batch opens no connection (port 1 fail-on-open)");
 
 // ---- E06-2: TryReadBaseline spread strictness over DPAPI synthetic baselines.
 var tryRead = Seam(typeof(Perf), "TryReadBaseline");
@@ -5966,8 +5968,8 @@ def test_offline(env: Env, tmp: Path) -> None:
            r and r["ok"] is False and r["class"] == "BAD_REQUEST", r)
     r = engine("smoke", {"private_dir": str(pd), "port": 1, "visuals": [
         {"id": "a", "dax": ""}]}, "e154-smoke-empty-dax")
-    expect("E15-4 smoke valid empty-dax batch reaches connection -> ENGINE_UNAVAILABLE",
-           r and r["ok"] is False and r["class"] == "ENGINE_UNAVAILABLE", r)
+    expect("E15-6 smoke valid empty-dax batch opens no connection -> UNSUPPORTED",
+           r and r["ok"] is True and r["visuals"][0]["status"] == "UNSUPPORTED", r)
 
 
     # tmdl-validate: the fixture itself
