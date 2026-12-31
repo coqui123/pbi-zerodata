@@ -216,6 +216,7 @@ public static class Dax
 
     public static string Cap(string s, int max = 128)
     {
+        if (max <= 0) return "";
         var sb = new StringBuilder();
         foreach (char ch in s)
         {
