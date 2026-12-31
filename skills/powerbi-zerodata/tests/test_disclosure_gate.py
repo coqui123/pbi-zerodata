@@ -3824,8 +3824,11 @@ class T303T5416Tests(unittest.TestCase):
         self.assertLessEqual(calls["search"] + calls["finditer"], 4,
                              f"T54-16: patterns must be precompiled once, got {calls} for 20 records")
         import time as _time
-        with patch.object(te, "ps", lambda cmd: (0, "[]", "")):
-            start = _time.monotonic(); status = te.kill_instance("/tmp/synth-ws"); elapsed = _time.monotonic() - start
+        listing = json.dumps([{"ProcessId": 4242, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+                               "CommandLine": 'PBIDesktop.exe "C:\\synth-ws\\report.pbix"'}])
+        responses = iter([(0, listing, ""), (0, "", ""), (0, "[]", "")])
+        with patch.object(te, "ps", lambda cmd, **k: next(responses)):
+            start = _time.monotonic(); status = te.kill_instance(r"C:\synth-ws"); elapsed = _time.monotonic() - start
         self.assertEqual(status[0], 0)
         self.assertLess(elapsed, 1.0, "T54-16: kill_instance must poll, not sleep a fixed 3s")
 
