@@ -502,38 +502,52 @@ def canary_blocks_witness(check) -> None:
           f"T54-6 witness (parity): CRLF CANARIES variant must parse all consumed blocks, got {sorted(got)}")
 
 
+def prepare_canary_matchers(strings, numbers, exempt):
+    return ([(s, s.lower()) for s in strings if s not in exempt],
+            [(n, re.compile(rf"(?<![\d.]){re.escape(n)}(?![\d])")) for n in numbers])
+
+
+def canary_leaks(blob, prepared):
+    strings, numbers = prepared
+    lowered = blob.lower()
+    return ([s for s, needle in strings if needle in lowered]
+            + [n for n, pattern in numbers if pattern.search(blob)])
+
+
 def heuristic_canary_scan(check) -> None:
     """Every metadata verb on a copy of the Canary fixture WITHOUT an engine index (heuristic tokenization):
     no canary may appear in any verb output or mirror file."""
-    import re
     import subprocess
     fixture = os.path.join(SKILL, "tests", "fixture")
-    text = open(os.path.join(fixture, "CANARIES.md"), encoding="utf-8").read()
-    blocks = canary_blocks(text)
+    with open(os.path.join(fixture, "CANARIES.md"), encoding="utf-8") as handle:
+        blocks = canary_blocks(handle.read())
     strings = blocks["canary-strings"] + blocks["canary-blob-strings"]
     numbers = blocks["canary-numbers"] + blocks["canary-derived-numbers"]
     exempt = {s for s in strings if "_NOCOL_" in s or "DT-LABEL" in s}  # DAX identifier / category labels (e2e rule)
+    prepared = prepare_canary_matchers(strings, numbers, exempt)
+
+    def scan(name, blob):
+        leaks = canary_leaks(blob, prepared)
+        check(not leaks, f"heuristic-mode canary leak in {name}: {len(leaks)} hit(s)")
+
     with tempfile.TemporaryDirectory(prefix="pbzcanary-") as tmp_obj:
         tmp = tmp_obj
         wsd = os.path.join(tmp, "ws")
         shutil.copytree(fixture, wsd, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
         env = {**os.environ, "PBZ_PRIVATE_ROOT": os.path.join(tmp, "private"), "PYTHONUTF8": "1"}
-        outs = []
         for args in (["pull"], ["unused", "--all", "--impact"], ["lineage", "[Canary Person Hours]", "--up"], ["lineage", "Person"],
                      ["suggest"], ["m-lineage"], ["similar"], ["changes"], ["docs", "--dax"], ["docs", "--format", "html", "--dax"],
                      ["docs", "--format", "json"], ["unused", "--remove", "--dry-run"], ["bpa"], ["layout", "--page", "Canary Page"],
                      ["format"], ["repair", "--dry-run"], ["status"], ["bpa", "--fix", "HIDE_FOREIGN_KEYS", "--dry-run"]):
             p = subprocess.run([sys.executable, "-I", os.path.join(SKILL, "pbz", "cli.py"), *args], cwd=wsd, env=env,
                                capture_output=True, timeout=600)
-            outs.append((" ".join(args), p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")))
-            check(p.returncode == 0, f"heuristic run {' '.join(args)} rc {p.returncode}")
+            name = " ".join(args)
+            check(p.returncode == 0, f"heuristic run {name} rc {p.returncode}")
+            scan(name, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace"))
         for cur, _d, files in os.walk(os.path.join(wsd, "pbz-workspace")):
             for f in files:
-                outs.append((f, open(os.path.join(cur, f), encoding="utf-8", errors="replace").read()))
-        for name, blob in outs:
-            leaks = [s for s in strings if s not in exempt and s.lower() in blob.lower()]
-            leaks += [n for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", blob)]
-            check(not leaks, f"heuristic-mode canary leak in {name}: {len(leaks)} hit(s)")
+                with open(os.path.join(cur, f), encoding="utf-8", errors="replace") as handle:
+                    scan(f, handle.read())
 
 
 class CheckCase(unittest.TestCase):
