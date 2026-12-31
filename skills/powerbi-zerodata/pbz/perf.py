@@ -182,7 +182,10 @@ def _baseline_file_state(ws, filename: str | None):
     try:
         with open(path, "rb") as handle:
             info = os.fstat(handle.fileno())
-            digest = hashlib.sha256(handle.read()).hexdigest()
+            hasher = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(65536), b""):
+                hasher.update(chunk)
+            digest = hasher.hexdigest()
     except FileNotFoundError:
         return "missing"
     except OSError:
