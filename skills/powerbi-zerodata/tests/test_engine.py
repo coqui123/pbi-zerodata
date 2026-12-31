@@ -1096,14 +1096,14 @@ def test_word_index_flags(tmp: Path) -> None:
     """
     import xml.etree.ElementTree as ET
     valueindex_cs = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
-    expect("E08-3 pin: Run passes the high-class truncation expression at the CollectWords call site",
+    expect("E08-3 pin: Run propagates fetch and high-class truncation to CollectWords",
            re.search(r"CollectWords\(\s*values,\s*valueCap,\s*vault\.Hmac,\s*"
-                     r"cls == \"high\" && s\.Distinct > valueCap\s*\)",
+                     r"valuesTruncated \|\| \(cls == \"high\" && s\.Distinct > valueCap\)\s*\)",
                      valueindex_cs) is not None, {})
     expect("E08-3 pin: word_capped is set only when the result is capped",
            'if (wordCapped) entry["word_capped"] = true;' in valueindex_cs, {})
-    expect("E08-3 control pin: the value-cap entry flag is unchanged",
-           'if (s.Distinct > valueCap) entry["capped"] = true;' in valueindex_cs, {})
+    expect("E08-3 pin: the value-cap entry flag includes fetch truncation",
+           'if (s.Distinct > valueCap || valuesTruncated) entry["capped"] = true;' in valueindex_cs, {})
     helper = tmp / "word-index-flags"
     helper.mkdir()
     artifacts = tmp / "word-index-flags-artifacts"
@@ -2776,6 +2776,263 @@ Console.WriteLine("engine minor t245 acceptance passed");
         _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_value_index_t311(tmp: Path) -> None:
+    """Offline .NET acceptance and source pins for value index fixes."""
+    index = (S / "engine" / "ValueIndex.cs").read_text("utf-8")
+    run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                    index, re.MULTILINE | re.DOTALL)
+    expect("E08-11: ValueIndex.Run uses StatsNeed",
+           run is not None and re.search(r"\bStatsNeed\.", run[1]) is not None)
+    policy = re.search(r"^public static class PolicyFile\b.*?^}", index, re.MULTILINE | re.DOTALL)
+    load = re.search(r"^    static .*\bLoad\([^\n]*\)\n    \{\n(.*?)^    \}",
+                     policy[0], re.MULTILINE | re.DOTALL) if policy else None
+    expect("E08-12: PolicyFile.Load calls TryReadBounded",
+           load is not None and re.search(r"\bTryReadBounded\s*\(", load[1]) is not None)
+    expect("E08-12: PolicyFile has no File.ReadAllText(path)",
+           policy is not None and re.search(r"\bFile\.ReadAllText\s*\(\s*path\b", policy[0]) is None)
+    expect("E08-14: ValueIndex.Run passes a distinct count comparison to DistinctText",
+           run is not None and re.search(r"\bDistinctText\s*\([^;]*?\.Distinct\s*>(?!=)", run[1]) is not None)
+    category = re.search(r'if\s*\(cls == "category"\)\s*\{([^}]*)\}', run[1]) if run else None
+    expect("E08-14: category truncation sets capped",
+           category is not None and re.search(
+               r'\bif\s*\(valuesTruncated\)\s*entry\["capped"\]\s*=\s*true\s*;', category[1]) is not None)
+    connect = (S / "engine" / "Connect.cs").read_text("utf-8")
+    rows = re.search(r"^    public List<object\?\[\]> Rows\([^\n]*\)\n    \{\n(.*?)^    \}",
+                     connect, re.MULTILINE | re.DOTALL)
+    expect("E08-14: Conn.Rows calls Accumulate with probe disabled",
+           rows is not None and re.search(r"\bAccumulate\([^;]*?\bprobe:\s*false\b", rows[1]) is not None)
+
+    import xml.etree.ElementTree as ET
+    helper = tmp / "value-index-t311"
+    helper.mkdir()
+    artifacts = tmp / "value-index-t311-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "ValueIndexT311.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+using System.Text.RegularExpressions;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var F = new List<string>();
+void T(bool ok, string label) { if (!ok) F.Add(label); }
+MethodInfo? Find(string label, Type type, string name, params Type[] signature)
+{
+    var method = type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+        null, signature, null);
+    T(method != null, $"{label}: {name} missing");
+    return method;
+}
+
+void Check(string label, Action check)
+{
+    try { check(); }
+    catch (Exception ex)
+    {
+        var error = ex is TargetInvocationException { InnerException: { } inner } ? inner : ex;
+        F.Add($"{label}: {error.GetType().Name}: {error.Message}");
+    }
+}
+
+var table = new TableMeta { Name = "T" };
+table.Columns.AddRange(new[]
+{
+    new ColumnMeta { Table = table, Name = "A", DataType = 2 },
+    new ColumnMeta { Table = table, Name = "B", DataType = 6 },
+    new ColumnMeta { Table = table, Name = "C", DataType = 9 },
+    new ColumnMeta { Table = table, Name = "D", DataType = 17 },
+});
+
+var statsNeed = typeof(ColumnStats).Assembly.GetType("PbzEngine.StatsNeed");
+T(statsNeed?.IsEnum == true, "E08-11: StatsNeed enum missing");
+if (statsNeed is { IsEnum: true })
+{
+    var buildStats = Find("E08-11", typeof(ColumnStats), "BuildStatsQuery",
+        typeof(TableMeta), typeof(List<ColumnMeta>), statsNeed);
+    if (buildStats != null)
+    {
+        foreach (var (flags, expectedAliases, expectedDistinct) in new[]
+        {
+            ("Full", 11, 3),
+            ("DistinctTextOnly, Blanks", 5, 1),
+            ("DistinctTextOnly", 2, 1),
+            ("Distinct, DistinctTextOnly", 4, 3),
+        })
+        {
+            string label = $"E08-11: {flags}";
+            Check(label, () =>
+            {
+                var need = Enum.Parse(statsNeed, flags);
+                var (query, aliases) = ((string, List<string>))buildStats.Invoke(
+                    null, new object[] { table, table.Columns, need })!;
+                T(aliases.Count == expectedAliases, $"{label} alias count");
+                T(Regex.Matches(query, @"\bDISTINCTCOUNTNOBLANK\s*\(").Count == expectedDistinct,
+                    $"{label} distinct count");
+                if (flags == "DistinctTextOnly")
+                    T(!query.Contains("CALCULATE"), $"{label} has no CALCULATE");
+                if (flags == "DistinctTextOnly, Blanks")
+                    T(!query.Contains("YEAR(") && !query.Contains("MIN("), $"{label} has no YEAR or MIN");
+                if (flags == "Distinct, DistinctTextOnly")
+                    T(aliases.SequenceEqual(new[] { "r", "d0", "d1", "d2" }), $"{label} aliases");
+            });
+        }
+    }
+}
+
+var readBounded = Find("E08-12", typeof(PolicyFile), "TryReadBounded",
+    typeof(TextReader), typeof(int), typeof(string).MakeByRefType());
+if (readBounded != null)
+{
+    foreach (var (size, limit, maxRead, expected) in new[]
+    {
+        (10, 10, int.MaxValue, true),
+        (11, 10, int.MaxValue, false),
+        (2_000_000, 1_000_000, int.MaxValue, false),
+        (10, 10, 3, true),
+    })
+    {
+        string label = $"E08-12: size {size}, limit {limit}, max read {maxRead}";
+        Check(label, () =>
+        {
+            using var reader = new CountingReader(size, maxRead);
+            object?[] readArgs = { reader, limit, null };
+            bool accepted = (bool)readBounded.Invoke(null, readArgs)!;
+            T(accepted == expected, $"{label} acceptance");
+            T(reader.Consumed == Math.Min(size, limit + 1), $"{label} consumed count");
+            if (expected) T((string?)readArgs[2] == new string('a', size), $"{label} text");
+        });
+    }
+}
+
+var collectWords = Find("E08-13", typeof(ValueIndex), "CollectWords",
+    typeof(IEnumerable<string>), typeof(int), typeof(Func<string, string>), typeof(bool));
+if (collectWords != null)
+{
+    foreach (var (words, cap, collide, sourceTruncated, expectedWords, expectedCapped) in new[]
+    {
+        ("Alice Bob Alice Bob", 10, false, false, new[] { "Alice", "Bob" }, false),
+        ("Alice Bob Alice", 2, false, false, new[] { "Alice", "Bob" }, false),
+        ("Alice Bob Carol", 2, false, false, new[] { "Alice", "Bob" }, true),
+        ("Alice Bob Carol", 1, true, false, new[] { "x" }, false),
+        ("Alice Bob", 10, false, true, new[] { "Alice", "Bob" }, true),
+    })
+    {
+        string label = $"E08-13: {words}, cap {cap}, collide {collide}, source truncated {sourceTruncated}";
+        Check(label, () =>
+        {
+            int calls = 0;
+            Func<string, string> hmac = word => { calls++; return collide ? "x" : word; };
+            var (hmacs, capped) = ((List<string>, bool))collectWords.Invoke(
+                null, new object[] { words.Split(' '), cap, hmac, sourceTruncated })!;
+            T(hmacs.ToHashSet(StringComparer.Ordinal).SetEquals(expectedWords), $"{label} word set");
+            T(capped == expectedCapped, $"{label} capped flag");
+            if (cap == 10 && !sourceTruncated) T(calls == 2, $"{label} HMAC call count");
+        });
+    }
+}
+
+var distinctQuery = Find("E08-14", typeof(ValueIndex), "DistinctQuery",
+    typeof(ColumnMeta), typeof(int), typeof(bool));
+if (distinctQuery != null)
+{
+    foreach (bool bind in new[] { false, true })
+    {
+        string label = $"E08-14: DistinctQuery bind {bind}";
+        Check(label, () =>
+        {
+            string query = (string)distinctQuery.Invoke(null, new object[] { table.Columns[0], 50, bind })!;
+            T(bind ? query.Contains("TOPN(50") : !query.Contains("TOPN"), label);
+        });
+    }
+}
+
+var distinctSelect = Find("E08-14", typeof(ValueIndex), "DistinctSelect",
+    typeof(Func<bool, int, List<string>>), typeof(int), typeof(bool));
+if (distinctSelect != null)
+{
+    foreach (var (bind, stale, expectedCount, expectedTruncated, expectedCalls) in new[]
+    {
+        (false, false, 10, false, new[] { (false, 51) }),
+        (true, false, 50, true, new[] { (true, 50) }),
+        (false, true, 50, true, new[] { (false, 51), (true, 50) }),
+    })
+    {
+        string label = $"E08-14: DistinctSelect bind {bind}, stale {stale}";
+        Check(label, () =>
+        {
+            List<string> Values(int count) =>
+                Enumerable.Range(0, count).Reverse().Select(i => $"value-{i:D2}").ToList();
+            var calls = new List<(bool, int)>();
+            Func<bool, int, List<string>> fetch = (bounded, limit) =>
+            {
+                calls.Add((bounded, limit));
+                if (bounded) return Values(50);
+                if (stale) return Values(51).Select(value => "stale-" + value).ToList();
+                return Values(10);
+            };
+            var result = (ValueTuple<List<string>, bool>)distinctSelect.Invoke(null, new object[] { fetch, 50, bind })!;
+            T(calls.SequenceEqual(expectedCalls), $"{label} fetch calls");
+            T(result.Item1.SequenceEqual(Values(expectedCount).OrderBy(value => value, StringComparer.Ordinal)),
+                $"{label} sorted values");
+            T(result.Item2 == expectedTruncated, $"{label} truncated");
+        });
+    }
+}
+
+Assert(F.Count == 0, "value index t311 failures: " + string.Join("; ", F));
+Console.WriteLine("value index t311 acceptance passed");
+
+sealed class CountingReader(int length, int maxRead) : TextReader
+{
+    public int Consumed { get; private set; }
+
+    public override int Read() => Consumed < length ? ReadChar() : -1;
+
+    int ReadChar()
+    {
+        Consumed++;
+        return 'a';
+    }
+
+    public override int Read(char[] buffer, int index, int count) => Read(buffer.AsSpan(index, count));
+
+    public override int Read(Span<char> buffer)
+    {
+        int count = Math.Min(Math.Min(buffer.Length, maxRead), length - Consumed);
+        buffer[..count].Fill('a');
+        Consumed += count;
+        return count;
+    }
+}
+''', "utf-8")
+    label = "offline value index t311"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "ValueIndexT311.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"value index t311 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"value index t311 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"value index t311 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_engine_minor_t245_split2(tmp: Path) -> None:
     """Offline .NET acceptance and source pins for engine minor fixes, split 2."""
     engine = S / "engine"
@@ -4238,7 +4495,7 @@ return 0;
     # converts, and normalizes conversion overflow; PolicyFile fails closed on an invalid snapshot.
     valueindex_src = (S / "engine" / "ValueIndex.cs").read_text("utf-8")
     compute_body = _cs_body(valueindex_src,
-                            "public static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(")
+                            "internal static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(")
     _convert = re.search(r"GetValueOrDefault|\bL\(", compute_body)
     _convert_at = _convert.start() if _convert else len(compute_body)
     _presence = re.search(r"\bContainsKey\(|\bTryGetValue\(", compute_body)
@@ -5703,6 +5960,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_numeric_precision(tmp)
     test_engine_minor_t245(tmp)
     test_engine_minor_t245_split2(tmp)
+    test_value_index_t311(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
