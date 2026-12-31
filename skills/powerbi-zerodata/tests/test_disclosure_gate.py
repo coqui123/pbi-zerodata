@@ -3764,6 +3764,29 @@ class E06_8E13_3CleanupTests(unittest.TestCase):
                     self.assertGreaterEqual(len(re.findall(r"\(\)\s*=>", cleanup)), 3)
 
 
+class T303R0107Tests(unittest.TestCase):
+    def test_identity_hashes_incrementally(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        spec = _ilu.spec_from_file_location("run_offline_t303", os.path.join(os.path.dirname(__file__), "run_offline.py"))
+        ro = _ilu.module_from_spec(spec); spec.loader.exec_module(ro)
+        with tempfile.TemporaryDirectory() as td:
+            skill = _P(td); (skill / "engine" / "bin").mkdir(parents=True)
+            big = b"x" * 200000
+            (skill / "engine" / "A.cs").write_bytes(big)
+            (skill / "engine" / "bin" / "pbz-engine.exe").write_bytes(big)
+            calls = []
+            real = _P.read_bytes
+            def counting(self):
+                calls.append(str(self)); return real(self)
+            with patch.object(ro, "SKILL", skill), patch.object(_P, "read_bytes", counting), \
+                 patch.object(ro.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="v")):
+                ident = ro.identity()
+            h = hashlib.sha256(); h.update(b"engine/A.cs"); h.update(big)
+            self.assertEqual(ident["source"], h.hexdigest())
+            self.assertEqual([c for c in calls if c.endswith((".cs", ".exe"))], [],
+                             "R01-7: identity must stream hashed files, not read_bytes them")
+
 if __name__ == "__main__":
     unittest.main()
 
