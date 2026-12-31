@@ -1019,26 +1019,35 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
             result = (1, "", f"Stop-Process -Id {int(pid)} raised: {exc}")
         if result[0] != 0 and status[0] == 0:
             status = result
-    if status[0] == 0:
-        matched_ids = set(engine_ids + desktop_ids)
-        deadline = time.monotonic() + 3
-        while (remaining := deadline - time.monotonic()) > 0:
-            try:
-                rc, stdout, _ = ps(list_processes, timeout=remaining)
-                if rc != 0:
-                    break
-                records = json.loads(stdout or "[]")
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+    if status[0] != 0:
+        time.sleep(3)  # unconfirmed stop keeps the original fixed wait
+        return status
+    matched_ids = {int(pid) for pid in engine_ids + desktop_ids}
+    deadline = time.monotonic() + 3
+    confirmed = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            rc, stdout, _ = ps(list_processes, timeout=remaining)
+            if rc != 0:
                 break
-            if isinstance(records, dict):
-                records = [records]
-            if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
-                break
-            if not any(r.get("ProcessId") in matched_ids for r in records):
-                break
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(0.1, remaining))
+            records = json.loads(stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            break
+        if isinstance(records, dict):
+            records = [records]
+        if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+            break
+        if not any(isinstance(r.get("ProcessId"), int) and r["ProcessId"] in matched_ids
+                   for r in records):
+            confirmed = True
+            break
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.1, remaining))
+    if not confirmed:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)  # unconfirmed exit keeps the original wait
     return status
 
 
