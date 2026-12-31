@@ -65,6 +65,47 @@ class RenameBindingsTests(unittest.TestCase):
                 self.assertEqual(result["used_by_visuals"], [visual])
                 count.assert_called_once()
 
+    def test_extension_entities_reads_per_rename(self):
+        for kind, old, new in (("measure", "Keep", "Keep2"), ("column", "Amount", "Value"),
+                               ("table", "Sales", "Sales2")):
+            with self.subTest(kind=kind):
+                ws, project, _ = self._column_project()
+                before = _bytes(ws.mirror)
+                with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+                    result = rename.rename(ws, project, kind, old, new, table="Sales")
+                if kind == "measure":
+                    file = "Mini.SemanticModel/definition/tables/Sales.tmdl"
+                    self.assertEqual(result["files"], [file])
+                    key = os.path.normpath(file)
+                    before[key] = before[key].replace(b"measure Keep =", b"measure Keep2 =")
+                    self.assertEqual(_bytes(ws.mirror), before)
+                self.assertEqual(count.call_count, 1)
+
+    def test_extension_entities_early_refusal(self):
+        ws, project, _ = self._column_project()
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"), "{")
+        with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+            self._assert_refused(ws, "NAME_TAKEN",
+                                 lambda: rename.rename(ws, project, "measure", "Keep", "Elsewhere"))
+        count.assert_not_called()
+
+    def test_extension_entities_populated(self):
+        ws, project, _ = self._column_project()
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"),
+               json.dumps({"entities": [{"name": "Sales", "measures": [{"name": "Local", "expression": "1"}]}]}))
+        with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+            result = rename.rename(ws, project, "measure", "Keep", "Keep2")
+        self.assertEqual(result["to"], "Keep2")
+        self.assertEqual(count.call_count, 1)
+
+    def test_extension_entities_fresh_between_operations(self):
+        ws, project, _ = self._column_project()
+        rename.rename(ws, project, "measure", "Keep", "Keep2")
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"),
+               json.dumps({"entities": [{"name": "Other", "measures": [{"name": "Local", "expression": "1"}]}]}))
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "measure", "Keep2", "Local"))
+
     def _assert_refused(self, ws, code, action):
         """Full refusal contract: `action()` raises `code`, commits nothing, and leaves the mirror byte-identical."""
         before = _bytes(ws.mirror)
