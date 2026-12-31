@@ -27973,7 +27973,7 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
 
         def prints_both(step):
             lines = step.get('run', '').splitlines()
-            return all(any(e in line and 'Write-Host' in line for line in lines) for e in expressions)
+            return all(any(e in line and line.strip().startswith('echo ') for line in lines) for e in expressions)
 
         reporters = [s for s in steps[:min(equivalence)]
                      if s.get('if') == 'always()' and prints_both(s)]
@@ -27985,20 +27985,15 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                          'reject step')
         self.assertEqual(step.get('if'), 'always()')
         run = step.get('run', '')
-        mode = re.search(r"'\$\{\{ inputs\.mode \}\}' -eq '(serial|sharded)'", run)
-        self.assertIsNotNone(mode, run)
-        split = run.find('} else', mode.end())
-        self.assertGreater(split, mode.end(), run)
-        jobs = {'serial': 'reference', 'sharded': 'shard'}
-        first = mode.group(1)
-        second = 'sharded' if first == 'serial' else 'serial'
-        for branch_mode, branch in ((first, run[mode.end():split]), (second, run[split:])):
-            job = jobs[branch_mode]
-            other = jobs[second if branch_mode == first else first]
+        run = run.removeprefix('|\n')
+        mode = 'if [ "${{ inputs.mode }}" = "serial" ]; then'
+        self.assertTrue(run.startswith(mode + '\n'), run)
+        serial, separator, sharded = run[len(mode):].partition('\nelif ')
+        self.assertTrue(separator, run)
+        for job, other, branch in (('reference', 'shard', serial), ('shard', 'reference', sharded)):
             expression = '${{ needs.%s.result }}' % job
-            self.assertIn(f"'{expression}' -ne 'success'", branch, run)
-            messages = [m.group(2) for m in re.finditer(r"""throw\s+(['"])([^\n]*?)\1""", branch)]
-            self.assertTrue(any(expression in message for message in messages), messages)
+            self.assertIn(f'[ "{expression}" != "success" ]; then', branch, run)
+            self.assertRegex(branch, rf'(?m)^ *echo "{job} job result: {re.escape(expression)}" >&2\n *exit 1$')
             self.assertNotIn(f'needs.{other}.result', branch, run)
 
     def test_shadow_prerequisites_do_not_continue_on_error(self):
@@ -28143,11 +28138,278 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         # W02-4: every step in all three jobs is named, so the hosted log
         # identifies each phase without reading the workflow.
         jobs = self._shadow_jobs()
-        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate'})
+        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate', 'build-engine'})
         unnamed = [(job, index, step) for job, steps in jobs.items()
                    for index, step in enumerate(steps)
                    if not step.get('name', '').strip()]
         self.assertEqual(unnamed, [], f'unnamed steps: {unnamed!r}')
+
+    def test_w02_8_aggregate_runs_on_linux_without_pwsh(self):
+        # W02-8: aggregate uses Linux and explicit Bash for the result steps.
+        lines = self._shadow_text().splitlines()
+        job_lines = lines[lines.index('jobs:') + 1:]
+        blocks = _workflow_blocks(job_lines, r'^(?:\S|  \S)')
+        block = next(body for header, body in blocks if header.rstrip() == '  aggregate:')
+        properties = dict(line[4:].split(':', 1) for line in block
+                          if re.match(r'^    [\w-]+:', line))
+        self.assertEqual(properties.get('runs-on', '').strip(), 'ubuntu-latest')
+        self.assertNotIn('defaults', properties)
+        for token in ('pwsh', 'Write-Host', 'throw', 'defaults:'):
+            self.assertNotIn(token, '\n'.join(block))
+
+        steps = self._shadow_jobs()['aggregate']
+        for name in ('Report upstream job results', 'Reject unsuccessful or cancelled jobs'):
+            with self.subTest(step=name):
+                step = self._one(steps, lambda s: s.get('name') == name, name)
+                self.assertEqual(step.get('shell'), 'bash')
+
+    def test_w02_8_aggregate_bash_report_reject_harness(self):
+        # W02-8: run the workflow bodies with each upstream result.
+        import shutil
+
+        if os.name == 'nt':
+            self.skipTest('bash harness executes on POSIX hosted check')
+        self.assertIsNotNone(shutil.which('bash'), 'bash is required on POSIX')
+
+        steps = self._shadow_jobs()['aggregate']
+        report_name = 'Report upstream job results'
+        reject_name = 'Reject unsuccessful or cancelled jobs'
+        report = self._one(steps, lambda s: s.get('name') == report_name, report_name)['run']
+        reject = self._one(steps, lambda s: s.get('name') == reject_name, reject_name)['run']
+        cases = (
+            ('serial', 'success', 'skipped', 0, None),
+            ('serial', 'failure', 'skipped', 1, 'reference'),
+            ('serial', 'cancelled', 'skipped', 1, 'reference'),
+            ('serial', 'skipped', 'skipped', 1, 'reference'),
+            ('sharded', 'skipped', 'success', 0, None),
+            ('sharded', 'skipped', 'failure', 1, 'shard'),
+            ('sharded', 'skipped', 'cancelled', 1, 'shard'),
+            ('sharded', 'skipped', 'skipped', 1, 'shard'),
+        )
+        for mode, reference, shard, expect_rc, expect_name in cases:
+            with self.subTest(mode=mode, reference=reference, shard=shard):
+                report_body, reject_body = (
+                    re.sub(r'^\|[+-]?\n', '', body)
+                        .replace('${{ inputs.mode }}', mode)
+                        .replace('${{ needs.reference.result }}', reference)
+                        .replace('${{ needs.shard.result }}', shard)
+                    for body in (report, reject)
+                )
+                reported = subprocess.run(['bash', '-c', report_body], capture_output=True, text=True)
+                self.assertEqual(reported.returncode, 0, reported.stderr)
+                self.assertEqual(reported.stdout.splitlines(), [
+                    f'reference job result: {reference}',
+                    f'shard job result: {shard}',
+                ])
+                rejected = subprocess.run(['bash', '-c', reject_body], capture_output=True, text=True)
+                output = rejected.stdout + rejected.stderr
+                self.assertEqual(rejected.returncode, expect_rc, output)
+                if expect_name:
+                    result = {'reference': reference, 'shard': shard}[expect_name]
+                    self.assertIn(f'{expect_name} job result: {result}', output)
+
+    def test_w02_10_checkout_depth_conditional_on_controls(self):
+        # Empty controls -> 1; nonempty controls -> 0.
+        shadow = self._shadow_text()
+        jobs = self._shadow_steps(shadow)
+        for job in ('reference', 'shard', 'aggregate'):
+            with self.subTest(job=job):
+                checkout = self._one(
+                    jobs[job], lambda s: s.get('uses', '').startswith('actions/checkout@'),
+                    'actions/checkout step',
+                )
+                depths = [line for line in checkout.get('with', '').splitlines()
+                          if line.startswith('fetch-depth:')]
+                self.assertEqual(depths, ["fetch-depth: ${{ inputs.controls == '' && 1 || 0 }}"])
+        self.assertNotRegex(shadow, r'(?m)^[ \t]*fetch-depth:[ \t]*0[ \t]*\r?$')
+
+    def test_w02_10_checked_in_controls_have_no_historical_revision(self):
+        path = Path(__file__).with_name('ci_controls.json')
+        for record in json.loads(path.read_text(encoding='utf-8')):
+            with self.subTest(control=record['id']):
+                self.assertNotIn('revision', record)
+                self.assertNotIn('script', record)
+
+    def test_w02_10_historical_control_requires_full_history(self):
+        import shutil
+        import ci_manifest
+
+        self.assertIsNotNone(shutil.which('git'), 'git is required for the history fixture')
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, _fixture_git_env(), clear=True):
+            root = Path(tmp) / 'full'
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Fixture')
+            git('config', 'user.email', 'fixture@example.test')
+            script = 'tests/fake_suite.py'
+            (root / 'tests').mkdir()
+            historical_content = b'raise SystemExit(7)\n'
+            (root / script).write_bytes(historical_content)
+            git('add', script)
+            git('commit', '-qm', 'historical fixture')
+            revision = git('rev-parse', 'HEAD')
+            (root / script).write_bytes(b'raise SystemExit(0)\n')
+            git('commit', '-qam', 'current fixture')
+
+            entries = [dict(id='fake-suite', argv=[script])]
+            record = dict(id='fake-suite', purpose='historical', revision=revision,
+                          script=script, sha256=hashlib.sha256(historical_content).hexdigest(),
+                          exit_code=7, reason='historical fixture failure')
+            controls_path = Path(tmp) / 'controls.json'
+            controls_path.write_text(json.dumps([record]), encoding='utf-8')
+
+            shallow = Path(tmp) / 'shallow'
+            git('clone', '-q', '--depth', '1', root.as_uri(), str(shallow))
+            for check_scripts in (True, False):
+                with self.subTest(check_scripts=check_scripts):
+                    with patch.object(ci_manifest, 'ROOT', root):
+                        resolved, _ = ci_manifest.controls(entries, controls_path,
+                                                           check_scripts=check_scripts)
+                        self.assertEqual(resolved[0]['source']['revision'], revision)
+                    with patch.object(ci_manifest, 'ROOT', shallow):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            ci_manifest.controls(entries, controls_path, check_scripts=check_scripts)
+
+
+    def _w02_11_job_block(self, name):
+        lines = self._shadow_text().splitlines()
+        blocks = _workflow_blocks(lines[lines.index('jobs:') + 1:], r'^(?:\S|  \S)')
+        return '\n'.join(next(body for header, body in blocks if header.rstrip() == f'  {name}:'))
+
+    def test_w02_11_build_engine_job_structure(self):
+        jobs = self._shadow_jobs()
+        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate', 'build-engine'})
+        job = self._w02_11_job_block('build-engine')
+        self.assertRegex(job, r'(?m)^    runs-on: windows-latest$')
+        self.assertRegex(job, r'(?m)^    timeout-minutes: 15$')
+        self.assertRegex(job, r"(?m)^    if: .*inputs\.mode == 'sharded'")
+        self.assertRegex(job, r'(?m)^    if: .*!\s*inputs\.cold_cache\b')
+        self.assertRegex(job, r'(?m)^    defaults:\n      run:\n        shell: pwsh\n'
+                              r'        working-directory: skills/powerbi-zerodata$')
+        self.assertNotRegex(job, r'actions/setup-python@|\bpip\b')
+        steps = jobs['build-engine']
+        checkout = self._one(steps, lambda s: s.get('uses', '').startswith('actions/checkout@'),
+                             'engine checkout')
+        self.assertIn('fetch-depth: 1', checkout.get('with', '').splitlines())
+        dotnet = self._one(steps, lambda s: s.get('uses', '').startswith('actions/setup-dotnet@'),
+                           'engine .NET setup')
+        self.assertRegex(dotnet.get('with', ''), r"""(?m)^dotnet-version: ['"]?10\.0\.x['"]?$""")
+        publish = self._one(steps, lambda s: 'dotnet publish' in s.get('run', ''), 'engine publish')
+        self.assertEqual(publish['run'].removeprefix('|\n'),
+                         'dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 '
+                         '--self-contained false -o engine/bin')
+        manifest = self._one(steps, lambda s: 'pbz-engine-manifest.json' in s.get('run', ''),
+                             'write engine manifest')
+        self.assertEqual(manifest.get('shell', 'pwsh'), 'pwsh')
+        script = manifest['run'] + '\n' + manifest.get('env', '')
+        for token in ('engine/bin', 'engine/pbz-engine-manifest.json', 'github.sha',
+                      'Get-ChildItem', 'Sort-Object', 'Get-FileHash', 'SHA256',
+                      'bytes', 'ConvertTo-Json'):
+            self.assertIn(token.lower(), script.lower())
+        self.assertRegex(manifest['run'], r'(?i)\b(?:Set-Content|Out-File|WriteAllText)\b')
+        upload = self._one(steps, lambda s: s.get('uses') == 'actions/upload-artifact@v4',
+                           'upload engine artifact')
+        options = upload.get('with', '').splitlines()
+        for option in ('name: engine-win-x64', 'if-no-files-found: error', 'retention-days: 1'):
+            self.assertIn(option, options)
+        self.assertIn('path: |', options)
+        path_index = options.index('path: |')
+        self.assertCountEqual(options[path_index + 1:path_index + 4], [
+            'skills/powerbi-zerodata/engine/bin',
+            'skills/powerbi-zerodata/engine/pbz-engine-manifest.json',
+            'skills/powerbi-zerodata/engine/obj/project.assets.json',
+        ])
+        self.assertLess(steps.index(publish), steps.index(manifest))
+        self.assertLess(steps.index(manifest), steps.index(upload))
+
+    def test_w02_11_shard_consumes_immutable_engine_artifact(self):
+        job = self._w02_11_job_block('shard')
+        self.assertRegex(job, r'(?m)^    needs: (?:build-engine|\[build-engine\])$'
+                              r'|^    needs:\n      - build-engine$')
+        condition = ("${{ !cancelled() && inputs.mode == 'sharded' && "
+                     "(inputs.cold_cache || needs.build-engine.result == 'success') }}")
+        self.assertIn(f'    if: {condition}', job.splitlines())
+
+        steps = self._shadow_jobs()['shard']
+        publish = self._one(steps, lambda s: 'dotnet publish' in s.get('run', ''), 'shard publish')
+        self.assertEqual(publish.get('if'), 'inputs.cold_cache')
+        download = self._one(steps, lambda s: s.get('uses') == 'actions/download-artifact@v4',
+                             'download engine artifact')
+        warm_gate = '${{ !inputs.cold_cache }}'
+        self.assertEqual(download.get('if'), warm_gate)
+        options = download.get('with', '').splitlines()
+        self.assertIn('name: engine-win-x64', options)
+        self.assertIn('path: skills/powerbi-zerodata/engine', options)
+
+        verify = self._one(steps, lambda s: 'pbz-engine-manifest.json' in s.get('run', ''),
+                           'verify engine manifest')
+        self.assertEqual(verify.get('if'), warm_gate)
+        self.assertEqual(verify.get('shell'), 'pwsh')
+        run = verify['run']
+        for token in ('Test-Path', 'ConvertFrom-Json', 'Get-FileHash', 'SHA256', 'Get-ChildItem',
+                      'pbz-engine.exe', 'pbz-engine.dll', 'pbz-engine.runtimeconfig.json',
+                      'pbz-engine.deps.json'):
+            self.assertIn(token.lower(), run.lower())
+        self.assertIn('github.sha', run + '\n' + verify.get('env', ''))
+        self.assertRegex(run, r'(?im)^if\s*\(.*Test-Path')
+        self.assertRegex(run, r'(?im)^if\s*\(.*(?:sha|commit).*(?:-ne|-cne)')
+        self.assertRegex(run, r'(?im)^if\s*\(.*hash.*(?:-ne|-cne)')
+        self.assertRegex(run, r'(?i)Compare-Object|\.Count\s+-ne|unexpected|extra')
+        self.assertRegex(run, r'(?im)^throw\b')
+        self.assertLess(steps.index(download), steps.index(verify))
+        self.assertLess(steps.index(verify), steps.index(self._executor(steps)))
+
+        dotnet = self._one(steps, lambda s: s.get('uses', '').startswith('actions/setup-dotnet@'),
+                           'shard .NET setup')
+        self.assertNotIn('if', dotnet)
+
+    def test_w02_11_aggregate_excludes_engine_artifact(self):
+        shadow = self._shadow_text()
+        steps = self._shadow_steps(shadow)['aggregate']
+        download = self._one(steps, lambda s: s.get('uses') == 'actions/download-artifact@v4',
+                             'download evidence')
+        options = download.get('with', '').splitlines()
+        self.assertIn("pattern: '{reference,shard-*}'", options)
+        self.assertIn('path: evidence', options)
+        listing = self._one(steps, lambda s: s.get('name') == 'List evidence', 'list evidence')
+        self.assertEqual(listing.get('if'), 'always()')
+        self.assertEqual(listing.get('shell'), 'bash')
+        self.assertRegex(listing.get('run', ''), r'(?m)^find evidence(?:\s|$)')
+        report = self._one(steps, lambda s: s.get('name') == 'Report upstream job results',
+                           'report upstream results')
+        self.assertLess(steps.index(download), steps.index(listing))
+        self.assertLess(steps.index(listing), steps.index(report))
+        header = shadow.split('\nname:', 1)[0].lower()
+        self.assertIn('immutable same-run artifact', header)
+        self.assertIn('private copy', header)
+
+    def test_w02_11_publish_execution_counts(self):
+        jobs = self._shadow_jobs()
+        self.assertIn('build-engine', jobs.keys())
+        counts = {}
+        for job, steps in jobs.items():
+            commands = [step for step in steps for line in step.get('run', '').splitlines()
+                        if re.match(r'^dotnet\s+publish\b', line)]
+            counts[job] = len(commands)
+            for step in commands:
+                if job == 'shard':
+                    self.assertEqual(step.get('if'), 'inputs.cold_cache')
+                else:
+                    self.assertNotIn('if', step, job)
+        self.assertEqual(counts, {'reference': 1, 'shard': 1, 'aggregate': 0, 'build-engine': 1})
+
+        matrix = re.search(r'(?m)^        shard: \[([^\]]+)\]$',
+                           self._w02_11_job_block('shard'))
+        self.assertIsNotNone(matrix, 'expected an inline shard matrix')
+        shard_count = len(matrix[1].split(','))
+        self.assertEqual(counts['build-engine'], 1, 'warm sharded publishes')
+        self.assertEqual(shard_count * counts['shard'], 2, 'cold sharded publishes')
+        self.assertEqual(counts['reference'], 1, 'serial publishes')
 
 
 _POSIX_WITNESS_DRIVER = r'''

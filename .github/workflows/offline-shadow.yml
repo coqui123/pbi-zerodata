@@ -1,4 +1,6 @@
-# Dispatch-only shadow: isolated checkouts, no shared mutable engine payload.
+# Dispatch-only shadow with isolated checkouts. Warm sharded runs share the engine
+# only as an immutable same-run artifact, with a private copy per shard.
+# Cold shards and serial runs build independently.
 name: offline-shadow
 on:
   workflow_dispatch:
@@ -41,7 +43,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.controls == '' && 1 || 0 }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -69,8 +71,53 @@ jobs:
           name: reference
           path: skills/powerbi-zerodata/ci-results/*.json
           if-no-files-found: error
+  build-engine:
+    if: inputs.mode == 'sharded' && !inputs.cold_cache
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: skills/powerbi-zerodata
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the engine
+        run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
+      - name: Write engine manifest
+        env:
+          ENGINE_SHA: ${{ github.sha }}
+        run: |
+          $bin = (Get-Item -LiteralPath engine/bin).FullName
+          $files = @(Get-ChildItem -LiteralPath $bin -Recurse -File -Force |
+            Sort-Object FullName | ForEach-Object {
+              @{
+                path = [IO.Path]::GetRelativePath($bin, $_.FullName).Replace('\', '/')
+                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+                bytes = $_.Length
+              }
+            })
+          @{ sha = $env:ENGINE_SHA; files = $files } | ConvertTo-Json -Depth 4 |
+            Set-Content -LiteralPath engine/pbz-engine-manifest.json -Encoding utf8
+      - name: Upload engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-win-x64
+          path: |
+            skills/powerbi-zerodata/engine/bin
+            skills/powerbi-zerodata/engine/pbz-engine-manifest.json
+            skills/powerbi-zerodata/engine/obj/project.assets.json
+          if-no-files-found: error
+          retention-days: 1
   shard:
-    if: inputs.mode == 'sharded'
+    needs: build-engine
+    if: ${{ !cancelled() && inputs.mode == 'sharded' && (inputs.cold_cache || needs.build-engine.result == 'success') }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -85,7 +132,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.controls == '' && 1 || 0 }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -102,7 +149,53 @@ jobs:
       - name: Python dependencies
         run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
       - name: Build the engine
+        if: inputs.cold_cache
         run: dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin
+      - name: Download engine
+        if: ${{ !inputs.cold_cache }}
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-win-x64
+          path: skills/powerbi-zerodata/engine
+      - name: Verify engine artifact
+        if: ${{ !inputs.cold_cache }}
+        shell: pwsh
+        env:
+          ENGINE_SHA: ${{ github.sha }}
+        run: |
+          $manifestPath = 'engine/pbz-engine-manifest.json'
+          if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+            throw "Missing $manifestPath"
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.sha -cne $env:ENGINE_SHA) {
+            throw "Commit SHA mismatch in $manifestPath"
+          }
+          foreach ($required in @('pbz-engine.exe', 'pbz-engine.dll', 'pbz-engine.runtimeconfig.json', 'pbz-engine.deps.json')) {
+            if (!(Test-Path -LiteralPath "engine/bin/$required" -PathType Leaf)) {
+              throw "Missing engine/bin/$required"
+            }
+          }
+          $bin = (Get-Item -LiteralPath engine/bin).FullName
+          $actual = @{}
+          foreach ($file in (Get-ChildItem -LiteralPath $bin -Recurse -File -Force)) {
+            $path = [IO.Path]::GetRelativePath($bin, $file.FullName).Replace('\', '/')
+            $actual[$path] = $file
+          }
+          foreach ($entry in $manifest.files) {
+            $file = $actual[$entry.path]
+            if ($null -eq $file) {
+              throw "Missing or duplicate engine file in $manifestPath at engine/bin/$($entry.path)"
+            }
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            if ($hash -cne $entry.sha256 -or $file.Length -ne $entry.bytes) {
+              throw "SHA256 or byte count mismatch for engine/bin/$($entry.path)"
+            }
+            $actual.Remove($entry.path)
+          }
+          if ($actual.Count -ne 0) {
+            throw "Unexpected files under engine/bin: $($actual.Keys -join ', ')"
+          }
       - name: Offline suites (shard)
         timeout-minutes: 25
         run: python tests/run_offline.py --shard ${{ matrix.shard }} --shards 2 --report ci-results/shard-${{ matrix.shard }}.json --output-root "${{ runner.temp }}"
@@ -116,13 +209,13 @@ jobs:
   aggregate:
     if: always()
     needs: [reference, shard]
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.controls == '' && 1 || 0 }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -130,13 +223,18 @@ jobs:
       - name: Download evidence
         uses: actions/download-artifact@v4
         with:
+          pattern: '{reference,shard-*}'
           path: evidence
+      - name: List evidence
+        if: always()
+        shell: bash
+        run: find evidence -maxdepth 1 -print
       - name: Report upstream job results
         if: always()
-        shell: pwsh
+        shell: bash
         run: |
-          Write-Host "reference job result: ${{ needs.reference.result }}"
-          Write-Host "shard job result: ${{ needs.shard.result }}"
+          echo "reference job result: ${{ needs.reference.result }}"
+          echo "shard job result: ${{ needs.shard.result }}"
       - name: Equivalence check (serial)
         if: inputs.mode == 'serial'
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --serial-only evidence
@@ -145,8 +243,14 @@ jobs:
         run: python skills/powerbi-zerodata/tests/ci_equivalence.py --shards-only evidence
       - name: Reject unsuccessful or cancelled jobs
         if: always()
-        shell: pwsh
+        shell: bash
         run: |
-          if ('${{ inputs.mode }}' -eq 'serial') {
-            if ('${{ needs.reference.result }}' -ne 'success') { throw 'reference job result: ${{ needs.reference.result }}' }
-          } elseif ('${{ needs.shard.result }}' -ne 'success') { throw 'shard job result: ${{ needs.shard.result }}' }
+          if [ "${{ inputs.mode }}" = "serial" ]; then
+            if [ "${{ needs.reference.result }}" != "success" ]; then
+              echo "reference job result: ${{ needs.reference.result }}" >&2
+              exit 1
+            fi
+          elif [ "${{ needs.shard.result }}" != "success" ]; then
+            echo "shard job result: ${{ needs.shard.result }}" >&2
+            exit 1
+          fi

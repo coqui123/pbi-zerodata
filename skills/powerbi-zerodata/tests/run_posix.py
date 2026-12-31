@@ -79,6 +79,7 @@ REQUIRED_IDS = (
     'test_bookmarks_atomic.BookmarkResolutionTests.test_find_case_variant_ids',
     'test_guard_false_positives.GuardLogEscapeTests.test_log_returns_on_fifo_without_reader',
     'test_guard_false_positives.GuardLogEscapeTests.test_log_returns_without_opening_fifo',
+    'test_ci_registration.OfflineShadowStepStructureTests.test_w02_8_aggregate_bash_report_reject_harness',
 )
 
 

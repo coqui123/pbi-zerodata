@@ -169,6 +169,13 @@ APPROVED_WINDOWS = {
              'FIFO creation unavailable'),
         ]
     ],
+    'ci_registration': [
+        'PBZ_SKIP ' + json.dumps({'test': test, 'reason': reason})
+        for test, reason in [
+            ('__main__.OfflineShadowStepStructureTests.test_w02_8_aggregate_bash_report_reject_harness',
+             'bash harness executes on POSIX hosted check'),
+        ]
+    ],
 }
 
 
