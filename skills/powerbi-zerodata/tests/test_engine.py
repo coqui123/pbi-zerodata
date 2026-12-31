@@ -6803,6 +6803,36 @@ class ProjectionTests(unittest.TestCase):
             self.assertIsInstance(caught.exception, common.PbzError)
             self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
 
+    def test_perf_identity_uses_project_pbip_path(self):
+        # A-perf-4: identity derives from project.pbip (the path desktop uses),
+        # not a reconstruction from ws.root and project.name.
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            project = common.Project(ws, "One")
+            project.pbip = os.path.join(root, "elsewhere", "Renamed.pbip")
+            with patch("pbz.perf.desktop.require_port", return_value=1), \
+                 patch("pbz.perf.checks.spend", return_value=True), \
+                 patch("pbz.perf.engine_call", return_value={"ok": True, "verb": "perf"}) as call:
+                perf.run(ws, project, "EVALUATE {1}")
+            expected = hashlib.sha256(os.path.normcase(os.path.abspath(project.pbip)).encode("utf-8")).hexdigest()
+            self.assertEqual(call.call_args.args[1]["project_identity"], expected)
+
+    def test_perf_missing_pbip_refuses_before_port_or_budget(self):
+        from types import SimpleNamespace
+
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            for project in (object(), SimpleNamespace(pbip=""), SimpleNamespace(pbip=None)):
+                with patch("pbz.perf.desktop.require_port") as require_port, \
+                     patch("pbz.perf.checks.spend") as spend:
+                    with self.assertRaises(common.PbzError) as caught:
+                        perf.run(ws, project, "EVALUATE {1}")
+                    self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                    require_port.assert_not_called()
+                    spend.assert_not_called()
+
     def test_probe_requires_verb(self):
         request = {"table": "Sales", "columns": ["Amount"], "disclosure": "shape"}
         response = {"ok": True, "table": "Sales", "columns": []}
