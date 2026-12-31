@@ -1749,7 +1749,8 @@ class T235ImagesTests(unittest.TestCase):
         with open(os.path.join(rr, item), "wb") as handle:
             handle.write(data)
         src = self._asset("same.png", data)
-        with patch.object(images.os.path, "getsize",
+        with patch.object(images, "LARGE_BYTES", 1024), \
+                patch.object(images.os.path, "getsize",
                           side_effect=lambda p, _r=os.path.getsize:
                           100 if os.path.abspath(p) == os.path.abspath(src) else _r(p)):
             out = images.add(ws, project, src)
