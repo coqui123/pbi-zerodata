@@ -1027,8 +1027,8 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
     confirmed = False
     while (remaining := deadline - time.monotonic()) > 0:
         try:
-            rc, stdout, _ = ps(list_processes, timeout=remaining)
-            if rc != 0:
+            rc, stdout, stderr = ps(list_processes, timeout=remaining)
+            if rc != 0 or stderr.strip():
                 break
             records = json.loads(stdout or "[]")
         except (OSError, ValueError, subprocess.TimeoutExpired):

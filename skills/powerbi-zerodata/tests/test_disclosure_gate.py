@@ -3844,6 +3844,17 @@ class T303T5416Tests(unittest.TestCase):
             self.assertEqual(status[0], 0, malformed)
             self.assertGreaterEqual(clock["slept"], 2.9,
                                     f"T54-16: malformed listing {malformed} must keep the wait")
+        responses = iter([(0, listing, ""), (0, "", ""), (0, "", "synthetic listing error")])
+        clock = {"t": 0.0, "slept": 0.0}
+        fake_time = SimpleNamespace(
+            monotonic=lambda: clock["t"],
+            sleep=lambda d: clock.update(t=clock["t"] + d, slept=clock["slept"] + d))
+        with patch.object(te, "ps", lambda cmd, **k: next(responses)), \
+             patch.object(te, "time", fake_time):
+            status = te.kill_instance(r"C:\synth-ws")
+        self.assertEqual(status[0], 0)
+        self.assertGreaterEqual(clock["slept"], 2.9,
+                                "T54-16: listing stderr must keep the wait")
 
 class T303ACli6Tests(unittest.TestCase):
     def test_admin_log_tail_bounded_and_validated(self):
