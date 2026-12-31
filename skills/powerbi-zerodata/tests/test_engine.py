@@ -2410,6 +2410,12 @@ static MethodInfo? Method(Type type, string name) =>
     type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
 
 T(Dax.Cap("abc", 2) == "ab", "control cap");
+T(Dax.Cap("abc", 0) == "", "E12-3: Cap zero limit");
+T(Dax.Cap("abc", -1) == "", "E12-3: Cap negative limit");
+T(Dax.Cap("a\u0001bc", 2) == "ab", "E12-3: Cap strips controls before truncation");
+T(Dax.Cap("abcdef") == "abcdef", "E12-3: Cap default limit");
+T(Dax.Cap("", 5) == "", "E12-3: Cap empty input");
+T(Dax.Cap("abcdef", 3) == "abc", "E12-3: Cap positive limit");
 
 var dmvQueryText = typeof(Dax).Assembly.GetType("PbzEngine.Connect")?.GetMethod(
     "DmvQueryText", BindingFlags.NonPublic | BindingFlags.Static, null,
