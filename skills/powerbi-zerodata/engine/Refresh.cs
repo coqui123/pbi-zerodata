@@ -23,7 +23,7 @@ public static class Refresh
     const int SourceCalculated = 2, SourceCalculationGroup = 7;
 
     /// <summary>
-    /// E13-1: two passes over the resolved tables. An unknown table wins over
+    /// E13-1: an unknown table wins over
     /// an unsupported one whatever the request order (UNKNOWN_OBJECT
     /// precedence is deliberate); only then is the unsupported check applied
     /// to the full set. A table with no partitions is unsupported.
@@ -33,11 +33,24 @@ public static class Refresh
     {
         foreach (var t in tables)
             if (!t.Exists) return RefreshTablesDecision.UnknownObject;
+        return FirstUnsupported(tables) != null
+            ? RefreshTablesDecision.Unsupported
+            : RefreshTablesDecision.Execute;
+    }
+
+    internal static (string Name, string Reason)? FirstUnsupported(
+        IReadOnlyList<(string Name, bool Exists, IReadOnlyList<int> PartitionSourceTypes)> tables)
+    {
         foreach (var t in tables)
-            if (t.PartitionSourceTypes.Count == 0
-                || t.PartitionSourceTypes.Any(p => p is not (SourceCalculated or SourceCalculationGroup)))
-                return RefreshTablesDecision.Unsupported;
-        return RefreshTablesDecision.Execute;
+            if (!t.Exists) return null;
+        foreach (var t in tables)
+        {
+            if (t.PartitionSourceTypes.Count == 0)
+                return (t.Name, "no_partitions");
+            if (t.PartitionSourceTypes.Any(p => p is not (SourceCalculated or SourceCalculationGroup)))
+                return (t.Name, "unsupported_source_type");
+        }
+        return null;
     }
 
     public static JsonObject Run(Req req, Ctx ctx)
@@ -59,16 +72,21 @@ public static class Refresh
                 // set, so a mixed unknown/unsupported list refuses the same
                 // way in either order.
                 var resolved = tables.Select(t => conn.Meta.FindTable(t)).ToList();
-                var decision = DecideRefreshTables(tables.Select((t, i) => (
+                var requested = tables.Select((t, i) => (
                     Name: t,
                     Exists: resolved[i] != null,
                     PartitionSourceTypes: (IReadOnlyList<int>)(
                         resolved[i]?.Partitions.Select(p => p.SourceType).ToList()
-                        ?? new List<int>()))).ToList());
+                        ?? new List<int>()))).ToList();
+                var decision = DecideRefreshTables(requested);
                 if (decision == RefreshTablesDecision.UnknownObject)
                     throw new EngineException(ErrorClass.UNKNOWN_OBJECT, "refresh table not found");
                 if (decision == RefreshTablesDecision.Unsupported)
+                {
+                    var (name, reason) = FirstUnsupported(requested)!.Value;
+                    ctx.LogText("refresh unsupported table=" + Dax.Cap(name, 128) + " reason=" + reason);
                     return Ctx.Ok("refresh", new JsonObject { ["status"] = "UNSUPPORTED" });
+                }
                 foreach (var tm in resolved)
                     if (!names.Contains(tm!.Name)) names.Add(tm.Name);
             }

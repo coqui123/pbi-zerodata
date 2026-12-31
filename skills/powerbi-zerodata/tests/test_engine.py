@@ -2382,6 +2382,398 @@ Console.WriteLine("numeric precision acceptance passed");
         _expect_sources_unchanged(f"numeric precision build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t245(tmp: Path) -> None:
+    """Offline .NET acceptance and source pins for engine minor fixes."""
+    # ADOMD cannot be faked offline. Scope the pin to Dispose because Reopen already uses finally.
+    connect = (S / "engine" / "Connect.cs").read_text("utf-8")
+    dispose = re.search(r"^    public void Dispose\(\)\n    \{\n(.*?)^    \}", connect, re.MULTILINE | re.DOTALL)
+    expect("E04-3: Dispose closes with disposal in finally",
+           dispose is not None and "try { c.Close(); } finally { c.Dispose(); }" in dispose[1])
+    expect("E04-3: Dispose has no sequential close and dispose",
+           dispose is not None and "{ c.Close(); c.Dispose(); }" not in dispose[1])
+
+    dmv_names = {
+        name
+        for source in (S / "engine").glob("*.cs")
+        for name in re.findall(r'\bDmv\s*\(\s*"([^"]*)"', source.read_text("utf-8"))
+    }
+    expect("E04-4: engine DMV literals match the allowlist",
+           dmv_names == {
+               "DBSCHEMA_CATALOGS", "TMSCHEMA_TABLES", "TMSCHEMA_COLUMNS", "TMSCHEMA_MEASURES",
+               "TMSCHEMA_PARTITIONS", "TMSCHEMA_HIERARCHIES", "TMSCHEMA_RELATIONSHIPS", "TMSCHEMA_MODEL",
+           }, sorted(dmv_names))
+
+    perf = (S / "engine" / "Perf.cs").read_text("utf-8")
+    run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                    perf, re.MULTILINE | re.DOTALL)
+    expect("E06-6: Perf.Run calls ValidateBaselineIdentity",
+           run is not None and "ValidateBaselineIdentity(" in run[1])
+    expect("E06-6: Perf.Run calls BaselineKey",
+           run is not None and "BaselineKey(" in run[1])
+
+    refresh = (S / "engine" / "Refresh.cs").read_text("utf-8")
+    unsupported = re.search(
+        r"^([ ]*)if \(decision == RefreshTablesDecision\.Unsupported\)\s*\{(.*?)^\1\}",
+        refresh, re.MULTILINE | re.DOTALL)
+    diagnostic = 'LogText("refresh unsupported table='
+    expect("E13-5: refresh logs unsupported table only inside the Unsupported branch",
+           unsupported is not None and diagnostic in unsupported[2] and refresh.count(diagnostic) == 1)
+
+    probe = (S / "engine" / "Probe.cs").read_text("utf-8")
+    probe_run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                          probe, re.MULTILINE | re.DOTALL)
+    expect("E17-3: Probe.Run calls ProbeColumn",
+           probe_run is not None and "ProbeColumn(" in probe_run[1])
+    expect("E17-3: Probe.Run passes row count to ProbeColumn",
+           probe_run is not None and "ctx.Strict, rows" in probe_run[1])
+
+    import xml.etree.ElementTree as ET
+    helper = tmp / "engine-minor-t245"
+    helper.mkdir()
+    artifacts = tmp / "engine-minor-t245-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "EngineMinorT245.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+using System.Text.Json.Nodes;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var F = new List<string>();
+void T(bool ok, string label) { if (!ok) F.Add(label); }
+static MethodInfo? Method(Type type, string name) =>
+    type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+
+var refreshSignature = new[] { typeof(IReadOnlyList<(string, bool, IReadOnlyList<int>)>) };
+var decideRefreshTables = typeof(Refresh).GetMethod(
+    "DecideRefreshTables", BindingFlags.NonPublic | BindingFlags.Static, null, refreshSignature, null);
+var firstUnsupported = typeof(Refresh).GetMethod(
+    "FirstUnsupported", BindingFlags.NonPublic | BindingFlags.Static, null, refreshSignature, null);
+T(decideRefreshTables != null, "E13-5 seam DecideRefreshTables missing");
+T(firstUnsupported != null, "E13-5 seam FirstUnsupported missing");
+
+var unknown = ("Missing", false, (IReadOnlyList<int>)Array.Empty<int>());
+var empty = ("Empty", true, (IReadOnlyList<int>)Array.Empty<int>());
+// Refresh supports source types 2 (calculated) and 7 (calculation group).
+var mixed = ("Mixed", true, (IReadOnlyList<int>)new[] { 2, 0 });
+var calculated = ("Calculated", true, (IReadOnlyList<int>)new[] { 2 });
+var calculationGroup = ("CalculationGroup", true, (IReadOnlyList<int>)new[] { 7 });
+(string Label, (string, bool, IReadOnlyList<int>)[] Tables, string Decision,
+    (string Name, string Reason)? Diagnostic)[] refreshCases =
+{
+    ("unknown before empty", new[] { unknown, empty }, "UnknownObject", null),
+    ("unknown after empty", new[] { empty, unknown }, "UnknownObject", null),
+    ("unknown before disallowed source", new[] { unknown, mixed }, "UnknownObject", null),
+    ("unknown after disallowed source", new[] { mixed, unknown }, "UnknownObject", null),
+    ("empty before disallowed source", new[] { calculated, empty, mixed },
+        "Unsupported", ("Empty", "no_partitions")),
+    ("disallowed source before empty", new[] { calculated, mixed, empty },
+        "Unsupported", ("Mixed", "unsupported_source_type")),
+    ("all supported", new[] { calculated, calculationGroup }, "Execute", null),
+};
+foreach (var (label, tables, expectedDecision, expectedDiagnostic) in refreshCases)
+{
+    var argsForRefresh = new object[] { tables };
+    var decision = decideRefreshTables?.Invoke(null, argsForRefresh)?.ToString();
+    if (decideRefreshTables != null)
+        T(decision == expectedDecision, $"E13-5 {label}: decision {decision}, expected {expectedDecision}");
+
+    if (firstUnsupported == null) continue;
+    // Reflection boxes a populated nullable tuple as its underlying ValueTuple.
+    var diagnosticResult = firstUnsupported.Invoke(null, argsForRefresh);
+    if (expectedDiagnostic is { } expected)
+    {
+        var name = diagnosticResult?.GetType().GetField("Item1")?.GetValue(diagnosticResult) as string;
+        var reason = diagnosticResult?.GetType().GetField("Item2")?.GetValue(diagnosticResult) as string;
+        T(name == expected.Name && reason == expected.Reason,
+            $"E13-5 {label}: diagnostic ({name}, {reason}), expected {expected}");
+    }
+    else
+    {
+        T(diagnosticResult == null, $"E13-5 {label}: expected no unsupported diagnostic");
+    }
+    if (decideRefreshTables != null)
+        T((decision == "Unsupported") == (diagnosticResult != null), $"E13-5 {label}: decision and diagnostic agree");
+}
+
+T(Dax.Cap("abc", 2) == "ab", "control cap");
+T(Dax.Cap("abc", 0) == "", "E12-3: Cap zero limit");
+T(Dax.Cap("abc", -1) == "", "E12-3: Cap negative limit");
+T(Dax.Cap("a\u0001bc", 2) == "ab", "E12-3: Cap strips controls before truncation");
+T(Dax.Cap("abcdef") == "abcdef", "E12-3: Cap default limit");
+T(Dax.Cap("", 5) == "", "E12-3: Cap empty input");
+T(Dax.Cap("abcdef", 3) == "abc", "E12-3: Cap positive limit");
+
+var dmvQueryText = typeof(Dax).Assembly.GetType("PbzEngine.Connect")?.GetMethod(
+    "DmvQueryText", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string[]) }, null);
+if (dmvQueryText == null)
+{
+    T(false, "E04-4 seam DmvQueryText missing");
+}
+else
+{
+    (string Dmv, string[] Columns)[] valid =
+    {
+        ("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" }),
+        ("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" }),
+        ("TMSCHEMA_COLUMNS", new[] { "ID", "TableID", "ExplicitName", "InferredName", "ExplicitDataType",
+            "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }),
+        ("TMSCHEMA_COLUMNS", new[] { "ID", "Type" }),
+        ("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "RefreshedTime" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Mode" }),
+        ("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }),
+        ("TMSCHEMA_HIERARCHIES", new[] { "ID", "TableID", "Name" }),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "ID", "Name", "FromColumnID", "ToColumnID", "IsActive" }),
+        ("TMSCHEMA_MODEL", new[] { "DefaultMode" }),
+        ("TMSCHEMA_MODEL", new[] { "ModifiedTime", "StructureModifiedTime" }),
+    };
+    foreach (var (dmv, columns) in valid)
+    {
+        string label = $"E04-4 accepts {dmv} ({string.Join(", ", columns)})";
+        string expected = $"SELECT {string.Join(", ", columns.Select(column => $"[{column}]"))} FROM $SYSTEM.{dmv}";
+        try
+        {
+            var query = dmvQueryText.Invoke(null, new object[] { dmv, columns }) as string;
+            T(!string.IsNullOrEmpty(query), label);
+            T(query == expected, $"{label}: exact query text");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(false, $"{label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+
+    (string? Dmv, string?[]? Columns, string Label)[] invalid =
+    {
+        ("TMSCHEMA_EVIL", new[] { "Name" }, "TMSCHEMA_EVIL"),
+        ("tmschema_tables", new[] { "Name" }, "tmschema_tables"),
+        ("DBSCHEMA_CATALOGS_X", new[] { "Name" }, "DBSCHEMA_CATALOGS_X"),
+        (null, new[] { "Name" }, "null DMV"),
+        ("TMSCHEMA_TABLES", null, "null columns"),
+        ("TMSCHEMA_TABLES", Array.Empty<string>(), "empty columns"),
+        ("TMSCHEMA_TABLES", new string?[] { null }, "null column"),
+        ("TMSCHEMA_TABLES", new[] { "Name\n" }, "trailing newline"),
+        ("TMSCHEMA_TABLES", new[] { "Name];x" }, "Name];x"),
+        ("TMSCHEMA_TABLES", new[] { "1Name" }, "1Name"),
+        ("TMSCHEMA_TABLES", new[] { "" }, "empty column"),
+    };
+    foreach (var (dmv, columns, label) in invalid)
+    {
+        try
+        {
+            dmvQueryText.Invoke(null, new object?[] { dmv, columns });
+            T(false, $"E04-4 rejects {label}: returned normally");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(ex.InnerException is InvalidOperationException,
+                $"E04-4 rejects {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+}
+var validateBaselineIdentity = typeof(Perf).GetMethod(
+    "ValidateBaselineIdentity", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string) }, null);
+if (validateBaselineIdentity == null)
+{
+    T(false, "E06-6 seam ValidateBaselineIdentity missing");
+}
+else
+{
+    (string? Project, string Baseline, bool Reject, string Label)[] identities =
+    {
+        ("a\nb", "c", true, "rejects LF in project"),
+        ("a", "b\nc", true, "rejects LF in baseline"),
+        ("a\r", "b", true, "rejects CR in project"),
+        ("a", "b\rc", true, "rejects CR in baseline"),
+        (null, "b", true, "rejects null project"),
+        ("a", " ", true, "rejects whitespace baseline"),
+        ("a", "b", false, "accepts valid identity"),
+    };
+    foreach (var (project, baseline, reject, label) in identities)
+    {
+        try
+        {
+            validateBaselineIdentity.Invoke(null, new object?[] { project, baseline });
+            T(!reject, $"E06-6 {label}: returned normally");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(reject && ex.InnerException is BadRequestException,
+                $"E06-6 {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+}
+
+var baselineKey = typeof(Perf).GetMethod(
+    "BaselineKey", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string), typeof(string) }, null);
+if (baselineKey == null)
+{
+    T(false, "E06-6 seam BaselineKey missing");
+}
+else
+{
+    string? Key(string project, string baseline) =>
+        baselineKey.Invoke(null, new object[] { project, baseline, "abc123" }) as string;
+    try
+    {
+        var key = Key("a", "b");
+        var otherProject = Key("c", "b");
+        var otherBaseline = Key("a", "c");
+        T(!string.IsNullOrEmpty(key) && key == Key("a", "b"), "E06-6 key is non-empty and deterministic");
+        T(!string.IsNullOrEmpty(otherProject) && key != otherProject, "E06-6 project changes key");
+        T(!string.IsNullOrEmpty(otherBaseline) && key != otherBaseline, "E06-6 baseline changes key");
+    }
+    catch (TargetInvocationException ex)
+    {
+        T(false, $"E06-6 derives keys for valid identities: threw {ex.InnerException?.GetType().Name}");
+    }
+}
+var sharingViolation = new IOException("x", unchecked((int)0x80070020));
+var lockViolation = new IOException("x", unchecked((int)0x80070021));
+var accessDenied = new IOException("x", unchecked((int)0x80070005));
+var isTransientLogError = typeof(EngineLog).GetMethod(
+    "IsTransientLogError", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(IOException) }, null);
+T(isTransientLogError != null, "E14-3 seam IsTransientLogError missing");
+if (isTransientLogError != null)
+{
+    T(isTransientLogError.Invoke(null, new object[] { sharingViolation }) is true,
+        "E14-3 classifier accepts sharing violation");
+    T(isTransientLogError.Invoke(null, new object[] { lockViolation }) is true,
+        "E14-3 classifier accepts lock violation");
+    T(isTransientLogError.Invoke(null, new object[] { accessDenied }) is false,
+        "E14-3 classifier rejects access denied");
+    T(isTransientLogError.Invoke(null, new object[] { new IOException("x") }) is false,
+        "E14-3 classifier rejects plain IOException");
+}
+
+var retryLogWrite = typeof(EngineLog).GetMethod(
+    "RetryLogWrite", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(Func<string>), typeof(Action<int>) }, null);
+T(retryLogWrite != null, "E14-3 seam RetryLogWrite missing");
+if (retryLogWrite != null)
+{
+    void CheckRetry(string label, Func<int, string?> attempt, string? expectedId,
+        int expectedCalls, int expectedSleeps)
+    {
+        int calls = 0;
+        var sleeps = new List<int>();
+        Func<string?> op = () => attempt(++calls);
+        Action<int> sleep = sleeps.Add;
+        try
+        {
+            var result = retryLogWrite.Invoke(null, new object[] { op, sleep });
+            T(Equals(result, expectedId), $"E14-3 {label}: result");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(false, $"E14-3 {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+        T(calls == expectedCalls, $"E14-3 {label}: expected {expectedCalls} calls, got {calls}");
+        T(sleeps.Count == expectedSleeps && sleeps.All(ms => ms == 30),
+            $"E14-3 {label}: expected {expectedSleeps} sleeps of 30 ms, got [{string.Join(", ", sleeps)}]");
+    }
+
+    CheckRetry("transient then success", call => call == 3 ? "log-id" : throw sharingViolation,
+        "log-id", 3, 2);
+    CheckRetry("non-transient", _ => throw accessDenied, null, 1, 0);
+    CheckRetry("always transient", _ => throw lockViolation, null, 100, 99);
+}
+
+var probeColumn = typeof(Probe).GetMethod(
+    "ProbeColumn", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string), typeof(bool), typeof(bool), typeof(bool), typeof(ColStats), typeof(bool) },
+    null);
+T(probeColumn != null, "E17-3 seam ProbeColumn missing");
+if (probeColumn != null)
+{
+    var statsCases = new ColStats?[]
+    {
+        null,
+        new ColStats { Blanks = 2, Distinct = 12, Negatives = true, Future = false },
+        new ColStats { Blanks = 0, Distinct = 3, Negatives = false, Future = true },
+    };
+    foreach (var stats in statsCases)
+    foreach (bool strict in new[] { true, false })
+    foreach (var (numeric, date, binary) in new[]
+    {
+        (false, false, true), (false, false, false), (true, false, false),
+        (false, true, false), (true, true, false),
+    })
+    {
+        const string name = "SampleColumn";
+        string type = binary ? "Binary" : "SampleType";
+        string label = $"E17-3 numeric={numeric}, date={date}, binary={binary}, strict={strict}, blanks={stats?.Blanks}";
+        bool missingRequiredStats = stats == null && !binary;
+        try
+        {
+            var result = probeColumn.Invoke(null, new object?[] { name, type, numeric, date, binary, stats, strict })
+                as JsonObject;
+            if (missingRequiredStats)
+            {
+                T(false, $"{label}: returned normally with missing stats");
+                continue;
+            }
+
+            var expected = new JsonObject { ["column"] = name, ["type"] = type };
+            if (stats != null)
+            {
+                expected["has_blanks"] = stats.Blanks > 0;
+                if (numeric) expected["has_negatives"] = stats.Negatives;
+                if (date) expected["has_future_dates"] = stats.Future;
+                if (!strict)
+                {
+                    expected["blank_bucket"] = Buckets.Share(stats.Blanks, stats.Blanks);
+                    expected["card_bucket"] = Buckets.Count(stats.Distinct);
+                }
+            }
+            T(JsonNode.DeepEquals(result, expected), $"{label}: exact column shape and values");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(missingRequiredStats && ex.InnerException is EngineException error &&
+                error.Class == ErrorClass.OTHER && error.Message == "probe stats missing for column",
+                $"{label}: unexpected exception {ex.InnerException?.GetType().Name}");
+        }
+    }
+}
+Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
+Console.WriteLine("engine minor t245 acceptance passed");
+''', "utf-8")
+    label = "offline engine minor t245"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "EngineMinorT245.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"engine minor t245 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_tmdl_cleanup(tmp: Path) -> None:
     """Offline .NET acceptance: exercise TMDL snapshot cleanup on Windows.
 
@@ -5164,6 +5556,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
+    test_engine_minor_t245(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
