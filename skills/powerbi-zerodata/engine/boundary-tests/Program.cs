@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using PbzEngine;
 
@@ -34,7 +35,7 @@ string TypeOf(object? v)
     string s = v as string ?? "";
     return System.Text.RegularExpressions.Regex.IsMatch(s, "\\A[A-Z_]{1,40}\\z") ? s : "?";
 }
-string Identity(object? v) => v as string ?? "";
+string Identity(object? v) => v is string s ? s : "";
 
 bool EdgesEqual(JsonArray edges, params string[][] expected)
 {
@@ -453,6 +454,24 @@ var E = Row("Other", "Extra");
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
+}
+
+// PKG-T2-45 split 2 (E16-1): distinct tuples survive embedded separators.
+{
+    var r1 = new[] { "MEASURE", "A\u0001B", "C", "COLUMN", "Sales", "Amount" };
+    var r2 = new[] { "MEASURE", "A", "B\u0001C", "COLUMN", "Sales", "Amount" };
+    var (edges, truncated) = DepsCollect.Collect(Rows(r1, r2), 2, Identity, Identity);
+    Check("E16-1 embedded separators", !truncated && EdgesEqual(edges, r1, r2));
+
+    var (duplicates, duplicateTruncated) = DepsCollect.Collect(Rows(r1, (string[])r1.Clone()), 2, Identity, Identity);
+    Check("E16-1 exact duplicate", !duplicateTruncated && EdgesEqual(duplicates, r1));
+
+    var lowerCase = Row("total", "Amount");
+    var (caseEdges, caseTruncated) = DepsCollect.Collect(Rows(A, lowerCase), 2, Identity, Identity);
+    Check("E16-1 case-sensitive identity", !caseTruncated && EdgesEqual(caseEdges, A, lowerCase));
+
+    var (capped, capTruncated) = DepsCollect.Collect(Rows(A, A, B), 2, Identity, Identity);
+    Check("E16-1 duplicates count toward the cap", capTruncated && EdgesEqual(capped, A));
 }
 
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
