@@ -41,6 +41,15 @@ class DoctorCiTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.test_root = Path(self.tmp.name)
 
+    def test_bounded_sample_matches_sorted_merged_multiset(self):
+        suite_a = [("zulu", 100000), ("shared", 2), ("alpha", 12)]
+        suite_b = [("shared", 3), ("bravo", 2), ("tango", 8)]
+        pairs = [pair for merged in zip(suite_a, suite_b) for pair in merged]
+        expanded = [record for record, count in pairs for _ in range(count)]
+        result = doctor._bounded_sample(pairs, 20)
+        self.assertLessEqual(len(result), 20)
+        self.assertEqual(result, sorted(expanded)[:20])
+
     def test_doctor_isolation_checklist_unchanged(self):
         """pbz doctor (without ci) returns standard OS-isolation checklist."""
         out = doctor.cmd_doctor()

@@ -15,6 +15,7 @@ Run: python tests/test_images.py
 """
 from __future__ import annotations
 
+import builtins
 import hashlib
 import inspect
 import json
@@ -491,6 +492,50 @@ class ImageTests(unittest.TestCase):
         for k in collect(lst):
             check(False, f"embedded image ({k}) visible in a list result")
         return li, bi, asset, logo, bgp
+
+    def test_add_hashes_only_same_length_candidates(self):
+        _, _, asset, logo, bgp = self._add_list()
+        logo_bytes, bgp_bytes = Path(logo).read_bytes(), Path(bgp).read_bytes()
+        same = png(64, 36, (241, 241, 241))
+        different = png(7, 5)
+        self.assertEqual(len(same), len(bgp_bytes))
+        self.assertNotEqual(same, bgp_bytes)
+        self.assertNotIn(len(different), {len(logo_bytes), len(bgp_bytes)})
+
+        with patch.object(images, "_sha", wraps=images._sha) as sha:
+            result = images.add(self.ws, self.project, asset("different.png", different))
+            different_calls = sha.call_count
+            sha.reset_mock()
+            images.add(self.ws, self.project, asset("same.png", same))
+        self.assertEqual(result["result"], "STAGED")
+        self.assertGreaterEqual(sha.call_count, 1)
+        self.assertEqual(different_calls, 0)
+
+    def test_sha_reads_in_bounded_chunks(self):
+        limit = 1048576
+        data = b"abc" * (limit // 3 + 1)
+        path = Path(self.tmp) / "large.bin"
+        path.write_bytes(data)
+        read_sizes = []
+        original_open = builtins.open
+
+        def recording_open(*args, **kwargs):
+            handle = original_open(*args, **kwargs)
+            original_read = handle.read
+
+            def read(size=-1):
+                read_sizes.append(size)
+                return original_read(size)
+
+            handle.read = read
+            return handle
+
+        with patch("builtins.open", recording_open):
+            digest = images._sha(str(path))
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        self.assertTrue(read_sizes)
+        self.assertGreaterEqual(min(read_sizes), 0, f"read sizes: {read_sizes}")
+        self.assertLessEqual(max(read_sizes), limit)
 
     def _canvas(self):
         check, refused, collect = self.check, self.refused, self.collect

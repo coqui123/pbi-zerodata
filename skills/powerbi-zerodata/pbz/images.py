@@ -174,8 +174,11 @@ def pixels(ws, project, item: str) -> list[int] | None:
 
 
 def _sha(path: str) -> str:
+    digest = hashlib.sha256()
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+        while chunk := f.read(1048576):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _facts(path: str) -> dict:
@@ -509,7 +512,7 @@ def add(ws, project, path: str, name: str | None = None) -> dict:
     facts = {"kind": kind, "size_kib": max(1, round(size / 1024)), **({"pixels": [w, h]} if w and h else {})}
     for item in sorted(reg):
         p = _file_of(ws, project, item)
-        if p and _sha(p) == digest:
+        if p and os.path.getsize(p) == len(data) and _sha(p) == digest:
             return {"verb": "image", "action": "add", "result": "PRESENT", "item": item, **facts, "files": [],
                     "next": _next(item)}
     stem = _stem(os.path.splitext(name)[0] if name else os.path.splitext(os.path.basename(src))[0])

@@ -404,6 +404,13 @@ class Table:
     calc_items: dict = field(default_factory=dict)   # calculation group items: name -> Node
     partition_nodes: list = field(default_factory=list, repr=False, compare=False)
 
+    def __setattr__(self, name, value):
+        if name in ("columns", "measures"):
+            cell = self.__dict__.get("_index_cell")
+            if cell is not None:
+                cell[0] += 1
+        super().__setattr__(name, value)
+
     @property
     def private(self) -> bool:
         """Auto date/time tables and other engine-private tables."""
@@ -424,6 +431,44 @@ class Relationship:
     node: Node | None = field(default=None, repr=False, compare=False)
 
 
+class _VersionedDict(dict):
+    def __init__(self, cell, contents):
+        super().__init__(contents)
+        self._cell = cell
+
+    def __setitem__(self, key, value):
+        self._cell[0] += 1
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self._cell[0] += 1
+        super().__delitem__(key)
+
+    def clear(self):
+        self._cell[0] += 1
+        super().clear()
+
+    def pop(self, key, *default):
+        self._cell[0] += 1
+        return super().pop(key, *default)
+
+    def popitem(self):
+        self._cell[0] += 1
+        return super().popitem()
+
+    def update(self, *args, **kwargs):
+        self._cell[0] += 1
+        super().update(*args, **kwargs)
+
+    def setdefault(self, key, default=None):
+        self._cell[0] += 1
+        return super().setdefault(key, default)
+
+    def __ior__(self, other):
+        self._cell[0] += 1
+        return super().__ior__(other)
+
+
 @dataclass
 class Model:
     tables: dict = field(default_factory=dict)
@@ -436,19 +481,43 @@ class Model:
     model_node: Node | None = None
     perspectives: dict = field(default_factory=dict)  # name -> Node
 
+    _index_cell: list[int] | None = field(default=None, init=False, repr=False, compare=False)
+    _indexed_tables: dict | None = field(default=None, init=False, repr=False, compare=False)
+    _indexed_version: int | None = field(default=None, init=False, repr=False, compare=False)
+    _table_ci: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    _column_ci: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    _measure_ci: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _indexes_current(self) -> bool:
+        return (self.tables is self._indexed_tables and self._index_cell is not None
+                and self._index_cell[0] == self._indexed_version)
+
     def text_of(self, reg: Region) -> str:
         return self.docs[reg.node.file].text[reg.start:reg.end]
 
     def table(self, name: str) -> "Table | None":
+        if self._indexes_current():
+            return self.tables.get(name) or self.tables.get(self._table_ci.get(name.lower()))
         return self.tables.get(name) or next((v for k, v in self.tables.items() if k.lower() == name.lower()), None)
 
     def column(self, table: str, col: str) -> Column | None:
+        if self._indexes_current():
+            exact = table if table in self.tables else self._table_ci.get(table.lower())
+            if exact is None:
+                return None
+            return self.tables[exact].columns.get(col) or self._column_ci[exact].get(col.lower())
         t = self.tables.get(table) or next((v for k, v in self.tables.items() if k.lower() == table.lower()), None)
         if not t:
             return None
         return t.columns.get(col) or next((v for k, v in t.columns.items() if k.lower() == col.lower()), None)
 
     def measure(self, name: str) -> Measure | None:
+        if self._indexes_current():
+            match = self._measure_ci.get(name.lower())
+            if match is None:
+                return None
+            _, table, first = match
+            return table.measures.get(name) or first
         for t in self.tables.values():
             m = t.measures.get(name) or next((v for k, v in t.measures.items() if k.lower() == name.lower()), None)
             if m:
@@ -569,4 +638,20 @@ def load_model(definition_dir: str, texts: dict | None = None, *, root: str | No
             elif node.kind == "role":
                 model.roles.append(node.name)
                 model.role_nodes[node.name] = node
+
+    cell = [0]
+    model.tables = _VersionedDict(cell, model.tables)
+    for exact, table in model.tables.items():
+        table.columns = _VersionedDict(cell, table.columns)
+        table.measures = _VersionedDict(cell, table.measures)
+        table._index_cell = cell
+        model._table_ci.setdefault(exact.lower(), exact)
+        columns = model._column_ci[exact] = {}
+        for name, column in table.columns.items():
+            columns.setdefault(name.lower(), column)
+        for name, measure in table.measures.items():
+            model._measure_ci.setdefault(name.lower(), (exact, table, measure))
+    model._index_cell = cell
+    model._indexed_tables = model.tables
+    model._indexed_version = cell[0]
     return model
