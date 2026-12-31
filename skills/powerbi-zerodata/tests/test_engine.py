@@ -2830,6 +2830,49 @@ else
     }
     finally { Thread.CurrentThread.CurrentCulture = previousCulture; }
 }
+
+static EngineTrace NewTrace() => (EngineTrace)Activator.CreateInstance(typeof(EngineTrace),
+    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, null, null)!;
+
+static Exception? Capture(Action action)
+{
+    try { action(); return null; }
+    catch (TargetInvocationException ex) { return ex.InnerException; }
+    catch (Exception ex) { return ex; }
+}
+
+using (var fresh = NewTrace())
+    T(Capture(fresh.Arm) == null, "E11-2 fresh trace can arm");
+
+{
+    var trace = NewTrace();
+    const BindingFlags instancePrivate = BindingFlags.Instance | BindingFlags.NonPublic;
+    var traceType = typeof(EngineTrace);
+    var captureToken = traceType.GetMethod("CaptureToken", instancePrivate, null, Type.EmptyTypes, null);
+    var admit = traceType.GetMethod("Admit", instancePrivate, null,
+        new[] { typeof(EngineTrace.Hit), typeof(int) }, null);
+    T(captureToken != null, "E11-2 seam CaptureToken missing");
+    T(admit != null, "E11-2 seam Admit missing");
+
+    traceType.GetProperty(nameof(EngineTrace.Started))!.SetValue(trace, true);
+    var hits = (List<EngineTrace.Hit>)traceType.GetField("_hits", instancePrivate)!.GetValue(trace)!;
+    var hit = new EngineTrace.Hit();
+    T(Capture(trace.Arm) == null, "E11-2 trace can arm before Dispose");
+    var token = captureToken?.Invoke(trace, null);
+    hits.Add(hit);
+    trace.Dispose();
+
+    T(!trace.Started, "E11-2 Dispose resets Started");
+    T(hits.Count == 0, "E11-2 Dispose clears hits");
+    if (admit != null && captureToken != null)
+    {
+        T(admit.Invoke(trace, new object?[] { hit, token }) is false, "E11-2 rejects stale token");
+        T(hits.Count == 0, "E11-2 rejected hit does not repopulate buffer");
+    }
+    T(Capture(trace.Arm) is ObjectDisposedException, "E11-2 Arm throws after Dispose");
+    T(Capture(() => trace.Collect(0, null)) is ObjectDisposedException, "E11-2 Collect throws after Dispose");
+    T(Capture(trace.Dispose) == null, "E11-2 repeated Dispose succeeds");
+}
 Assert(F.Count == 0, "engine minor t245 split2 failures: " + string.Join("; ", F));
 Console.WriteLine("engine minor t245 split2 acceptance passed");
 ''', "utf-8")
