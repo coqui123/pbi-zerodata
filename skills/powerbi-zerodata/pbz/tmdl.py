@@ -404,6 +404,13 @@ class Table:
     calc_items: dict = field(default_factory=dict)   # calculation group items: name -> Node
     partition_nodes: list = field(default_factory=list, repr=False, compare=False)
 
+    def __setattr__(self, name, value):
+        if name in ("columns", "measures"):
+            cell = self.__dict__.get("_index_cell")
+            if cell is not None:
+                cell[0] += 1
+        super().__setattr__(name, value)
+
     @property
     def private(self) -> bool:
         """Auto date/time tables and other engine-private tables."""
@@ -637,6 +644,7 @@ def load_model(definition_dir: str, texts: dict | None = None, *, root: str | No
     for exact, table in model.tables.items():
         table.columns = _VersionedDict(cell, table.columns)
         table.measures = _VersionedDict(cell, table.measures)
+        table._index_cell = cell
         model._table_ci.setdefault(exact.lower(), exact)
         columns = model._column_ci[exact] = {}
         for name, column in table.columns.items():
