@@ -3,6 +3,7 @@
 The file is JSON under the workspace: version, then measures with a table, a name and an
 expression. Applying it is one commit. New text that looks like a token is refused unless that
 same token is already in the measure.
+Applying reads it confined to the workspace, size-bounded.
 """
 from __future__ import annotations
 
@@ -12,8 +13,10 @@ import os
 import re
 
 from . import tmdl
-from .common import PbzError, commit_bytes, read_definition_text, write_text, _workspace_root
+from .common import PbzError, commit_bytes, read_checked, read_definition_text, write_text, _workspace_root
 from .tokens import TOKEN_RE
+
+MAX_SCRIPT_BYTES = 10 * 1024 * 1024
 
 
 def _script_expression(expression: str) -> str:
@@ -81,8 +84,13 @@ def export(ws, project, path: str) -> dict:
 
 
 def apply(ws, project, path: str) -> dict:
+    if not os.path.lexists(path):
+        raise PbzError("BAD_REQUEST", "script file could not be read")
     try:
-        doc = json.loads(open(path, encoding="utf-8").read())
+        raw = read_checked(path, root=_workspace_root(ws), max_bytes=MAX_SCRIPT_BYTES)
+        doc = json.loads(raw.decode("utf-8"))
+    except PbzError:
+        raise
     except (OSError, UnicodeError, ValueError) as err:
         raise PbzError("BAD_REQUEST", "script file could not be read") from err
     if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("measures"), list):
