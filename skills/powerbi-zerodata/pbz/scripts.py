@@ -13,7 +13,7 @@ import os
 import re
 
 from . import tmdl
-from .common import PbzError, commit_bytes, read_checked, read_definition_text, write_text, _workspace_root
+from .common import PbzError, commit_bytes, read_checked, read_definition_text, write_text, _contained, _workspace_root
 from .tokens import TOKEN_RE
 
 MAX_SCRIPT_BYTES = 10 * 1024 * 1024
@@ -84,10 +84,12 @@ def export(ws, project, path: str) -> dict:
 
 
 def apply(ws, project, path: str) -> dict:
+    root = _workspace_root(ws)
+    _contained(path, root)
     if not os.path.lexists(path):
         raise PbzError("BAD_REQUEST", "script file could not be read")
     try:
-        raw = read_checked(path, root=_workspace_root(ws), max_bytes=MAX_SCRIPT_BYTES)
+        raw = read_checked(path, root=root, max_bytes=MAX_SCRIPT_BYTES)
         doc = json.loads(raw.decode("utf-8"))
     except PbzError:
         raise
