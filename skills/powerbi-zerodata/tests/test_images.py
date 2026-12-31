@@ -1549,6 +1549,128 @@ class SvgDimensionTests(unittest.TestCase):
         self.assertEqual(images.sniff(b'<svg width="1.5" height="2.5"/>'),
                          ("svg", 2, 2))
 
+
+class T235ImagesTests(unittest.TestCase):
+    """PKG-T2-35: A-images-1 complete reference discovery, A-images-3 bounded upload read."""
+
+    check = ImageTests.check
+    refused = ImageTests.refused
+
+    def _mirror(self, label, page_doc=None, visual_doc=None, raw_page=None):
+        import types as _types
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbz-t235-"))
+        root = os.path.join(tmp, label)
+        mirror = os.path.join(root, "mirror")
+        rep = os.path.join(mirror, "Canary.Report")
+        item = "logo123456.png"
+        docs = {
+            os.path.join(rep, "definition", "report.json"): {
+                "resourcePackages": [{"name": "RegisteredResources", "type": "RegisteredResources",
+                                      "items": [{"name": item, "path": item, "type": "Image"}]}]},
+            os.path.join(rep, "definition", "pages", "p1", "page.json"):
+                page_doc if page_doc is not None else {"name": "p1", "displayName": "Page 1", "objects": {}},
+            os.path.join(rep, "definition", "pages", "p1", "visuals", "v1", "visual.json"):
+                visual_doc if visual_doc is not None else {"name": "v1", "visual": {"visualType": "image", "objects": {}}},
+        }
+        for path, doc in docs.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(doc) + "\n")
+        if raw_page is not None:
+            with open(os.path.join(rep, "definition", "pages", "p1", "page.json"),
+                      "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(raw_page)
+        ws = _types.SimpleNamespace(mirror=mirror, private=os.path.join(root, "private"))
+        project = _types.SimpleNamespace(name="Canary", mirror_report=rep, ws=ws,
+                                         report_dir=os.path.join(root, "real", "Canary.Report"))
+        return ws, project, rep, item
+
+    @staticmethod
+    def _rpi(item):
+        return {"expr": {"ResourcePackageItem": {"PackageName": "RegisteredResources",
+                                                 "PackageType": 1, "ItemName": item}}}
+
+    def test_t235_page_reference_outside_objects_blocks_remove(self):
+        item = "logo123456.png"
+        page = {"name": "p1", "displayName": "Page 1", "objects": {},
+                "extra": {"nested": [self._rpi(item)]}}
+        ws, project, rep, _ = self._mirror("page-outside", page_doc=page)
+        refs = [r for r in images.scan(rep) if r["item"] == item]
+        self.assertEqual(len(refs), 1, f"page outside-objects reference missed: {refs}")
+        self.assertEqual(refs[0]["file"], "definition/pages/p1/page.json")
+        self.assertFalse(refs[0]["flat"])
+        self.refused(images.remove, ws, project, item, code="IN_USE")
+
+    def test_t235_visual_reference_outside_object_maps_blocks_remove(self):
+        item = "logo123456.png"
+        visual = {"name": "v1", "visual": {"visualType": "image", "objects": {}},
+                  "extra": self._rpi(item)}
+        ws, project, rep, _ = self._mirror("visual-outside", visual_doc=visual)
+        refs = [r for r in images.scan(rep) if r["item"] == item]
+        self.assertEqual(len(refs), 1, f"visual outside-maps reference missed: {refs}")
+        self.assertEqual(refs[0]["file"], "definition/pages/p1/visuals/v1/visual.json")
+        self.refused(images.remove, ws, project, item, code="IN_USE")
+
+    def test_t235_labeled_and_outside_references_not_duplicated(self):
+        item = "logo123456.png"
+        labeled = {"background": [{"properties": {"image": {"image": {
+            "name": {"expr": {"Literal": {"Value": "'logo'"}}}, "url": self._rpi(item)}}}}]}
+        page = {"name": "p1", "displayName": "Page 1", "objects": labeled,
+                "extra": [self._rpi(item), {"deep": self._rpi(item)}]}
+        ws, project, rep, _ = self._mirror("multiplicity", page_doc=page)
+        refs = [r for r in images.scan(rep) if r["item"] == item]
+        self.assertEqual(len(refs), 3, f"expected labeled + two outside references: {refs}")
+        self.assertEqual(sum(1 for r in refs if "canvas background" in r["where"]), 1,
+                         f"labeled reference duplicated or lost: {refs}")
+        self.assertEqual(sum(1 for r in refs if r["where"] == "definition/pages/p1/page.json"), 2,
+                         f"outside references not generic-labeled: {refs}")
+
+    def test_t235_non_dict_page_reference_blocks_remove(self):
+        item = "logo123456.png"
+        ws, project, rep, _ = self._mirror("non-dict", page_doc=[{"extra": self._rpi(item)}])
+        refs = [r for r in images.scan(rep) if r["item"] == item]
+        self.assertEqual(len(refs), 1, f"non-dict page reference missed: {refs}")
+        self.refused(images.remove, ws, project, item, code="IN_USE")
+
+    def test_t235_non_dict_visual_reference_blocks_remove(self):
+        item = "logo123456.png"
+        ws, project, rep, _ = self._mirror("non-dict-visual", visual_doc=[{"extra": self._rpi(item)}])
+        refs = [r for r in images.scan(rep) if r["item"] == item]
+        self.assertEqual(len(refs), 1, f"non-dict visual reference missed: {refs}")
+        self.refused(images.remove, ws, project, item, code="IN_USE")
+
+    def test_t235_check_flags_outside_map_unregistered_reference(self):
+        page = {"name": "p1", "displayName": "Page 1", "objects": {},
+                "extra": self._rpi("ghost123456.png")}
+        ws, project, rep, _ = self._mirror("check-outside", page_doc=page)
+        codes = []
+        images.check(lambda sev, code, where, msg: codes.append(code), rep, lambda n: True)
+        self.assertIn("PBIR_IMAGE_NOT_REGISTERED", codes,
+                      f"outside-map unregistered reference not flagged: {codes}")
+        self.assertNotIn("PBIR_IMAGE_FLAT", codes)
+
+    def test_t235_check_flags_visual_outside_map_unregistered_reference(self):
+        visual = {"name": "v1", "visual": {"visualType": "image", "objects": {}},
+                  "extra": self._rpi("ghost123456.png")}
+        ws, project, rep, _ = self._mirror("check-visual-outside", visual_doc=visual)
+        codes = []
+        images.check(lambda sev, code, where, msg: codes.append(code), rep, lambda n: True)
+        self.assertIn("PBIR_IMAGE_NOT_REGISTERED", codes,
+                      f"visual outside-map unregistered reference not flagged: {codes}")
+        self.assertNotIn("PBIR_IMAGE_FLAT", codes)
+
+    def test_t235_unparseable_page_remove_refused(self):
+        ws, project, rep, item = self._mirror("unparseable", raw_page="{not json")
+        self.refused(images.remove, ws, project, item, code="REFUSED")
+
+    def _asset(self, label, data):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="pbz-t235-asset-"))
+        path = os.path.join(tmp, label)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+
 class ImageCleanupProbeTests(unittest.TestCase):
     def test_source_cleanup(self):
         source = Path(__file__).read_text(encoding="utf-8")
