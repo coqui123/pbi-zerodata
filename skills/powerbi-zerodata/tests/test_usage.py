@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -235,6 +236,22 @@ class RecomputeStateTests(unittest.TestCase):
         self.assertEqual(graph.state, fresh.state)
         self.assertEqual(graph.blocked_by, fresh.blocked_by)
         self.assertEqual(graph.locks, fresh.locks)
+
+    def test_compute_states_reuses_relationship_graph_and_components(self):
+        dead, _ = self.graph(DEAD_CHAIN)
+        with patch.object(usage, "_biconnected_blocks", wraps=usage._biconnected_blocks) as blocks:
+            dead.compute_states()
+        self.assertEqual(blocks.call_count, 0)
+
+        graph, _ = self.graph(RELATED)
+        graph.use(A, SEEN)
+        graph.use(B, SEEN)
+        with (patch.object(usage, "_active_relationship_graphs",
+                           wraps=usage._active_relationship_graphs) as graphs,
+              patch.object(usage, "_components", wraps=usage._components) as components):
+            graph.compute_states()
+        self.assertEqual(graph.state[R], "locked")
+        self.assertEqual((graphs.call_count, components.call_count), (1, 1))
 
     def test_blocked_by_is_recomputed_when_the_blocker_is_used(self):
         graph, _ = self.graph(DEAD_CHAIN)

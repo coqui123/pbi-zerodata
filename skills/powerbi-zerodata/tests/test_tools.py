@@ -10,12 +10,13 @@ import shutil
 import sys
 import tempfile
 import unittest
+from copy import copy, deepcopy
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 
-from pbz import changes, common, docs, mirror, pa, rename, similar, validate  # noqa: E402
+from pbz import changes, common, docs, mirror, pa, rename, similar, tmdl, validate  # noqa: E402
 
 SECRETS = ["Zed Quill", "jane.doe@example.invalid", "CANARY-TOOLS-SECRET", "918273"]
 
@@ -662,6 +663,66 @@ def main() -> int:
                                for case in (ToolsTests, ToolsDiscoverabilityProbeTests))
     result = unittest.TextTestRunner().run(suite)
     return 0 if result.wasSuccessful() else 1
+
+
+class TmdlLookupTests(unittest.TestCase):
+    def test_measure_lookup_preserves_precedence_and_is_bounded(self):
+        model = tmdl.load_model("", texts={
+            "tables/Sales.tmdl": "table Sales\n\tcolumn Qty\n\tmeasure Foo = 1\n\tmeasure foo = 2\n",
+            "tables/sales.tmdl": "table sales\n\tcolumn qty2\n",
+            "tables/Other.tmdl": "table Other\n\tmeasure FOO = 3\n\tmeasure Bar = 4\n",
+        })
+        sales = model.tables["Sales"]
+        other = model.tables["Other"].measures["FOO"]
+        self.assertIs(model.measure("foo"), sales.measures["foo"])
+        self.assertIs(model.measure("FOO"), sales.measures["Foo"])
+        self.assertIs(model.column("sales", "QTY2"), model.tables["sales"].columns["qty2"])
+        self.assertIs(model.column("SALES", "qty"), sales.columns["Qty"])
+
+        later_bar = model.tables["Other"].measures["Bar"]
+        self.assertIs(model.measure("BAR"), later_bar)
+        earlier_bar = tmdl.Measure("Sales", "bar")
+        sales.measures |= {"bar": earlier_bar}
+        self.assertIs(model.measure("BAR"), earlier_bar)
+        shallow = copy(model)
+        shallow.tables["Other"].measures |= {"shallowonly": tmdl.Measure("Other", "shallowonly")}
+        self.assertIs(model.measure("SHALLOWONLY"), model.tables["Other"].measures["shallowonly"])
+        self.assertIs(shallow.measure("SHALLOWONLY"), shallow.tables["Other"].measures["shallowonly"])
+        cloned = deepcopy(model)
+        self.assertIs(cloned.measure("BAR"), cloned.tables["Sales"].measures["bar"])
+        self.assertIs(cloned.measure("foo"), cloned.tables["Sales"].measures["foo"])
+
+        model.tables["Sales"] = tmdl.Table("Sales")
+        self.assertIs(model.measure("foo"), other)
+        self.assertIs(model.measure("BAR"), later_bar)
+        model.tables |= {"Sales": sales}
+        self.assertIs(model.measure("FOO"), sales.measures["Foo"])
+        model.tables = {"Sales": sales}
+        self.assertIs(model.measure("FOO"), sales.measures["Foo"])
+        model.tables = {}
+        self.assertIsNone(model.measure("FOO"))
+
+        definitions = {f"tables/T{i}.tmdl": f"table T{i}\n" for i in range(200)}
+        definitions["tables/T199.tmdl"] += "\tmeasure Target = 1\n"
+        model = tmdl.load_model("", texts=definitions)
+        measure_code = tmdl.Model.measure.__code__
+        lines = 0
+
+        def trace(frame, event, arg):
+            nonlocal lines
+            if frame.f_code is measure_code:
+                if event == "line":
+                    lines += 1
+                return trace
+
+        previous = sys.gettrace()
+        try:
+            sys.settrace(trace)
+            found = model.measure("target")
+        finally:
+            sys.settrace(previous)
+        self.assertIs(found, model.tables["T199"].measures["Target"])
+        self.assertLessEqual(lines, 12)
 
 
 class ToolsDiscoverabilityProbeTests(unittest.TestCase):
