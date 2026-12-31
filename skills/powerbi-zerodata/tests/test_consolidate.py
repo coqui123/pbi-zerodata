@@ -158,6 +158,17 @@ def _main(stack: ExitStack) -> int:
         if not cond:
             fails.append(msg)
 
+    bases = {"a": ["One", "TWO"], "b": ["one", "two", "Three", "Four"],
+             "c": ["three", "four"], "d": ["Five", "Six"]}
+    cluster = getattr(consolidate, "_cluster_candidates", None)
+    if cluster is None:
+        check(False, "A-consolidate-3: _cluster_candidates missing")
+    else:
+        clusters, constructions = cluster(list(bases), bases, 2)
+        check(constructions == 4, f"A-consolidate-3: expected 4 base sets, got {constructions}")
+        check(list(clusters.values()) == [["a", "b", "c"], ["d"]],
+              f"A-consolidate-3: unexpected transitive clusters: {clusters}")
+
     for problem in _lifecycle_witness():
         check(False, problem)
 

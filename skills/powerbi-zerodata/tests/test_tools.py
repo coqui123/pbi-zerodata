@@ -566,6 +566,96 @@ class ToolsTests(unittest.TestCase):
         self._assert_checks()
 
 
+    def test_pa_retention_bounds(self):
+        path = os.path.join(self.tmp, "pa-many.json")
+        queries = [f'EVALUATE ROW("Synthetic", {i})' for i in range(10000)]
+        write(path, json.dumps({"events": [
+            {"visualId": "card1" if i % 2 == 0 else "missing", "queryText": query}
+            for i, query in enumerate(queries)
+        ]}))
+        rows = [
+            {"visual": "card1" if i % 2 == 0 else "UNMAPPED",
+             "query": "UNAVAILABLE", "render": "UNAVAILABLE", "other": "UNAVAILABLE"}
+            for i in range(200)
+        ]
+        expected = {"verb": "perf", "source": "performance-analyzer", "visuals": rows,
+                    "total": 10000, "mapped": 5000, "truncated": True}
+        for replay in (False, True):
+            for track in (False, True):
+                stats = {}
+                with self.subTest(replay=replay, track=track), patch.object(
+                    pa.perf, "run", return_value={"timing": "synthetic"}
+                ) as run:
+                    options = {"_stats": stats} if track else {}
+                    out = pa.load(self.ws, self.project, path, replay=replay, human=replay, **options)
+                    self.assertEqual(out, dict(expected, replay="synthetic") if replay else expected)
+                    if replay:
+                        run.assert_called_once_with(self.ws, self.project, queries[0])
+                    else:
+                        run.assert_not_called()
+                    if track:
+                        self.assertEqual(stats, {"peak_rows": 200, "peak_queries": int(replay)}, "A-pa-5")
+
+    def test_changes_match_positions_across_passes(self):
+        class Record:
+            def __init__(self, group, primary, secondary):
+                self.group = group
+                self.primary = primary
+                self.secondary = secondary
+
+            def __eq__(self, other):
+                return self.group == other.group
+
+        right = [Record("same", key, key) for key in ("first", "second", "unused")]
+        left = [Record("left", "second", None), Record("left", None, "first"),
+                Record("left", None, "missing")]
+        pairs, removed, added = changes._match(
+            left, right, [lambda row: row.primary, lambda row: row.secondary])
+        with self.subTest("equal records retain unmatched positions"):
+            self.assertEqual([(a.primary, a.secondary, b.primary) for a, b in pairs],
+                             [("second", None, "second"), (None, "first", "first")], "A-changes-3")
+            self.assertEqual(len(removed), 1)
+            self.assertIs(removed[0], left[2])
+            self.assertEqual(len(added), 1)
+            self.assertIs(added[0], right[2])
+
+        class Counting:
+            calls = 0
+
+            def __init__(self, key):
+                self.key = key
+
+            def __eq__(self, other):
+                Counting.calls += 1
+                return self.key == other.key
+
+            def __hash__(self):
+                return hash(self.key)
+
+        Counting.calls = 0
+        counted_left = [Counting(i) for i in reversed(range(50))]
+        counted_right = [Counting(i) for i in range(50)]
+        counted_pairs, counted_removed, counted_added = changes._match(
+            counted_left, counted_right, [lambda row: row.key])
+        with self.subTest("matching performs no record equality scans"):
+            self.assertEqual(len(counted_pairs), 50)
+            self.assertEqual((counted_removed, counted_added), ([], []))
+            self.assertEqual(Counting.calls, 0, "A-changes-3")
+
+        left = [("dup", 1), ("dup", 2), ("solo", 3), ("crowded", 4), ("left-dup", 5), ("left-dup", 6)]
+        right = [("dup", 7), ("dup", 8), ("solo", 9), ("crowded", 10), ("crowded", 11), ("left-dup", 12)]
+
+        def key(record):
+            return record[0]
+
+        with self.subTest("unique pass followed by duplicate matching"):
+            self.assertEqual(changes._match(left, right, [(key, True)]),
+                             ([(left[2], right[2])], left[:2] + left[3:], right[:2] + right[3:]))
+            self.assertEqual(changes._match(left, right, [(key, True), key]),
+                             ([(left[2], right[2]), (left[0], right[0]), (left[1], right[1]),
+                               (left[3], right[3]), (left[4], right[5])], [left[5]], [right[4]]))
+
+
 def main() -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(case)

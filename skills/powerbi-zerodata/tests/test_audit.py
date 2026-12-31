@@ -5,6 +5,7 @@ Run: python tests/test_audit.py
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -530,6 +531,21 @@ class AuditTests(test_parity.CheckCase):
         with open(os.path.join(ws.pbz_dir, "audit", "baselines", "b1.json"), encoding="utf-8") as handle:
             saved = handle.read()
         check("Jane Doe" not in saved and "SUMX" not in saved, "baseline holds fingerprints and names only")
+
+    def test_filtered_audit_step_selection(self):
+        self.save_b1()
+        steps = ("iterators", "summarize", "calc_columns", "relationships", "memory", "unused_columns",
+                 "power_query", "duplicates_and_families", "subexpressions", "tables", "design")
+        for options, expected in (
+            ({"rules": ["REPEATED_SUBEXPRESSION"]}, ("subexpressions",)),
+            ({"category": "design"}, ("design",)),
+            ({"rules": ["REPEATED_SUBEXPRESSION"], "since": "b1"}, steps),
+        ):
+            with self.subTest(options=options), ExitStack() as stack:
+                calls = {name: stack.enter_context(mock.patch.object(audit.Audit, name)) for name in steps}
+                audit.run(self.ws, self.project, **options)
+                self.assertEqual({name: call.call_count for name, call in calls.items() if call.called},
+                                 dict.fromkeys(expected, 1), "A-audit-2")
 
     def test_baseline_filtered_audit_keeps_present_finding_unresolved(self):
         # A-audit-1: a filter must not make a still-produced baseline finding look resolved
