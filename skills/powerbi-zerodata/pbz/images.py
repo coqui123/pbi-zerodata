@@ -368,28 +368,41 @@ def scan(report_dir: str) -> list[dict]:
     seen_files: set[str] = set()
     for pid in sorted(list_names(pdir)) if os.path.isdir(pdir) else []:
         pj = os.path.join(pdir, pid, "page.json")
-        page = _load(pj)
-        if not isinstance(page, dict):
-            page = None
+        raw_page = _load(pj)
+        page = raw_page if isinstance(raw_page, dict) else None
         seen_files.add(os.path.normcase(pj))
         pname = (page or {}).get("displayName") or pid
+        rel = f"definition/pages/{pid}/page.json"
+        reported: set[int] = set()
         for obj, prop, path, rpi in _in_objects((page or {}).get("objects")):
-            label = {"background": "canvas background", "outspace": "wallpaper"}.get(obj, obj)
-            out.append(_ref(rpi, f"page '{pname}' {label}" + ("" if prop == "image" else f" {prop}"),
-                            f"definition/pages/{pid}/page.json", path))
+            if id(rpi) not in reported:
+                label = {"background": "canvas background", "outspace": "wallpaper"}.get(obj, obj)
+                out.append(_ref(rpi, f"page '{pname}' {label}" + ("" if prop == "image" else f" {prop}"),
+                                rel, path))
+                reported.add(id(rpi))
+        for _, rpi in _rpis(raw_page, []):
+            if id(rpi) not in reported:
+                out.append(_ref(rpi, rel, rel, None))
+                reported.add(id(rpi))
         vdir = os.path.join(pdir, pid, "visuals")
         for vid in sorted(list_names(vdir)) if os.path.isdir(vdir) else []:
             vj = os.path.join(vdir, vid, "visual.json")
-            doc = _load(vj)
-            if not isinstance(doc, dict):
-                doc = None
+            raw_doc = _load(vj)
+            doc = raw_doc if isinstance(raw_doc, dict) else None
             seen_files.add(os.path.normcase(vj))
             body = (doc or {}).get("visual") if isinstance((doc or {}).get("visual"), dict) else {}
             vt = body.get("visualType", "?")
+            rel = f"definition/pages/{pid}/visuals/{vid}/visual.json"
+            reported = set()
             for section, pre in (("objects", ""), ("visualContainerObjects", "container.")):
                 for obj, prop, path, rpi in _in_objects(body.get(section)):
-                    out.append(_ref(rpi, f"page '{pname}' visual {vid} ({vt}) {pre}{obj}.{prop}",
-                                    f"definition/pages/{pid}/visuals/{vid}/visual.json", path))
+                    if id(rpi) not in reported:
+                        out.append(_ref(rpi, f"page '{pname}' visual {vid} ({vt}) {pre}{obj}.{prop}", rel, path))
+                        reported.add(id(rpi))
+            for _, rpi in _rpis(raw_doc, []):
+                if id(rpi) not in reported:
+                    out.append(_ref(rpi, rel, rel, None))
+                    reported.add(id(rpi))
     for cur, _dirs, files in walk_tree(ddir):  # bookmarks, report.json, extensions: anything else
         for f in sorted(files):
             p = os.path.join(cur, f)
