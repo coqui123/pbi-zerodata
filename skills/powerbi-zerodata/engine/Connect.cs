@@ -586,7 +586,7 @@ public sealed class Conn : IDisposable
     {
         var c = _c;
         _c = null;
-        if (c != null) Bounded.Run(() => { c.Close(); c.Dispose(); });
+        if (c != null) Bounded.Run(() => { try { c.Close(); } finally { c.Dispose(); } });
     }
 }
 
