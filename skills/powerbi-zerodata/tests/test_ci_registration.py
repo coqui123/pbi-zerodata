@@ -28208,6 +28208,73 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
                     result = {'reference': reference, 'shard': shard}[expect_name]
                     self.assertIn(f'{expect_name} job result: {result}', output)
 
+    def test_w02_10_checkout_depth_conditional_on_controls(self):
+        # Empty controls -> 1; nonempty controls -> 0.
+        shadow = self._shadow_text()
+        jobs = self._shadow_steps(shadow)
+        for job in ('reference', 'shard', 'aggregate'):
+            with self.subTest(job=job):
+                checkout = self._one(
+                    jobs[job], lambda s: s.get('uses', '').startswith('actions/checkout@'),
+                    'actions/checkout step',
+                )
+                depths = [line for line in checkout.get('with', '').splitlines()
+                          if line.startswith('fetch-depth:')]
+                self.assertEqual(depths, ["fetch-depth: ${{ inputs.controls == '' && 1 || 0 }}"])
+        self.assertNotRegex(shadow, r'(?m)^[ \t]*fetch-depth:[ \t]*0[ \t]*\r?$')
+
+    def test_w02_10_checked_in_controls_have_no_historical_revision(self):
+        path = Path(__file__).with_name('ci_controls.json')
+        for record in json.loads(path.read_text(encoding='utf-8')):
+            with self.subTest(control=record['id']):
+                self.assertNotIn('revision', record)
+                self.assertNotIn('script', record)
+
+    def test_w02_10_historical_control_requires_full_history(self):
+        import shutil
+        import ci_manifest
+
+        self.assertIsNotNone(shutil.which('git'), 'git is required for the history fixture')
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, _fixture_git_env(), clear=True):
+            root = Path(tmp) / 'full'
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Fixture')
+            git('config', 'user.email', 'fixture@example.test')
+            script = 'tests/fake_suite.py'
+            (root / 'tests').mkdir()
+            historical_content = b'raise SystemExit(7)\n'
+            (root / script).write_bytes(historical_content)
+            git('add', script)
+            git('commit', '-qm', 'historical fixture')
+            revision = git('rev-parse', 'HEAD')
+            (root / script).write_bytes(b'raise SystemExit(0)\n')
+            git('commit', '-qam', 'current fixture')
+
+            entries = [dict(id='fake-suite', argv=[script])]
+            record = dict(id='fake-suite', purpose='historical', revision=revision,
+                          script=script, sha256=hashlib.sha256(historical_content).hexdigest(),
+                          exit_code=7, reason='historical fixture failure')
+            controls_path = Path(tmp) / 'controls.json'
+            controls_path.write_text(json.dumps([record]), encoding='utf-8')
+
+            shallow = Path(tmp) / 'shallow'
+            git('clone', '-q', '--depth', '1', root.as_uri(), str(shallow))
+            for check_scripts in (True, False):
+                with self.subTest(check_scripts=check_scripts):
+                    with patch.object(ci_manifest, 'ROOT', root):
+                        resolved, _ = ci_manifest.controls(entries, controls_path,
+                                                           check_scripts=check_scripts)
+                        self.assertEqual(resolved[0]['source']['revision'], revision)
+                    with patch.object(ci_manifest, 'ROOT', shallow):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            ci_manifest.controls(entries, controls_path, check_scripts=check_scripts)
+
 
 _POSIX_WITNESS_DRIVER = r'''
 import json
