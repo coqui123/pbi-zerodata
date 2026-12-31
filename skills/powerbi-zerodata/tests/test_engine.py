@@ -1264,6 +1264,7 @@ def test_engine_minor_t315(tmp: Path) -> None:
     (helper / "Program.cs").write_text(r'''
 using PbzEngine;
 using System.Reflection;
+using System.Text.Json.Nodes;
 
 var failures = new List<string>();
 void Check(bool ok, string label) { if (!ok) failures.Add(label); }
@@ -1283,6 +1284,10 @@ var error = new Exception("syntax error near SECRETEXPR end");
 string[] queryOnly = { "EVALUATE ROW(\"Result\", SECRETEXPR)" };
 string[] echoes = { queryOnly[0], expr };
 Check(Errors.Classify(error, echoes) == ErrorClass.SYNTAX, "E12-7 measured: expression echo preserves SYNTAX");
+var dupError = new Exception("failure duplicate value SECRETEXPR end");
+Check(Errors.Classify(dupError, echoes) != ErrorClass.DUPLICATE_KEY
+    && Errors.Classify(dupError, queryOnly) == ErrorClass.DUPLICATE_KEY,
+    "E12-7 measured: dropping expression echo misclassifies as DUPLICATE_KEY");
 var echoScrubber = new Scrubber(new[] { expr });
 Check(!echoScrubber.Scrub(error.Message, echoes).Contains(expr)
     && echoScrubber.Scrub(error.Message, queryOnly).Contains(expr),
@@ -1308,6 +1313,25 @@ if (needsConnection != null)
     batch.Add(("query", "EVALUATE { 1 }"));
     Check(needsConnection.Invoke(null, new object[] { batch }) is true, "E15-6: mixed batch needs a connection");
 }
+
+// E15-6 production path: port 1 has no engine, so any open attempt throws
+// out of Smoke.Run; returning proves zero opens for no-query batches.
+string SmokeStatuses(string visuals)
+{
+    var result = Smoke.Run(Req.Parse("{\"port\":1,\"visuals\":" + visuals + "}"), new Ctx("smoke"));
+    return string.Join(",", result["visuals"]!.AsArray().Select(v => (string)v!["status"]!));
+}
+Check(SmokeStatuses("[]") == "", "E15-6: empty batch returns no visuals, no open");
+Check(SmokeStatuses("[{\"id\":\"a\",\"dax\":\" \"}]") == "UNSUPPORTED",
+    "E15-6: whitespace batch unsupported, no open");
+Check(SmokeStatuses("[{\"id\":\"a\",\"dax\":\"SELECT 1\"}]") == "ERROR",
+    "E15-6: guard-failing batch errors, no open");
+Check(SmokeStatuses("[{\"id\":\"a\",\"dax\":\"SELECT 1\"},{\"id\":\"b\",\"dax\":\"\"}]") == "ERROR,UNSUPPORTED",
+    "E15-6: mixed guard and whitespace batch ordered, no open");
+bool openEscaped = false;
+try { SmokeStatuses("[{\"id\":\"a\",\"dax\":\"SELECT 1\"},{\"id\":\"b\",\"dax\":\"EVALUATE {1}\"}]"); }
+catch (EngineException ex) { openEscaped = ex.Class == ErrorClass.ENGINE_UNAVAILABLE; }
+Check(openEscaped, "E15-6: open failure escapes Smoke.Run, not an item error");
 
 if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
 Console.WriteLine("engine minor t315 acceptance passed");
