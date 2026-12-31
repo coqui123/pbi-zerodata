@@ -572,6 +572,21 @@ foreach (var pair in new[] {
     ("EVALUATE {\"a b\"}", "EVALUATE {\"ab\"}", false),
     ("EVALUATE {'a b'[x]}", "EVALUATE {'ab'[x]}", false)
 }) Assert((Normalize(pair.Item1) == Normalize(pair.Item2)) == pair.Item3, "query normalization: " + pair.Item1);
+// PKG-T2-32 A-perf-2: exact NormalizeQuery outputs pinned against pbz/perf.py port.
+foreach (var pair in new[] {
+    ("EVALUATE {1+2}", "EVALUATE\u001f{\u001f1\u001f+\u001f2\u001f}"),
+    ("-- note\rEVALUATE {1}", "-- note\u001fEVALUATE\u001f{\u001f1\u001f}"),
+    ("a--b", "a\u001f--b"), ("a-b", "a\u001f-\u001fb"), ("a/b", "a\u001f/\u001fb"),
+    ("a//b\nc", "a\u001f//b\u001fc"), ("a/*x*/b", "a\u001f/*x*/\u001fb"),
+    ("a/*x", "a\u001f/*x"), ("EVALUATE \"a \"\"b\" c", "EVALUATE\u001f\"a \"\"b\"\u001fc"),
+    ("'a''b'[x]]y", "'a''b'\u001f[x]]y"),
+    ("-- note\r\nEVALUATE {1}", "-- note\u001fEVALUATE\u001f{\u001f1\u001f}"),
+    ("/* a\u2028 b */x", "/* a b */\u001fx"), ("/* a\u00a0 b */x", "/* a b */\u001fx"),
+    ("EVALUATE\u00a0{1}", "EVALUATE\u001f{\u001f1\u001f}"),
+    ("EVALUATE\u2028{1}", "EVALUATE\u001f{\u001f1\u001f}"),
+    ("a\u001fb", "a\u001fb"), ("\"//not comment\"", "\"//not comment\""),
+    ("x--\u2029y\nz", "x\u001f-- y\u001fz")
+}) Assert(Normalize(pair.Item1) == pair.Item2, "query normalization exact: " + pair.Item1);
 // PKG-T1-03: numeric comparison semantics (E02-1, E02-4, E02-5). Collecting checks: one
 // hosted run reports every failing label before the single Assert at the end of the block.
 var t103Failures = new List<string>();
@@ -6443,6 +6458,9 @@ def test_perf_baseline_workloads(env: Env) -> None:
     key = digest("project-one\ncheck:one\n" + workload)
     path = env.pd / "perf" / (digest(key) + ".bin")
     expect("perf legacy test reaches saved baseline", path.exists())
+    from pbz import perf as perf_mod
+    expect("perf derived filename matches engine-written baseline",
+           perf_mod._baseline_filename("project-one", "check:one", query_a) == path.name)
     path.write_bytes(dpapi.protect(json.dumps({"median": 1, "spread": 0}).encode("utf-8")))
     result = call("project-one", "check:one", query_a, "compare")
     expect("perf legacy unbound baseline ignored", result.get("baseline") == "MISSING" and "verdict" not in result, result)
@@ -6925,6 +6943,45 @@ class PerfPrivacyTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(perf_workload_digest(left), perf_workload_digest(right))
 
+    def test_normalize_query_engine_vectors(self):
+        # A-perf-2: exact port of Perf.cs NormalizeQuery; the grouped-streaming
+        # .NET harness asserts the same joins against the production engine.
+        from pbz import perf
+
+        sep = "\x1f"
+        cases = [
+            ("EVALUATE {1+2}", sep.join(["EVALUATE", "{", "1", "+", "2", "}"])),
+            ("a--b", sep.join(["a", "--b"])),
+            ("a-b", sep.join(["a", "-", "b"])),
+            ("a/b", sep.join(["a", "/", "b"])),
+            ("a//b\nc", sep.join(["a", "//b", "c"])),
+            ("a/*x*/b", sep.join(["a", "/*x*/", "b"])),
+            ("a/*x", sep.join(["a", "/*x"])),
+            ('EVALUATE "a ""b" c', sep.join(["EVALUATE", '"a ""b"', "c"])),
+            ("'a''b'[x]]y", sep.join(["'a''b'", "[x]]y"])),
+            ("-- note\r\nEVALUATE {1}", sep.join(["-- note", "EVALUATE", "{", "1", "}"])),
+            ("-- note\rEVALUATE {1}", sep.join(["-- note", "EVALUATE", "{", "1", "}"])),
+            ("/* a\u2028 b */x", sep.join(["/* a b */", "x"])),
+            ("/* a\u00a0 b */x", sep.join(["/* a b */", "x"])),
+            ("EVALUATE\u00a0{1}", sep.join(["EVALUATE", "{", "1", "}"])),
+            ("EVALUATE\u2028{1}", sep.join(["EVALUATE", "{", "1", "}"])),
+            ("a\x1fb", "a\x1fb"),
+            ('"//not comment"', '"//not comment"'),
+            ("x--\u2029y\nz", sep.join(["x", "-- y", "z"])),
+        ]
+        for query, expected in cases:
+            with self.subTest(query=query):
+                self.assertEqual(perf._normalize_query(query), expected)
+
+    def test_baseline_filename_chain(self):
+        from pbz import perf
+
+        identity = "ab" * 32
+        workload = digest("\x1f".join(["EVALUATE", "{", "1", "}"]))
+        expected = digest(digest(identity + "\nb1\n" + workload)) + ".bin"
+        self.assertEqual(perf._baseline_filename(identity, "b1", "EVALUATE {1}"), expected)
+        self.assertIsNone(perf._baseline_filename(identity, "b1", "EVALUATE {\ud800}"))
+
     def test_nested_workload_digest_value_is_private(self):
         query = 'EVALUATE ROW("workload", "a b")'
         workload = perf_workload_digest(query)
@@ -7339,6 +7396,36 @@ class ProjectionTests(unittest.TestCase):
                     perf.run(ws, project, "EVALUATE {1}")
             self.assertIsInstance(caught.exception, common.PbzError)
             self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
+
+    def test_perf_identity_uses_project_pbip_path(self):
+        # A-perf-4: identity derives from project.pbip (the path desktop uses),
+        # not a reconstruction from ws.root and project.name.
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            project = common.Project(ws, "One")
+            project.pbip = os.path.join(root, "elsewhere", "Renamed.pbip")
+            with patch("pbz.perf.desktop.require_port", return_value=1), \
+                 patch("pbz.perf.checks.spend", return_value=True), \
+                 patch("pbz.perf.engine_call", return_value={"ok": True, "verb": "perf"}) as call:
+                perf.run(ws, project, "EVALUATE {1}")
+            expected = hashlib.sha256(os.path.normcase(os.path.abspath(project.pbip)).encode("utf-8")).hexdigest()
+            self.assertEqual(call.call_args.args[1]["project_identity"], expected)
+
+    def test_perf_missing_pbip_refuses_before_port_or_budget(self):
+        from types import SimpleNamespace
+
+        from pbz import common, perf
+        with tempfile.TemporaryDirectory() as root:
+            ws = common.Workspace(root)
+            for project in (object(), SimpleNamespace(pbip=""), SimpleNamespace(pbip=None)):
+                with patch("pbz.perf.desktop.require_port") as require_port, \
+                     patch("pbz.perf.checks.spend") as spend:
+                    with self.assertRaises(common.PbzError) as caught:
+                        perf.run(ws, project, "EVALUATE {1}")
+                    self.assertEqual(caught.exception.code, "BAD_REQUEST")
+                    require_port.assert_not_called()
+                    spend.assert_not_called()
 
     def test_probe_requires_verb(self):
         request = {"table": "Sales", "columns": ["Amount"], "disclosure": "shape"}
