@@ -86,6 +86,76 @@ class SyntheticAuditTests(unittest.TestCase):
         return a11y.audit(ws2, project2)
 
 
+    def test_t235_exact_page_id_beats_display_name(self):
+        ws2, project2 = self.synth(
+            {"pageOrder": ["PageA", "PageB"]},
+            page_docs={"PageA": {"name": "PageA", "displayName": "PageB", "width": 1280, "height": 720},
+                       "PageB": {"name": "PageB", "displayName": "Other", "width": 1280, "height": 720}})
+        pid, pname, _doc, _dir, _visuals = a11y._mutation_page(project2, "PageB")
+        self.assertEqual(pid, "PageB", f"display-name page won over exact ID: {pid} ({pname})")
+
+    def test_t235_case_insensitive_id_beats_display_name(self):
+        ws2, project2 = self.synth(
+            {"pageOrder": ["PageA", "PageB"]},
+            page_docs={"PageA": {"name": "PageA", "displayName": "pageb", "width": 1280, "height": 720},
+                       "PageB": {"name": "PageB", "displayName": "Other", "width": 1280, "height": 720}})
+        pid, _pname, _doc, _dir, _visuals = a11y._mutation_page(project2, "pageb")
+        self.assertEqual(pid, "PageB", f"display-name page won over case-insensitive ID: {pid}")
+
+    def test_t235_duplicate_display_name_sorted_fallback(self):
+        ws2, project2 = self.synth(
+            {"pageOrder": ["PageA", "PageB"]},
+            page_docs={"PageA": {"name": "PageA", "displayName": "Shared", "width": 1280, "height": 720},
+                       "PageB": {"name": "PageB", "displayName": "Shared", "width": 1280, "height": 720}})
+        pid, _pname, _doc, _dir, _visuals = a11y._mutation_page(project2, "Shared")
+        self.assertEqual(pid, "PageA", f"duplicate display-name fallback not sorted-first: {pid}")
+
+    def test_t235_unparseable_forced_page_still_raises(self):
+        ws2, project2 = self.synth(
+            {"pageOrder": ["PageA", "PageB"]},
+            page_docs={"PageA": {"name": "PageA", "displayName": "PageB", "width": 1280, "height": 720},
+                       "PageB": "{not json"})
+        with self.assertRaises(PbzError):
+            a11y._mutation_page(project2, "PageB")
+
+    def test_t235_case_sensitive_id_beats_case_variant(self):
+        # Requested "pageb" sorts after variant "PageB": red on base. No case-variant
+        # directories: patch the listing, isdir/isfile, and page-file reads.
+        docs = {"PageB": {"name": "PageB", "displayName": "Exact", "width": 1280, "height": 720},
+                "pageb": {"name": "pageb", "displayName": "Variant", "width": 1280, "height": 720}}
+        project2 = SimpleNamespace(mirror_report="/mirror/Canary.Report")
+
+        def fake_require(_project, path):
+            pid = os.path.basename(os.path.dirname(path))
+            return docs[pid], json.dumps(docs[pid]), b""
+
+        with mock.patch.object(a11y, "list_names", return_value=["PageB", "pageb"]), \
+                mock.patch.object(a11y.os.path, "isdir", return_value=True), \
+                mock.patch.object(a11y.os.path, "isfile", return_value=True), \
+                mock.patch.object(a11y, "_require_json", side_effect=fake_require), \
+                mock.patch.object(a11y, "_mutation_visuals", return_value=[]):
+            pid, pname, _doc, _dir, _visuals = a11y._mutation_page(project2, "pageb")
+        self.assertEqual((pid, pname), ("pageb", "Variant"),
+                         f"case-sensitive ID did not win: {pid} ({pname})")
+
+    def test_t235_unparseable_case_variant_still_raises(self):
+        docs = {"PageB": {"name": "PageB", "displayName": "Exact", "width": 1280, "height": 720}}
+        project2 = SimpleNamespace(mirror_report="/mirror/Canary.Report")
+
+        def fake_require(_project, path):
+            pid = os.path.basename(os.path.dirname(path))
+            if pid not in docs:
+                raise PbzError("REFUSED", "definition/pages/pageb/page.json")
+            return docs[pid], json.dumps(docs[pid]), b""
+
+        with mock.patch.object(a11y, "list_names", return_value=["PageB", "pageb"]), \
+                mock.patch.object(a11y.os.path, "isdir", return_value=True), \
+                mock.patch.object(a11y.os.path, "isfile", return_value=True), \
+                mock.patch.object(a11y, "_require_json", side_effect=fake_require), \
+                mock.patch.object(a11y, "_mutation_visuals", return_value=[]):
+            with self.assertRaises(PbzError):
+                a11y._mutation_page(project2, "PageB")
+
     def test_synth_page_order_int(self):
         valid = self.synth_audit({"pageOrder": ["PageA", "PageB"]})
         got = self.synth_audit({"pageOrder": 5})
