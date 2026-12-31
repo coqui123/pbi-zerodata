@@ -35,18 +35,19 @@ def states(ws, project, swap=None):
 
 
 class RefactorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.set_up_class(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.verify()
+
     def fixture(self):
-        tmp = tempfile.TemporaryDirectory(prefix="pbzrefactor-")
-        self.addCleanup(tmp.cleanup)
-        root = os.path.join(tmp.name, "ws")
-        test_parity.build(root)
-        ws = common.Workspace(root)
-        ws.private = os.path.join(tmp.name, "private")
-        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": ws.private})
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
-        project = ws.project()
-        mirror.pull(ws, project)
+        from mirror_helpers import ParityTemplate
+        ws, project, _tmp = ParityTemplate.instantiate(self, prefix="pbzrefactor-")
         return ws, project
 
     def _assert_pushed_matches_mirror(self, ws, project):
@@ -291,24 +292,34 @@ class RefactorPrivateRootProbeTests(unittest.TestCase):
         original_report_author = validate.report_author
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": sentinel}):
             case = RefactorTests()
-            self.addCleanup(case.doCleanups)
-            case.setUp()
-            with self.subTest(clause="stub report author"):
-                self.assertIsNot(validate.report_author, original_report_author)
-                self.assertEqual(validate.report_author(None, None, None), [])
-            with patch.object(mirror, "pull", return_value={}):
-                ws, _ = case.fixture()
-
-            with self.subTest(clause="private root during fixture"):
-                self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], ws.private)
-
-            case.doCleanups()
-            with self.subTest(clause="restore sentinel"):
-                self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
-            with self.subTest(clause="restore report author"):
-                self.assertIs(validate.report_author, original_report_author)
-            with self.subTest(clause="remove fixture root"):
-                self.assertFalse(os.path.exists(ws.root))
+            template_dir = None
+            try:
+                RefactorTests.setUpClass()
+                from mirror_helpers import ParityTemplate
+                template_dir = ParityTemplate._tmp.name
+                try:
+                    case.setUp()
+                    with self.subTest(clause="stub report author"):
+                        self.assertIsNot(validate.report_author, original_report_author)
+                        self.assertEqual(validate.report_author(None, None, None), [])
+                    ws, _ = case.fixture()
+                    with self.subTest(clause="private root during fixture"):
+                        self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], ws.private)
+                finally:
+                    case.doCleanups()
+                with self.subTest(clause="restore sentinel"):
+                    self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+                with self.subTest(clause="restore report author"):
+                    self.assertIs(validate.report_author, original_report_author)
+                with self.subTest(clause="remove fixture root"):
+                    self.assertFalse(os.path.exists(ws.root))
+            finally:
+                try:
+                    RefactorTests.tearDownClass()
+                finally:
+                    RefactorTests.doClassCleanups()
+            with self.subTest(clause="remove template directory"):
+                self.assertFalse(os.path.exists(template_dir))
 
 
 
