@@ -282,7 +282,7 @@ def _write_report(fmt: str, path: str, findings, root: str) -> None:
         results = ET.SubElement(suite, "Results")
         for finding in findings[:500]:
             ET.SubElement(results, "UnitTestResult",
-                          testName=str(finding.get("rule") or finding.get("code") or "pbz"),
+                          testName=_xml_safe(finding.get("rule") or finding.get("code") or "pbz") or "pbz",
                           outcome="Failed")
         total = len(findings)
         if total > 500:
