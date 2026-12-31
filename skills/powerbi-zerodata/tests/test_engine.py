@@ -2387,6 +2387,14 @@ def test_engine_minor_t245(tmp: Path) -> None:
     expect("E06-6: Perf.Run calls BaselineKey",
            run is not None and "BaselineKey(" in run[1])
 
+    refresh = (S / "engine" / "Refresh.cs").read_text("utf-8")
+    unsupported = re.search(
+        r"^([ ]*)if \(decision == RefreshTablesDecision\.Unsupported\)\s*\{(.*?)^\1\}",
+        refresh, re.MULTILINE | re.DOTALL)
+    diagnostic = 'LogText("refresh unsupported table='
+    expect("E13-5: refresh logs unsupported table only inside the Unsupported branch",
+           unsupported is not None and diagnostic in unsupported[2] and refresh.count(diagnostic) == 1)
+
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245"
     helper.mkdir()
@@ -2408,6 +2416,58 @@ var F = new List<string>();
 void T(bool ok, string label) { if (!ok) F.Add(label); }
 static MethodInfo? Method(Type type, string name) =>
     type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+
+var refreshSignature = new[] { typeof(IReadOnlyList<(string, bool, IReadOnlyList<int>)>) };
+var decideRefreshTables = typeof(Refresh).GetMethod(
+    "DecideRefreshTables", BindingFlags.NonPublic | BindingFlags.Static, null, refreshSignature, null);
+var firstUnsupported = typeof(Refresh).GetMethod(
+    "FirstUnsupported", BindingFlags.NonPublic | BindingFlags.Static, null, refreshSignature, null);
+T(decideRefreshTables != null, "E13-5 seam DecideRefreshTables missing");
+T(firstUnsupported != null, "E13-5 seam FirstUnsupported missing");
+
+var unknown = ("Missing", false, (IReadOnlyList<int>)Array.Empty<int>());
+var empty = ("Empty", true, (IReadOnlyList<int>)Array.Empty<int>());
+// Refresh supports source types 2 (calculated) and 7 (calculation group).
+var mixed = ("Mixed", true, (IReadOnlyList<int>)new[] { 2, 0 });
+var calculated = ("Calculated", true, (IReadOnlyList<int>)new[] { 2 });
+var calculationGroup = ("CalculationGroup", true, (IReadOnlyList<int>)new[] { 7 });
+(string Label, (string, bool, IReadOnlyList<int>)[] Tables, string Decision,
+    (string Name, string Reason)? Diagnostic)[] refreshCases =
+{
+    ("unknown before empty", new[] { unknown, empty }, "UnknownObject", null),
+    ("unknown after empty", new[] { empty, unknown }, "UnknownObject", null),
+    ("unknown before disallowed source", new[] { unknown, mixed }, "UnknownObject", null),
+    ("unknown after disallowed source", new[] { mixed, unknown }, "UnknownObject", null),
+    ("empty before disallowed source", new[] { calculated, empty, mixed },
+        "Unsupported", ("Empty", "no_partitions")),
+    ("disallowed source before empty", new[] { calculated, mixed, empty },
+        "Unsupported", ("Mixed", "unsupported_source_type")),
+    ("all supported", new[] { calculated, calculationGroup }, "Execute", null),
+};
+foreach (var (label, tables, expectedDecision, expectedDiagnostic) in refreshCases)
+{
+    var argsForRefresh = new object[] { tables };
+    var decision = decideRefreshTables?.Invoke(null, argsForRefresh)?.ToString();
+    if (decideRefreshTables != null)
+        T(decision == expectedDecision, $"E13-5 {label}: decision {decision}, expected {expectedDecision}");
+
+    if (firstUnsupported == null) continue;
+    // Reflection boxes a populated nullable tuple as its underlying ValueTuple.
+    var diagnosticResult = firstUnsupported.Invoke(null, argsForRefresh);
+    if (expectedDiagnostic is { } expected)
+    {
+        var name = diagnosticResult?.GetType().GetField("Item1")?.GetValue(diagnosticResult) as string;
+        var reason = diagnosticResult?.GetType().GetField("Item2")?.GetValue(diagnosticResult) as string;
+        T(name == expected.Name && reason == expected.Reason,
+            $"E13-5 {label}: diagnostic ({name}, {reason}), expected {expected}");
+    }
+    else
+    {
+        T(diagnosticResult == null, $"E13-5 {label}: expected no unsupported diagnostic");
+    }
+    if (decideRefreshTables != null)
+        T((decision == "Unsupported") == (diagnosticResult != null), $"E13-5 {label}: decision and diagnostic agree");
+}
 
 T(Dax.Cap("abc", 2) == "ab", "control cap");
 T(Dax.Cap("abc", 0) == "", "E12-3: Cap zero limit");
