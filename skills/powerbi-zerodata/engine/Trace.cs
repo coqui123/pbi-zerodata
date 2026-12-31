@@ -84,8 +84,10 @@ public sealed class EngineTrace : IDisposable
     EventInfo? _onEvent;
     Delegate? _handler;
     volatile bool _accept;
+    bool _disposed;
     int _generation;
 
+    /// <summary>Whether the trace is currently started.</summary>
     public bool Started { get; private set; }
 
     /// <summary>Starts a trace, or returns null when setup fails. The caller still completes the verb.</summary>
@@ -114,6 +116,7 @@ public sealed class EngineTrace : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
             _hits.Clear();
             _generation++;
             _accept = true;
@@ -126,6 +129,8 @@ public sealed class EngineTrace : IDisposable
     /// </summary>
     public List<Hit> Collect(int waitMs, Func<Hit, bool>? ready)
     {
+        lock (_gate)
+            if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (ready != null && sw.ElapsedMilliseconds < waitMs)
         {
@@ -137,6 +142,7 @@ public sealed class EngineTrace : IDisposable
         if (waitMs > 0) Thread.Sleep(ready == null ? Math.Min(waitMs, 250) : 80);
         lock (_gate)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
             _accept = false;
             _generation++;
             var copy = new List<Hit>(_hits.Count);
@@ -155,42 +161,58 @@ public sealed class EngineTrace : IDisposable
 
     public void Dispose()
     {
-        lock (_gate) _accept = false;
-        var trace = _trace;
-        _trace = null;
-        if (trace == null) return;
-        try { _onEvent?.RemoveEventHandler(trace, _handler); } catch { }
-        try { trace.GetType().GetMethod("Stop", Type.EmptyTypes)?.Invoke(trace, null); } catch { }
-        try
+        object? trace, server;
+        EventInfo? onEvent;
+        Delegate? handler;
+        lock (_gate)
         {
-            var drop = trace.GetType().GetMethod("Drop", Type.EmptyTypes);
-            if (drop != null)
-            {
-                drop.Invoke(trace, null);
-                return;
-            }
+            _accept = false;
+            _disposed = true;
+            _hits.Clear();
+            Started = false;
+            trace = _trace;
+            server = _server;
+            onEvent = _onEvent;
+            handler = _handler;
+            _trace = null;
+            _server = null;
+            _onEvent = null;
+            _handler = null;
         }
-        catch { }
-        try
+        if (trace != null)
         {
-            if (_server == null) return;
-            var traces = _server.GetType().GetProperty("Traces")?.GetValue(_server);
-            if (traces == null) return;
-            foreach (var method in traces.GetType().GetMethods())
+            try { onEvent?.RemoveEventHandler(trace, handler); } catch { }
+            try { trace.GetType().GetMethod("Stop", Type.EmptyTypes)?.Invoke(trace, null); } catch { }
+            bool dropped = false;
+            try
             {
-                var ps = method.GetParameters();
-                if (method.Name == "Remove" && ps.Length == 1 && ps[0].ParameterType.IsInstanceOfType(trace))
+                var drop = trace.GetType().GetMethod("Drop", Type.EmptyTypes);
+                if (drop != null)
                 {
-                    method.Invoke(traces, new[] { trace });
-                    break;
+                    drop.Invoke(trace, null);
+                    dropped = true;
                 }
             }
+            catch { }
+            if (!dropped && server != null)
+            {
+                try
+                {
+                    var traces = server.GetType().GetProperty("Traces")?.GetValue(server);
+                    var remove = traces?.GetType().GetMethods().FirstOrDefault(method =>
+                        method.Name == "Remove" && method.GetParameters() is [var parameter] &&
+                        parameter.ParameterType.IsInstanceOfType(trace));
+                    remove?.Invoke(traces, new[] { trace });
+                }
+                catch { }
+            }
         }
-        catch { }
     }
 
     bool Attach(object server, IReadOnlyList<string> eventNames)
     {
+        lock (_gate)
+            if (_disposed) return false;
         _server = server;
         var traces = server.GetType().GetProperty("Traces")?.GetValue(server);
         if (traces == null) return false;

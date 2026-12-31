@@ -3028,6 +3028,149 @@ sealed class CountingReader(int length, int maxRead) : TextReader
         _expect_sources_unchanged(f"value index t311 build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t245_split2(tmp: Path) -> None:
+    """Offline .NET acceptance and source pins for engine minor fixes, split 2."""
+    engine = S / "engine"
+    value_index = (engine / "ValueIndex.cs").read_text("utf-8")
+    doc = "\n".join(line.strip() for line in value_index.splitlines() if line.lstrip().startswith("///"))
+    expect("E08-18: ValueIndex documents version 2",
+           "v2:" in doc or "version 2" in doc.lower())
+    expect("E08-18: ValueIndex drops v1.1 wording", "v1.1" not in value_index)
+    run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                    value_index, re.MULTILINE | re.DOTALL)
+    expect("E08-18: ValueIndex.Run calls RequirePrivateDir once",
+           run is not None and run[1].count("RequirePrivateDir()") == 1)
+    expect("E08-18: ValueIndex uses LinkGuard.IsLinkDeep", "LinkGuard.IsLinkDeep" in value_index)
+
+    boundary = (engine / "boundary-tests" / "Program.cs").read_text("utf-8")
+    deps = (engine / "Deps.cs").read_text("utf-8")
+    expect("E16-3: boundary tests use DepsScrub",
+           "DepsScrub" in boundary and "v as string" not in boundary)
+    expect("E16-3: Deps uses DepsScrub", "DepsScrub" in deps and "Convert.ToString" not in deps)
+
+    import xml.etree.ElementTree as ET
+    helper = tmp / "engine-minor-t245-split2"
+    helper.mkdir()
+    artifacts = tmp / "engine-minor-t245-split2-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "EngineMinorT245Split2.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Globalization;
+using System.Reflection;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var F = new List<string>();
+void T(bool ok, string label) { if (!ok) F.Add(label); }
+
+var isNameLike = typeof(ValueIndex).GetMethod("IsNameLikeColumn",
+    BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(string) }, null);
+if (isNameLike == null)
+{
+    T(false, "E08-7 seam IsNameLikeColumn missing");
+}
+else
+{
+    string[] matches =
+    {
+        "Name", "CustomerName", "Customer Name", "Username", "fullname", "Owner", "accountowner",
+        "project_pm", "PM", "PMName", "Sales Lead", "Lead", "MemberId", "Employee Name",
+        "USER", "contact_email", "Lead Time Owner", "LeadTimeOwner",
+    };
+    string[] nonMatches =
+    {
+        "Tournament", "Remember", "Lead Time", "LeadTime", "PMO", "Title", "Email", "Capacity",
+        "Username2x", "Namesake",
+    };
+    foreach (string column in matches)
+        T(isNameLike.Invoke(null, new object[] { column }) is true, $"E08-7 matches {column}");
+    foreach (string column in nonMatches)
+        T(isNameLike.Invoke(null, new object[] { column }) is false, $"E08-7 excludes {column}");
+
+    var previousCulture = Thread.CurrentThread.CurrentCulture;
+    try
+    {
+        try { Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR"); }
+        catch (CultureNotFoundException) { }
+        foreach (string column in new[] { "SUPERVISOR", "ASSIGNEE" })
+            T(isNameLike.Invoke(null, new object[] { column }) is true, $"E08-7 culture match {column}");
+    }
+    finally { Thread.CurrentThread.CurrentCulture = previousCulture; }
+}
+
+static EngineTrace NewTrace() => (EngineTrace)Activator.CreateInstance(typeof(EngineTrace),
+    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, null, null)!;
+
+static Exception? Capture(Action action)
+{
+    try { action(); return null; }
+    catch (TargetInvocationException ex) { return ex.InnerException; }
+    catch (Exception ex) { return ex; }
+}
+
+using (var fresh = NewTrace())
+    T(Capture(fresh.Arm) == null, "E11-2 fresh trace can arm");
+
+{
+    var trace = NewTrace();
+    const BindingFlags instancePrivate = BindingFlags.Instance | BindingFlags.NonPublic;
+    var traceType = typeof(EngineTrace);
+    var captureToken = traceType.GetMethod("CaptureToken", instancePrivate, null, Type.EmptyTypes, null);
+    var admit = traceType.GetMethod("Admit", instancePrivate, null,
+        new[] { typeof(EngineTrace.Hit), typeof(int) }, null);
+    T(captureToken != null, "E11-2 seam CaptureToken missing");
+    T(admit != null, "E11-2 seam Admit missing");
+
+    traceType.GetProperty(nameof(EngineTrace.Started))!.SetValue(trace, true);
+    var hits = (List<EngineTrace.Hit>)traceType.GetField("_hits", instancePrivate)!.GetValue(trace)!;
+    var hit = new EngineTrace.Hit();
+    T(Capture(trace.Arm) == null, "E11-2 trace can arm before Dispose");
+    var token = captureToken?.Invoke(trace, null);
+    hits.Add(hit);
+    trace.Dispose();
+
+    T(!trace.Started, "E11-2 Dispose resets Started");
+    T(hits.Count == 0, "E11-2 Dispose clears hits");
+    if (admit != null && captureToken != null)
+    {
+        T(admit.Invoke(trace, new object?[] { hit, token }) is false, "E11-2 rejects stale token");
+        T(hits.Count == 0, "E11-2 rejected hit does not repopulate buffer");
+    }
+    T(Capture(trace.Arm) is ObjectDisposedException, "E11-2 Arm throws after Dispose");
+    T(Capture(() => trace.Collect(0, null)) is ObjectDisposedException, "E11-2 Collect throws after Dispose");
+    T(Capture(trace.Dispose) == null, "E11-2 repeated Dispose succeeds");
+}
+Assert(F.Count == 0, "engine minor t245 split2 failures: " + string.Join("; ", F));
+Console.WriteLine("engine minor t245 split2 acceptance passed");
+''', "utf-8")
+    label = "offline engine minor t245 split2"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "EngineMinorT245Split2.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"engine minor t245 split2 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"engine minor t245 split2 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"engine minor t245 split2 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_tmdl_cleanup(tmp: Path) -> None:
     """Offline .NET acceptance: exercise TMDL snapshot cleanup on Windows.
 
@@ -5811,6 +5954,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
     test_engine_minor_t245(tmp)
+    test_engine_minor_t245_split2(tmp)
     test_value_index_t311(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
@@ -8971,8 +9115,7 @@ class JobContainmentTests(unittest.TestCase):
     attributes POSIX lacks). The cases need neither the engine binary nor
     Windows. On the base the suspended flag, the resume call, and the
     assign-resume-communicate order are absent, so the cases that assert
-    them fail; the split controls (no job, handles without a job, and the
-    assignment-failure path) pass before and after.
+    them fail. Split 2 also checks stream cleanup on containment failures.
     """
 
     HANDLE = 4660
@@ -8983,15 +9126,28 @@ class JobContainmentTests(unittest.TestCase):
         self.mod = pbz_engine
 
     def _run(self, *, job=None, handles=(), options=None, assign_ret=1,
-             resume_ret=0, kill_fails=False):
-        import io
+             resume_ret=0, kill_fails=False, stdin_close_fails=False,
+             stdout_close_fails=False):
         from unittest import mock
         events = []
         child = mock.Mock()
         child.returncode = 0
         child._handle = self.HANDLE
         child.stdin = mock.Mock()
-        child.stdin.close.side_effect = lambda: events.append("stdin_close")
+        child.stdout = mock.Mock()
+
+        def close_stdin():
+            events.append("stdin_close")
+            if stdin_close_fails:
+                raise OSError("stdin close failed")
+
+        def close_stdout():
+            events.append("stdout_close")
+            if stdout_close_fails:
+                raise OSError("stdout close failed")
+
+        child.stdin.close.side_effect = close_stdin
+        child.stdout.close.side_effect = close_stdout
 
         def communicate(payload=None, timeout=None):
             events.append("communicate")
@@ -9063,6 +9219,7 @@ class JobContainmentTests(unittest.TestCase):
         self.assertEqual(popen_calls[0]["creationflags"], 0x08000004 | 0x08000000)
         self.assertLess(events.index("assign"), events.index("resume"))
         self.assertLess(events.index("resume"), events.index("communicate"))
+        self.assertNotIn("stdout_close", events)
         self.assertEqual(resume.call_count, 1)
         arg = resume.call_args[0][0]
         self.assertIsInstance(arg, ctypes.c_void_p)
@@ -9076,6 +9233,9 @@ class JobContainmentTests(unittest.TestCase):
         self.assertEqual(resume.call_count, 0)
         self.assertNotIn("communicate", events)
         self.assertIn("kill", events)
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("kill"), events.index("stdin_close"))
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
 
     def test_resume_failure_terminates_without_communicating(self):
         result, events, _, resume, winerror_calls = self._run(
@@ -9084,7 +9244,21 @@ class JobContainmentTests(unittest.TestCase):
         self.assertNotIn("communicate", events)
         self.assertIn("kill", events)
         self.assertIn("stdin_close", events)
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("kill"), events.index("stdin_close"))
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
         self.assertEqual(winerror_calls, [])
+
+    def test_stdin_close_failure_still_closes_stdout(self):
+        result, events, _, _, _ = self._run(job=object(), assign_ret=0, stdin_close_fails=True)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
+
+    def test_stdout_close_failure_preserves_classification(self):
+        result, events, _, _, _ = self._run(job=object(), assign_ret=0, stdout_close_fails=True)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertIn("stdout_close", events)
 
     def test_resume_failure_with_unconfirmed_cleanup_is_unconfirmed(self):
         result, events, _, _, _ = self._run(

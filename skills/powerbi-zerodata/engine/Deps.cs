@@ -1,6 +1,4 @@
-using System.Globalization;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 
 namespace PbzEngine;
 
@@ -18,8 +16,6 @@ public static class Deps
         "SELECT [OBJECT_TYPE], [TABLE], [OBJECT], [REFERENCED_OBJECT_TYPE], [REFERENCED_TABLE], [REFERENCED_OBJECT] " +
         "FROM $SYSTEM.DISCOVER_CALC_DEPENDENCY";
 
-    static readonly Regex TypeRe = new(@"\A[A-Z_]{1,40}\z", RegexOptions.CultureInvariant);
-
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
@@ -30,19 +26,8 @@ public static class Deps
             foreach (var p in t.Partitions) known.Add(p.Name);
         foreach (var r in meta.Relationships) known.Add(r.Name);
 
-        string Name(object? v)
-        {
-            string s = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
-            return s.Length == 0 || known.Contains(s) ? s : "?";
-        }
-        string Type(object? v)
-        {
-            string s = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
-            return TypeRe.IsMatch(s) ? s : "?";
-        }
-
         var raw = conn.Rows(Statement, DepsCollect.Cap + 1);
-        var (edges, truncated) = DepsCollect.Collect(raw, DepsCollect.Cap, Name, Type);
+        var (edges, truncated) = DepsCollect.Collect(raw, DepsCollect.Cap, DepsScrub.NameMapper(known), DepsScrub.Type);
         return Ctx.Ok("deps", new JsonObject { ["edges"] = edges, ["truncated"] = truncated });
     }
 }
