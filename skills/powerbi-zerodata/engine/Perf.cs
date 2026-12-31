@@ -61,7 +61,8 @@ public static class Perf
         // Desktop database-name stability cannot be assumed. Bind to the caller's project instead.
         string? project = req.Str("project_identity");
         if (action != null) ValidateBaselineIdentity(project, baseline);
-        string workload = Hash(NormalizeQuery(dax));
+        string normalized = NormalizeQuery(dax);
+        string workload = Hash(normalized);
         string key = BaselineKey(project, baseline, workload);
         using var conn = Conn.Open(ctx, port);
         string databaseId = conn.Meta.DatabaseId;
@@ -77,7 +78,7 @@ public static class Perf
             trace = EngineTrace.TryStart(server, Events, ctx);
 
             var samples = new List<Sample>(runs);
-            string needle = NormalizeQuery(dax);
+            string needle = normalized;
             bool collected = trace != null && trace.Started;
             for (int i = 0; i < runs; i++)
             {
@@ -106,7 +107,7 @@ public static class Perf
                     }
                 if (trace != null && !sawEnd)
                     collected = false;
-                samples.Add(Interpret(hits, dax));
+                samples.Add(Interpret(hits, needle));
                 foreach (var h in hits) h.Text = "";
             }
             return Finish(ctx, samples, collected, action, key, workload);
@@ -378,10 +379,9 @@ public static class Perf
         return conflict ? false : outcome;
     }
 
-    static Sample Interpret(List<EngineTrace.Hit> hits, string dax)
+    static Sample Interpret(List<EngineTrace.Hit> hits, string needle)
     {
         var sample = new Sample();
-        string needle = NormalizeQuery(dax);
         EngineTrace.Hit? end = null;
         foreach (var h in hits)
         {

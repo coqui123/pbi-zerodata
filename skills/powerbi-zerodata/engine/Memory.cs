@@ -211,16 +211,28 @@ public static class Memory
     static Storage ReadStorage(Conn conn, Ids ids)
     {
         var st = new Storage();
-        var dictionaries = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMNS", MaxStorageRows, out bool dictionariesTruncated);
-        var segments = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS", MaxStorageRows, out bool segmentsTruncated);
-        st.Truncated = dictionariesTruncated || segmentsTruncated;
+        bool dict = AttributeDictionaries(conn, ids, st);
+        bool seg = AttributeSegments(conn, ids, st);
+        st.Truncated = dict || seg;
+        return st;
+    }
+
+    private static bool AttributeDictionaries(Conn conn, Ids ids, Storage st)
+    {
+        var dictionaries = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMNS", MaxStorageRows, out bool truncated);
         // dictionaries of data columns only; the hierarchy and relationship structures hold no dictionary of their own
         foreach (var r in dictionaries.Take(MaxStorageRows))
             if (string.Equals(S(r[3]), "BASIC_DATA", StringComparison.Ordinal))
                 Attribute(st, ids, S(r[0]), S(r[1]), S(r[2]), Bytes(r[4]), dictionary: true);
+        return truncated;
+    }
+
+    private static bool AttributeSegments(Conn conn, Ids ids, Storage st)
+    {
+        var segments = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS", MaxStorageRows, out bool truncated);
         foreach (var r in segments.Take(MaxStorageRows))
             Attribute(st, ids, S(r[0]), S(r[1]), S(r[2]), Bytes(r[3]), dictionary: false);
-        return st;
+        return truncated;
     }
 
     static void Attribute(Storage st, Ids ids, string dimension, string tableId, string columnId, long bytes, bool dictionary)

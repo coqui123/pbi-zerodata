@@ -22,39 +22,64 @@ public static class Smoke
         return batch;
     }
 
+    internal static bool IsExecutable(string? dax) => !string.IsNullOrWhiteSpace(dax);
+
+
     public static JsonObject Run(Req req, Ctx ctx)
     {
         int port = req.Port();
         var visuals = req.Arr("visuals") ?? throw new BadRequestException("visuals is required");
         var batch = ValidateBatch(visuals);
-        using var conn = Conn.Open(ctx, port);
+        Conn? conn = null;
         var outArr = new JsonArray();
-        foreach (var (id, dax) in batch)
+        try
         {
-            var o = new JsonObject { ["id"] = id };
-            if (string.IsNullOrWhiteSpace(dax))
+            foreach (var (id, dax) in batch)
             {
-                o["status"] = "UNSUPPORTED";
+                var o = new JsonObject { ["id"] = id };
+                if (!IsExecutable(dax))
+                {
+                    o["status"] = "UNSUPPORTED";
+                    outArr.Add(o);
+                    continue;
+                }
+                try
+                {
+                    Dax.GuardQuery(dax!, "dax");
+                }
+                catch (Exception ex)
+                {
+                    var cls = Errors.Classify(ex, new[] { dax! });
+                    o["status"] = "ERROR";
+                    o["class"] = cls.ToString();
+                    var logId = ctx.Log(ex, id);
+                    if (logId != null) o["log_id"] = logId;
+                    if (cls == ErrorClass.TIMEOUT) { try { conn?.Reset(); } catch { } }
+                    outArr.Add(o);
+                    continue;
+                }
+                conn ??= Conn.Open(ctx, port);
+                try
+                {
+                    var rows = conn.Rows(dax!, 1);
+                    o["status"] = rows.Count > 0 ? "OK" : "EMPTY";
+                }
+                catch (Exception ex)
+                {
+                    var cls = Errors.Classify(ex, new[] { dax! });
+                    o["status"] = "ERROR";
+                    o["class"] = cls.ToString();
+                    var logId = ctx.Log(ex, id);
+                    if (logId != null) o["log_id"] = logId;
+                    if (cls == ErrorClass.TIMEOUT) { try { conn.Reset(); } catch { } }
+                }
                 outArr.Add(o);
-                continue;
             }
-            try
-            {
-                Dax.GuardQuery(dax, "dax");
-                var rows = conn.Rows(dax, 1);
-                o["status"] = rows.Count > 0 ? "OK" : "EMPTY";
-            }
-            catch (Exception ex)
-            {
-                var cls = Errors.Classify(ex, new[] { dax });
-                o["status"] = "ERROR";
-                o["class"] = cls.ToString();
-                var logId = ctx.Log(ex, id);
-                if (logId != null) o["log_id"] = logId;
-                if (cls == ErrorClass.TIMEOUT) { try { conn.Reset(); } catch { } }
-            }
-            outArr.Add(o);
+            return Ctx.Ok("smoke", new JsonObject { ["visuals"] = outArr });
         }
-        return Ctx.Ok("smoke", new JsonObject { ["visuals"] = outArr });
+        finally
+        {
+            conn?.Dispose();
+        }
     }
 }

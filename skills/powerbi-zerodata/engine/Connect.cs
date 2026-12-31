@@ -315,6 +315,9 @@ public sealed class Conn : IDisposable
     public List<object?[]> Dmv(string dmv, string[] columns)
         => Rows(Connect.DmvQueryText(dmv, columns), int.MaxValue);
 
+    public void VisitDmv(string dmv, string[] columns, Action<object?[]> visit)
+        => VisitRows(Connect.DmvQueryText(dmv, columns), visit);
+
     /// <summary>
     /// The memory verb's narrow exception to the rule above: exactly two storage DMVs, each read with a fixed column
     /// list (storage identity plus one size). Callers cannot choose DMVs or columns. COLUMN_ENCODING is deliberately
@@ -521,7 +524,7 @@ public sealed class Conn : IDisposable
     {
         var meta = new Meta { DatabaseName = Meta.DatabaseName, DatabaseId = Meta.DatabaseId, CompatLevel = Meta.CompatLevel };
         var byId = new Dictionary<ulong, TableMeta>();
-        foreach (var r in Dmv("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" }))
+        VisitDmv("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" }, r =>
         {
             var t = new TableMeta
             {
@@ -534,13 +537,13 @@ public sealed class Conn : IDisposable
                           || t.Name.StartsWith("DateTableTemplate_", StringComparison.Ordinal);
             meta.Tables.Add(t);
             byId[t.Id] = t;
-        }
+        });
         var colById = new Dictionary<ulong, ColumnMeta>();
-        foreach (var r in Dmv("TMSCHEMA_COLUMNS", new[] { "ID", "TableID", "ExplicitName", "InferredName", "ExplicitDataType", "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }))
+        VisitDmv("TMSCHEMA_COLUMNS", new[] { "ID", "TableID", "ExplicitName", "InferredName", "ExplicitDataType", "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }, r =>
         {
-            if (!byId.TryGetValue(U(r[1]), out var t)) continue;
+            if (!byId.TryGetValue(U(r[1]), out var t)) return;
             int type = I(r[6]);
-            if (type == 3) continue; // RowNumber
+            if (type == 3) return; // RowNumber
             int dt = I(r[4]);
             if (dt == 1 || dt == 0) dt = I(r[5]);
             string name = S(r[2]);
@@ -552,29 +555,29 @@ public sealed class Conn : IDisposable
             };
             t.Columns.Add(c);
             colById[c.Id] = c;
-        }
-        foreach (var r in Dmv("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }))
+        });
+        VisitDmv("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }, r =>
         {
-            if (!byId.TryGetValue(U(r[1]), out var t)) continue;
+            if (!byId.TryGetValue(U(r[1]), out var t)) return;
             t.Measures.Add(new MeasureMeta { Id = U(r[0]), Table = t, Name = S(r[2]), State = I(r[3]), Error = r[4] as string });
-        }
-        foreach (var r in Dmv("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }))
+        });
+        VisitDmv("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }, r =>
         {
-            if (!byId.TryGetValue(U(r[0]), out var t)) continue;
+            if (!byId.TryGetValue(U(r[0]), out var t)) return;
             t.Partitions.Add(new PartitionMeta
             {
                 Name = S(r[1]), State = I(r[2]), Error = r[3] as string,
                 Refreshed = r[4] is DateTime d ? d : null,
                 SourceType = I(r[5]),
             });
-        }
-        foreach (var r in Dmv("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }))
+        });
+        VisitDmv("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }, r =>
         {
-            if (!byId.TryGetValue(U(r[0]), out var t)) continue;
+            if (!byId.TryGetValue(U(r[0]), out var t)) return;
             t.Hierarchies.Add(S(r[1]));
             t.HierarchyStates.Add((S(r[1]), I(r[2])));
-        }
-        foreach (var r in Dmv("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }))
+        });
+        VisitDmv("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }, r =>
         {
             meta.Relationships.Add(new RelMeta
             {
@@ -584,7 +587,7 @@ public sealed class Conn : IDisposable
                 State = I(r[3]),
                 IsActive = B(r[4]),
             });
-        }
+        });
         return meta;
     }
 
