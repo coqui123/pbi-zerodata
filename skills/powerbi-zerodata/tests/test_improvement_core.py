@@ -1015,7 +1015,14 @@ T(interpret != null, "Interpret seam present");
 object? Interp(params EngineTrace.Hit[] hits)
 {
     if (interpret is null) return null;
-    try { return interpret.Invoke(null, new object?[] { new List<EngineTrace.Hit>(hits), DAX }); }
+    var normalizeDax = Resolve(typeof(Perf), "NormalizeQuery", SF, typeof(string), typeof(string));
+    T(normalizeDax != null, "E06-9: NormalizeQuery seam present for Interpret needle");
+    if (normalizeDax is null) return null;
+    try
+    {
+        string needle = (string)normalizeDax.Invoke(null, new object?[] { DAX })!;
+        return interpret.Invoke(null, new object?[] { new List<EngineTrace.Hit>(hits), needle });
+    }
     catch (TargetInvocationException) { return null; }
 }
 static object? Field(object? sample, string name) =>
@@ -1125,7 +1132,7 @@ var combined = new List<EngineTrace.Hit>(snapshot) { Hit("QueryEnd", 100, "S", D
 object? sweepSample = null;
 if (interpret != null)
 {
-    try { sweepSample = interpret.Invoke(null, new object?[] { combined, DAX }); }
+    try { sweepSample = interpret.Invoke(null, new object?[] { combined, needle }); }
     catch (TargetInvocationException) { }
 }
 T(sweepSample != null && SeIs(sweepSample, 1),
