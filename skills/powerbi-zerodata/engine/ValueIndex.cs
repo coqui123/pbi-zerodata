@@ -308,6 +308,28 @@ public static class PolicyFile
 
     enum Snapshot { Absent, Loaded, Invalid }
 
+    internal static bool TryReadBounded(TextReader reader, int limit, out string text)
+    {
+        var buffer = new char[4096];
+        var builder = new StringBuilder();
+        while (true)
+        {
+            int remaining = limit - builder.Length;
+            int count = reader.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining + 1L));
+            if (count == 0)
+            {
+                text = builder.ToString();
+                return true;
+            }
+            if (count > remaining)
+            {
+                text = string.Empty;
+                return false;
+            }
+            builder.Append(buffer, 0, count);
+        }
+    }
+
     // E08-2: three-way classification. Absent keeps the per-field defaults; Invalid (a snapshot
     // that is present but unreadable, escaping, linked, oversized, unparseable, not a JSON
     // object, or holding an invalid consumed field) makes both consumers throw instead of
@@ -338,7 +360,8 @@ public static class PolicyFile
         string text;
         try
         {
-            text = File.ReadAllText(path);
+            using var reader = new StreamReader(path);
+            if (!TryReadBounded(reader, 1_000_000, out text)) return (Snapshot.Invalid, null);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -348,7 +371,6 @@ public static class PolicyFile
         {
             return (Snapshot.Invalid, null);
         }
-        if (text.Length > 1_000_000) return (Snapshot.Invalid, null);
         JsonNode? node;
         try
         {
