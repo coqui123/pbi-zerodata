@@ -31,23 +31,39 @@ public static class Probe
         var outCols = new JsonArray();
         foreach (var c in cols)
         {
-            var o = new JsonObject { ["column"] = c.Name, ["type"] = c.TypeName };
-            if (stats.TryGetValue(c, out var s))
-            {
-                o["has_blanks"] = s.Blanks > 0;
-                if (c.IsNumeric) o["has_negatives"] = s.Negatives;
-                if (c.IsDate) o["has_future_dates"] = s.Future;
-                if (!ctx.Strict)
-                {
-                    o["blank_bucket"] = Buckets.Share(s.Blanks, rows);
-                    o["card_bucket"] = Buckets.Count(s.Distinct);
-                }
-            }
-            outCols.Add(o);
+            stats.TryGetValue(c, out var s);
+            outCols.Add(ProbeColumn(c.Name, c.TypeName, c.IsNumeric, c.IsDate, c.IsBinary, s, ctx.Strict, rows));
         }
         var resp = new JsonObject { ["table"] = t.Name };
         if (!ctx.Strict) resp["rows_bucket"] = Buckets.Count(rows);
         resp["columns"] = outCols;
         return Ctx.Ok("probe", resp);
+    }
+
+    // Without a row count, use the upper bound for the blank share.
+    internal static JsonObject ProbeColumn(string name, string type, bool isNumeric, bool isDate,
+        bool isBinary, ColStats? stats, bool strict) =>
+        ProbeColumn(name, type, isNumeric, isDate, isBinary, stats, strict, stats?.Blanks ?? 0);
+
+    private static JsonObject ProbeColumn(string name, string type, bool isNumeric, bool isDate,
+        bool isBinary, ColStats? stats, bool strict, long rows)
+    {
+        var o = new JsonObject { ["column"] = name, ["type"] = type };
+        if (stats == null)
+        {
+            if (!isBinary)
+                throw new EngineException(ErrorClass.OTHER, "probe stats missing for column");
+            return o;
+        }
+
+        o["has_blanks"] = stats.Blanks > 0;
+        if (isNumeric) o["has_negatives"] = stats.Negatives;
+        if (isDate) o["has_future_dates"] = stats.Future;
+        if (!strict)
+        {
+            o["blank_bucket"] = Buckets.Share(stats.Blanks, rows);
+            o["card_bucket"] = Buckets.Count(stats.Distinct);
+        }
+        return o;
     }
 }

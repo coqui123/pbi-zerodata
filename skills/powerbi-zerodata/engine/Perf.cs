@@ -54,15 +54,15 @@ public static class Perf
         if (action != null && action is not ("save" or "compare"))
             throw new BadRequestException("action must be save or compare");
         string? baseline = req.Str("baseline");
+        // Report a missing baseline before parsing project_identity.
         if (action != null && string.IsNullOrWhiteSpace(baseline))
             throw new BadRequestException("baseline name is not allowed");
 
         // Desktop database-name stability cannot be assumed. Bind to the caller's project instead.
         string? project = req.Str("project_identity");
-        if (action != null && string.IsNullOrWhiteSpace(project))
-            throw new BadRequestException("project identity is required");
+        if (action != null) ValidateBaselineIdentity(project, baseline);
         string workload = Hash(NormalizeQuery(dax));
-        string key = Hash(project + "\n" + baseline + "\n" + workload);
+        string key = BaselineKey(project, baseline, workload);
         using var conn = Conn.Open(ctx, port);
         string databaseId = conn.Meta.DatabaseId;
         var server = new TOM.Server();
@@ -119,6 +119,17 @@ public static class Perf
                 () => server.Dispose());
         }
     }
+
+    internal static void ValidateBaselineIdentity(string? project, string? baseline)
+    {
+        if (string.IsNullOrWhiteSpace(baseline) || baseline.Contains('\r') || baseline.Contains('\n'))
+            throw new BadRequestException("baseline name is not allowed");
+        if (string.IsNullOrWhiteSpace(project) || project.Contains('\r') || project.Contains('\n'))
+            throw new BadRequestException("project identity is required");
+    }
+
+    internal static string BaselineKey(string? project, string? baseline, string workload)
+        => Hash(project + "\n" + baseline + "\n" + workload);
 
     /// <summary>Same rule as pbz/perf.py (RATIO 1.25). The three numbers never leave this process.</summary>
     public static string Verdict(double oldMs, double newMs, double spread)
