@@ -2792,6 +2792,10 @@ def test_value_index_t311(tmp: Path) -> None:
            policy is not None and re.search(r"\bFile\.ReadAllText\s*\(\s*path\b", policy[0]) is None)
     expect("E08-14: ValueIndex.Run passes a distinct count comparison to DistinctText",
            run is not None and re.search(r"\bDistinctText\s*\([^;]*?\.Distinct\s*>(?!=)", run[1]) is not None)
+    category = re.search(r'if\s*\(cls == "category"\)\s*\{([^}]*)\}', run[1]) if run else None
+    expect("E08-14: category truncation sets capped",
+           category is not None and re.search(
+               r'\bif\s*\(valuesTruncated\)\s*entry\["capped"\]\s*=\s*true\s*;', category[1]) is not None)
     connect = (S / "engine" / "Connect.cs").read_text("utf-8")
     rows = re.search(r"^    public List<object\?\[\]> Rows\([^\n]*\)\n    \{\n(.*?)^    \}",
                      connect, re.MULTILINE | re.DOTALL)

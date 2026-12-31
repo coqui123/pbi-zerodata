@@ -217,6 +217,7 @@ public static class ValueIndex
                     if (cls == "category")
                     {
                         (values, valuesTruncated) = DistinctText(conn, c, categoryMax, s.Distinct>categoryMax);
+                        if (valuesTruncated) entry["capped"] = true;
                         categories[c.Key] = values;
                     }
                     else if (cls == "high")
