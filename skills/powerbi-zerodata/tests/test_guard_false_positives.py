@@ -318,10 +318,10 @@ class GuardMirrorWalkTests(unittest.TestCase):
                         )
 
     def test_main_budget_exceeded(self):
-        self._check_budget(2, extra_main_file=True, exceeded=True)
+        self._check_budget(3, extra_main_file=True, exceeded=True)
 
     def test_mirror_budget_exceeded(self):
-        self._check_budget(2, mirror_files=2, exceeded=True)
+        self._check_budget(3, mirror_files=3, exceeded=True)
 
     def test_main_budget_exact_boundary(self):
         self._check_budget(4, extra_main_file=True)
