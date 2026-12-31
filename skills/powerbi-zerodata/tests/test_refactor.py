@@ -311,5 +311,41 @@ class RefactorPrivateRootProbeTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(ws.root))
 
 
+
+class RefactorFixtureProbeTests(unittest.TestCase):
+    """T47-14 probe: refactor fixture built once, copied per test."""
+
+    def test_fixture_built_once_copied_per_test(self):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.reset()
+        counts = {"build": 0, "pull": 0}
+        orig_build, orig_pull = test_parity.build, mirror.pull
+
+        def build(*args, **kw):
+            counts["build"] += 1
+            return orig_build(*args, **kw)
+
+        def pull(*args, **kw):
+            counts["pull"] += 1
+            return orig_pull(*args, **kw)
+
+        try:
+            with patch.object(test_parity, "build", build), \
+                    patch.object(mirror, "pull", pull):
+                RefactorTests.setUpClass()
+                try:
+                    for _ in range(8):
+                        case = RefactorTests()
+                        case.setUp()
+                        case.fixture()
+                        case.doCleanups()
+                finally:
+                    RefactorTests.tearDownClass()
+                    RefactorTests.doClassCleanups()
+        finally:
+            ParityTemplate.reset()
+        self.assertEqual(counts, {"build": 1, "pull": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

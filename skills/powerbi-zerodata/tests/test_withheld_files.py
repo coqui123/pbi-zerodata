@@ -496,5 +496,39 @@ class WithholdUnknownTests(unittest.TestCase):
         self.assertNotIn(self.NUM, rendered)
 
 
+
+class WithheldFixtureProbeTests(unittest.TestCase):
+    """T26-14 probe: predicate table is fixture-free; patches precede pull."""
+
+    def _classes(self):
+        import ast
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        return {cls.name: cls for cls in tree.body if isinstance(cls, ast.ClassDef)}
+
+    def test_predicate_table_is_fixture_free(self):
+        import ast
+        for cls in self._classes().values():
+            names = [m.name for m in cls.body if isinstance(m, ast.FunctionDef)]
+            if "test_predicate_table" not in names:
+                continue
+            setup = next((m for m in cls.body
+                          if isinstance(m, ast.FunctionDef) and m.name == "setUp"), None)
+            src = ast.dump(setup) if setup else ""
+            self.assertNotIn("make_workspace", src)
+            self.assertNotIn("make_project", src)
+            return
+        self.fail("predicate table test not found")
+
+    def test_withheld_patches_precede_pull(self):
+        import ast
+        cls = self._classes()["WithheldFilesTests"]
+        setup = next(m for m in cls.body
+                     if isinstance(m, ast.FunctionDef) and m.name == "setUp")
+        src = ast.get_source_segment(open(os.path.abspath(__file__), encoding="utf-8").read(), setup)
+        self.assertLess(src.index("enterContext"), src.index("mirror.pull"),
+                        "Desktop/validate patches must precede mirror.pull")
+
+
 if __name__ == "__main__":
     unittest.main()

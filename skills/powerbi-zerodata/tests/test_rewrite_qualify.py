@@ -270,5 +270,55 @@ class QualifyPrivateRootProbeTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(case.tmp.name))
 
 
+
+class QualifyFixtureProbeTests(unittest.TestCase):
+    """T47-14 probe: unit model loaded once; run fixture built once, copied per test."""
+
+    def test_unit_model_loaded_once_for_class(self):
+        import io
+        original = tmdl.load_model
+        calls = {"n": 0}
+
+        def counting(*args, **kw):
+            calls["n"] += 1
+            return original(*args, **kw)
+
+        suite = unittest.TestLoader().loadTestsFromTestCase(QualifyUnitTests)
+        with patch.object(tmdl, "load_model", counting):
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual(calls["n"], 1, "QualifyUnitTests load_model calls")
+
+    def test_run_fixture_built_once_copied_per_test(self):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.reset()
+        counts = {"build": 0, "pull": 0}
+        orig_build, orig_pull = test_parity.build, mirror.pull
+
+        def build(*args, **kw):
+            counts["build"] += 1
+            return orig_build(*args, **kw)
+
+        def pull(*args, **kw):
+            counts["pull"] += 1
+            return orig_pull(*args, **kw)
+
+        try:
+            with patch.object(test_parity, "build", build), \
+                    patch.object(mirror, "pull", pull):
+                QualifyRunValidationTests.setUpClass()
+                try:
+                    for _ in range(3):
+                        case = QualifyRunValidationTests()
+                        case.setUp()
+                        case.doCleanups()
+                finally:
+                    QualifyRunValidationTests.tearDownClass()
+                    QualifyRunValidationTests.doClassCleanups()
+        finally:
+            ParityTemplate.reset()
+        self.assertEqual(counts, {"build": 1, "pull": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
