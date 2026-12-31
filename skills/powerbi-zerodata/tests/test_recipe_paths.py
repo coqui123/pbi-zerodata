@@ -4,6 +4,7 @@ Run: python tests/test_recipe_paths.py
 """
 from __future__ import annotations
 
+import ast
 from contextlib import redirect_stdout
 import io
 import json
@@ -93,7 +94,8 @@ class RecipePathTests(unittest.TestCase):
         self.assertNotIn(b"CANARY", str(caught.exception).encode())
         self.assertEqual(calls, [])
         self.assertEqual(hits, [])
-        self.assertEqual(open(self.canary, "rb").read(), CANARY)
+        with open(self.canary, "rb") as handle:
+            self.assertEqual(handle.read(), CANARY)
 
     def test_hardlink_under_visuals_refuses_with_zero_steps(self):
         os.makedirs(os.path.dirname(self.visual), exist_ok=True)
@@ -111,7 +113,8 @@ class RecipePathTests(unittest.TestCase):
         self.assertNotIn("CANARY", str(caught.exception))
         self.assertEqual(calls, [])
         self.assertEqual(hits, [])
-        self.assertEqual(open(self.canary, "rb").read(), CANARY)
+        with open(self.canary, "rb") as handle:
+            self.assertEqual(handle.read(), CANARY)
 
     def test_mid_run_junction_is_recovery_required(self):
         os.makedirs(self.pages, exist_ok=True)
@@ -131,7 +134,8 @@ class RecipePathTests(unittest.TestCase):
         self.assertNotIn("CANARY", str(caught.exception))
         self.assertNotIn(self.outside, str(caught.exception))
         self.assertEqual(hits, [])
-        self.assertEqual(open(self.canary, "rb").read(), CANARY)
+        with open(self.canary, "rb") as handle:
+            self.assertEqual(handle.read(), CANARY)
 
     # ---------------------------------------------------------------- T53-3: preflight precedes staging
 
@@ -154,7 +158,8 @@ class RecipePathTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(snap.call_count, 0)
         self.assertEqual(hits, [])
-        self.assertEqual(open(self.canary, "rb").read(), CANARY)
+        with open(self.canary, "rb") as handle:
+            self.assertEqual(handle.read(), CANARY)
 
     def test_forbidden_second_step_refused_before_snapshot(self):
         valid = {"verb": "validate", "args": []}
@@ -266,6 +271,25 @@ class RecipeEnvRestoreProbeTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful(), stream.getvalue())
         self.assertTrue("PBZ_PRIVATE_ROOT" in os.environ, "caller value was popped")
         self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), "")
+
+
+class CanaryHandleProbeTests(unittest.TestCase):
+    def test_no_bare_open_read_calls(self):
+        with open(__file__, encoding="utf-8") as source:
+            tree = ast.parse(source.read(), filename=__file__)
+
+        lines = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            reader = node.func
+            if not isinstance(reader, ast.Attribute) or reader.attr != "read":
+                continue
+            opener = reader.value
+            if isinstance(opener, ast.Call) and isinstance(opener.func, ast.Name) and opener.func.id == "open":
+                lines.append(node.lineno)
+
+        self.assertEqual(sorted(lines), [], f"Bare open().read() calls on lines {sorted(lines)}")
 
 
 if __name__ == "__main__":

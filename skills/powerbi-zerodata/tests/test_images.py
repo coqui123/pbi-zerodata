@@ -16,6 +16,7 @@ Run: python tests/test_images.py
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import zlib
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1499,6 +1501,77 @@ class N08Tests(unittest.TestCase):
         before = n08_tree(mdir)
         refused(repair.run, ws_, project_, code="REFUSED", fields=True)
         check(n08_tree(mdir) == before, "N08 repair refusal atomicity (escaped key)")
+
+
+class SvgDimensionTests(unittest.TestCase):
+    def test_sub_half_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="0.4" height="0.5"/>'),
+                         ("svg", None, None))
+
+    def test_sub_half_width_falls_back_to_viewbox(self):
+        self.assertEqual(images.sniff(b'<svg width="0.4" viewBox="0 0 300 150"/>'),
+                         ("svg", 300, 150))
+
+    def test_nonpositive_viewbox_dimensions(self):
+        for viewbox, expected in (
+            (b"0 0 -300 150", ("svg", None, 150)),
+            (b"0 0 300 -150", ("svg", 300, None)),
+            (b"0 0 0 0", ("svg", None, None)),
+        ):
+            with self.subTest(viewbox=viewbox):
+                self.assertEqual(images.sniff(b'<svg viewBox="' + viewbox + b'"/>'),
+                                 expected)
+
+    def test_nonfinite_viewbox_dimensions(self):
+        for viewbox, expected in (
+            (b"0 0 nan inf", ("svg", None, None)),
+            (b"0 0 nan 150", ("svg", None, 150)),
+            (b"0 0 inf 150", ("svg", None, 150)),
+            (b"0 0 1e999 150", ("svg", None, 150)),
+        ):
+            with self.subTest(viewbox=viewbox):
+                self.assertEqual(images.sniff(b'<svg viewBox="' + viewbox + b'"/>'),
+                                 expected)
+
+    def test_overflowing_width(self):
+        data = b'<svg width="' + b"9" * 400 + b'" height="40"/>'
+        self.assertEqual(images.sniff(data), ("svg", None, 40))
+
+    def test_negative_viewbox_origin(self):
+        self.assertEqual(images.sniff(b'<svg viewBox="-10 -20 300 150"/>'),
+                         ("svg", 300, 150))
+
+    def test_pixel_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="120px" height="40"/>'),
+                         ("svg", 120, 40))
+
+    def test_round_half_even_dimensions(self):
+        self.assertEqual(images.sniff(b'<svg width="1.5" height="2.5"/>'),
+                         ("svg", 2, 2))
+
+class ImageCleanupProbeTests(unittest.TestCase):
+    def test_source_cleanup(self):
+        source = Path(__file__).read_text(encoding="utf-8")
+        with self.subTest(clause="no mk" "dtemp"):
+            self.assertFalse("mk" "dtemp" in source, "Use TemporaryDirectory for image fixtures")
+        with self.subTest(clause="image fixtures use TemporaryDirectory"):
+            self.assertIn("TemporaryDirectory(", inspect.getsource(ImageTests.setUp))
+            self.assertIn("TemporaryDirectory(", inspect.getsource(N08Tests.setUp))
+        with self.subTest(clause="MAX_BYTES patch is scoped"):
+            self.assertRegex(source, r"""patch\.object\(\s*images,\s*['"]MAX_BYTES['"],\s*100\s*\)""")
+            self.assertNotRegex(source, r"(?m)^\s*images\.MAX_BYTES\s*=(?!=)")
+        with self.subTest(clause="no direct report_author assignment"):
+            self.assertNotRegex(source, r"(?m)^\s*validate\.report_author\s*=(?!=)")
+        with self.subTest(clause="no bare open read or write"):
+            self.assertNotRegex(source, r"\bopen\s*\([^\n]*\)\s*\.\s*(?:read|write)\s*\(")
+
+    def test_max_bytes_restored_after_exception(self):
+        original = images.MAX_BYTES
+        with self.assertRaisesRegex(RuntimeError, "^synthetic probe$"):
+            with patch.object(images, "MAX_BYTES", 100):
+                self.assertEqual(images.MAX_BYTES, 100)
+                raise RuntimeError("synthetic probe")
+        self.assertEqual(images.MAX_BYTES, original)
 
 
 if __name__ == "__main__":

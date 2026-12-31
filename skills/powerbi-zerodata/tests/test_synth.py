@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,7 +113,8 @@ def _run_t11_3_fault(fault: str) -> int:
 
     def track_tmp(*args, **kwargs):
         path = mkdtemp(*args, **kwargs)
-        if kwargs.get("prefix") == "pbzsynth-":
+        prefix = kwargs.get("prefix", args[1] if len(args) > 1 else None)
+        if prefix == "pbzsynth-":
             tmp_dirs.append(path)
         return path
 
@@ -208,11 +210,153 @@ def _check_unmarked_remove(ws, project, tmp, check):
             check(exc.code == "UNSAFE", f"remove refusal: {exc.code}")
 
 
+_T11_2_WITNESS_ACTIVE = False
+
+
+def _check_t11_2_cleanup(check) -> None:
+    global _T11_2_WITNESS_ACTIVE
+    if _T11_2_WITNESS_ACTIVE:
+        return
+    sentinel = "T11-2 synth root sentinel"
+    original_author = validate.report_author
+    real_mkdtemp = tempfile.mkdtemp
+    original_remove_check = _check_unmarked_remove
+
+    @contextmanager
+    def probe(prefix, **env):
+        allocated = []
+
+        def track_tmp(*args, **kwargs):
+            tmp = real_mkdtemp(*args, **kwargs)
+            if kwargs.get("prefix", args[1] if len(args) > 1 else None) == prefix:
+                allocated.append(tmp)
+            return tmp
+
+        try:
+            with patch.dict(os.environ, PBZ_SYNTH_ROOT=sentinel, **env), \
+                    patch.object(tempfile, "mkdtemp", track_tmp):
+                yield allocated
+        finally:
+            validate.report_author = original_author
+            for tmp in allocated:
+                if os.path.exists(tmp):
+                    shutil.rmtree(tmp)
+
+    def saw_fault(run, inner_fails, *messages):
+        try:
+            run(inner_fails)
+        except RuntimeError as exc:
+            if str(exc) not in messages:
+                raise
+            return True
+        return False
+
+    def tmp_removed(allocated):
+        return bool(allocated) and all(not os.path.exists(tmp) for tmp in allocated)
+
+    def pull_fixture(_ws, project):
+        for source, target in ((project.model_dir, project.mirror_model),
+                               (project.report_dir, project.mirror_report)):
+            shutil.copytree(source, target)
+            for path in Path(target).rglob("*"):
+                if path.is_file():
+                    original = path.read_text(encoding="utf-8")
+                    scrubbed = original
+                    for i, secret in enumerate(test_parity.SECRETS):
+                        scrubbed = scrubbed.replace(secret, f"«Secret{i}#1»")
+                    if scrubbed != original:
+                        path.write_text(scrubbed, encoding="utf-8")
+
+    mirror_marked = []
+
+    def observe_remove_check(ws, project, tmp, inner_check):
+        model = Path(project.mirror_model) / "definition" / "model.tmdl"
+        mirror_marked.append("annotation PBZ_SYNTHETIC" in model.read_text(encoding="utf-8"))
+        original_remove_check(ws, project, tmp, inner_check)
+
+    stage_fault = "T11-2 injected offline stage failure"
+    build_fault = "T11-2 injected live build failure"
+    open_fault = "T11-2 injected live open failure"
+    close_fault = "T11-2 injected Desktop close failure"
+    _T11_2_WITNESS_ACTIVE = True
+    try:
+        inner_fails = []
+        with probe("pbzsynth-", PBZ_T11_3_WITNESS="1") as allocated, \
+                patch.object(mirror, "pull", side_effect=pull_fixture), \
+                patch.object(synth, "engine_call", return_value={"ok": True}), \
+                patch.object(validate, "engine_call", return_value={"ok": True}), \
+                patch.object(synth.desktop, "status", return_value={}), \
+                patch.object(synth.desktop, "find_instance", return_value=None), \
+                patch.object(dpapi, "load_key", return_value=b"k" * 32), \
+                patch.object(validate, "run_stage", side_effect=RuntimeError(stage_fault)) as stage, \
+                patch.object(sys.modules[__name__], "_check_unmarked_remove", observe_remove_check):
+            propagated = saw_fault(offline, inner_fails, stage_fault)
+            # Green guards on base.
+            check(stage.called, "T11-2 offline: stage fault was not reached")
+            check(propagated, "T11-2 offline: stage fault did not propagate")
+            check(not inner_fails, f"T11-2 offline: inner checks failed: {inner_fails}")
+            check(os.environ.get("PBZ_SYNTH_ROOT") == sentinel, "T11-2 offline: PBZ_SYNTH_ROOT was not restored")
+            check(validate.report_author is original_author, "T11-2 offline: report_author was not restored")
+            check(tmp_removed(allocated), "T11-2 offline: temporary workspace was not removed")
+            # Red on base: the mirror still carries the injected marker during cleanup.
+            check(mirror_marked == [False], "T11-2 offline: mirror was not observed unmarked during cleanup")
+
+        inner_fails = []
+        shutdown_checks = []
+        with probe("pbzsynthlive-") as allocated, \
+                patch.object(mirror, "pull", return_value=None), \
+                patch.object(synth, "build", side_effect=RuntimeError(build_fault)) as build, \
+                patch.object(desktop, "close", return_value=None) as close:
+            def find_during_build_cleanup(project):
+                shutdown_checks.append((project.name, any(os.path.exists(tmp) for tmp in allocated)))
+                return None
+
+            with patch.object(desktop, "find_instance", side_effect=find_during_build_cleanup):
+                propagated = saw_fault(live, inner_fails, build_fault)
+            # Green guards on base.
+            check(build.called, "T11-2 live build: build fault was not reached")
+            check(propagated, "T11-2 live build: build fault did not propagate")
+            check(not inner_fails, f"T11-2 live build: inner checks failed: {inner_fails}")
+            check(not close.called, "T11-2 live build: Desktop close was called without an instance")
+            check(validate.report_author is original_author, "T11-2 live build: report_author changed")
+            # Red on base: build fails before the Desktop and workspace cleanup.
+            check(os.environ.get("PBZ_SYNTH_ROOT") == sentinel, "T11-2 live build: PBZ_SYNTH_ROOT was not restored")
+            check(tmp_removed(allocated), "T11-2 live build: temporary workspace was not removed")
+            check(any(exists for _, exists in shutdown_checks),
+                  "T11-2 live build: Desktop shutdown was not checked before temporary workspace removal")
+
+        inner_fails = []
+        with probe("pbzsynthlive-") as allocated, \
+                patch.object(mirror, "pull", return_value=None), \
+                patch.object(synth, "build", return_value={"valid": True}) as build, \
+                patch.object(synth, "open_", side_effect=RuntimeError(open_fault)) as open_project, \
+                patch.object(desktop, "find_instance", return_value={"pid": 1}), \
+                patch.object(desktop, "close", side_effect=RuntimeError(close_fault)) as close, \
+                patch.object(sys.modules[__name__], "_kill", return_value=None) as kill:
+            propagated = saw_fault(live, inner_fails, open_fault, close_fault)
+            # Green guards on base.
+            check(open_project.called, "T11-2 live open: open fault was not reached")
+            check(propagated, "T11-2 live open: neither open nor close fault propagated")
+            check(not inner_fails, f"T11-2 live open: inner checks failed: {inner_fails}")
+            # Red on base: the first Desktop close failure interrupts cleanup.
+            close_names = {call.args[0].name for call in close.call_args_list}
+            real_project = build.call_args.args[1]
+            check({real_project.name, real_project.name + "Synth"} <= close_names,
+                  "T11-2 live open: Desktop close was not attempted for both projects")
+            check(kill.called, "T11-2 live open: kill escalation was not attempted after close fault")
+            check(os.environ.get("PBZ_SYNTH_ROOT") == sentinel, "T11-2 live open: PBZ_SYNTH_ROOT was not restored")
+            check(tmp_removed(allocated), "T11-2 live open: temporary workspace was not removed")
+    finally:
+        _T11_2_WITNESS_ACTIVE = False
+
+
 def offline(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
+    if not _T11_2_WITNESS_ACTIVE and "PBZ_T11_3_WITNESS" not in os.environ:
+        _check_t11_2_cleanup(check)
     if not os.environ.get("PBZ_T11_3_WITNESS"):
         _check_t11_3_witnesses(check)
     _check_provenance_deadline(check)
@@ -250,11 +394,11 @@ def offline(fails: list) -> None:
             check(False, f"invalid generated artifact: {name}")
         return None
 
-    previous_root = os.environ.get("PBZ_SYNTH_ROOT")
-    tmp = tempfile.mkdtemp(prefix="pbzsynth-")
+    stack = ExitStack()
     fixture_ready = False
     try:
-        os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynth-"))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
         root = os.path.join(tmp, "ws")
         test_parity.build(root)
         ws = common.Workspace(root)
@@ -377,19 +521,21 @@ def offline(fails: list) -> None:
             # the marker can never be pushed into a real model
             mp = os.path.join(project.mirror_model, "definition", "model.tmdl")
             mtext = open(mp, encoding="utf-8", newline="").read()
-            open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {marker_match.group(1)}\n\nref table Sales", 1))
-            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
-            stage = os.path.join(tmp, "stage")
-            shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
-            smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
-            staged_text = open(smp, encoding="utf-8").read()
-            marker = f"\nannotation PBZ_SYNTHETIC = {marker_match.group(1)}\n"
-            open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
-            check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
-            with patch.object(validate, "report_author", return_value=[]):
-                found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
-            check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f.get("severity") == "error" for f in found), "push stage misses the marker")
-            open(mp, "w", encoding="utf-8", newline="").write(mtext)
+            try:
+                open(mp, "w", encoding="utf-8", newline="").write(mtext.replace("ref table Sales", f"annotation PBZ_SYNTHETIC = {marker_match.group(1)}\n\nref table Sales", 1))
+                check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" for f in validate.run_mirror(ws, project)), "validate misses the marker")
+                stage = os.path.join(tmp, "stage")
+                shutil.copytree(project.model_dir, os.path.join(stage, os.path.basename(project.model_dir)))
+                smp = os.path.join(stage, os.path.basename(project.model_dir), "definition", "model.tmdl")
+                staged_text = open(smp, encoding="utf-8").read()
+                marker = f"\nannotation PBZ_SYNTHETIC = {marker_match.group(1)}\n"
+                open(smp, "w", encoding="utf-8", newline="").write(staged_text + marker)
+                check(open(smp, encoding="utf-8").read() == staged_text + marker, "staged model text changed during marker injection")
+                with patch.object(validate, "report_author", return_value=[]):
+                    found = validate.run_stage(ws, project, stage, tokens.TokenMap(ws.private))
+                check(any(f.get("code") == "SYNTHETIC_MARKER_IN_REAL_MODEL" and f.get("severity") == "error" for f in found), "push stage misses the marker")
+            finally:
+                open(mp, "w", encoding="utf-8", newline="").write(mtext)
 
         if marker_ok and policy_ok and info is not None:
             removed = synth.remove(ws, project)
@@ -402,11 +548,7 @@ def offline(fails: list) -> None:
             if fixture_ready:
                 _check_unmarked_remove(ws, project, tmp, check)
         finally:
-            if previous_root is None:
-                os.environ.pop("PBZ_SYNTH_ROOT", None)
-            else:
-                os.environ["PBZ_SYNTH_ROOT"] = previous_root
-            shutil.rmtree(tmp)
+            stack.close()
 
 
 def _kill(path_fragment: str) -> None:
@@ -425,22 +567,43 @@ def _kill(path_fragment: str) -> None:
     time.sleep(3)
 
 
+def _close_desktop_projects(projects) -> None:
+    first_error = None
+    for proj in projects:
+        try:
+            if desktop.find_instance(proj):
+                desktop.close(proj, wait=30)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        try:
+            if desktop.find_instance(proj):
+                _kill(proj.ws.root)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def live(fails: list) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
 
-    tmp = tempfile.mkdtemp(prefix="pbzsynthlive-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
-    ws_dir = os.path.join(tmp, "ws")
-    shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
-    ws = common.Workspace(ws_dir)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    res = synth.build(ws, project, rows=60, seed=11)
-    check(res["valid"], f"canary synthetic build invalid: {res}")
+    stack = ExitStack()
+    ws = project = None
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynthlive-", ignore_cleanup_errors=True))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        ws_dir = os.path.join(tmp, "ws")
+        shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
+        ws = common.Workspace(ws_dir)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        mirror.pull(ws, project)
+        res = synth.build(ws, project, rows=60, seed=11)
+        check(res["valid"], f"canary synthetic build invalid: {res}")
         op = synth.open_(ws, project, wait=480)
         check(op.get("open") and op.get("engine") == "READY", f"synth open: {op}")
         q = synth.query(ws, project, "EVALUATE ROW(\"n\", COUNTROWS('Hours'))")
@@ -462,14 +625,13 @@ def live(fails: list) -> None:
         check(op.get("open") and not r.get("ok") and r.get("class") == "BAD_REQUEST" and "rows" not in r,
               f"non-synthetic model not refused: {r}")
     finally:
-        for proj in (synth.synth_project(ws, project), project):
-            if desktop.find_instance(proj):
-                desktop.close(proj, wait=30)
-            if desktop.find_instance(proj):
-                _kill(proj.ws.root)
-    check(not desktop.find_instance(synth.synth_project(ws, project)) and not desktop.find_instance(project),
-          "a Desktop instance stayed open")
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            if project is not None:
+                _close_desktop_projects((synth.synth_project(ws, project), project))
+                check(not desktop.find_instance(synth.synth_project(ws, project)) and not desktop.find_instance(project),
+                      "a Desktop instance stayed open")
+        finally:
+            stack.close()
 
 
 # These fixtures compile and execute the production C# manifest and buffering code on Windows.

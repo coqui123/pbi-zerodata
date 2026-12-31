@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -41,7 +42,12 @@ class GuardFalsePositives(ShellChecks, unittest.TestCase):
         with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
 
+    def _policy_bytes(self):
+        with open(os.path.join(self.root, ".pbz", "policy.json"), "rb") as handle:
+            return handle.read()
+
     def test_allow_list(self):
+        before = self._policy_bytes()
         allowed = [
             "git status", "git diff", "git log -1", "git show HEAD", "git branch",
             "pbz status", "pbz validate", "pbz describe", "pbz docs", "pbz review",
@@ -71,6 +77,7 @@ class GuardFalsePositives(ShellChecks, unittest.TestCase):
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self._shell(cmd), cmd)
+        self.assertEqual(self._policy_bytes(), before)
 
     def test_legitimate_tool_payload_variants_remain_allowed(self):
         variants = [
@@ -689,6 +696,20 @@ class GuardLogEscapeTests(unittest.TestCase):
         guard.log(self.root, "agent", "tool", "deny")
 
         self.assertEqual(self._read(target), "original\n")
+
+
+class PolicyIntegrityWitnessTests(unittest.TestCase):
+    def test_allow_list_asserts_exact_policy_bytes(self):
+        source = inspect.getsource(GuardFalsePositives.test_allow_list)
+        self.assertIn("_policy_bytes", source)
+        self.assertIn("assertEqual", source)
+
+        inner = GuardFalsePositives("test_allow_list")
+        inner.setUp()
+        self.addCleanup(inner.doCleanups)
+        policy = os.path.join(inner.root, ".pbz", "policy.json")
+        with open(policy, "rb") as handle:
+            self.assertEqual(inner._policy_bytes(), handle.read())
 
 
 if __name__ == "__main__":

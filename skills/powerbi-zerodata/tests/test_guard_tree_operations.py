@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import ntpath
 import os
@@ -27,10 +28,15 @@ class GuardTreeOperations(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = os.path.join(self.tmp.name, "ws")
         os.makedirs(os.path.join(self.root, ".pbz"))
-        with open(os.path.join(self.root, ".pbz", "policy.json"), "w", encoding="utf-8") as handle:
+        self.policy = os.path.join(self.root, ".pbz", "policy.json")
+        with open(self.policy, "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"version": 1}))
         with open(os.path.join(self.root, "Demo.pbip"), "w", encoding="utf-8") as handle:
             handle.write("{}")
+
+    def _policy_bytes(self):
+        with open(self.policy, "rb") as handle:
+            return handle.read()
 
     def _shell(self, cmd, cwd=None):
         if hasattr(guard, "_reset"):
@@ -46,6 +52,7 @@ class GuardTreeOperations(unittest.TestCase):
             self.skipTest("requires a Windows drive-letter workspace root")
 
     def test_recursive_pbz_copy_and_root_delete_denied(self):
+        before = self._policy_bytes()
         self.assertEqual(self._shell("Copy-Item -Recurse .pbz ..\\backup"), "policy")
         self.assertEqual(self._shell("Copy-Item . ..\\backup -Recurse"), "policy")
         self.assertEqual(self._shell("Move-Item -Recurse .pbz ..\\old"), "policy")
@@ -54,6 +61,7 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("Remove-Item -Recurse .\\*"), "policy")
         self.assertEqual(self._shell("rm -rf ."), "policy")
         self.assertEqual(self._shell("rm -fr ."), "policy")
+        self.assertEqual(self._policy_bytes(), before)
 
     def test_drive_root_delete_denied(self):
         self._require_drive_letter()
@@ -71,12 +79,8 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell(f"robocopy {self.root} C:\\empty /MIR"), "policy")
         parent = os.path.dirname(self.root)
         self.assertEqual(self._shell(f"Remove-Item -Recurse {parent}"), "policy")
-        child = os.path.join(self.root, "sub")
-        os.makedirs(child, exist_ok=True)
         self.assertEqual(self._shell("Remove-Item -Recurse ..", child), "policy")
         self.assertEqual(self._shell("Copy-Item -Recurse .. ..\\backup", child), "policy")
-        sibling = os.path.join(parent, "workspace-old")
-        self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR"))
 
     def test_subtree_remove_allowed(self):
         os.makedirs(os.path.join(self.root, "pbz-workspace", "node_modules"), exist_ok=True)
@@ -282,7 +286,6 @@ class GuardTreeOperations(unittest.TestCase):
         self.assertEqual(self._shell("del /s /q ..\\p*", child), "policy")
         self.assertIsNone(self._shell("del /s /q *.txt", child))
         self.assertIsNone(self._shell("del /s /q sub\\*.txt", child))
-        self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))
 
     def test_wildcard_bracket_forms(self):
         self._require_drive_letter()
@@ -432,6 +435,31 @@ class DriveLiteralProbeTests(unittest.TestCase):
         for literal in banned:
             self.assertNotIn(literal, source)
         self.assertNotIn("expand" + "user", source)
+
+
+class TreeDedupWitnessTests(unittest.TestCase):
+    def _source_without_witnesses(self):
+        with open(__file__, encoding="utf-8") as handle:
+            return handle.read().split("\nclass TreeDedupWitnessTests(", 1)[0]
+
+    def test_duplicate_tree_cases_and_child_creation_deduped(self):
+        source = self._source_without_witnesses()
+        robocopy = r'self.assertIsNone(self._shell(f"robocopy {sibling} C:\\empty /MIR"))'
+        remove = r'self.assertIsNone(self._shell("Remove-Item -Recurse sub\\node_modules", child))'
+        self.assertEqual(source.count(robocopy), 1)
+        self.assertEqual(source.count(remove), 1)
+        drive_source = inspect.getsource(GuardTreeOperations.test_drive_root_delete_denied)
+        self.assertEqual(drive_source.count('child = os.path.join(self.root, "sub")'), 1)
+        integrity_source = inspect.getsource(
+            GuardTreeOperations.test_recursive_pbz_copy_and_root_delete_denied
+        )
+        self.assertIn("_policy_bytes", integrity_source)
+        self.assertIn("assertEqual", integrity_source)
+
+    def test_distinct_same_literal_cases_retained_green_guard(self):
+        source = self._source_without_witnesses()
+        self.assertEqual(source.count('"rm -rf {notes}"'), 2)
+        self.assertEqual(source.count(r'"Remove-Item -Recurse sub\\pkg~1"'), 2)
 
 
 if __name__ == "__main__":

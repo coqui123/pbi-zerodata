@@ -4930,11 +4930,10 @@ hooks = {{"SetHandleInformation": toggle, "AssignProcessToJobObject": assign}}
                 self.assertEqual(report["outcome"][0], "OTHER")
                 # S1: the save inherits two handles (pair lock and project
                 # guard), so each inheritability pass toggles both. The
-                # clear-once fault lets the cleanup retry clear both handles;
-                # the clear-twice fault stops it on the first handle again.
-                expected_toggles = ([True, True, False, False, False]
-                                    if mode == "toggle-clear-once"
-                                    else [True, True, False, False])
+                # clear-once fault fails the first clear and clear-twice
+                # fails every clear. Both the initial restore and its retry
+                # attempt both handles in either mode.
+                expected_toggles = [True, True, False, False, False, False]
                 self.assertEqual(report["toggles"], expected_toggles)
                 self.assertEqual(len(report["children"]), 1)
                 self.assertIsNotNone(report["returncodes"][0])
@@ -5970,6 +5969,130 @@ class SnapshotBoundEvidenceTests(unittest.TestCase):
         unbound = "\n".join(evidence._suggested_tests(self.ws, None, []))
         self.assertNotIn("snapshot compare monthly", unbound)
         self.assertIn("adopt-legacy", unbound)
+
+
+class InheritingHandleRestoreTests(unittest.TestCase):
+    """S01-4: restore each handle's original inherit bit after spawn setup."""
+
+    def setUp(self):
+        import ctypes
+        from unittest import mock
+        from pbz import engine
+
+        self.engine = engine
+        self.initial = {111: 0b11, 222: 0b10, 333: 1}
+        self.flags = self.initial.copy()
+        self.handles = tuple(self.initial)
+        self.events = []
+        self.record_failure = None
+        self.enable_failure = None
+        self.restore_failure = None
+        self.spawn_error = None
+        self.child = mock.Mock(returncode=0, stdin=mock.Mock())
+        self.child.communicate.return_value = (b"canned", None)
+        self.child.wait.return_value = 0
+        self.kernel32 = mock.Mock()
+        self.kernel32.GetHandleInformation.side_effect = self._get_handle_information
+        self.kernel32.SetHandleInformation.side_effect = self._set_handle_information
+        self.popen = self.enterContext(patch.object(
+            subprocess, "Popen", side_effect=self._spawn))
+        self.enterContext(patch.object(subprocess, "STARTUPINFO", create=True))
+        self.win_dll = self.enterContext(patch.object(
+            ctypes, "WinDLL", return_value=self.kernel32, create=True))
+        self.enterContext(patch.object(ctypes, "WinError", side_effect=OSError, create=True))
+        self.enterContext(patch.object(ctypes, "get_last_error", return_value=5, create=True))
+
+    def _get_handle_information(self, handle, byref_flags):
+        self.events.append(("get", handle))
+        if handle == self.record_failure:
+            return 0
+        byref_flags._obj.value = self.flags[handle]
+        return 1
+
+    def _set_handle_information(self, handle, mask, flags):
+        self.events.append(("set", handle, mask, flags))
+        if self.popen.called:
+            if handle == self.restore_failure:
+                return 0
+        elif handle == self.enable_failure and flags == 1:
+            return 0
+        self.flags[handle] = (self.flags[handle] & ~mask) | (flags & mask)
+        return 1
+
+    def _spawn(self, argv, **kwargs):
+        self.events.append(("spawn",))
+        if self.spawn_error is not None:
+            raise self.spawn_error
+        return self.child
+
+    def _run_inheriting(self, *, handles=None):
+        return self.engine._run_inheriting(
+            ["fake-engine", "snapshot"], b"{}", 1, {}, (),
+            self.handles if handles is None else handles, None)
+
+    def _assert_restore_pass(self, events):
+        expected = [("set", handle, 1, flags & 1)
+                    for handle, flags in self.initial.items()]
+        self.assertCountEqual(events[:len(expected)], expected)
+
+    def test_success_records_all_flags_before_setting_and_spawning(self):
+        result = self._run_inheriting()
+
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+        records = [("get", handle) for handle in self.handles]
+        enables = [("set", handle, 1, 1) for handle in self.handles]
+        spawn = self.events.index(("spawn",))
+        self.assertCountEqual(self.events[:len(records)], records)
+        self.assertCountEqual(self.events[len(records):spawn], enables)
+        self._assert_restore_pass(self.events[spawn + 1:])
+        self.assertEqual(self.flags, self.initial)
+
+    def test_second_record_failure_prevents_mutation_and_spawn(self):
+        self.record_failure = 222
+
+        result = self._run_inheriting()
+
+        self.kernel32.SetHandleInformation.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertEqual(result, (None, "OTHER", "not_sent"))
+        self.assertEqual(self.flags, self.initial)
+
+    def test_second_enable_failure_restores_every_handle_without_spawning(self):
+        self.enable_failure = 222
+
+        self._run_inheriting()
+
+        self.popen.assert_not_called()
+        failed_enable = self.events.index(("set", 222, 1, 1))
+        self._assert_restore_pass(self.events[failed_enable + 1:])
+        self.assertEqual(self.flags, self.initial)
+
+    def test_restore_failure_does_not_interrupt_first_restore_pass(self):
+        self.restore_failure = 111
+
+        result = self._run_inheriting()
+
+        spawn = self.events.index(("spawn",))
+        self._assert_restore_pass(self.events[spawn + 1:])
+        self.assertEqual(result, (None, "OTHER", "not_sent"))
+        self.assertEqual(self.flags, self.initial)
+
+    def test_spawn_failure_restores_every_handle(self):
+        self.spawn_error = OSError("spawn failed")
+
+        result = self._run_inheriting()
+
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        spawn = self.events.index(("spawn",))
+        self._assert_restore_pass(self.events[spawn + 1:])
+        self.assertEqual(self.flags, self.initial)
+
+    def test_guard_no_handles_or_job_succeeds_without_loading_dll(self):
+        result = self._run_inheriting(handles=())
+
+        self.win_dll.assert_not_called()
+        self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+
 
 if __name__ == "__main__":
     unittest.main()

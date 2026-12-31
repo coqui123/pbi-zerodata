@@ -87,16 +87,25 @@ public sealed class Vault
             }
             byte[] fresh = RandomNumberGenerator.GetBytes(32);
             string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllBytes(tmp, Dpapi.Protect(fresh));
             try
             {
-                File.Move(tmp, path, overwrite: false);
+                File.WriteAllBytes(tmp, Dpapi.Protect(fresh));
+                try
+                {
+                    File.Move(tmp, path, overwrite: false);
+                }
+                catch (IOException) when (File.Exists(path))
+                {
+                    // Another process created the key first: use theirs on the next attempt.
+                    DeleteTempBestEffort(tmp);
+                    continue;
+                }
                 return new Vault(fresh);
             }
-            catch (IOException)
+            catch
             {
-                // another process created the key first: use theirs
-                try { File.Delete(tmp); } catch { }
+                DeleteTempBestEffort(tmp);
+                throw;
             }
         }
         throw new CryptographicException("could not create or read key.bin");
@@ -121,16 +130,39 @@ public sealed class Vault
     {
         LinkGuard.RefuseDeep(path);
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllBytes(tmp, Dpapi.Protect(Encoding.UTF8.GetBytes(text)));
-        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            File.WriteAllBytes(tmp, Dpapi.Protect(Encoding.UTF8.GetBytes(text)));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            DeleteTempBestEffort(tmp);
+            throw;
+        }
     }
 
     public static void WriteAtomic(string path, string text)
     {
         LinkGuard.RefuseDeep(path);
         string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        File.WriteAllText(tmp, text, new UTF8Encoding(false));
-        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            File.WriteAllText(tmp, text, new UTF8Encoding(false));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            DeleteTempBestEffort(tmp);
+            throw;
+        }
+    }
+
+    /// <summary>Best-effort removal of this call's own GUID temp file; never masks the primary failure.</summary>
+    static void DeleteTempBestEffort(string tmp)
+    {
+        try { File.Delete(tmp); }
+        catch { }
     }
 }
 
