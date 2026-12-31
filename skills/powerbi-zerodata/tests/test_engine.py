@@ -2607,6 +2607,57 @@ else
         T(false, $"E06-6 derives keys for valid identities: threw {ex.InnerException?.GetType().Name}");
     }
 }
+var sharingViolation = new IOException("x", unchecked((int)0x80070020));
+var lockViolation = new IOException("x", unchecked((int)0x80070021));
+var accessDenied = new IOException("x", unchecked((int)0x80070005));
+var isTransientLogError = typeof(EngineLog).GetMethod(
+    "IsTransientLogError", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(IOException) }, null);
+T(isTransientLogError != null, "E14-3 seam IsTransientLogError missing");
+if (isTransientLogError != null)
+{
+    T(isTransientLogError.Invoke(null, new object[] { sharingViolation }) is true,
+        "E14-3 classifier accepts sharing violation");
+    T(isTransientLogError.Invoke(null, new object[] { lockViolation }) is true,
+        "E14-3 classifier accepts lock violation");
+    T(isTransientLogError.Invoke(null, new object[] { accessDenied }) is false,
+        "E14-3 classifier rejects access denied");
+    T(isTransientLogError.Invoke(null, new object[] { new IOException("x") }) is false,
+        "E14-3 classifier rejects plain IOException");
+}
+
+var retryLogWrite = typeof(EngineLog).GetMethod(
+    "RetryLogWrite", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(Func<string>), typeof(Action<int>) }, null);
+T(retryLogWrite != null, "E14-3 seam RetryLogWrite missing");
+if (retryLogWrite != null)
+{
+    void CheckRetry(string label, Func<int, string?> attempt, string? expectedId,
+        int expectedCalls, int expectedSleeps)
+    {
+        int calls = 0;
+        var sleeps = new List<int>();
+        Func<string?> op = () => attempt(++calls);
+        Action<int> sleep = sleeps.Add;
+        try
+        {
+            var result = retryLogWrite.Invoke(null, new object[] { op, sleep });
+            T(Equals(result, expectedId), $"E14-3 {label}: result");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(false, $"E14-3 {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+        T(calls == expectedCalls, $"E14-3 {label}: expected {expectedCalls} calls, got {calls}");
+        T(sleeps.Count == expectedSleeps && sleeps.All(ms => ms == 30),
+            $"E14-3 {label}: expected {expectedSleeps} sleeps of 30 ms, got [{string.Join(", ", sleeps)}]");
+    }
+
+    CheckRetry("transient then success", call => call == 3 ? "log-id" : throw sharingViolation,
+        "log-id", 3, 2);
+    CheckRetry("non-transient", _ => throw accessDenied, null, 1, 0);
+    CheckRetry("always transient", _ => throw lockViolation, null, 100, 99);
+}
 Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
 Console.WriteLine("engine minor t245 acceptance passed");
 ''', "utf-8")
