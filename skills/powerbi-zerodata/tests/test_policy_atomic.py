@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -706,6 +707,81 @@ class WorkerLifecycleWitnessTests(unittest.TestCase):
                 first[0].kill()
                 first[0].communicate(timeout=10)
             case.doCleanups()
+
+
+class ChildExitWitnessTests(unittest.TestCase):
+    def test_child_exit_failure_reports_index_status_and_stderr(self):
+        with subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stderr.write('boom-stderr'); sys.exit(3)"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as exited:
+            exited.wait(timeout=5)
+            alive = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                message = _child_exit_failure([alive, exited])
+                for detail in ("1", "rc=3", "boom-stderr"):
+                    self.assertIn(detail, message)
+                self.assertIsNone(_child_exit_failure([alive]))
+            finally:
+                alive.kill()
+                alive.communicate(timeout=5)
+
+    def test_concurrency_handshake_fails_on_first_poll_after_child_exit(self):
+        class Child:
+            def __init__(self, returncode, stderr):
+                self.returncode = returncode
+                self.stderr = stderr
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            def communicate(self, timeout=None):
+                return "", self.stderr
+
+        alive = Child(None, "")
+        exited = Child(3, "boom-stderr")
+        monotonic_calls = 0
+        sleep_calls = 0
+
+        def monotonic():
+            nonlocal monotonic_calls
+            monotonic_calls += 1
+            return float(monotonic_calls)
+
+        def sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+
+        case = PolicyAtomicTests("test_two_process_concurrent_tighten")
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        with patch.object(subprocess, "Popen", side_effect=[alive, exited]), \
+                patch.object(time, "monotonic", monotonic), \
+                patch.object(time, "sleep", sleep):
+            start = time.perf_counter()
+            with self.assertRaises(AssertionError) as caught:
+                case.test_two_process_concurrent_tighten()
+            elapsed = time.perf_counter() - start
+
+        self.assertLess(elapsed, 2)
+        self.assertTrue(alive.killed)
+        message = str(caught.exception)
+        with self.subTest(check="diagnostics"):
+            self.assertRegex(message, r"\b1\b")
+            self.assertIn("rc=3", message)
+            self.assertIn("boom-stderr", message)
+        with self.subTest(check="sleeps"):
+            self.assertEqual(sleep_calls, 0)
+        with self.subTest(check="clock calls"):
+            self.assertLessEqual(monotonic_calls, 3)
 
 
 if __name__ == "__main__":
