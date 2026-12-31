@@ -1210,6 +1210,126 @@ sealed class StubVault
         _expect_sources_unchanged(f"word index flags build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t315(tmp: Path) -> None:
+    """Check engine changes and measured-only controls with synthetic, offline inputs."""
+    def source(name: str) -> str:
+        return (S / "engine" / f"{name}.cs").read_text(encoding="utf-8")
+
+    memory = source("Memory")
+    storage = memory.partition("static Storage ReadStorage(")[2].partition("\n    }")[0]
+    expect("E03-10 pin: ReadStorage attributes dictionaries before segments",
+           "AttributeDictionaries(" in memory and "AttributeSegments(" in memory
+           and 0 <= storage.find("AttributeDictionaries(") < storage.find("AttributeSegments(")
+           and "StorageDmv(" not in storage, {})
+
+    connect = source("Connect")
+    meta = connect.partition("Meta LoadMeta()")[2].partition("public string LatestRefresh")[0]
+    expect("E04-7 pin: LoadMeta uses six DMV visitors",
+           "public void VisitDmv(" in connect and meta.count("VisitDmv(") == 6
+           and re.search(r"(?<![A-Za-z])Dmv\(", meta) is None, {})
+
+    perf = source("Perf")
+    interpret = perf.partition("static Sample Interpret(")[2].partition("static bool SameSession")[0]
+    expect("E06-9 pin: Perf normalizes the query once before the run loop",
+           perf.count("NormalizeQuery(") == 3 and perf.count("NormalizeQuery(dax)") == 1
+           and 0 <= perf.find("NormalizeQuery(dax)") < perf.find("for (int i = 0; i < runs")
+           and "string needle" in interpret.partition("{")[0]
+           and "NormalizeQuery" not in interpret.partition("{")[2], {})
+
+    engine_log = source("Errors").partition("public static class EngineLog")[2]
+    expect("E14-7 measured pin: EngineLog counts prefix matches with a full scan",
+           "new StreamReader(" in engine_log and "while ((line = sr.ReadLine()) != null)" in engine_log
+           and "line.StartsWith(prefix," in engine_log, {})
+
+    smoke = source("Smoke")
+    expect("E15-6 pin: Smoke guards queries before opening and disposes the connection",
+           "IsExecutable(" in smoke and "NeedsConnection(" in smoke
+           and 0 <= smoke.find("GuardQuery(") < smoke.find("Conn.Open(")
+           and "finally" in smoke and "conn?.Dispose()" in smoke, {})
+
+    import xml.etree.ElementTree as ET
+    helper = tmp / "engine-minor-t315"
+    helper.mkdir()
+    artifacts = tmp / "engine-minor-t315-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "EngineMinorT315.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+var failures = new List<string>();
+void Check(bool ok, string label) { if (!ok) failures.Add(label); }
+
+var scrubber = new Scrubber(Array.Empty<string>());
+var words = typeof(Scrubber).GetField("_words", BindingFlags.Instance | BindingFlags.NonPublic);
+Check(words?.GetValue(scrubber) is HashSet<string> { Count: 0 }, "E07-8: empty instance has no word entries");
+var plain = scrubber.Scrub("the unknownword");
+Check(plain.Contains("the") && plain.Contains("«w»") && !plain.Contains("unknownword"),
+    "E07-8: common word preserved and unknown word masked");
+Check(scrubber.Scrub("__pbz_c").Contains("__pbz_c"), "E07-8: engine name preserved");
+Check(new Scrubber(new[] { "SyntheticModelToken" }).Scrub("SYNTHETICMODELTOKEN").Contains("SYNTHETICMODELTOKEN"),
+    "E07-8: known token preserved case-insensitively");
+
+const string expr = "SECRETEXPR";
+var error = new Exception("syntax error near SECRETEXPR end");
+string[] queryOnly = { "EVALUATE ROW(\"Result\", SECRETEXPR)" };
+string[] echoes = { queryOnly[0], expr };
+Check(Errors.Classify(error, echoes) == ErrorClass.SYNTAX, "E12-7 measured: expression echo preserves SYNTAX");
+var echoScrubber = new Scrubber(new[] { expr });
+Check(!echoScrubber.Scrub(error.Message, echoes).Contains(expr)
+    && echoScrubber.Scrub(error.Message, queryOnly).Contains(expr),
+    "E12-7 measured: expression echo masks a token retained with query-only echoes");
+
+const BindingFlags staticMethods = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+var executable = typeof(Smoke).GetMethod("IsExecutable", staticMethods);
+Check(executable != null, "E15-6: IsExecutable exists");
+if (executable != null)
+{
+    Check(executable.Invoke(null, new object?[] { " \t" }) is false, "E15-6: whitespace query is unsupported");
+    Check(executable.Invoke(null, new object?[] { "EVALUATE { 1 }" }) is true, "E15-6: query is executable");
+}
+var needsConnection = typeof(Smoke).GetMethod("NeedsConnection", staticMethods);
+Check(needsConnection != null, "E15-6: NeedsConnection exists");
+if (needsConnection != null)
+{
+    var batch = new List<(string, string?)>();
+    Check(needsConnection.Invoke(null, new object[] { batch }) is false, "E15-6: empty batch needs no connection");
+    batch.Add(("blank", " \t"));
+    batch.Add(("space", " "));
+    Check(needsConnection.Invoke(null, new object[] { batch }) is false, "E15-6: whitespace batch needs no connection");
+    batch.Add(("query", "EVALUATE { 1 }"));
+    Check(needsConnection.Invoke(null, new object[] { batch }) is true, "E15-6: mixed batch needs a connection");
+}
+
+if (failures.Count > 0) throw new Exception(string.Join("; ", failures));
+Console.WriteLine("engine minor t315 acceptance passed");
+''', "utf-8")
+    label = "offline engine minor t315"
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "EngineMinorT315.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"engine minor t315 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"engine minor t315 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"engine minor t315 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_emit_terminal(tmp: Path) -> None:
     """Offline .NET acceptance: Program.Emit is terminal (E01-2).
 
@@ -5695,6 +5815,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_index_stamp_binding(tmp)
     test_emit_terminal(tmp)
     test_compiles_probe(tmp)
+    test_engine_minor_t315(tmp)
     test_scrub_truncation_unicode(tmp)
     test_scrub_engine_names(tmp)
     test_scrub_approved_names(tmp)
