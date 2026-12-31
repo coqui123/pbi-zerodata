@@ -618,7 +618,7 @@ class PrePushHookTests(unittest.TestCase):
             r"|(fail|failed|failure)[^\n]*(git )?status")
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
-    def test_r09_4_missing_interpreter_after_publish_no_running_claim(self):
+    def test_r09_7_missing_interpreter_before_publish_no_running_claim(self):
         import shlex
         stub_dir = Path(tempfile.mkdtemp(prefix="pbz-stub-bin-"))
         self.addCleanup(lambda: shutil.rmtree(stub_dir, ignore_errors=True))
@@ -640,8 +640,8 @@ class PrePushHookTests(unittest.TestCase):
                               text=True, env=env)
         combined = proc.stdout + proc.stderr
         self.assertNotEqual(proc.returncode, 0, combined)
-        self.assertIn("building the engine", proc.stdout)
-        self.assertIn("DOTNET_PUBLISH_RAN", proc.stdout)
+        self.assertNotIn("building the engine", proc.stdout)
+        self.assertNotIn("DOTNET_PUBLISH_RAN", proc.stdout)
         self.assertNotIn("running the offline CI suites", combined)
         self.assertNotIn("MOCK_OFFLINE_RAN", combined)
         self.assertRegex(proc.stderr, r"(?i)python is required")
