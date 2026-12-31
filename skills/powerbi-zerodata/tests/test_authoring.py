@@ -22,7 +22,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaffold, tmdl, usage, validate  # noqa: E402
+from pbz import author, common, layout, mirror, pbircheck, relate, repair, scaffold, style, tmdl, usage, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 
@@ -498,6 +498,19 @@ class AuthoringTests(unittest.TestCase):
 
     def test_geometry(self):
         self._run_sections(_scaffolds, _relationships, _pages_and_visuals, _repair, _geometry)
+
+    def test_style_and_authoring_model_loads(self):
+        for label, fn, args, kwargs, expected in (
+            ("visual show", style.run, ("Overview", "v_card"), {"show": True}, 0),
+            ("visual unset", style.run, ("Overview", "v_card"), {"unsets": ["container.background.color"]}, 0),
+            ("canvas show", style.run_canvas, ("Overview",), {"show": True}, 0),
+            ("canvas unset", style.run_canvas, ("Overview",), {"unsets": ["background.color"]}, 0),
+            ("fieldless add", author.add_visual, ("textbox", "Overview", []), {"text": "Notes"}, 0),
+            ("field add", author.add_visual, ("card", "Overview", ["[Total Sales]"]), {}, 1),
+        ):
+            with self.subTest(operation=label), patch.object(tmdl, "load_model", wraps=tmdl.load_model) as load:
+                fn(self.ws, self.project, *args, **kwargs)
+                self.assertEqual(load.call_count, expected, "A-style-4")
 
     def test_missing_page_order(self):
         self._run_sections(
