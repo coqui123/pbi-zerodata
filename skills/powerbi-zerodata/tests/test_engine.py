@@ -4347,7 +4347,7 @@ return 0;
     # converts, and normalizes conversion overflow; PolicyFile fails closed on an invalid snapshot.
     valueindex_src = (S / "engine" / "ValueIndex.cs").read_text("utf-8")
     compute_body = _cs_body(valueindex_src,
-                            "public static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(")
+                            "internal static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(")
     _convert = re.search(r"GetValueOrDefault|\bL\(", compute_body)
     _convert_at = _convert.start() if _convert else len(compute_body)
     _presence = re.search(r"\bContainsKey\(|\bTryGetValue\(", compute_body)
