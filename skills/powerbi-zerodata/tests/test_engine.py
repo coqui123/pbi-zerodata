@@ -6388,6 +6388,45 @@ class PerfPrivacyTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(perf_workload_digest(left), perf_workload_digest(right))
 
+    def test_normalize_query_engine_vectors(self):
+        # A-perf-2: exact port of Perf.cs NormalizeQuery; the grouped-streaming
+        # .NET harness asserts the same joins against the production engine.
+        from pbz import perf
+
+        sep = "\x1f"
+        cases = [
+            ("EVALUATE {1+2}", sep.join(["EVALUATE", "{", "1", "+", "2", "}"])),
+            ("a--b", sep.join(["a", "--b"])),
+            ("a-b", sep.join(["a", "-", "b"])),
+            ("a/b", sep.join(["a", "/", "b"])),
+            ("a//b\nc", sep.join(["a", "//b", "c"])),
+            ("a/*x*/b", sep.join(["a", "/*x*/", "b"])),
+            ("a/*x", sep.join(["a", "/*x"])),
+            ('EVALUATE "a ""b" c', sep.join(["EVALUATE", '"a ""b"', "c"])),
+            ("'a''b'[x]]y", sep.join(["'a''b'", "[x]]y"])),
+            ("-- note\r\nEVALUATE {1}", sep.join(["-- note", "EVALUATE", "{", "1", "}"])),
+            ("-- note\rEVALUATE {1}", sep.join(["-- note", "EVALUATE", "{", "1", "}"])),
+            ("/* a\u2028 b */x", sep.join(["/* a b */", "x"])),
+            ("/* a\u00a0 b */x", sep.join(["/* a b */", "x"])),
+            ("EVALUATE\u00a0{1}", sep.join(["EVALUATE", "{", "1", "}"])),
+            ("EVALUATE\u2028{1}", sep.join(["EVALUATE", "{", "1", "}"])),
+            ("a\x1fb", "a\x1fb"),
+            ('"//not comment"', '"//not comment"'),
+            ("x--\u2029y\nz", sep.join(["x", "-- y", "z"])),
+        ]
+        for query, expected in cases:
+            with self.subTest(query=query):
+                self.assertEqual(perf._normalize_query(query), expected)
+
+    def test_baseline_filename_chain(self):
+        from pbz import perf
+
+        identity = "ab" * 32
+        workload = digest("\x1f".join(["EVALUATE", "{", "1", "}"]))
+        expected = digest(digest(identity + "\nb1\n" + workload)) + ".bin"
+        self.assertEqual(perf._baseline_filename(identity, "b1", "EVALUATE {1}"), expected)
+        self.assertIsNone(perf._baseline_filename(identity, "b1", "EVALUATE {\ud800}"))
+
     def test_nested_workload_digest_value_is_private(self):
         query = 'EVALUATE ROW("workload", "a b")'
         workload = perf_workload_digest(query)

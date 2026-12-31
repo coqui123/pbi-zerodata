@@ -621,6 +621,18 @@ class PerfIncompleteActionTests(unittest.TestCase):
         self.ws.private = os.path.join(self.tmp.name, "private")
         self.project = common.Project(self.ws, "One")
         self.perf_dir = os.path.join(self.ws.private, "perf")
+        # A-perf-2: the engine writes Hash(Hash(identity + "\n" + baseline + "\n" +
+        # workload)) + ".bin" (uppercase hex stages; identity lowercase hex).
+        import hashlib
+
+        def digest(text):
+            return hashlib.sha256(text.encode("utf-8")).hexdigest().upper()
+
+        identity = hashlib.sha256(
+            os.path.normcase(os.path.abspath(self.project.pbip)).encode("utf-8")).hexdigest()
+        workload = digest("\x1f".join(["EVALUATE", "{", "1", "}"]))
+        self.expected_name = digest(digest(identity + "\nb1\n" + workload)) + ".bin"
+        self.expected_path = os.path.join(self.perf_dir, self.expected_name)
 
     def _call(self, body, action=None, baseline="b1", during=None, spend=True):
         from pbz.outcomes import envelope
@@ -653,7 +665,7 @@ class PerfIncompleteActionTests(unittest.TestCase):
         self.assertEqual(rc, 3)
 
     def test_save_valid_when_baseline_file_written(self):
-        path = os.path.join(self.perf_dir, "abc.bin")
+        path = self.expected_path
 
         def during():
             os.makedirs(self.perf_dir)
@@ -669,7 +681,7 @@ class PerfIncompleteActionTests(unittest.TestCase):
         from hashlib import sha256
 
         os.makedirs(self.perf_dir)
-        path = os.path.join(self.perf_dir, "existing.bin")
+        path = self.expected_path
         original = b"A" * 64
         with open(path, "wb") as handle:
             handle.write(original)
@@ -726,29 +738,26 @@ class PerfIncompleteActionTests(unittest.TestCase):
         self.engine.assert_not_called()
         self.assertEqual(rc, 3)
 
-    def test_unrelated_write_masks_save_attribution_limit(self):
-        """Document the accepted attribution limit in proposal-V1-4 section 2.
-
-        A confirmed write carries no guarantee of attribution to this save.
-        """
+    def test_unrelated_write_does_not_confirm_save(self):
+        """A-perf-2: an unrelated baseline write cannot confirm this save."""
         def during():
             os.makedirs(self.perf_dir)
             with open(os.path.join(self.perf_dir, "unrelated.bin"), "wb") as handle:
                 handle.write(b"other")
 
         out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save", during=during)
-        self.assertEqual(out, {**self.CLOSED_FULL, "baseline": "SAVED"})
-        self.assertEqual(rc, 0)
+        self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
+        self.assertEqual(rc, 3)
 
     def test_unreadable_store_cannot_confirm_save(self):
         # Fail closed across a readability transition. The poisoned entry makes the
         # before snapshot incomplete. The after snapshot is complete, but the save
         # must still be unconfirmed.
-        os.makedirs(os.path.join(self.perf_dir, "poison.bin"))
-        path = os.path.join(self.perf_dir, "real.bin")
+        os.makedirs(self.expected_path)
+        path = self.expected_path
 
         def during():
-            os.rmdir(os.path.join(self.perf_dir, "poison.bin"))
+            os.rmdir(path)
             with open(path, "wb") as handle:
                 handle.write(b"real")
 
@@ -759,7 +768,7 @@ class PerfIncompleteActionTests(unittest.TestCase):
 
     def test_timestamp_only_change_does_not_confirm_save(self):
         os.makedirs(self.perf_dir)
-        path = os.path.join(self.perf_dir, "existing.bin")
+        path = self.expected_path
         with open(path, "wb") as handle:
             handle.write(b"C" * 32)
         before = os.stat(path)
@@ -771,9 +780,45 @@ class PerfIncompleteActionTests(unittest.TestCase):
         self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
         self.assertEqual(rc, 3)
 
+    def test_identical_byte_atomic_replacement_confirms_save(self):
+        # A-perf-2: engine replaces via temp + move-overwrite; identical bytes with a
+        # new file identity still confirm.
+        os.makedirs(self.perf_dir)
+        with open(self.expected_path, "wb") as handle:
+            handle.write(b"same-bytes")
+
+        def during():
+            with tempfile.NamedTemporaryFile(dir=self.perf_dir, delete=False) as handle:
+                handle.write(b"same-bytes")
+            os.replace(handle.name, self.expected_path)
+
+        out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save", during=during)
+        self.assertEqual(out, {**self.CLOSED_FULL, "baseline": "SAVED"})
+        self.assertEqual(rc, 0)
+
+    def test_unrelated_unreadable_file_does_not_block_confirmation(self):
+        # A-perf-2: unrelated store entries are never opened.
+        os.makedirs(os.path.join(self.perf_dir, "poison.bin"))
+
+        def during():
+            with open(self.expected_path, "wb") as handle:
+                handle.write(b"baseline-bytes")
+
+        out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save", during=during)
+        self.assertEqual(out, {**self.CLOSED_FULL, "baseline": "SAVED"})
+        self.assertEqual(rc, 0)
+
+    def test_expected_path_becomes_directory_cannot_confirm_save(self):
+        def during():
+            os.makedirs(self.expected_path)
+
+        out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save", during=during)
+        self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
+        self.assertEqual(rc, 3)
+
     def test_deletion_only_does_not_confirm_save(self):
         os.makedirs(self.perf_dir)
-        path = os.path.join(self.perf_dir, "existing.bin")
+        path = self.expected_path
         with open(path, "wb") as handle:
             handle.write(b"D" * 32)
 
