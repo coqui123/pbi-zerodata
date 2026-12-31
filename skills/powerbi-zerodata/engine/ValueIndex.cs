@@ -18,45 +18,79 @@ public sealed class ColStats
     public int? YearMax;
 }
 
+[Flags]
+internal enum StatsNeed
+{
+    None = 0,
+    Blanks = 1,
+    Distinct = 2,
+    DistinctTextOnly = 4,
+    Negatives = 8,
+    Future = 16,
+    Years = 32,
+    Full = Blanks | Distinct | Negatives | Future | Years,
+}
+
 public static class ColumnStats
 {
     /// <summary>One ROW query per table: row count plus blank/distinct/negative/future/year facts per column.</summary>
-    public static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(Conn conn, TableMeta t, IReadOnlyList<ColumnMeta> cols)
+    public static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(Conn conn, TableMeta t, IReadOnlyList<ColumnMeta> cols) =>
+        Compute(conn, t, cols, StatsNeed.Full);
+
+    internal static (string Query, List<string> Aliases) BuildStatsQuery(
+        TableMeta t, IReadOnlyList<ColumnMeta> usable, StatsNeed need)
     {
-        var parts = new List<string> { "\"r\"", "COUNTROWS(" + Dax.QTable(t.Name) + ")" };
-        var usable = cols.Where(c => !c.IsBinary).ToList();
-        for (int i = 0; i < usable.Count; i++)
+        var parts = new List<string>();
+        var aliases = new List<string>();
+        void Add(string alias, string expression)
         {
-            var c = usable[i];
-            string idx = i.ToString(CultureInfo.InvariantCulture);
-            parts.Add("\"b" + idx + "\""); parts.Add("CALCULATE(COUNTROWS(" + Dax.QTable(t.Name) + "), " + c.BlankPredicate + ")");
-            parts.Add("\"d" + idx + "\""); parts.Add("DISTINCTCOUNTNOBLANK(" + c.Ref + ")");
-            if (c.IsNumeric) { parts.Add("\"n" + idx + "\""); parts.Add("IF(MIN(" + c.Ref + ") < 0, 1, 0)"); }
-            if (c.IsDate)
+            aliases.Add(alias);
+            parts.Add("\"" + alias + "\"");
+            parts.Add(expression);
+        }
+
+        string countRows = "COUNTROWS(" + Dax.QTable(t.Name) + ")";
+        Add("r", countRows);
+        int i = 0;
+        foreach (var c in usable)
+        {
+            if (c.IsBinary) continue;
+            string idx = (i++).ToString(CultureInfo.InvariantCulture);
+            if (need.HasFlag(StatsNeed.Blanks))
+                Add("b" + idx, "CALCULATE(" + countRows + ", " + c.BlankPredicate + ")");
+            if (need.HasFlag(StatsNeed.Distinct) || (need.HasFlag(StatsNeed.DistinctTextOnly) && c.IsText))
+                Add("d" + idx, "DISTINCTCOUNTNOBLANK(" + c.Ref + ")");
+            if (need.HasFlag(StatsNeed.Negatives) && c.IsNumeric)
+                Add("n" + idx, "IF(MIN(" + c.Ref + ") < 0, 1, 0)");
+            if (need.HasFlag(StatsNeed.Future) && c.IsDate)
+                Add("f" + idx, "IF(MAX(" + c.Ref + ") > NOW(), 1, 0)");
+            if (need.HasFlag(StatsNeed.Years) && c.IsDate)
             {
-                parts.Add("\"f" + idx + "\""); parts.Add("IF(MAX(" + c.Ref + ") > NOW(), 1, 0)");
-                parts.Add("\"y" + idx + "\""); parts.Add("YEAR(MIN(" + c.Ref + "))");
-                parts.Add("\"z" + idx + "\""); parts.Add("YEAR(MAX(" + c.Ref + "))");
+                Add("y" + idx, "YEAR(MIN(" + c.Ref + "))");
+                Add("z" + idx, "YEAR(MAX(" + c.Ref + "))");
             }
         }
-        var (names, rows) = conn.Table("EVALUATE ROW(" + string.Join(", ", parts) + ")", 1);
+        return ("EVALUATE ROW(" + string.Join(", ", parts) + ")", aliases);
+    }
+
+    internal static (long Rows, Dictionary<ColumnMeta, ColStats> Stats) Compute(
+        Conn conn, TableMeta t, IReadOnlyList<ColumnMeta> cols, StatsNeed need)
+    {
+        var usable = cols.Where(c => !c.IsBinary).ToList();
+        var (query, aliases) = BuildStatsQuery(t, usable, need);
+        var (names, rows) = conn.Table(query, 1);
         if (rows.Count == 0) throw new EngineException(ErrorClass.OTHER, "stats query returned no row");
         var row = rows[0];
+        var emitted = new HashSet<string>(aliases, StringComparer.Ordinal);
         var at = new Dictionary<string, object?>(StringComparer.Ordinal);
-        for (int i = 0; i < names.Count; i++) at[Dax.ResultName(names[i])] = row[i];
+        for (int i = 0; i < names.Count; i++)
+        {
+            string alias = Dax.ResultName(names[i]);
+            if (emitted.Contains(alias)) at[alias] = row[i];
+        }
         // E08-1: validate the aggregate row before any conversion. Every emitted alias must be
         // present, and a non-null value must be a type L accepts as numeric; a missing or
         // wrong-typed value is a malformed row, never a silent zero.
-        var aliases = new List<string> { "r" };
-        for (int i = 0; i < usable.Count; i++)
-        {
-            var c = usable[i];
-            string idx = i.ToString(CultureInfo.InvariantCulture);
-            aliases.Add("b" + idx);
-            aliases.Add("d" + idx);
-            if (c.IsNumeric) aliases.Add("n" + idx);
-            if (c.IsDate) { aliases.Add("f" + idx); aliases.Add("y" + idx); aliases.Add("z" + idx); }
-        }
         foreach (var alias in aliases)
         {
             if (!at.TryGetValue(alias, out var value))
@@ -145,7 +179,8 @@ public static class ValueIndex
         foreach (var t in conn.Meta.UserTables)
         {
             var cols = t.Columns.ToList();
-            var (rows, stats) = ColumnStats.Compute(conn, t, cols);
+            var (rows, stats) = ColumnStats.Compute(conn, t, cols,
+                StatsNeed.DistinctTextOnly | (ctx.Strict ? StatsNeed.None : StatsNeed.Blanks));
             var outCols = new JsonArray();
             foreach (var c in cols)
             {
