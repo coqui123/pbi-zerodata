@@ -317,21 +317,23 @@ class MoveBindingTests(unittest.TestCase):
         return ws, project, mdef
 
     @staticmethod
-    def _block_bindings(mdef, measure_name):
-        """(bindings, block_text) for the measure in a freshly loaded model.
+    def _block_bindings(mdef, measure_name, *, model=None, resolver=None):
+        """(bindings, block_text) for the measure in the supplied or fresh model.
 
         bindings: [(kind, table, name, uncertain)] over every dax region inside the
         measure's block span, in span order, resolved with deps.dax_region.
         """
-        model = tmdl.load_model(mdef, root=os.path.dirname(mdef))
+        if model is None:
+            model = tmdl.load_model(mdef, root=os.path.dirname(mdef))
         m = model.measure(measure_name)
         doc = model.docs[m.node.file]
         s, e = tmdl.block_span(doc, m.node)
-        res = deps.Resolver(model)
+        if resolver is None:
+            resolver = deps.Resolver(model)
         out = []
         for reg in doc.regions:
             if reg.kind == "dax" and s <= reg.start and reg.end <= e:
-                d = deps.dax_region(doc.text, reg, res)
+                d = deps.dax_region(doc.text, reg, resolver)
                 out.extend((b.ref.kind, b.ref.table, b.ref.name, b.uncertain) for b in d.bindings)
         return out, doc.text[s:e]
 
@@ -513,9 +515,11 @@ class MoveBindingTests(unittest.TestCase):
             ),
             "Metrics.tmdl": "table Metrics\n\n\tcolumn Amount\n\n\tmeasure Other = 1\n",
         }, "Sales", "Total")
-        pre, _ = self._block_bindings(mdef, "Total")
+        model = tmdl.load_model(mdef, root=os.path.dirname(mdef))
+        resolver = deps.Resolver(model)
+        pre, _ = self._block_bindings(mdef, "Total", model=model, resolver=resolver)
         self.assertEqual(pre, [("column", "Sales", "Amount", False)])
-        keeper_pre, keeper_block = self._block_bindings(mdef, "Keeper")
+        keeper_pre, keeper_block = self._block_bindings(mdef, "Keeper", model=model, resolver=resolver)
         self.assertEqual(keeper_pre, [("column", "Sales", "Amount", False)])
         move.move_measure(ws, project, "Total", "Metrics")
         keeper_fresh, fresh_block = self._block_bindings(mdef, "Keeper")
@@ -709,6 +713,40 @@ class MoveBindingTests(unittest.TestCase):
         self.assertIn("SUMX(VALUES('Sales'[Qty]), [Margin]) + SUM('Sales'[Amount])", block)
         self.assertEqual(block.count("'Sales'"), 2)
         self.assertEqual(fresh, pre)
+
+
+
+class MoveBindingT317WitnessTests(unittest.TestCase):
+    def test_unrelated_measure_reuses_pre_move_model(self):
+        original_load = tmdl.load_model
+        original_move = move.move_measure
+        in_move = False
+        loads = 0
+
+        def count_load(*args, **kwargs):
+            nonlocal loads
+            if not in_move:
+                loads += 1
+            return original_load(*args, **kwargs)
+
+        def track_move(*args, **kwargs):
+            nonlocal in_move
+            in_move = True
+            try:
+                return original_move(*args, **kwargs)
+            finally:
+                in_move = False
+
+        case = MoveBindingTests("test_unrelated_measure_text_is_left_alone")
+        with (
+            patch.object(tmdl, "load_model", side_effect=count_load),
+            patch.object(move, "move_measure", side_effect=track_move),
+        ):
+            result = case.run()
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors + result.failures + result.skipped, [])
+        self.assertEqual(loads, 2)
+
 
 
 if __name__ == "__main__":
