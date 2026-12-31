@@ -23,7 +23,7 @@ public static class DepsCollect
         // E16-2: a negative cap is a caller error, refused before enumeration.
         if (cap < 0) throw new ArgumentOutOfRangeException(nameof(cap));
         var edges = new JsonArray();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var seen = new HashSet<(string, string, string, string, string, string)>();
         int taken = 0;
         bool truncated = false;
         foreach (var r in rawRows)
@@ -35,7 +35,7 @@ public static class DepsCollect
             }
             taken++;
             var row = new[] { type(r[0]), name(r[1]), name(r[2]), type(r[3]), name(r[4]), name(r[5]) };
-            if (!seen.Add(string.Join("\u0001", row))) continue;
+            if (!seen.Add((row[0], row[1], row[2], row[3], row[4], row[5]))) continue;
             var a = new JsonArray();
             foreach (var cell in row) a.Add(cell);
             edges.Add(a);
