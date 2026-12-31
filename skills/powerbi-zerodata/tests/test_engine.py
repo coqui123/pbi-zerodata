@@ -1245,7 +1245,7 @@ def test_engine_minor_t315(tmp: Path) -> None:
 
     smoke = source("Smoke")
     expect("E15-6 pin: Smoke guards queries before opening and disposes the connection",
-           "IsExecutable(" in smoke and "NeedsConnection(" in smoke
+           "IsExecutable(" in smoke and "NeedsConnection" not in smoke
            and 0 <= smoke.find("GuardQuery(") < smoke.find("Conn.Open(")
            and "finally" in smoke and "conn?.Dispose()" in smoke, {})
 
@@ -1302,18 +1302,6 @@ if (executable != null)
 {
     Check(executable.Invoke(null, new object?[] { " \t" }) is false, "E15-6: whitespace query is unsupported");
     Check(executable.Invoke(null, new object?[] { "EVALUATE { 1 }" }) is true, "E15-6: query is executable");
-}
-var needsConnection = typeof(Smoke).GetMethod("NeedsConnection", staticMethods);
-Check(needsConnection != null, "E15-6: NeedsConnection exists");
-if (needsConnection != null)
-{
-    var batch = new List<(string, string?)>();
-    Check(needsConnection.Invoke(null, new object[] { batch }) is false, "E15-6: empty batch needs no connection");
-    batch.Add(("blank", " \t"));
-    batch.Add(("space", " "));
-    Check(needsConnection.Invoke(null, new object[] { batch }) is false, "E15-6: whitespace batch needs no connection");
-    batch.Add(("query", "EVALUATE { 1 }"));
-    Check(needsConnection.Invoke(null, new object[] { batch }) is true, "E15-6: mixed batch needs a connection");
 }
 
 // E15-6 production path: port 1 has no engine, so any open attempt throws

@@ -24,8 +24,6 @@ public static class Smoke
 
     internal static bool IsExecutable(string? dax) => !string.IsNullOrWhiteSpace(dax);
 
-    internal static bool NeedsConnection(IReadOnlyList<(string Id, string? Dax)> batch)
-        => batch.Any(x => IsExecutable(x.Dax));
 
     public static JsonObject Run(Req req, Ctx ctx)
     {
