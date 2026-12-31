@@ -220,6 +220,24 @@ jobs:
           path: skills/powerbi-zerodata/ci-results/*.json
           if-no-files-found: error
 
+  region-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: skills/powerbi-zerodata
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python dependencies
+        run: python -m pip install --disable-pip-version-check jsonschema==4.26.0
+      - name: Region scaling benchmark (T46-9)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tests/test_modeling.py --regions-benchmark
+
   live-synth:
     if: github.event_name == 'workflow_dispatch' && inputs.live_synth
     runs-on: [self-hosted, Windows, pbz-desktop]

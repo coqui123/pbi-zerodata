@@ -19,7 +19,7 @@ from pbz import common, governance as gv, mirror, modeling as md, tmdl, validate
 from pbz.common import PbzError  # noqa: E402
 
 
-def test_region_index(check):
+def test_region_index(check, benchmark=False):
     import statistics
     import time
     from unittest.mock import patch
@@ -158,6 +158,10 @@ def test_region_index(check):
             check(load.call_count == 1 and classifier.call_args.args[0] is model, "describe loads directory once")
             check(result["partitions"][0]["functions"] == ["Table.FromRows"], "describe sees source expression")
 
+    if not benchmark:
+        # T46-9: ordinary acceptance keeps the deterministic NoScan guards above;
+        # the timed scaling benchmark runs only in --regions-benchmark mode.
+        return
     # One large document, repeated measurements; setup is outside each measurement.
     timings = {}
     for size in (4000, 8000):
@@ -834,8 +838,9 @@ def _main_scenario() -> int:
         if not cond:
             fails.append(msg)
 
-    test_region_index(check)
-    if "--regions-only" in sys.argv:
+    benchmark = "--regions-benchmark" in sys.argv
+    test_region_index(check, benchmark=benchmark)
+    if "--regions-only" in sys.argv or benchmark:
         for failure in fails:
             print("FAIL " + failure)
         print(f"region acceptance: {len(fails)} failed")
