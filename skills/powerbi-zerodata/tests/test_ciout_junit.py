@@ -584,7 +584,7 @@ class CioutBaselineNameEncodingTests(unittest.TestCase):
             ("a/b", "a~2fb"),
             ("con", "~63on"),
             ("com1", "~63om1"),
-            ("\udcff", "~ed~bf~bf"),
+            ("\udcff", "~ed~b3~bf"),
         ]
         for name, expected in cases:
             with self.subTest(name=name):
