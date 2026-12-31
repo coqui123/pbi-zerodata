@@ -81,7 +81,7 @@ def _baseline_path(ws, name: str) -> str:
     """Encode short names injectively and mark hashed long names with ~h."""
     if not name:
         raise PbzError("BAD_REQUEST", "baseline name is empty")
-    raw = name.encode("utf-8")
+    raw = name.encode("utf-8", "surrogatepass")
     stem = "".join(
         chr(byte) if byte in b"abcdefghijklmnopqrstuvwxyz0123456789_-" else f"~{byte:02x}"
         for byte in raw
