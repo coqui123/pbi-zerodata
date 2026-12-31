@@ -446,11 +446,20 @@ def run(ws, project, page: str | None = None, spec=None) -> dict:
                 finding('ASSET_PREVIEW_UNSUPPORTED', visual=vid)
             elif v['kind'] not in KNOWN_TYPES:
                 finding('CUSTOM_VISUAL_RENDER_UNSUPPORTED', visual=vid)
-        for i, a in enumerate(live):
-            for b in live[i+1:]:
+        active = []
+        overlaps = []
+        for index in sorted(range(len(live)), key=lambda i: live[i]['box'][0]):
+            x, _, width, _ = live[index]['box']
+            active = [(other, right) for other, right in active if right > x]
+            for other, _ in active:
+                i, j = sorted((other, index))
+                a, b = live[i], live[j]
                 pair = frozenset((a['id'], b['id']))
                 if pair not in allowed and _overlap(a['box'], b['box']) > 4:
-                    finding('UNDECLARED_OVERLAP', 'error', visuals=[a['id'], b['id']])
+                    overlaps.append((i, j))
+            active.append((index, x + width))
+        for i, j in sorted(overlaps):
+            finding('UNDECLARED_OVERLAP', 'error', visuals=[live[i]['id'], live[j]['id']])
         fill = {}
         for name, minimum in contract.get('min_region_fill', {}).items():
             region = contract['regions'][name]

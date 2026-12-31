@@ -1063,6 +1063,18 @@ def _series_selector(visual: dict, model, ref: str) -> dict:
     raise PbzError("NOT_FOUND", f"{ref} is not a field of this visual (series formatting needs a projected field)")
 
 
+class _LazyModel:
+    def __init__(self, mirror_model):
+        self._mirror_model = mirror_model
+        self._model = None
+
+    def __getattr__(self, name):
+        if self._model is None:
+            self._model = tmdl.load_model(os.path.join(self._mirror_model, "definition"),
+                                          root=os.path.dirname(self._mirror_model))
+        return getattr(self._model, name)
+
+
 def run(ws, project, page: str | None = None, visual: str | None = None, sets: list[str] | None = None,
         unsets: list[str] | None = None, vtype: str | None = None, all_: bool = False, state: str | None = None,
         series: str | None = None, show: bool = False) -> dict:
@@ -1073,7 +1085,7 @@ def run(ws, project, page: str | None = None, visual: str | None = None, sets: l
     tg = targets(project, page, visual, vtype, all_, strict=mutating)
     if series and len(tg) != 1:
         raise PbzError("BAD_REQUEST", "--series formats one visual: name it")
-    model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
+    model = _LazyModel(project.mirror_model)
     parsed = []
     for s in sets:
         key, eq, raw = s.partition("=")
@@ -1263,7 +1275,7 @@ def run_canvas(ws, project, page: str | None = None, sets: list[str] | None = No
            for op, _obj, prop, raw in parsed):
         raise PbzError("UNSUPPORTED", _FONT_ONLY)
     parsed.sort(key=lambda p: p[2] == "scaling")  # an image set in the same call comes first
-    model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
+    model = _LazyModel(project.mirror_model)
     changed, files, shown, notes = [], [], [], []
     loaded = []
     for pid, pname in pages:

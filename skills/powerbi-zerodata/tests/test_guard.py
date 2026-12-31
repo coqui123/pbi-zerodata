@@ -534,6 +534,26 @@ def _accounting_self_checks() -> bool:
     return all(results.values()) and len(results) == 3
 
 
+def _glob_regex_cache():
+    from pbz.guard import glob_to_regex
+
+    globs = ("__T3_16__\\*.CSV", "**/__t3_16__?.xlsx", "__t3_16__/**")
+    expected = (r"^__t3_16__/[^/]*\.csv$", r"^(?:.*/)?__t3_16__[^/]\.xlsx$", r"^__t3_16__/.*$")
+    clear = getattr(glob_to_regex, "cache_clear", None)
+    info = getattr(glob_to_regex, "cache_info", None)
+    if clear is not None:
+        clear()
+    try:
+        patterns = [glob_to_regex(globs[i % 3]).pattern for i in range(3000)]
+        stats = info() if info is not None else None
+        _collect("A-guard-9: glob regex pattern parity", patterns == list(expected) * 1000)
+        _collect(f"A-guard-9: expected 3 cache misses and 2997 hits, got {stats}",
+                 stats is not None and (stats.misses, stats.hits) == (3, 2997))
+    finally:
+        if clear is not None:
+            clear()
+
+
 def main() -> int:
     _RECORDS.clear()
     _collect("accounting self-checks", _accounting_self_checks())
@@ -732,6 +752,7 @@ def main() -> int:
         loop_records=loop_records,
         printed_line_pass=_summary_line(_RECORDS + [("tally invariant", "pass")]),
         printed_line_fail=_summary_line(_RECORDS + [("tally invariant", "fail")])))
+    _glob_regex_cache()
     print(_summary_line(_RECORDS))
     return _exit_code(_RECORDS)
 

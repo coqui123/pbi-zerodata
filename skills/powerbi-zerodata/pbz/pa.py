@@ -85,7 +85,7 @@ def _events(doc):
 _UNREAD = object()
 
 
-def load(ws, project, path: str, replay: bool = False, human: bool = False) -> dict:
+def load(ws, project, path: str, replay: bool = False, human: bool = False, *, _stats=None) -> dict:
     if replay and not human:
         raise PbzError("HUMAN_ONLY", "replay is the reviewer's: run it yourself in a terminal")
     # The parse failure is raised outside the handler on purpose: a JSONDecodeError
@@ -101,31 +101,37 @@ def load(ws, project, path: str, replay: bool = False, human: bool = False) -> d
         raise PbzError("BAD_REQUEST", "performance analyzer file could not be read") from None
     known = _visuals(project)
     visuals = []
-    queries = []
+    first_query = None
+    total = mapped = 0
     for event in _events(doc):
         if not isinstance(event, dict):
             continue
         ident = str(event.get("visualId") or event.get("VisualId") or event.get("id") or "")
-        metrics = event.get("metrics") or event.get("Metrics") or {}
-        if not isinstance(metrics, dict):
-            metrics = {}
-        row = {"visual": ident if ident in known else "UNMAPPED",
-               "query": _band(_first(metrics.get("queryDuration"), metrics.get("QueryDuration"))),
-               "render": _band(_first(metrics.get("renderDuration"), metrics.get("RenderDuration"))),
-               "other": _band(_first(metrics.get("otherDuration"), metrics.get("OtherDuration")))}
-        visuals.append(row)
-        query = event.get("queryText") or event.get("QueryText") or event.get("dax")
-        if isinstance(query, str) and query.strip():
-            queries.append(query)
-    out = {"verb": "perf", "source": "performance-analyzer", "visuals": visuals[:200],
-           "mapped": sum(1 for v in visuals if v["visual"] != "UNMAPPED"),
-           "total": len(visuals), "truncated": len(visuals) > 200}
+        visual = ident if ident in known else "UNMAPPED"
+        total += 1
+        mapped += visual != "UNMAPPED"
+        if len(visuals) < 200:
+            metrics = event.get("metrics") or event.get("Metrics") or {}
+            if not isinstance(metrics, dict):
+                metrics = {}
+            visuals.append({"visual": visual,
+                            "query": _band(_first(metrics.get("queryDuration"), metrics.get("QueryDuration"))),
+                            "render": _band(_first(metrics.get("renderDuration"), metrics.get("RenderDuration"))),
+                            "other": _band(_first(metrics.get("otherDuration"), metrics.get("OtherDuration")))})
+        if replay and first_query is None:
+            query = event.get("queryText") or event.get("QueryText") or event.get("dax")
+            if isinstance(query, str) and query.strip():
+                first_query = query
+    if _stats is not None:
+        _stats.update(peak_rows=len(visuals), peak_queries=int(first_query is not None))
+    out = {"verb": "perf", "source": "performance-analyzer", "visuals": visuals,
+           "mapped": mapped, "total": total, "truncated": total > 200}
     if replay:
-        if not queries:
+        if first_query is None:
             out["replay"] = "NO_QUERY"
         else:
             try:
-                out["replay"] = perf.run(ws, project, queries[0]).get("timing", "UNAVAILABLE")
+                out["replay"] = perf.run(ws, project, first_query).get("timing", "UNAVAILABLE")
             except PbzError as err:
                 raise PbzError(err.code, "replay failed") from None
     return out
