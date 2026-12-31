@@ -246,6 +246,90 @@ class PrePushHookTests(unittest.TestCase):
             Path(log_name).unlink(missing_ok=True)
             Path(record_name).unlink(missing_ok=True)
 
+    def _curated_hook_env(self, **launchers: tuple[int, str]) -> dict[str, str]:
+        """Build a PATH whose launchers only record arguments and return fake results."""
+        stub_dir = self.test_root / "curated-bin"
+        stub_dir.mkdir()
+        git_exe = shutil.which("git")
+        self.assertIsNotNone(git_exe, "git must be on PATH so the git stub can forward to it")
+        _write_git_stubs(stub_dir, os.path.abspath(git_exe))
+
+        marker = self.test_root / "dotnet-invocations"
+        _write_sh_stub(stub_dir / "dotnet", 'echo publish >> "$PBZ_TEST_DOTNET_MARKER"\n')
+        _write_cmd_stub(stub_dir / "dotnet.cmd", '@echo publish>>"%PBZ_TEST_DOTNET_MARKER%"\n')
+        for name, (exit_code, output) in launchers.items():
+            stub = stub_dir / name
+            argv_log = _sh_quote((self.test_root / f"{name}-argv").as_posix())
+            body = f"""for arg in "$@"; do printf '%s\\n' "$arg"; done > {argv_log}\n"""
+            if output:
+                body += f"printf '%s\\n' {_sh_quote(output)}\n"
+            _write_sh_stub(stub, body + f"exit {exit_code}\n")
+            _write_cmd_stub(
+                stub.with_suffix(".cmd"),
+                f'@"{self.sh_exe}" "{stub}" %*\n@exit /b %ERRORLEVEL%\n',
+            )
+        return _clean_git_env({"PATH": str(stub_dir), "PBZ_TEST_DOTNET_MARKER": marker.as_posix()})
+
+    def _run_curated_hook(self, env: dict[str, str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [self.sh_exe, str(self.test_hook)],
+            cwd=self.test_root,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def _dotnet_invocation_count(self) -> int:
+        marker = self.test_root / "dotnet-invocations"
+        return len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
+
+    def test_missing_interpreter_skips_publish(self):
+        env = self._curated_hook_env()
+        for name in ("python", "py"):
+            probe = subprocess.run(
+                [self.sh_exe, "-c", f"command -v {name}"],
+                cwd=self.test_root,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(probe.returncode, 0, f"{name} found on curated PATH: {probe.stdout}")
+
+        proc = self._run_curated_hook(env)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        stderr_lines = proc.stderr.splitlines()
+        self.assertIn("protected hosted CI is the merge authority", proc.stderr)
+        self.assertEqual(stderr_lines[-1], "python is required to run the offline CI suites")
+        self.assertNotIn("MOCK_OFFLINE_RAN", proc.stdout)
+        with self.subTest("publish invocation count"):
+            self.assertEqual(self._dotnet_invocation_count(), 0)
+        with self.subTest("building message"):
+            self.assertNotIn("building the engine", proc.stdout)
+
+    def test_py_only_launcher_args_and_exit(self):
+        proc = self._run_curated_hook(self._curated_hook_env(py=(7, "")))
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        argv = (self.test_root / "py-argv").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(argv, ["-3", "tests/run_offline.py"])
+        self.assertEqual(self._dotnet_invocation_count(), 1)
+
+    def test_curated_python_preferred_over_py(self):
+        env = self._curated_hook_env(python=(0, "MOCK_OFFLINE_RAN"), py=(7, ""))
+        proc = self._run_curated_hook(env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
+        argv = (self.test_root / "python-argv").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(argv, ["tests/run_offline.py"])
+        self.assertFalse((self.test_root / "py-argv").exists())
+        self.assertEqual(self._dotnet_invocation_count(), 1)
+
+    def test_curated_success_dotnet_count_one(self):
+        proc = self._run_curated_hook(self._curated_hook_env(python=(0, "MOCK_OFFLINE_RAN")))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._dotnet_invocation_count(), 1)
+        self.assertIn("building the engine", proc.stdout)
+        self.assertIn("MOCK_OFFLINE_RAN", proc.stdout)
+
     def _head_tree(self, root: Path) -> str:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{tree}"],
@@ -534,7 +618,7 @@ class PrePushHookTests(unittest.TestCase):
             r"|(fail|failed|failure)[^\n]*(git )?status")
         self.assertIn("protected hosted CI is the merge authority", proc.stderr)
 
-    def test_r09_4_missing_interpreter_after_publish_no_running_claim(self):
+    def test_r09_7_missing_interpreter_before_publish_no_running_claim(self):
         import shlex
         stub_dir = Path(tempfile.mkdtemp(prefix="pbz-stub-bin-"))
         self.addCleanup(lambda: shutil.rmtree(stub_dir, ignore_errors=True))
@@ -556,8 +640,8 @@ class PrePushHookTests(unittest.TestCase):
                               text=True, env=env)
         combined = proc.stdout + proc.stderr
         self.assertNotEqual(proc.returncode, 0, combined)
-        self.assertIn("building the engine", proc.stdout)
-        self.assertIn("DOTNET_PUBLISH_RAN", proc.stdout)
+        self.assertNotIn("building the engine", proc.stdout)
+        self.assertNotIn("DOTNET_PUBLISH_RAN", proc.stdout)
         self.assertNotIn("running the offline CI suites", combined)
         self.assertNotIn("MOCK_OFFLINE_RAN", combined)
         self.assertRegex(proc.stderr, r"(?i)python is required")

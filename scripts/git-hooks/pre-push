@@ -29,14 +29,6 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
 unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
 cd "$root/skills/powerbi-zerodata" || exit 1
 export PYTHONIOENCODING=utf-8
-echo "pbz: building the engine"
-if dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin; then
-  :
-else
-  status=$?
-  echo "pbz: engine publish failed (dotnet publish exited $status)" >&2
-  exit "$status"
-fi
 if command -v python >/dev/null 2>&1; then
   interpreter="python"
 elif command -v py >/dev/null 2>&1; then
@@ -44,6 +36,14 @@ elif command -v py >/dev/null 2>&1; then
 else
   echo "python is required to run the offline CI suites" >&2
   exit 1
+fi
+echo "pbz: building the engine"
+if dotnet publish engine/PbzEngine.csproj -c Release -r win-x64 --self-contained false -o engine/bin; then
+  :
+else
+  status=$?
+  echo "pbz: engine publish failed (dotnet publish exited $status)" >&2
+  exit "$status"
 fi
 echo "pbz: running the offline CI suites"
 # shellcheck disable=SC2086 # interpreter is "python" or "py -3", resolved above
