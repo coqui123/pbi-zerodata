@@ -120,9 +120,29 @@ public static class ColumnStats
 /// </summary>
 public static class ValueIndex
 {
-    static readonly Regex NameLikeColumn = new(
-        @"(?i)(name|owner|manager|\bpm\b|leader|lead|supervisor|resource|person|employee|staff|member|assignee|requester|approver|sponsor|contact|user)",
-        RegexOptions.Compiled);
+    static readonly Regex ColumnTokenBoundary = new(
+        @"[^\p{L}\p{Nd}]+|(?<=[\p{Ll}\p{Nd}])(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})",
+        RegexOptions.CultureInvariant);
+
+    internal static bool IsNameLikeColumn(string name)
+    {
+        var tokens = ColumnTokenBoundary.Split(name);
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            string token = tokens[i].ToLowerInvariant();
+            if (token == "lead" && i + 1 < tokens.Length && tokens[i + 1].ToLowerInvariant() == "time")
+                continue;
+            if (token is "name" or "owner" or "manager" or "pm" or "leader" or "lead" or
+                "supervisor" or "resource" or "person" or "employee" or "staff" or "member" or
+                "assignee" or "requester" or "approver" or "sponsor" or "contact" or "user")
+                return true;
+            if (token.EndsWith("name", StringComparison.Ordinal) ||
+                token.EndsWith("owner", StringComparison.Ordinal) ||
+                token.EndsWith("user", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
 
     public static JsonObject Run(Req req, Ctx ctx)
     {
@@ -170,7 +190,7 @@ public static class ValueIndex
                         entry["hmacs"] = ToArr(hmacs);
                         if (s.Distinct > valueCap) entry["capped"] = true;
                     }
-                    if (values != null && NameLikeColumn.IsMatch(c.Name))
+                    if (values != null && IsNameLikeColumn(c.Name))
                     {
                         var (wordHmacs, wordCapped) = CollectWords(values, valueCap, vault.Hmac,
                             cls == "high" && s.Distinct > valueCap);
