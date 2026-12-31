@@ -494,7 +494,12 @@ def add(ws, project, path: str, name: str | None = None) -> dict:
         raise PbzError("TOO_LARGE", f"{round(size / 1048576, 1)} MiB; the limit is {MAX_BYTES // 1048576} MiB "
                                     "(every viewer downloads it): compress or resize the image")
     with open(src, "rb") as f:
-        data = f.read()
+        data = f.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise PbzError("TOO_LARGE", f"more than {MAX_BYTES // 1048576} MiB; the limit is "
+                                    f"{MAX_BYTES // 1048576} MiB "
+                                    "(every viewer downloads it): compress or resize the image")
+    size = len(data)
     kind, w, h = sniff(data)
     if KINDS[ext] != kind:
         raise PbzError("BAD_IMAGE", f"the file extension says {KINDS[ext]} but the content is {kind}")
