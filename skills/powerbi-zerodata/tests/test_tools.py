@@ -702,6 +702,18 @@ class TmdlLookupTests(unittest.TestCase):
         model.tables = {}
         self.assertIsNone(model.measure("FOO"))
 
+        fresh = tmdl.load_model("", texts={
+            "tables/Sales.tmdl": "table Sales\n\tcolumn Qty\n\tmeasure Foo = 1\n",
+            "tables/Other.tmdl": "table Other\n\tmeasure FOO = 3\n",
+        })
+        fresh.tables["Sales"].measures = {}
+        self.assertIs(fresh.measure("FOO"), fresh.tables["Other"].measures["FOO"])
+        fresh.tables["Sales"].columns = {}
+        self.assertIsNone(fresh.column("Sales", "qty"))
+        fresh.tables["Sales"].measures = {"bar": tmdl.Measure("Sales", "bar")}
+        fresh.tables["Other"].measures = {"Bar": tmdl.Measure("Other", "Bar")}
+        self.assertIs(fresh.measure("BAR"), fresh.tables["Sales"].measures["bar"])
+
         definitions = {f"tables/T{i}.tmdl": f"table T{i}\n" for i in range(200)}
         definitions["tables/T199.tmdl"] += "\tmeasure Target = 1\n"
         model = tmdl.load_model("", texts=definitions)
