@@ -25719,29 +25719,41 @@ class EquivalenceTests(unittest.TestCase):
         git_environment.start()
         self.addCleanup(git_environment.stop)
         root = Path(directory.name)
+        (root / 'tests').mkdir()
+        (root / 'tests/test_guard.py').write_text('raise SystemExit(91)\n')
+        patcher = patch.object(ci_manifest, 'ROOT', root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._history_root = root
+        self._history_ready = False
+
+    def ensure_history(self):
+        if self._history_ready:
+            return
+
         def git(*args):
-            return subprocess.check_output(['git', *args], cwd=root)
+            return subprocess.check_output(['git', *args], cwd=self._history_root)
+
         git('init', '-q')
         git('config', 'user.name', 'Fixture')
         git('config', 'user.email', 'fixture@example.test')
-        (root / 'tests').mkdir()
-        (root / 'tests/test_guard.py').write_text('raise SystemExit(91)\n')
         git('add', '.')
         git('commit', '-qm', 'historical fixture')
         self.revision = git('rev-parse', 'HEAD').decode().strip()
         self.historical_digest = hashlib.sha256(git('show', f'{self.revision}:tests/test_guard.py')).hexdigest()
-        patcher = patch.object(ci_manifest, 'ROOT', root)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self._history_ready = True
 
     def reports(self):
         entries = json.loads(MANIFEST.read_text())
         rows = [dict(e, exit_code=0, skip_reasons=[], error=None) for e in entries]
+        rows_by_id = {row['id']: row for row in rows}
+        if len(rows_by_id) != len(rows):
+            raise AssertionError('duplicate suite IDs')
         base = {'sha': 'same', 'identity': {k: 'fixed' for k in
                 ('python', 'os', 'image', 'dotnet', 'dependencies', 'nuget', 'source', 'project', 'payload')},
                 'ok': True, 'scan': {'completed': True, 'ok': True}}
         return dict(base, shard='serial', executed=copy.deepcopy(rows)), [
-            dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([next(r for r in rows if r['id'] == e['id']) for e in group])) for i, group in enumerate(allocate(entries, 2))]
+            dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([rows_by_id[e['id']] for e in group])) for i, group in enumerate(allocate(entries, 2))]
 
     def test_positive_control(self):
         ref, shards = self.reports()
@@ -25798,6 +25810,7 @@ class EquivalenceTests(unittest.TestCase):
                 compare(ref, shards)
 
     def test_red_agreement_requires_expected_suite_and_reason(self):
+        self.ensure_history()
         ref, shards = self.reports()
         row = shards[0]['executed'][0]
         row.update(exit_code=9, failure_reason='injected-control')
@@ -25810,6 +25823,7 @@ class EquivalenceTests(unittest.TestCase):
             compare(ref, shards, expected_failures={row['id']: (9, 'wrong-reason')})
 
     def evidence(self):
+        self.ensure_history()
         result = {'cancelled_attempts': [], 'pairs': [dict(pair_id=i, sha='same', equivalent=True, cold_cache=i == 0,
                               serial_run=f'serial-{i}', sharded_run=f'sharded-{i}', serial_attempt='1', sharded_attempt='1',
                               serial_seconds=400, sharded_seconds=250,
@@ -25995,6 +26009,7 @@ class EquivalenceTests(unittest.TestCase):
                     compare(ref, shards)
 
     def test_rollout_requires_recorded_historical_revision(self):
+        self.ensure_history()
         for revision in (None, '0' * 40):
             evidence = self.evidence()
             record = evidence['historical_failure']['controls'][0]
