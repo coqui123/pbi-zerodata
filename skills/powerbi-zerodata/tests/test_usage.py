@@ -307,6 +307,68 @@ class UsageFixtureDecouplingProbeTests(unittest.TestCase):
         self.assertTrue("encoding=" in src.split("write_text", 1)[1][:160], "explicit write encoding")
 
 
+class ConcurrencyAtomicityTests(unittest.TestCase):
+    def test_alive_subtree_chain_hash_budget(self):
+        class CountingVertex(str):
+            hash_calls = 0
+
+            def __hash__(self):
+                CountingVertex.hash_calls += 1
+                return super().__hash__()
+
+        vertices = [CountingVertex(f"v{i}") for i in range(201)]
+        blocks = [{left, right} for left, right in zip(vertices, vertices[1:])]
+        alive = {vertices[0]}
+        CountingVertex.hash_calls = 0
+
+        result = usage._tables_on_alive_subtree(blocks, alive)
+
+        self.assertEqual({str(vertex) for vertex in result}, {"v1"})
+        self.assertLessEqual(CountingVertex.hash_calls, 6000)
+
+    def test_alive_subtree_parity(self):
+        cases = (
+            ([], {"a"}, set()),
+            ([{"a", "b"}], set(), set()),
+            ([{"a", "b"}, {"b", "c"}], {"b"}, set()),
+            ([{"a", "b"}, {"b", "c"}, {"c", "d"}], {"a", "d"}, {"b", "c"}),
+            ([{"a", "b", "c"}, {"c", "d"}], {"a"}, {"b", "c"}),
+            ([{"a", "b"}, {"x", "y"}], {"a"}, {"b"}),
+        )
+        for blocks, alive, expected in cases:
+            with self.subTest(blocks=blocks, alive=alive):
+                self.assertEqual(usage._tables_on_alive_subtree(blocks, alive), expected)
+
+    def test_prop_edit_does_not_slice_table_lines(self):
+        class CountingList(list):
+            def __init__(self, lines):
+                super().__init__(lines)
+                self.slices = []
+
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    self.slices.append((index.start, index.stop))
+                return super().__getitem__(index)
+
+        doc = tmdl.parse("Sales.tmdl", "table Sales\n\tdisplayFolder: Old\n" + "\t// filler\n" * 5000)
+        node = doc.nodes[0]
+        doc.lines = CountingList(doc.lines)
+
+        self.assertEqual(tmdl.prop_edit(doc, node, "displayFolder", "New"), [(28, 31, "New")])
+        self.assertEqual(doc.lines.slices, [])
+
+    def test_prop_edit_parity(self):
+        cases = (
+            ("table Sales\n", "displayFolder", "New", [(12, 12, "\tdisplayFolder: New\n")]),
+            ("table Sales\n\tisHidden\n", "isHidden", None, []),
+            ("table Sales\n\tdisplayFolder: Old\n", "displayFolder", "Old", []),
+        )
+        for text, prop, value, expected in cases:
+            with self.subTest(text=text, prop=prop, value=value):
+                doc = tmdl.parse("Sales.tmdl", text)
+                self.assertEqual(tmdl.prop_edit(doc, doc.nodes[0], prop, value), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
 
