@@ -136,6 +136,31 @@ public sealed class Meta
 /// ArgumentOutOfRangeException; with probe off it returns empty without advancing.</summary>
 internal static class Connect
 {
+    internal static string DmvQueryText(string dmv, string[] columns)
+    {
+        if (dmv is not ("DBSCHEMA_CATALOGS" or "TMSCHEMA_TABLES" or "TMSCHEMA_COLUMNS"
+            or "TMSCHEMA_MEASURES" or "TMSCHEMA_PARTITIONS" or "TMSCHEMA_HIERARCHIES"
+            or "TMSCHEMA_RELATIONSHIPS" or "TMSCHEMA_MODEL"))
+            throw new InvalidOperationException("DMV not allowed");
+
+        if (columns == null || columns.Length == 0)
+            throw new InvalidOperationException("DMV columns required");
+        foreach (var column in columns)
+        {
+            if (string.IsNullOrEmpty(column))
+                throw new InvalidOperationException("Invalid DMV column");
+            for (int i = 0; i < column.Length; i++)
+            {
+                char c = column[i];
+                if (c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or '_') continue;
+                if (i > 0 && c is >= '0' and <= '9') continue;
+                throw new InvalidOperationException("Invalid DMV column");
+            }
+        }
+
+        return "SELECT " + string.Join(", ", columns.Select(c => "[" + c + "]")) + " FROM $SYSTEM." + dmv;
+    }
+
     internal static (List<object?[]> Rows, bool Truncated) Accumulate(Func<bool> advance, Func<object?[]> current, int maxRows, bool probe)
     {
         if (probe && maxRows < 0) throw new ArgumentOutOfRangeException(nameof(maxRows));
@@ -286,14 +311,9 @@ public sealed class Conn : IDisposable
 
     public AdomdConnection Raw => _c ?? throw new EngineException(ErrorClass.ENGINE_UNAVAILABLE, "not connected");
 
-    /// <summary>Only $SYSTEM.TMSCHEMA_* and DBSCHEMA_CATALOGS may ever be queried (storage DMVs leak counts).</summary>
+    /// <summary>Queries an allowlisted metadata DMV.</summary>
     public List<object?[]> Dmv(string dmv, string[] columns)
-    {
-        if (!(dmv.StartsWith("TMSCHEMA_", StringComparison.Ordinal) || dmv == "DBSCHEMA_CATALOGS"))
-            throw new InvalidOperationException("DMV not allowed");
-        string text = "SELECT " + string.Join(", ", columns.Select(c => "[" + c + "]")) + " FROM $SYSTEM." + dmv;
-        return Rows(text, int.MaxValue);
-    }
+        => Rows(Connect.DmvQueryText(dmv, columns), int.MaxValue);
 
     /// <summary>
     /// The memory verb's narrow exception to the rule above: exactly two storage DMVs, each read with a fixed column
