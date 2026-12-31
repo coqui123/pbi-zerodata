@@ -1096,14 +1096,14 @@ def test_word_index_flags(tmp: Path) -> None:
     """
     import xml.etree.ElementTree as ET
     valueindex_cs = (S / "engine" / "ValueIndex.cs").read_text(encoding="utf-8")
-    expect("E08-3 pin: Run passes the high-class truncation expression at the CollectWords call site",
+    expect("E08-3 pin: Run propagates fetch and high-class truncation to CollectWords",
            re.search(r"CollectWords\(\s*values,\s*valueCap,\s*vault\.Hmac,\s*"
-                     r"cls == \"high\" && s\.Distinct > valueCap\s*\)",
+                     r"valuesTruncated \|\| \(cls == \"high\" && s\.Distinct > valueCap\)\s*\)",
                      valueindex_cs) is not None, {})
     expect("E08-3 pin: word_capped is set only when the result is capped",
            'if (wordCapped) entry["word_capped"] = true;' in valueindex_cs, {})
-    expect("E08-3 control pin: the value-cap entry flag is unchanged",
-           'if (s.Distinct > valueCap) entry["capped"] = true;' in valueindex_cs, {})
+    expect("E08-3 pin: the value-cap entry flag includes fetch truncation",
+           'if (s.Distinct > valueCap || valuesTruncated) entry["capped"] = true;' in valueindex_cs, {})
     helper = tmp / "word-index-flags"
     helper.mkdir()
     artifacts = tmp / "word-index-flags-artifacts"
@@ -2952,11 +2952,11 @@ var distinctSelect = Find("E08-14", typeof(ValueIndex), "DistinctSelect",
     typeof(Func<bool, int, List<string>>), typeof(int), typeof(bool));
 if (distinctSelect != null)
 {
-    foreach (var (bind, stale, expectedCount, expectedCalls) in new[]
+    foreach (var (bind, stale, expectedCount, expectedTruncated, expectedCalls) in new[]
     {
-        (false, false, 10, new[] { (false, 51) }),
-        (true, false, 50, new[] { (true, 50) }),
-        (false, true, 50, new[] { (false, 51), (true, 50) }),
+        (false, false, 10, false, new[] { (false, 51) }),
+        (true, false, 50, true, new[] { (true, 50) }),
+        (false, true, 50, true, new[] { (false, 51), (true, 50) }),
     })
     {
         string label = $"E08-14: DistinctSelect bind {bind}, stale {stale}";
@@ -2972,10 +2972,11 @@ if (distinctSelect != null)
                 if (stale) return Values(51).Select(value => "stale-" + value).ToList();
                 return Values(10);
             };
-            var values = (List<string>)distinctSelect.Invoke(null, new object[] { fetch, 50, bind })!;
+            var result = (ValueTuple<List<string>, bool>)distinctSelect.Invoke(null, new object[] { fetch, 50, bind })!;
             T(calls.SequenceEqual(expectedCalls), $"{label} fetch calls");
-            T(values.SequenceEqual(Values(expectedCount).OrderBy(value => value, StringComparer.Ordinal)),
+            T(result.Item1.SequenceEqual(Values(expectedCount).OrderBy(value => value, StringComparer.Ordinal)),
                 $"{label} sorted values");
+            T(result.Item2 == expectedTruncated, $"{label} truncated");
         });
     }
 }

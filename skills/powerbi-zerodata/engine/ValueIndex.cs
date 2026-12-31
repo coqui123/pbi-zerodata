@@ -213,22 +213,23 @@ public static class ValueIndex
                     entry["class"] = cls;
                     o["class"] = cls;
                     List<string>? values = null;
+                    bool valuesTruncated = false;
                     if (cls == "category")
                     {
-                        values = DistinctText(conn, c, categoryMax, s.Distinct>categoryMax);
+                        (values, valuesTruncated) = DistinctText(conn, c, categoryMax, s.Distinct>categoryMax);
                         categories[c.Key] = values;
                     }
                     else if (cls == "high")
                     {
-                        values = DistinctText(conn, c, valueCap, s.Distinct>valueCap);
+                        (values, valuesTruncated) = DistinctText(conn, c, valueCap, s.Distinct>valueCap);
                         var hmacs = values.Select(v => vault.Hmac(v)).Distinct().OrderBy(h => h, StringComparer.Ordinal).ToList();
                         entry["hmacs"] = ToArr(hmacs);
-                        if (s.Distinct > valueCap) entry["capped"] = true;
+                        if (s.Distinct > valueCap || valuesTruncated) entry["capped"] = true;
                     }
                     if (values != null && IsNameLikeColumn(c.Name))
                     {
                         var (wordHmacs, wordCapped) = CollectWords(values, valueCap, vault.Hmac,
-                            cls == "high" && s.Distinct > valueCap);
+                            valuesTruncated || (cls == "high" && s.Distinct > valueCap));
                         entry["word_hmacs"] = ToArr(wordHmacs);
                         if (wordCapped) entry["word_capped"] = true;
                     }
@@ -269,18 +270,20 @@ public static class ValueIndex
             : "EVALUATE " + filter;
     }
 
-    internal static List<string> DistinctSelect(Func<bool, int, List<string>> fetch, int cap, bool capCanBind)
+    internal static (List<string> Values, bool Truncated) DistinctSelect(
+        Func<bool, int, List<string>> fetch, int cap, bool capCanBind)
     {
         var list = capCanBind ? fetch(true, cap) : fetch(false, cap + 1);
-        if (!capCanBind && list.Count > cap) list = fetch(true, cap);
+        bool truncated = capCanBind || list.Count > cap;
+        if (!capCanBind && truncated) list = fetch(true, cap);
         list.Sort(StringComparer.Ordinal);
-        return list;
+        return (list, truncated);
     }
 
     /// <summary>Distinct non-blank text values, ascending, at most <paramref name="cap"/> (values stay in-process).</summary>
-    static List<string> DistinctText(Conn conn, ColumnMeta c, int cap, bool capCanBind)
+    static (List<string> Values, bool Truncated) DistinctText(Conn conn, ColumnMeta c, int cap, bool capCanBind)
     {
-        if (cap <= 0) return new List<string>();
+        if (cap <= 0) return (new List<string>(), false);
         return DistinctSelect((topn, max) =>
         {
             var rows = conn.Rows(DistinctQuery(c, cap, topn), max);
