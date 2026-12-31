@@ -466,13 +466,32 @@ class PullRefusalTests(unittest.TestCase):
 
     def _refusal_snapshot(self):
         """Every pull-published state a refusal must leave as it was."""
-        from pbz import tokens
+        mirror_files = file_map(self.ws.mirror)
+        private_files = file_map(self.ws.private)
+        private = Path(self.ws.private).absolute()
+
+        def snapshot_view(root):
+            path = Path(root).absolute()
+            if (".." in path.parts or not path.is_relative_to(private) or not path.is_dir()
+                    or any(common._reparse_link(part) for part in (path, *path.parents))):
+                return file_map(root)
+            if path == private:
+                return private_files.copy()
+            prefix = path.relative_to(private).as_posix() + "/"
+            normalized_prefix = os.path.normcase(prefix)
+            return {
+                name[len(prefix):]: data
+                for name, data in private_files.items()
+                if os.path.normcase(name).startswith(normalized_prefix)
+            }
+
         return {
-            "mirror": file_map(self.ws.mirror),
-            "base": file_map(mirror.base_dir(self.ws, self.project)),
-            "manifest": file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))),
-            "token_map": file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)),
-            "private": file_map(self.ws.private),
+            "mirror": mirror_files,
+            "base": snapshot_view(mirror.base_dir(self.ws, self.project)),
+            "manifest": snapshot_view(os.path.dirname(mirror.manifest_path(self.ws, self.project))),
+            # TokenMap stores tokens.bin directly in the private root.
+            "token_map": snapshot_view(self.ws.private),
+            "private": private_files,
         }
 
     def _assert_refusal_unchanged(self, before):
@@ -633,12 +652,13 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, rel)
         self.assertNotIn("CANARY-SECRET", str(caught.exception))
-        self.assertEqual(file_map(self.ws.mirror), before_m)
+        after_m = file_map(self.ws.mirror)
+        self.assertEqual(after_m, before_m)
         self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
         self._assert_refusal_unchanged(before)
-        blob = b"".join(file_map(self.ws.mirror).values())
+        blob = b"".join(after_m.values())
         self.assertNotIn(b"CANARY-SECRET", blob)
 
     def test_malformed_visual_cli_envelope_is_refused(self):
@@ -951,6 +971,111 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(caught.exception.detail, rel)
         self.assertNotIn("CANARY-SECRET-DETAIL", str(caught.exception))
         self._assert_refusal_unchanged(before)
+
+
+
+class PullRefusalT317WitnessTests(unittest.TestCase):
+    def setUp(self):
+        fake_dpapi = patch.dict(os.environ, PBZ_FAKE_DPAPI="1", PBZ_TEST_HARNESS="1")
+        fake_dpapi.start()
+        self.addCleanup(fake_dpapi.stop)
+
+    def _snapshot_case(self):
+        from pbz import tokens
+
+        case = PullRefusalTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        roots = {
+            "mirror": Path(case.ws.mirror),
+            "base": Path(mirror.base_dir(case.ws, case.project)),
+            "manifest": Path(mirror.manifest_path(case.ws, case.project)).parent,
+            "token_map": Path(tokens.TokenMap(case.ws.private).path).parent,
+            "private": Path(case.ws.private),
+        }
+        return case, roots
+
+    def test_eligible_snapshot_walks_each_tree_once(self):
+        import builtins
+        from collections import Counter
+
+        case, roots = self._snapshot_case()
+        private = roots["private"]
+        for key, root in roots.items():
+            self.assertTrue(root.is_dir(), key)
+            if key in ("base", "manifest", "token_map"):
+                self.assertTrue(root.is_relative_to(private), key)
+            for component in (root, *root.parents):
+                if component.is_relative_to(case.tmp.name):
+                    self.assertFalse(common._reparse_link(component), str(component))
+
+        expected = {key: file_map(root) for key, root in roots.items()}
+        expected_reads = {
+            os.path.normpath(root / rel)
+            for key, root in roots.items()
+            for rel in expected[key]
+        }
+        reads = Counter()
+        original_open = builtins.open
+
+        def track_open(path, mode="r", *args, **kwargs):
+            if mode == "rb":
+                reads[os.path.normpath(path)] += 1
+            return original_open(path, mode, *args, **kwargs)
+
+        with (
+            patch.object(os, "walk", wraps=os.walk) as walk,
+            patch.object(builtins, "open", side_effect=track_open),
+        ):
+            actual = case._refusal_snapshot()
+
+        self.assertEqual(actual, expected)
+        with self.subTest(operation="walk"):
+            self.assertEqual(walk.call_count, 2)
+        with self.subTest(operation="file opens"):
+            self.assertEqual(set(reads), expected_reads)
+            self.assertEqual(sum(reads.values()), len(expected_reads),
+                             f"{sum(reads.values())} reads for {len(expected_reads)} distinct files")
+
+    def test_snapshot_parity_for_empty_missing_and_linked_base(self):
+        case, roots = self._snapshot_case()
+        empty = roots["private"] / "empty"
+        empty.mkdir()
+        missing = roots["private"] / "missing"
+        outside = Path(case.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "synthetic.bin").write_bytes(b"linked fixture")
+        for alternate in (empty, missing, outside):
+            with self.subTest(base=alternate.name):
+                with patch.object(mirror, "base_dir", return_value=str(alternate)):
+                    expected = {key: file_map(root) for key, root in dict(roots, base=alternate).items()}
+                    self.assertEqual(case._refusal_snapshot(), expected)
+
+        linked = roots["private"] / "linked"
+        try:
+            linked.symlink_to(outside, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"directory links unavailable: {exc}")
+        self.assertTrue(common._reparse_link(linked))
+        with patch.object(mirror, "base_dir", return_value=str(linked)):
+            expected = {key: file_map(root) for key, root in dict(roots, base=linked).items()}
+            self.assertEqual(case._refusal_snapshot(), expected)
+
+    def test_malformed_pbir_reuses_post_refusal_mirror_map(self):
+        calls = []
+        original_file_map = file_map
+
+        def count_file_map(root):
+            calls.append(os.path.normpath(root))
+            return original_file_map(root)
+
+        case = PullRefusalTests("test_malformed_pbir_refuses_before_publish")
+        with patch.object(sys.modules[__name__], "file_map", side_effect=count_file_map):
+            result = case.run()
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors + result.failures + result.skipped, [])
+        self.assertEqual(calls.count(os.path.normpath(case.ws.mirror)), 4)
+
 
 
 if __name__ == "__main__":

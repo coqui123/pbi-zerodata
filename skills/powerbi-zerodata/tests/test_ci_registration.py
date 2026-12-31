@@ -25719,29 +25719,41 @@ class EquivalenceTests(unittest.TestCase):
         git_environment.start()
         self.addCleanup(git_environment.stop)
         root = Path(directory.name)
+        (root / 'tests').mkdir()
+        (root / 'tests/test_guard.py').write_text('raise SystemExit(91)\n')
+        patcher = patch.object(ci_manifest, 'ROOT', root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._history_root = root
+        self._history_ready = False
+
+    def ensure_history(self):
+        if self._history_ready:
+            return
+
         def git(*args):
-            return subprocess.check_output(['git', *args], cwd=root)
+            return subprocess.check_output(['git', *args], cwd=self._history_root)
+
         git('init', '-q')
         git('config', 'user.name', 'Fixture')
         git('config', 'user.email', 'fixture@example.test')
-        (root / 'tests').mkdir()
-        (root / 'tests/test_guard.py').write_text('raise SystemExit(91)\n')
         git('add', '.')
         git('commit', '-qm', 'historical fixture')
         self.revision = git('rev-parse', 'HEAD').decode().strip()
         self.historical_digest = hashlib.sha256(git('show', f'{self.revision}:tests/test_guard.py')).hexdigest()
-        patcher = patch.object(ci_manifest, 'ROOT', root)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self._history_ready = True
 
     def reports(self):
         entries = json.loads(MANIFEST.read_text())
         rows = [dict(e, exit_code=0, skip_reasons=[], error=None) for e in entries]
+        rows_by_id = {row['id']: row for row in rows}
+        if len(rows_by_id) != len(rows):
+            raise AssertionError('duplicate suite IDs')
         base = {'sha': 'same', 'identity': {k: 'fixed' for k in
                 ('python', 'os', 'image', 'dotnet', 'dependencies', 'nuget', 'source', 'project', 'payload')},
                 'ok': True, 'scan': {'completed': True, 'ok': True}}
         return dict(base, shard='serial', executed=copy.deepcopy(rows)), [
-            dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([next(r for r in rows if r['id'] == e['id']) for e in group])) for i, group in enumerate(allocate(entries, 2))]
+            dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([rows_by_id[e['id']] for e in group])) for i, group in enumerate(allocate(entries, 2))]
 
     def test_positive_control(self):
         ref, shards = self.reports()
@@ -25798,6 +25810,7 @@ class EquivalenceTests(unittest.TestCase):
                 compare(ref, shards)
 
     def test_red_agreement_requires_expected_suite_and_reason(self):
+        self.ensure_history()
         ref, shards = self.reports()
         row = shards[0]['executed'][0]
         row.update(exit_code=9, failure_reason='injected-control')
@@ -25810,6 +25823,7 @@ class EquivalenceTests(unittest.TestCase):
             compare(ref, shards, expected_failures={row['id']: (9, 'wrong-reason')})
 
     def evidence(self):
+        self.ensure_history()
         result = {'cancelled_attempts': [], 'pairs': [dict(pair_id=i, sha='same', equivalent=True, cold_cache=i == 0,
                               serial_run=f'serial-{i}', sharded_run=f'sharded-{i}', serial_attempt='1', sharded_attempt='1',
                               serial_seconds=400, sharded_seconds=250,
@@ -25995,6 +26009,7 @@ class EquivalenceTests(unittest.TestCase):
                     compare(ref, shards)
 
     def test_rollout_requires_recorded_historical_revision(self):
+        self.ensure_history()
         for revision in (None, '0' * 40):
             evidence = self.evidence()
             record = evidence['historical_failure']['controls'][0]
@@ -30721,6 +30736,76 @@ class PkgT244WorkflowTests(unittest.TestCase):
         self.assertEqual(len(installs), 4)
         for line in installs:
             self.assertIn('jsonschema==4.26.0', line)
+
+
+class EquivalenceT317WitnessTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import MagicMock
+
+        def fake_popen(argv, **kwargs):
+            self.assertEqual(argv[0], "git")
+            output = {
+                "rev-parse": b"1" * 40 + b"\n",
+                "show": b"raise SystemExit(91)\n",
+            }.get(argv[1], b"")
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.communicate.return_value = (output, None)
+            child.poll.return_value = 0
+            return child
+
+        popen = patch.object(subprocess, "Popen", side_effect=fake_popen)
+        self.popen = popen.start()
+        self.addCleanup(popen.stop)
+
+    def test_non_history_setup_makes_no_git_launches(self):
+        import ci_manifest
+
+        case = EquivalenceTests("test_positive_control")
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.assertTrue((ci_manifest.ROOT / "tests" / "test_guard.py").is_file())
+        self.assertEqual(self.popen.call_count, 0)
+
+    def test_history_setup_is_lazy_and_idempotent(self):
+        case = EquivalenceTests("test_rollout_requires_recorded_historical_revision")
+        if not hasattr(case, "ensure_history"):
+            self.skipTest("ensure_history is introduced in green")
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.ensure_history()
+        self.assertEqual(self.popen.call_count, 7)
+        case.ensure_history()
+        self.assertEqual(self.popen.call_count, 7)
+        case.test_rollout_requires_recorded_historical_revision()
+        self.assertEqual(self.popen.call_count, 7)
+
+    def test_reports_bounds_suite_id_comparisons(self):
+        class CountingId(str):
+            comparisons = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                CountingId.comparisons += 1
+                return super().__eq__(other)
+
+        entries = json.loads(MANIFEST.read_text())
+        for entry in entries:
+            entry["id"] = CountingId(entry["id"])
+        with patch.object(json, "loads", return_value=entries):
+            reference, shards = EquivalenceTests().reports()
+        comparisons = CountingId.comparisons
+        self.assertTrue(compare(reference, shards))
+        self.assertLessEqual(comparisons, 800)
+
+    def test_reports_rejects_duplicate_suite_ids(self):
+        entries = json.loads(MANIFEST.read_text())
+        entries.append(dict(entries[0]))
+        with patch.object(json, "loads", return_value=entries):
+            with self.assertRaises(AssertionError):
+                EquivalenceTests().reports()
+
+
 
 if __name__ == '__main__':
     if '--injected-failure' in sys.argv:

@@ -43,7 +43,11 @@ def _tree(root: Path) -> tuple:
             rows.append((path.relative_to(root).as_posix(), "dir", ""))
         for name in filenames:
             path = Path(dirpath) / name
-            rows.append((path.relative_to(root).as_posix(), "file", hashlib.sha256(path.read_bytes()).hexdigest()))
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    digest.update(chunk)
+            rows.append((path.relative_to(root).as_posix(), "file", digest.hexdigest()))
     return tuple(sorted(rows))
 
 
@@ -6092,6 +6096,52 @@ class InheritingHandleRestoreTests(unittest.TestCase):
 
         self.win_dll.assert_not_called()
         self.assertEqual(result, (b"canned", None, "may_have_been_sent"))
+
+
+
+class SnapshotStoreT317WitnessTests(unittest.TestCase):
+    def test_tree_reads_large_files_in_bounded_chunks(self):
+        from contextlib import contextmanager
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "nested").mkdir()
+            payload = b"synthetic snapshot bytes\n" * 4096
+            self.assertGreater(len(payload), 65536)
+            (root / "nested" / "large.bin").write_bytes(payload)
+            expected = (
+                ("nested", "dir", ""),
+                ("nested/large.bin", "file", hashlib.sha256(payload).hexdigest()),
+            )
+            original_open = Path.open
+            original_read_bytes = Path.read_bytes
+            read_sizes = []
+
+            @contextmanager
+            def track_open(path, *args, **kwargs):
+                with original_open(path, *args, **kwargs) as stream:
+                    def read(size=-1):
+                        read_sizes.append(size)
+                        return stream.read(size)
+
+                    yield Mock(wraps=stream, read=read)
+
+            with (
+                patch.object(Path, "open", track_open),
+                patch.object(Path, "read_bytes", autospec=True,
+                             side_effect=original_read_bytes) as read_bytes,
+            ):
+                actual = _tree(root)
+
+        self.assertEqual(actual, expected)
+        with self.subTest(operation="read_bytes"):
+            self.assertEqual(read_bytes.call_count, 0)
+        with self.subTest(operation="stream.read"):
+            self.assertTrue(read_sizes)
+            largest_request = max(len(payload) if size < 0 else size for size in read_sizes)
+            self.assertLessEqual(largest_request, 65536)
+
 
 
 if __name__ == "__main__":
