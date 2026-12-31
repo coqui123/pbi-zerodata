@@ -195,12 +195,12 @@ public static class ValueIndex
                     List<string>? values = null;
                     if (cls == "category")
                     {
-                        values = DistinctText(conn, c, categoryMax);
+                        values = DistinctText(conn, c, categoryMax, s.Distinct>categoryMax);
                         categories[c.Key] = values;
                     }
                     else if (cls == "high")
                     {
-                        values = DistinctText(conn, c, valueCap);
+                        values = DistinctText(conn, c, valueCap, s.Distinct>valueCap);
                         var hmacs = values.Select(v => vault.Hmac(v)).Distinct().OrderBy(h => h, StringComparer.Ordinal).ToList();
                         entry["hmacs"] = ToArr(hmacs);
                         if (s.Distinct > valueCap) entry["capped"] = true;
@@ -241,18 +241,35 @@ public static class ValueIndex
         return Ctx.Ok("index", new JsonObject { ["tables"] = outTables });
     }
 
-    /// <summary>Distinct non-blank text values, ascending, at most <paramref name="cap"/> (values stay in-process).</summary>
-    static List<string> DistinctText(Conn conn, ColumnMeta c, int cap)
+    internal static string DistinctQuery(ColumnMeta c, int cap, bool capCanBind)
     {
-        if (cap <= 0) return new List<string>();
-        string q = "EVALUATE TOPN(" + cap.ToString(CultureInfo.InvariantCulture) + ", FILTER(DISTINCT(" + c.Ref + "), NOT ISBLANK(" + c.Ref + ")), " + c.Ref + ", 1)";
-        var rows = conn.Rows(q, cap);
-        var list = new List<string>(rows.Count);
-        foreach (var r in rows)
-            if (r[0] is string s) list.Add(s);
-            else if (r[0] != null) list.Add(Convert.ToString(r[0], CultureInfo.InvariantCulture) ?? "");
+        string filter = "FILTER(DISTINCT(" + c.Ref + "), NOT ISBLANK(" + c.Ref + "))";
+        return capCanBind
+            ? "EVALUATE TOPN(" + cap.ToString(CultureInfo.InvariantCulture) + ", " + filter + ", " + c.Ref + ", 1)"
+            : "EVALUATE " + filter;
+    }
+
+    internal static List<string> DistinctSelect(Func<bool, int, List<string>> fetch, int cap, bool capCanBind)
+    {
+        var list = capCanBind ? fetch(true, cap) : fetch(false, cap + 1);
+        if (!capCanBind && list.Count > cap) list = fetch(true, cap);
         list.Sort(StringComparer.Ordinal);
         return list;
+    }
+
+    /// <summary>Distinct non-blank text values, ascending, at most <paramref name="cap"/> (values stay in-process).</summary>
+    static List<string> DistinctText(Conn conn, ColumnMeta c, int cap, bool capCanBind)
+    {
+        if (cap <= 0) return new List<string>();
+        return DistinctSelect((topn, max) =>
+        {
+            var rows = conn.Rows(DistinctQuery(c, cap, topn), max);
+            var list = new List<string>(rows.Count);
+            foreach (var r in rows)
+                if (r[0] is string s) list.Add(s);
+                else if (r[0] != null) list.Add(Convert.ToString(r[0], CultureInfo.InvariantCulture) ?? "");
+            return list;
+        }, cap, capCanBind);
     }
 
     /// <summary>Word HMACs for one column's values, capped at cap distinct words. A word
