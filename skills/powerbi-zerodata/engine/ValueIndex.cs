@@ -263,12 +263,15 @@ public static class ValueIndex
     internal static (List<string> Hmacs, bool Capped) CollectWords(
         IEnumerable<string> values, int cap, Func<string, string> hmac, bool sourceTruncated)
     {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         var words = new HashSet<string>(StringComparer.Ordinal);
         bool refused = false;
         foreach (var v in values)
         {
             foreach (var w in Words(v))
             {
+                if (seen.Contains(w)) continue;
+                if (seen.Count < cap) seen.Add(w);
                 string h = hmac(w);
                 if (words.Contains(h)) continue;
                 if (words.Count >= cap) { refused = true; break; }
