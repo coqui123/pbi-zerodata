@@ -466,13 +466,32 @@ class PullRefusalTests(unittest.TestCase):
 
     def _refusal_snapshot(self):
         """Every pull-published state a refusal must leave as it was."""
-        from pbz import tokens
+        mirror_files = file_map(self.ws.mirror)
+        private_files = file_map(self.ws.private)
+        private = Path(self.ws.private).absolute()
+
+        def snapshot_view(root):
+            path = Path(root).absolute()
+            if (".." in path.parts or not path.is_relative_to(private) or not path.is_dir()
+                    or any(common._reparse_link(part) for part in (path, *path.parents))):
+                return file_map(root)
+            if path == private:
+                return private_files.copy()
+            prefix = path.relative_to(private).as_posix() + "/"
+            normalized_prefix = os.path.normcase(prefix)
+            return {
+                name[len(prefix):]: data
+                for name, data in private_files.items()
+                if os.path.normcase(name).startswith(normalized_prefix)
+            }
+
         return {
-            "mirror": file_map(self.ws.mirror),
-            "base": file_map(mirror.base_dir(self.ws, self.project)),
-            "manifest": file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))),
-            "token_map": file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)),
-            "private": file_map(self.ws.private),
+            "mirror": mirror_files,
+            "base": snapshot_view(mirror.base_dir(self.ws, self.project)),
+            "manifest": snapshot_view(os.path.dirname(mirror.manifest_path(self.ws, self.project))),
+            # TokenMap stores tokens.bin directly in the private root.
+            "token_map": snapshot_view(self.ws.private),
+            "private": private_files,
         }
 
     def _assert_refusal_unchanged(self, before):
@@ -633,12 +652,13 @@ class PullRefusalTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, rel)
         self.assertNotIn("CANARY-SECRET", str(caught.exception))
-        self.assertEqual(file_map(self.ws.mirror), before_m)
+        after_m = file_map(self.ws.mirror)
+        self.assertEqual(after_m, before_m)
         self.assertEqual(file_map(mirror.base_dir(self.ws, self.project)), before_base)
         self.assertEqual(file_map(os.path.dirname(mirror.manifest_path(self.ws, self.project))), before_man)
         self.assertEqual(file_map(os.path.dirname(tokens.TokenMap(self.ws.private).path)), before_tm)
         self._assert_refusal_unchanged(before)
-        blob = b"".join(file_map(self.ws.mirror).values())
+        blob = b"".join(after_m.values())
         self.assertNotIn(b"CANARY-SECRET", blob)
 
     def test_malformed_visual_cli_envelope_is_refused(self):
