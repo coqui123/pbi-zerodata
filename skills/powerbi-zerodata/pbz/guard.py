@@ -13,6 +13,7 @@ Stdlib only; run as `python -I -S guard.py --agent <name>`.
 """
 from __future__ import annotations
 
+import functools
 import base64
 import datetime as _dt
 import fnmatch
@@ -249,6 +250,7 @@ def norm(p: str, base: str | None = None) -> str:
     return os.path.normcase(p).replace("\\", "/")
 
 
+@functools.lru_cache(maxsize=512)
 def glob_to_regex(glob: str) -> re.Pattern:
     g = glob.replace("\\", "/").lower()
     out, i = "", 0
