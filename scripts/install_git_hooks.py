@@ -36,6 +36,8 @@ KNOWN = {
     "d6245989a8964efcf6b1cc9e8eaf31ef0521ab506a55ac1781b00fa9db169410",  # base pre-push CRLF
     "01c3264afcc9baa5772ac26af556cc436588a963719580e09ad0d137dfd6e61b",  # current pre-commit CRLF
     "bc17b3c8c70228940ecfbc23dd5a5a3498b412b8dd135ec71ec9dd1ee0c0e2cd",  # current pre-push CRLF
+    "d9ccc196037794288a15f0c5f770c2b55754b84f942437c12d308aa6e6f76bfb",  # R09-7 pre-push LF
+    "6fb922a247ece63c97a18f640b9314567390ee356a2424c0761ef10d5410f6ae",  # R09-7 pre-push CRLF
 }
 
 
