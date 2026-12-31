@@ -3829,6 +3829,24 @@ class T303T5416Tests(unittest.TestCase):
         self.assertEqual(status[0], 0)
         self.assertLess(elapsed, 1.0, "T54-16: kill_instance must poll, not sleep a fixed 3s")
 
+class T303ACli6Tests(unittest.TestCase):
+    def test_admin_log_tail_bounded_and_validated(self):
+        import base64 as _b64
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(dpapi, "protect", lambda b: b), patch.object(dpapi, "unprotect", lambda b: b):
+            path = os.path.join(td, "engine.log")
+            with open(path, "w", encoding="utf-8") as f:
+                for i in range(10000):
+                    blob = _b64.b64encode(dpapi.protect(f"line-{i}".encode())).decode()
+                    f.write(f"id{i}\t{blob}\n")
+            lines = cli._admin_log_lines(path, "3")
+            self.assertEqual(lines, ["id9997\tline-9997", "id9998\tline-9998", "id9999\tline-9999"])
+            self.assertEqual(len(cli._admin_log_lines(path, None)), 20)
+            for bad in ("0", "-1", "garbage"):
+                with self.assertRaises(PbzError) as cm:
+                    cli._admin_log_lines(path, bad)
+                self.assertEqual(cm.exception.code, "BAD_REQUEST", bad)
+
 if __name__ == "__main__":
     unittest.main()
 
