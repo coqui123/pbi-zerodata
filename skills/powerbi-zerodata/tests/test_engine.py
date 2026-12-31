@@ -572,6 +572,19 @@ foreach (var pair in new[] {
     ("EVALUATE {\"a b\"}", "EVALUATE {\"ab\"}", false),
     ("EVALUATE {'a b'[x]}", "EVALUATE {'ab'[x]}", false)
 }) Assert((Normalize(pair.Item1) == Normalize(pair.Item2)) == pair.Item3, "query normalization: " + pair.Item1);
+// PKG-T2-32 A-perf-2: exact NormalizeQuery outputs pinned against pbz/perf.py port.
+foreach (var pair in new[] {
+    ("a--b", "a\u001f--b"), ("a-b", "a\u001f-\u001fb"), ("a/b", "a\u001f/\u001fb"),
+    ("a//b\nc", "a\u001f//b\u001fc"), ("a/*x*/b", "a\u001f/*x*/\u001fb"),
+    ("a/*x", "a\u001f/*x"), ("EVALUATE \"a \"\"b\" c", "EVALUATE\u001f\"a \"\"b\"\u001fc"),
+    ("'a''b'[x]]y", "'a''b'\u001f[x]]y"),
+    ("-- note\r\nEVALUATE {1}", "-- note\u001fEVALUATE\u001f{\u001f1\u001f}"),
+    ("/* a\u2028 b */x", "/* a b */\u001fx"), ("/* a\u00a0 b */x", "/* a b */\u001fx"),
+    ("EVALUATE\u00a0{1}", "EVALUATE\u001f{\u001f1\u001f}"),
+    ("EVALUATE\u2028{1}", "EVALUATE\u001f{\u001f1\u001f}"),
+    ("a\u001fb", "a\u001fb"), ("\"//not comment\"", "\"//not comment\""),
+    ("x--\u2029y\nz", "x\u001f-- y\u001fz")
+}) Assert(Normalize(pair.Item1) == pair.Item2, "query normalization exact: " + pair.Item1);
 // PKG-T1-03: numeric comparison semantics (E02-1, E02-4, E02-5). Collecting checks: one
 // hosted run reports every failing label before the single Assert at the end of the block.
 var t103Failures = new List<string>();
@@ -5906,6 +5919,9 @@ def test_perf_baseline_workloads(env: Env) -> None:
     key = digest("project-one\ncheck:one\n" + workload)
     path = env.pd / "perf" / (digest(key) + ".bin")
     expect("perf legacy test reaches saved baseline", path.exists())
+    from pbz import perf as perf_mod
+    expect("perf derived filename matches engine-written baseline",
+           perf_mod._baseline_filename("project-one", "check:one", query_a) == path.name)
     path.write_bytes(dpapi.protect(json.dumps({"median": 1, "spread": 0}).encode("utf-8")))
     result = call("project-one", "check:one", query_a, "compare")
     expect("perf legacy unbound baseline ignored", result.get("baseline") == "MISSING" and "verdict" not in result, result)

@@ -1242,7 +1242,7 @@ READER_EXEMPTIONS = {
     ('mirror_txn.py', 'transaction', 'open', 'os.path.join(directory, "journal.json")'): (1, 'private transaction journal and commit lock'),
     ('mirror_txn.py', 'transaction', 'os.open', 'lock'): (1, 'private transaction journal and commit lock'),
     ('pa.py', 'load', 'open', 'path'): (1, 'user-supplied Performance Analyzer export'),
-    ('perf.py', '_baseline_store_state', 'open', 'os.path.join(store, name)'): (1, 'private perf baseline store, hash only'),
+    ('perf.py', '_baseline_file_state', 'open', 'path'): (1, 'private perf baseline file, hash only'),
     ('ruleset.py', 'load_path', 'open', 'path'): (1, 'user-supplied BPA rules file'),
     ('scan.py', 'scan', 'open', 'p'): (1, 'real workspace inventory, mirror and definition trees pruned'),
     ('tmdl.py', 'load_model', 'open', 'p'): (1, 'root=None real/external model branch, tree link-checked, mirror callers pass root'),
