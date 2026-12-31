@@ -330,6 +330,88 @@ class FollowupAuthorTests(unittest.TestCase):
         quiet = scripts.apply(self.ws, self.project, path)
         self.assertEqual(quiet["result"], "NOTHING_TO_CHANGE")
 
+    def _script_model(self) -> str:
+        self._model(
+            "table Sales\n"
+            "\tmeasure 'Total Sales' = SUM(Sales[Amount])\n"
+            "\tmeasure Padded =\n"
+            "\t\t\tSUM(Sales[Amount]) + [Total Sales]\n"
+            "\tpartition Sales = m\n\t\tmode: import\n\t\tsource = let x = 1 in x\n",
+        )
+        path = os.path.join(self.root, "measures.json")
+        scripts.export(self.ws, self.project, path)
+        return path
+
+    def test_script_apply_outside_workspace_refused(self):
+        path = self._script_model()
+        outside = os.path.join(self.tmp.name, "outside.json")
+        with open(path, "rb") as source, open(outside, "wb") as target:
+            target.write(source.read())
+        before = _bytes(self.project.mirror_model)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, outside)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_script_apply_missing_outside_workspace_refused(self):
+        self._script_model()
+        outside = os.path.join(self.tmp.name, "missing-outside.json")
+        before = _bytes(self.project.mirror_model)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, outside)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_script_apply_oversize_refused(self):
+        self._script_model()
+        path = os.path.join(self.root, "big.json")
+        with open(path, "wb") as handle:
+            handle.truncate(getattr(scripts, "MAX_SCRIPT_BYTES", 10 * 1024 * 1024) + 1)
+        before = _bytes(self.project.mirror_model)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, path)
+        self.assertEqual(caught.exception.code, "REFUSED")
+        self.assertEqual(caught.exception.detail, "SIZE_CAP")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_script_apply_symlink_refused(self):
+        path = self._script_model()
+        link = os.path.join(self.root, "link.json")
+        try:
+            os.symlink(path, link)
+        except OSError as exc:
+            self.skipTest(f"symlink unavailable: {exc}")
+        before = _bytes(self.project.mirror_model)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, link)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
+    def test_script_apply_missing_file_pin(self):
+        """Compatibility pin that passes on the base implementation."""
+        self._script_model()
+        path = os.path.join(self.root, "missing.json")
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, path)
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
+    def test_script_read_error_contract(self):
+        path = self._script_model()
+        cases = [
+            (PbzError("UNSAFE_PATH", "refusing to write through a link"),
+             "UNSAFE_PATH", "refusing to write through a link"),
+            (OSError("synthetic read failure"), "BAD_REQUEST", "script file could not be read"),
+        ]
+        before = _bytes(self.project.mirror_model)
+        for error, code, detail in cases:
+            with self.subTest(code=code):
+                with patch.object(scripts, "read_checked", create=True, side_effect=error):
+                    with self.assertRaises(PbzError) as caught:
+                        scripts.apply(self.ws, self.project, path)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(caught.exception.detail, detail)
+                self.assertEqual(_bytes(self.project.mirror_model), before)
+
     def _two_tables(self) -> dict[str, str]:
         mdef = self._model(
             "table Sales\n"

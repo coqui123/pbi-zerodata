@@ -78,10 +78,19 @@ def _selected(findings, fail_on: str | None, baseline: set[str] | None, version:
 
 
 def _baseline_path(ws, name: str) -> str:
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in name)[:80]
-    if not safe:
+    """Encode short names injectively and mark hashed long names with ~h."""
+    if not name:
         raise PbzError("BAD_REQUEST", "baseline name is empty")
-    return pbz_state_path(ws, "baselines", safe + ".json")
+    raw = name.encode("utf-8", "surrogatepass")
+    stem = "".join(
+        chr(byte) if byte in b"abcdefghijklmnopqrstuvwxyz0123456789_-" else f"~{byte:02x}"
+        for byte in raw
+    )
+    if len(stem) > 80:
+        stem = stem[:14] + "~h" + hashlib.sha256(raw).hexdigest()
+    elif stem in {"con", "prn", "aux", "nul", "conin$", "conout$"} or re.fullmatch(r"(?:com|lpt)[0-9]", stem):
+        stem = "~" + stem[0].encode().hex() + stem[1:]
+    return pbz_state_path(ws, "baselines", stem + ".json")
 
 
 def load_baseline(ws, name: str, return_version: bool = False) -> set[str] | tuple[int, set[str]]:
@@ -273,7 +282,7 @@ def _write_report(fmt: str, path: str, findings, root: str) -> None:
         results = ET.SubElement(suite, "Results")
         for finding in findings[:500]:
             ET.SubElement(results, "UnitTestResult",
-                          testName=str(finding.get("rule") or finding.get("code") or "pbz"),
+                          testName=_xml_safe(finding.get("rule") or finding.get("code") or "pbz") or "pbz",
                           outcome="Failed")
         total = len(findings)
         if total > 500:

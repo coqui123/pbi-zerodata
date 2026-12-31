@@ -1245,7 +1245,6 @@ READER_EXEMPTIONS = {
     ('perf.py', '_baseline_store_state', 'open', 'os.path.join(store, name)'): (1, 'private perf baseline store, hash only'),
     ('ruleset.py', 'load_path', 'open', 'path'): (1, 'user-supplied BPA rules file'),
     ('scan.py', 'scan', 'open', 'p'): (1, 'real workspace inventory, mirror and definition trees pruned'),
-    ('scripts.py', 'apply', 'open', 'path'): (1, 'user measure script, workspace containment link checked'),
     ('tmdl.py', 'load_model', 'open', 'p'): (1, 'root=None real/external model branch, tree link-checked, mirror callers pass root'),
     ('tmdl.py', 'parse', 'unclosed_fence', '<bare-reference>'): (1, 'local parser flag, not a file read'),
     ('tokens.py', 'TokenMap.save', 'os.open', 'directory'): (1, 'private token directory fd for fsync'),

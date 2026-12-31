@@ -548,6 +548,100 @@ class CioutTruncationAndSeverityDisclosureTests(unittest.TestCase):
                                  f"Report truncated: 500 of {count} findings shown ({count - 500} omitted)")
 
 
+    def test_trx_test_name_xml_sanitized(self):
+        cases = [
+            ({"rule": "RULE\x01\x02X"}, "RULEX"),
+            ({"rule": "\x01\x02"}, "pbz"),
+            ({"code": "CO\x0bDE"}, "CODE"),
+        ]
+        for finding, expected in cases:
+            with self.subTest(finding=finding):
+                root = self._trx([finding])
+                units = _find_all_local(root, "UnitTestResult")
+                self.assertEqual([unit.get("testName") for unit in units], [expected])
+
+
+class CioutBaselineNameEncodingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = common.Workspace(self.tmp.name)
+        os.makedirs(os.path.join(self.ws.root, ".pbz", "baselines"), exist_ok=True)
+
+    def _stem(self, name: str) -> str:
+        return os.path.basename(ciout._baseline_path(self.ws, name)).removesuffix(".json")
+
+    def test_distinct_names_distinct_stems(self):
+        self.assertEqual(len({self._stem(name) for name in ("a/b", "a?b", "a-b")}), 3)
+        self.assertNotEqual(self._stem("a~2fb"), self._stem("a/b"))
+        self.assertNotEqual(self._stem("~63on"), self._stem("con"))
+
+    def test_exact_encodings(self):
+        cases = [
+            ("Current", "~43urrent"),
+            ("~", "~7e"),
+            ("\u00e9", "~c3~a9"),
+            ("a/b", "a~2fb"),
+            ("con", "~63on"),
+            ("com1", "~63om1"),
+            ("\udcff", "~ed~b3~bf"),
+        ]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(self._stem(name), expected)
+
+    def test_casefold_and_normalization_distinct(self):
+        self.assertNotEqual(self._stem("Current").casefold(), self._stem("current").casefold())
+        self.assertNotEqual(self._stem("\u00c9").casefold(), self._stem("\u00e9").casefold())
+        self.assertNotEqual(self._stem("\u00e9"), self._stem("e\u0301"))
+        names = [
+            "Current", "current", "\u00c9", "\u00e9", "e\u0301", "a/b", "a?b",
+            "con", "a" * 100, "~", "naïve name",
+        ]
+        for name in names:
+            with self.subTest(name=name):
+                stem = self._stem(name)
+                self.assertIsNotNone(re.fullmatch(r"[a-z0-9_~-]+", stem))
+                self.assertLessEqual(len(stem), 80)
+
+    def test_reserved_stems_escaped(self):
+        names = ["con", "prn", "aux", "nul"]
+        names += [f"com{i}" for i in range(10)] + [f"lpt{i}" for i in range(10)]
+        reserved = set(names) | {"conin$", "conout$"}
+        stems = set()
+        for name in names:
+            with self.subTest(name=name):
+                stem = self._stem(name)
+                self.assertNotIn(stem, reserved)
+                self.assertNotIn(stem, stems)
+                stems.add(stem)
+
+    def test_long_name_boundary(self):
+        self.assertEqual(self._stem("a" * 80), "a" * 80)
+        name = "a" * 81
+        stem = self._stem(name)
+        self.assertEqual(stem, "a" * 14 + "~h" + hashlib.sha256(name.encode()).hexdigest())
+        self.assertEqual(len(stem), 80)
+        self.assertNotEqual(self._stem("x" * 90 + "1"), self._stem("x" * 90 + "2"))
+
+    def test_save_load_round_trip_no_overwrite(self):
+        first = {"rule": "R1", "object": "T[M]", "where": "tables/T.tmdl", "severity": 2}
+        second = {"rule": "R2", "object": "T[N]", "where": "tables/T.tmdl", "severity": 2}
+        ciout.save_baseline(self.ws, "a/b", [first])
+        ciout.save_baseline(self.ws, "a?b", [second])
+        for name, finding in (("a/b", first), ("a?b", second)):
+            with self.subTest(name=name):
+                self.assertEqual(ciout.load_baseline(self.ws, name), {ciout._fp_v1(finding)})
+
+    def test_compatibility_pins(self):
+        """Compatibility pins that pass on the base implementation."""
+        self.assertEqual(self._stem("current"), "current")
+        self.assertEqual(self._stem("base-500_x"), "base-500_x")
+        with self.assertRaises(common.PbzError) as caught:
+            self._stem("")
+        self.assertEqual(caught.exception.code, "BAD_REQUEST")
+
+
 class BaselinePreservationProbeTests(unittest.TestCase):
     """T48-3: preservation compares exact bytes and contents, not length."""
 
