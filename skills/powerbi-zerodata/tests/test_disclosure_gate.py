@@ -3847,6 +3847,19 @@ class T303ACli6Tests(unittest.TestCase):
                     cli._admin_log_lines(path, bad)
                 self.assertEqual(cm.exception.code, "BAD_REQUEST", bad)
 
+class T303AGuard10Tests(unittest.TestCase):
+    def test_dir_walk_budget_counts_directories(self):
+        from pbz import guard
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(30):
+                os.makedirs(os.path.join(td, f"d{i}", "sub"))
+            with patch.object(guard, "MAX_WALK_ENTRIES", 10):
+                self.assertTrue(guard.dir_has_denied(td),
+                                "A-guard-10: empty directories must consume the walk budget")
+                self.assertFalse(guard.dir_has_denied(td, cap_is_deny=False))
+            with patch.object(guard, "MAX_WALK_ENTRIES", 10000):
+                self.assertFalse(guard.dir_has_denied(td))
+
 if __name__ == "__main__":
     unittest.main()
 
