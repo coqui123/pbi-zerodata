@@ -14,6 +14,7 @@ public static class TmdlValidate
 {
     internal static Action? CollectNamesForTests;
     internal static Func<Exception?>? CollectNamesFaultForTests;
+    internal static Action<string>? AttributeWriteForTests;
     internal static Action? BeforeInventoryForTests;
     internal static Func<double>? ElapsedSecondsForTests;
     internal static Action<string>? AfterCopyFileForTests;
@@ -216,6 +217,7 @@ public static class TmdlValidate
     {
         if (LinkGuard.IsLink(path)) return;
         var attributes = File.GetAttributes(path);
+        AttributeWriteForTests?.Invoke(path);
         File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
         if (attributes.HasFlag(FileAttributes.Directory))
             foreach (var entry in Directory.EnumerateFileSystemEntries(path)) ClearReadOnly(entry);

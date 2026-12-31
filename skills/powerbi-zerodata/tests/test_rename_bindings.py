@@ -3683,6 +3683,7 @@ class TmdlValidationBoundaryTests(unittest.TestCase):
 
 
 _TMDL_BOUNDARY_HARNESS = r"""
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json.Nodes;
 using PbzEngine;
@@ -3694,6 +3695,9 @@ FieldInfo Hook(string name) => type.GetField(name, flags)
     ?? throw new Exception("Missing harness hook: " + name);
 var collect = Hook("CollectNamesForTests");
 var faultHook = Hook("CollectNamesFaultForTests");
+var attributeWrite = Hook("AttributeWriteForTests");
+var clear = type.GetMethod("ClearReadOnly", flags)
+    ?? throw new Exception("Missing ClearReadOnly");
 var failures = new List<string>();
 void Check(bool ok, string label)
 {
@@ -3701,8 +3705,10 @@ void Check(bool ok, string label)
 }
 
 int collects = 0;
+var writes = new List<string>();
 var injected = new IOException("Injected CollectNames fault");
 collect.SetValue(null, (Action)(() => collects++));
+attributeWrite.SetValue(null, (Action<string>)writes.Add);
 
 JsonObject Run(string name)
 {
@@ -3764,6 +3770,50 @@ catch (IOException ex) when (ReferenceEquals(ex, injected))
 }
 Check(collects == 0, $"valid fault CollectNames count: {collects}, expected 0");
 faultHook.SetValue(null, null);
+
+var tree = Directory.CreateDirectory(Path.Combine(root, "mixed")).FullName;
+var readOnlyDir = Directory.CreateDirectory(Path.Combine(tree, "read-only")).FullName;
+var nested = Directory.CreateDirectory(Path.Combine(readOnlyDir, "writable")).FullName;
+var writable = Path.Combine(tree, "writable.txt");
+var readOnly = Path.Combine(nested, "read-only.txt");
+File.WriteAllText(writable, "synthetic");
+File.WriteAllText(readOnly, "synthetic");
+var outside = Directory.CreateDirectory(Path.Combine(root, "junction-target")).FullName;
+var outsideFile = Path.Combine(outside, "untouched.txt");
+File.WriteAllText(outsideFile, "synthetic");
+var junction = Path.Combine(tree, "junction");
+var paths = new[] { tree, readOnlyDir, nested, writable, readOnly };
+try
+{
+    foreach (var path in new[] { readOnlyDir, readOnly, outsideFile })
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+    var before = paths.ToDictionary(path => path, File.GetAttributes);
+    var outsideBefore = File.GetAttributes(outsideFile);
+    var command = new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{junction}\" \"{outside}\"")
+    {
+        UseShellExecute = false,
+    };
+    using var link = Process.Start(command) ?? throw new Exception("Could not start mklink");
+    link.WaitForExit();
+    if (link.ExitCode != 0) throw new Exception("Could not create fixture junction");
+    var junctionBefore = File.GetAttributes(junction);
+
+    clear.Invoke(null, new object[] { tree });
+    var expectedWrites = new[] { readOnlyDir, readOnly };
+    Check(writes.Order().SequenceEqual(expectedWrites.Order()),
+        $"attribute writes: {writes.Count}, expected only the {expectedWrites.Length} read-only entries");
+    foreach (var path in paths)
+        Check(File.GetAttributes(path) == (before[path] & ~FileAttributes.ReadOnly),
+            "attributes after traversal: " + path);
+    Check(File.GetAttributes(outsideFile) == outsideBefore
+        && File.GetAttributes(junction) == junctionBefore, "junction and target attributes must be preserved");
+}
+finally
+{
+    if (Directory.Exists(junction)) Directory.Delete(junction);
+    foreach (var path in new[] { readOnlyDir, readOnly, outsideFile })
+        File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+}
 
 foreach (var failure in failures) Console.Error.WriteLine("FAIL: " + failure);
 return failures.Count == 0 ? 0 : 1;
