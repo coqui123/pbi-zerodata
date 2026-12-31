@@ -3845,7 +3845,7 @@ class T303ACli6Tests(unittest.TestCase):
             lines = cli._admin_log_lines(path, "3")
             self.assertEqual(lines, ["id9997\tline-9997", "id9998\tline-9998", "id9999\tline-9999"])
             self.assertEqual(len(cli._admin_log_lines(path, None)), 20)
-            for bad in ("0", "-1", "garbage"):
+            for bad in ("0", "-1", "garbage", ""):
                 with self.assertRaises(PbzError) as cm:
                     cli._admin_log_lines(path, bad)
                 self.assertEqual(cm.exception.code, "BAD_REQUEST", bad)
@@ -3883,6 +3883,9 @@ class T303AModeling3Tests(unittest.TestCase):
              patch.object(modeling.lexers, "lex_dax", counting_lex):
             out = modeling.function_list(None, None)
         self.assertEqual({r["function"]: r["calls"] for r in out["functions"]}, {"F1": 2, "F2": 1})
+        for name in ("F1", "F2"):
+            self.assertEqual(modeling._call_counts(model)[name.lower()],
+                             sum(len(v) for v in modeling._call_edits(model, name, name).values()))
         self.assertEqual(len(calls), 1,
                          "A-modeling-3: function_list must lex each DAX region once, not per function")
 
@@ -3905,6 +3908,65 @@ class T303ATokens5Tests(unittest.TestCase):
                              f"A-tokens-5: window must cap at index max_words, got {len(calls)} calls")
         spans = c.free_text("see Alpha Beta Gamma now")
         self.assertEqual([(s, e) for s, e, _ in spans], [(4, 20)])
+
+class T303ATokens5ProductionTests(unittest.TestCase):
+    def _harden(self, columns, cats):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as f:
+                json.dump({"columns": columns}, f)
+            with open(os.path.join(td, "categories.bin"), "wb") as f:
+                f.write(json.dumps(cats).encode())
+            ws = SimpleNamespace(private=td)
+            with patch.object(checks.dpapi, "unprotect", lambda b: b), \
+                 patch.object(checks.dpapi, "load_key", lambda d, create=True: b"synthetic-key"), \
+                 patch.object(checks.dpapi, "write_protected",
+                              lambda path, data: Path(path).write_bytes(data) or data):
+                moved, _pinned = checks.harden_index(ws, {"sensitive_columns": ["t[title]"]})
+            with open(os.path.join(td, "index.json"), encoding="utf-8") as f:
+                return moved, json.load(f)["columns"]
+
+    def test_harden_records_max_words_and_legacy_skip(self):
+        moved, cols = self._harden({}, {"T[Title]": ["Café Alpha Beta", "Solo"]})
+        self.assertEqual(moved, 1)
+        # WORD_RE + INDEX_WORD counts over composed and NFD forms: a safe upper bound.
+        self.assertEqual(cols["T[Title]"]["max_words"], 6)
+        moved, cols = self._harden({"T[Title]": {"hmacs": ["abc"]}}, {"T[Title]": ["Alpha Beta"]})
+        self.assertNotIn("max_words", cols["T[Title]"],
+                         "legacy hashes without metadata keep the unbounded scan")
+
+    def _classifier(self, columns):
+        stored = {"index.json": json.dumps({"columns": columns}),
+                  "categories.bin": json.dumps({}).encode()}
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(dpapi, "unprotect", lambda b: b), \
+             patch.object(dpapi, "load_key", lambda d, create=False: b"synthetic-key"):
+            return Classifier(None, td, {"sensitive_columns": ["t[title]", "t[name]"]},
+                              stored=stored)
+
+    def test_loader_all_or_nothing_and_validation(self):
+        info = {"type": "string", "class": "high", "hmacs": ["abc"], "max_words": 4}
+        c = self._classifier({"T[Title]": info})
+        self.assertEqual(c.max_index_words, 4)
+        legacy = {"type": "string", "class": "high", "hmacs": ["def"]}
+        c = self._classifier({"T[Title]": info, "T[Name]": legacy})
+        self.assertIsNone(c.max_index_words)
+        for bad in (-1, True, "4"):
+            with self.assertRaises(PbzError):
+                self._classifier({"T[Title]": {**info, "max_words": bad}})
+
+    def test_decomposed_variant_matched_under_cap(self):
+        import unicodedata
+        c = Classifier.__new__(Classifier)
+        c.key = b"synthetic-key"; c.mode = "index"
+        c.model_words = set(); c.model_names = set(); c.word_hmac_to_col = {}
+        c.col_kind = {"T[Title]": "title"}
+        c.hmac_to_col = {dpapi.hmac_hex(c.key, "Café Alpha Beta"): "T[Title]"}
+        c.max_index_words = 6
+        text = "see " + unicodedata.normalize("NFD", "Café Alpha Beta") + " now"
+        spans = c.free_text(text)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(text[spans[0][0]:spans[0][1]],
+                         unicodedata.normalize("NFD", "Café Alpha Beta"))
 
 if __name__ == "__main__":
     unittest.main()
