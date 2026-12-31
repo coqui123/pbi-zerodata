@@ -2761,6 +2761,88 @@ Console.WriteLine("engine minor t245 acceptance passed");
         _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t245_split2(tmp: Path) -> None:
+    """Offline .NET acceptance and source pins for engine minor fixes, split 2."""
+    import xml.etree.ElementTree as ET
+    helper = tmp / "engine-minor-t245-split2"
+    helper.mkdir()
+    artifacts = tmp / "engine-minor-t245-split2-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "EngineMinorT245Split2.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Globalization;
+using System.Reflection;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var F = new List<string>();
+void T(bool ok, string label) { if (!ok) F.Add(label); }
+
+var isNameLike = typeof(ValueIndex).GetMethod("IsNameLikeColumn",
+    BindingFlags.NonPublic | BindingFlags.Static, null, new[] { typeof(string) }, null);
+if (isNameLike == null)
+{
+    T(false, "E08-7 seam IsNameLikeColumn missing");
+}
+else
+{
+    string[] matches =
+    {
+        "Name", "CustomerName", "Customer Name", "Username", "fullname", "Owner", "accountowner",
+        "project_pm", "PM", "PMName", "Sales Lead", "Lead", "MemberId", "Employee Name",
+        "USER", "contact_email", "Lead Time Owner", "LeadTimeOwner",
+    };
+    string[] nonMatches =
+    {
+        "Tournament", "Remember", "Lead Time", "LeadTime", "PMO", "Title", "Email", "Capacity",
+        "Username2x", "Namesake",
+    };
+    foreach (string column in matches)
+        T(isNameLike.Invoke(null, new object[] { column }) is true, $"E08-7 matches {column}");
+    foreach (string column in nonMatches)
+        T(isNameLike.Invoke(null, new object[] { column }) is false, $"E08-7 excludes {column}");
+
+    var previousCulture = Thread.CurrentThread.CurrentCulture;
+    try
+    {
+        try { Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR"); }
+        catch (CultureNotFoundException) { }
+        foreach (string column in new[] { "SUPERVISOR", "ASSIGNEE" })
+            T(isNameLike.Invoke(null, new object[] { column }) is true, $"E08-7 culture match {column}");
+    }
+    finally { Thread.CurrentThread.CurrentCulture = previousCulture; }
+}
+Assert(F.Count == 0, "engine minor t245 split2 failures: " + string.Join("; ", F));
+Console.WriteLine("engine minor t245 split2 acceptance passed");
+''', "utf-8")
+    label = "offline engine minor t245 split2"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "EngineMinorT245Split2.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"engine minor t245 split2 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"engine minor t245 split2 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"engine minor t245 split2 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_tmdl_cleanup(tmp: Path) -> None:
     """Offline .NET acceptance: exercise TMDL snapshot cleanup on Windows.
 
@@ -5544,6 +5626,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
     test_engine_minor_t245(tmp)
+    test_engine_minor_t245_split2(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
