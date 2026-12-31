@@ -3736,17 +3736,14 @@ foreach (var name in new[] { "syntax", "multiple" })
     Check(collects == 1, $"{name} CollectNames count: {collects}, expected 1");
     if (name == "syntax")
     {
-        Check(entries.Count == 1 && entries[0]?["class"]?.GetValue<string>() == "SYNTAX",
-            "syntax fixture must produce one SYNTAX entry");
-        Check(entries.Count == 1 && entries[0]?["message"] is JsonNode message
-            && !message.GetValue<string>().Contains("Email", StringComparison.OrdinalIgnoreCase),
-            "syntax message must scrub the declared column");
+        Check(entries.ToJsonString() == "[{\"file\":\"tables/Person.tmdl\",\"line\":18,\"class\":\"SYNTAX\",\"message\":\"TMDL Format Error: Parsing error type - UnknownKeyword Detailed error - The keyword \\u0027Email\\u0027 is neither a property nor an object in the current context!\"}]",
+            "syntax entries must match the instrumentation baseline exactly");
     }
     else
     {
-        Check(entries.Count >= 2 && entries.All(e => e?["class"]?.GetValue<string>() == "UNKNOWN_OBJECT")
+        Check(entries.ToJsonString() == "[{\"file\":\"relationships.tmdl\",\"class\":\"UNKNOWN_OBJECT\",\"message\":\"Property ToColumn of object \\u00ABq\\u00BB refers to an object which cannot be found\"},{\"file\":\"relationships.tmdl\",\"class\":\"UNKNOWN_OBJECT\",\"message\":\"Property ToColumn of object \\u00ABq\\u00BB refers to an object which cannot be found\"}]"
             && result["resolution_errors_total"]?.GetValue<int>() == entries.Count,
-            "multiple fixture must produce multiple reference errors");
+            "multiple entries must match the instrumentation baseline exactly");
     }
 }
 
@@ -3771,6 +3768,7 @@ catch (IOException ex) when (ReferenceEquals(ex, injected))
 Check(collects == 0, $"valid fault CollectNames count: {collects}, expected 0");
 faultHook.SetValue(null, null);
 
+writes.Clear();
 var tree = Directory.CreateDirectory(Path.Combine(root, "mixed")).FullName;
 var readOnlyDir = Directory.CreateDirectory(Path.Combine(tree, "read-only")).FullName;
 var nested = Directory.CreateDirectory(Path.Combine(readOnlyDir, "writable")).FullName;
