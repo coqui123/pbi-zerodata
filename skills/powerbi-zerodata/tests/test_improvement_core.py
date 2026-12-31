@@ -1132,7 +1132,7 @@ var combined = new List<EngineTrace.Hit>(snapshot) { Hit("QueryEnd", 100, "S", D
 object? sweepSample = null;
 if (interpret != null)
 {
-    try { sweepSample = interpret.Invoke(null, new object?[] { combined, DAX }); }
+    try { sweepSample = interpret.Invoke(null, new object?[] { combined, needle }); }
     catch (TargetInvocationException) { }
 }
 T(sweepSample != null && SeIs(sweepSample, 1),
