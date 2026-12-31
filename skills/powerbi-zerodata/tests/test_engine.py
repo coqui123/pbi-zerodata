@@ -2781,7 +2781,6 @@ def test_engine_minor_t245_split2(tmp: Path) -> None:
            "DepsScrub" in boundary and "v as string" not in boundary)
     expect("E16-3: Deps uses DepsScrub", "DepsScrub" in deps and "Convert.ToString" not in deps)
 
-
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245-split2"
     helper.mkdir()
@@ -8776,8 +8775,7 @@ class JobContainmentTests(unittest.TestCase):
     attributes POSIX lacks). The cases need neither the engine binary nor
     Windows. On the base the suspended flag, the resume call, and the
     assign-resume-communicate order are absent, so the cases that assert
-    them fail; the split controls (no job, handles without a job, and the
-    assignment-failure path) pass before and after.
+    them fail. Split 2 also checks stream cleanup on containment failures.
     """
 
     HANDLE = 4660
@@ -8788,15 +8786,28 @@ class JobContainmentTests(unittest.TestCase):
         self.mod = pbz_engine
 
     def _run(self, *, job=None, handles=(), options=None, assign_ret=1,
-             resume_ret=0, kill_fails=False):
-        import io
+             resume_ret=0, kill_fails=False, stdin_close_fails=False,
+             stdout_close_fails=False):
         from unittest import mock
         events = []
         child = mock.Mock()
         child.returncode = 0
         child._handle = self.HANDLE
         child.stdin = mock.Mock()
-        child.stdin.close.side_effect = lambda: events.append("stdin_close")
+        child.stdout = mock.Mock()
+
+        def close_stdin():
+            events.append("stdin_close")
+            if stdin_close_fails:
+                raise OSError("stdin close failed")
+
+        def close_stdout():
+            events.append("stdout_close")
+            if stdout_close_fails:
+                raise OSError("stdout close failed")
+
+        child.stdin.close.side_effect = close_stdin
+        child.stdout.close.side_effect = close_stdout
 
         def communicate(payload=None, timeout=None):
             events.append("communicate")
@@ -8868,6 +8879,7 @@ class JobContainmentTests(unittest.TestCase):
         self.assertEqual(popen_calls[0]["creationflags"], 0x08000004 | 0x08000000)
         self.assertLess(events.index("assign"), events.index("resume"))
         self.assertLess(events.index("resume"), events.index("communicate"))
+        self.assertNotIn("stdout_close", events)
         self.assertEqual(resume.call_count, 1)
         arg = resume.call_args[0][0]
         self.assertIsInstance(arg, ctypes.c_void_p)
@@ -8881,6 +8893,9 @@ class JobContainmentTests(unittest.TestCase):
         self.assertEqual(resume.call_count, 0)
         self.assertNotIn("communicate", events)
         self.assertIn("kill", events)
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("kill"), events.index("stdin_close"))
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
 
     def test_resume_failure_terminates_without_communicating(self):
         result, events, _, resume, winerror_calls = self._run(
@@ -8889,7 +8904,21 @@ class JobContainmentTests(unittest.TestCase):
         self.assertNotIn("communicate", events)
         self.assertIn("kill", events)
         self.assertIn("stdin_close", events)
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("kill"), events.index("stdin_close"))
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
         self.assertEqual(winerror_calls, [])
+
+    def test_stdin_close_failure_still_closes_stdout(self):
+        result, events, _, _, _ = self._run(job=object(), assign_ret=0, stdin_close_fails=True)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertIn("stdout_close", events)
+        self.assertLess(events.index("stdin_close"), events.index("stdout_close"))
+
+    def test_stdout_close_failure_preserves_classification(self):
+        result, events, _, _, _ = self._run(job=object(), assign_ret=0, stdout_close_fails=True)
+        self.assertEqual(result, (None, "ENGINE_UNAVAILABLE", "not_sent"))
+        self.assertIn("stdout_close", events)
 
     def test_resume_failure_with_unconfirmed_cleanup_is_unconfirmed(self):
         result, events, _, _, _ = self._run(
