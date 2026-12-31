@@ -13,8 +13,8 @@ Stdlib only; run as `python -I -S guard.py --agent <name>`.
 """
 from __future__ import annotations
 
-import functools
 import base64
+import functools
 import datetime as _dt
 import fnmatch
 import json

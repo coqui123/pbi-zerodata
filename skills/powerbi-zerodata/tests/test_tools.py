@@ -619,6 +619,29 @@ class ToolsTests(unittest.TestCase):
             self.assertEqual(len(added), 1)
             self.assertIs(added[0], right[2])
 
+        class Counting:
+            calls = 0
+
+            def __init__(self, key):
+                self.key = key
+
+            def __eq__(self, other):
+                Counting.calls += 1
+                return self.key == other.key
+
+            def __hash__(self):
+                return hash(self.key)
+
+        Counting.calls = 0
+        counted_left = [Counting(i) for i in reversed(range(50))]
+        counted_right = [Counting(i) for i in range(50)]
+        counted_pairs, counted_removed, counted_added = changes._match(
+            counted_left, counted_right, [lambda row: row.key])
+        with self.subTest("matching performs no record equality scans"):
+            self.assertEqual(len(counted_pairs), 50)
+            self.assertEqual((counted_removed, counted_added), ([], []))
+            self.assertEqual(Counting.calls, 0, "A-changes-3")
+
         left = [("dup", 1), ("dup", 2), ("solo", 3), ("crowded", 4), ("left-dup", 5), ("left-dup", 6)]
         right = [("dup", 7), ("dup", 8), ("solo", 9), ("crowded", 10), ("crowded", 11), ("left-dup", 12)]
 
