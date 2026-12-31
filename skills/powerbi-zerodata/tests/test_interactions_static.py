@@ -55,11 +55,6 @@ class InteractionsStatic(unittest.TestCase):
                 "visualLink": [{"properties": {"type": {"expr": {"Literal": {"Value": "'Back'"}}}}}]
             }}}, handle)
 
-    def test_frozen_results(self):
-        self.assertEqual(interactiontest.RESULTS, frozenset({
-            "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY",
-            "LEGACY", "UNKNOWN_TYPE", "UNSUPPORTED", "REFUSED",
-        }))
 
     def test_back_is_match_without_canary(self):
         out = interactiontest.run(self.ws, self.project, {
@@ -220,9 +215,10 @@ class InteractionsStatic(unittest.TestCase):
         other = interactiontest.run(self.ws, self.project, {
             "version": 1, "cases": [{"id": "c", "action": "back", "page": "p1", "visual": "v1"}]})
         self.assertNotEqual(out["spec_digest"], other["spec_digest"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["static_contract"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["runtime_from_static"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["human_from_static"])
+        review = evidence.review(self.ws, self.project)
+        self.assertFalse(review["coverage"]["static_contract"])
+        self.assertFalse(review["coverage"]["runtime_from_static"])
+        self.assertFalse(review["coverage"]["human_from_static"])
         bound = evidence.review(self.ws, self.project, current_spec_digest=out["spec_digest"])
         self.assertTrue(bound["coverage"]["static_contract"])
         self.assertFalse(bound["coverage"]["runtime_from_static"])
@@ -386,6 +382,18 @@ class InteractionsStatic(unittest.TestCase):
         self.assertEqual(after["result"], "INCOMPLETE")
         self.assertEqual(after["results"], before["results"])
 
+
+
+
+class InteractionsStaticContractTests(unittest.TestCase):
+    """T52-10: constant/source checks, no workspace fixture."""
+
+    def test_frozen_results(self):
+        self.assertEqual(interactiontest.RESULTS, frozenset({
+            "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY",
+            "LEGACY", "UNKNOWN_TYPE", "UNSUPPORTED", "REFUSED",
+        }))
+
     def test_requirements_verify_ignores_static_contract(self):
         import inspect
         from pbz import requirements
@@ -393,7 +401,6 @@ class InteractionsStatic(unittest.TestCase):
         self.assertNotIn("STATIC_CONTRACT", src)
         self.assertNotIn("static_proof", src)
         self.assertNotIn("evidence", src)
-
 
 
 class InteractionsFixtureProbeTests(unittest.TestCase):
