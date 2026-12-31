@@ -14,7 +14,7 @@ SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pbz import consolidate, deps, rename, tmdl, pbir, usage, unused
+from pbz import consolidate, deps, describe, rename, tmdl, pbir, usage, unused
 from pbz.common import PbzError
 from pbz.tokens import apply_edits
 import test_modeling_atomic as fixtures
@@ -24,6 +24,46 @@ from test_modeling_atomic import _bytes, _write
 class RenameBindingsTests(unittest.TestCase):
     _project = fixtures.ModelingAtomicTests._project
     _column_project = fixtures.ModelingAtomicTests._column_project
+
+    _describe_usage = {
+        ("measure", "Sales", "Keep"): ["v1"],
+        ("column", "Sales", "Amount"): ["v2"],
+        ("column", "Other", "Alternate"): ["v3"],
+    }
+
+    def test_describe_usage_table(self):
+        ws, project, _ = self._column_project()
+        with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+            result = describe.describe(ws, project, "Sales")
+        self.assertEqual(result, {
+            "verb": "describe", "table": "Sales", "file": "tables/Sales.tmdl",
+            "hidden": False, "calculated": False, "partitions": [],
+            "rows_bucket": "unknown (run pbz index)",
+            "columns": [{"column": "Sales[Amount]", "type": "int64", "class": "numeric",
+                         "calculated": False, "hidden": False}],
+            "measures": [{"name": "Keep", "folder": ""}],
+            "hierarchies": {}, "relationships": [],
+        })
+        count.assert_not_called()
+
+    def test_describe_usage_not_found(self):
+        ws, project, _ = self._column_project()
+        for target in ("[Missing]", "Sales[Missing]", "Missing", "Amount"):
+            with self.subTest(target=target):
+                with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+                    with self.assertRaises(PbzError) as caught:
+                        describe.describe(ws, project, target)
+                self.assertEqual(caught.exception.code, "NOT_FOUND")
+                count.assert_not_called()
+
+    def test_describe_usage_resolved_fields(self):
+        ws, project, _ = self._column_project()
+        for target, visual in (("[Keep]", "v1"), ("Sales[Amount]", "v2"), ("Alternate", "v3")):
+            with self.subTest(target=target):
+                with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+                    result = describe.describe(ws, project, target)
+                self.assertEqual(result["used_by_visuals"], [visual])
+                count.assert_called_once()
 
     def _assert_refused(self, ws, code, action):
         """Full refusal contract: `action()` raises `code`, commits nothing, and leaves the mirror byte-identical."""
