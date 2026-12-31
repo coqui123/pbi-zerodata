@@ -2763,6 +2763,18 @@ Console.WriteLine("engine minor t245 acceptance passed");
 
 def test_engine_minor_t245_split2(tmp: Path) -> None:
     """Offline .NET acceptance and source pins for engine minor fixes, split 2."""
+    engine = S / "engine"
+    value_index = (engine / "ValueIndex.cs").read_text("utf-8")
+    doc = "\n".join(line.strip() for line in value_index.splitlines() if line.lstrip().startswith("///"))
+    expect("E08-18: ValueIndex documents version 2",
+           "v2:" in doc or "version 2" in doc.lower())
+    expect("E08-18: ValueIndex drops v1.1 wording", "v1.1" not in value_index)
+    run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                    value_index, re.MULTILINE | re.DOTALL)
+    expect("E08-18: ValueIndex.Run calls RequirePrivateDir once",
+           run is not None and run[1].count("RequirePrivateDir()") == 1)
+    expect("E08-18: ValueIndex uses LinkGuard.IsLinkDeep", "LinkGuard.IsLinkDeep" in value_index)
+
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245-split2"
     helper.mkdir()
