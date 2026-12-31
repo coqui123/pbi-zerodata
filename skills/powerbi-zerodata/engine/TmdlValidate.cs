@@ -12,6 +12,8 @@ namespace PbzEngine;
 /// </summary>
 public static class TmdlValidate
 {
+    internal static Action? CollectNamesForTests;
+    internal static Func<Exception?>? CollectNamesFaultForTests;
     internal static Action? BeforeInventoryForTests;
     internal static Func<double>? ElapsedSecondsForTests;
     internal static Action<string>? AfterCopyFileForTests;
@@ -371,6 +373,8 @@ public static class TmdlValidate
 
     static IEnumerable<string> CollectNames(string folder, Budget? budget)
     {
+        CollectNamesForTests?.Invoke();
+        if (CollectNamesFaultForTests?.Invoke() is Exception fault) throw fault;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var f in TmdlFiles(folder, budget))
         {

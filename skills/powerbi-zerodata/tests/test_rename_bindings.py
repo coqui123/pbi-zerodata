@@ -4,11 +4,14 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from xml.sax.saxutils import quoteattr
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -3638,6 +3641,133 @@ class RenameResidualContainerTests(unittest.TestCase):
                     with self.assertRaises(PbzError) as caught:
                         rename._refuse_file_collision(mdef, table_file, new)
                     self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+
+class TmdlValidationBoundaryTests(unittest.TestCase):
+    def test_validation_boundaries(self):
+        dotnet = shutil.which("dotnet")
+        if os.name != "nt" or not dotnet:
+            self.skipTest("requires Windows and the .NET 10 SDK")
+
+        with tempfile.TemporaryDirectory(prefix="pbz-tmdl-boundaries-") as tmp:
+            root = Path(tmp)
+            engine = Path(SKILL, "engine", "PbzEngine.csproj")
+            project = root / "Boundary.csproj"
+            project.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+                '<TargetFramework>net10.0</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier>'
+                '<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>'
+                '</PropertyGroup><ItemGroup><ProjectReference Include=' + quoteattr(str(engine))
+                + ' /></ItemGroup></Project>', encoding="utf-8")
+            fixture = Path(SKILL, "tests", "fixture", "Canary.SemanticModel", "definition")
+            for name in ("valid", "syntax", "multiple"):
+                shutil.copytree(fixture, root / name)
+
+            syntax = root / "syntax" / "tables" / "Person.tmdl"
+            source = syntax.read_text(encoding="utf-8")
+            self.assertIn("sourceColumn: [Email]", source)
+            syntax.write_text(source.replace("sourceColumn: [Email]", "Email === broken", 1),
+                              encoding="utf-8")
+            relationships = root / "multiple" / "relationships.tmdl"
+            source = relationships.read_text(encoding="utf-8")
+            for old, new in (("Person.Name", "Person.MissingOne"), ("Project.ProjectID", "Project.MissingTwo")):
+                self.assertIn("toColumn: " + old, source)
+                source = source.replace("toColumn: " + old, "toColumn: " + new, 1)
+            relationships.write_text(source, encoding="utf-8")
+
+            (root / "Program.cs").write_text(_TMDL_BOUNDARY_HARNESS, encoding="utf-8")
+            result = subprocess.run([dotnet, "run", "--project", str(project), "--", str(root)],
+                                    capture_output=True, text=True, timeout=300)
+            print(result.stdout, end="")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+_TMDL_BOUNDARY_HARNESS = r"""
+using System.Reflection;
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+var root = args[0];
+const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+var type = typeof(TmdlValidate);
+FieldInfo Hook(string name) => type.GetField(name, flags)
+    ?? throw new Exception("Missing harness hook: " + name);
+var collect = Hook("CollectNamesForTests");
+var faultHook = Hook("CollectNamesFaultForTests");
+var failures = new List<string>();
+void Check(bool ok, string label)
+{
+    if (!ok) failures.Add(label);
+}
+
+int collects = 0;
+var injected = new IOException("Injected CollectNames fault");
+collect.SetValue(null, (Action)(() => collects++));
+
+JsonObject Run(string name)
+{
+    collects = 0;
+    var req = Req.Parse(new JsonObject {
+        ["folder"] = Path.Combine(root, name),
+        ["private_dir"] = Path.Combine(root, "private"),
+        ["timeout_s"] = 60,
+    }.ToJsonString());
+    var ctx = new Ctx("tmdl-validate");
+    ctx.Init(req);
+    return TmdlValidate.Run(req, ctx);
+}
+
+var valid = Run("valid");
+Check(valid["ok"]!.GetValue<bool>() && valid["valid"]!.GetValue<bool>(), "valid fixture");
+Check(collects == 0, $"valid CollectNames count: {collects}, expected 0");
+
+foreach (var name in new[] { "syntax", "multiple" })
+{
+    var result = Run(name);
+    var entries = result["errors"]!.AsArray();
+    Console.WriteLine($"ENTRIES_JSON {name} {entries.ToJsonString()}");
+    Check(!result["valid"]!.GetValue<bool>(), name + " must be invalid");
+    Check(collects == 1, $"{name} CollectNames count: {collects}, expected 1");
+    if (name == "syntax")
+    {
+        Check(entries.Count == 1 && entries[0]?["class"]?.GetValue<string>() == "SYNTAX",
+            "syntax fixture must produce one SYNTAX entry");
+        Check(entries.Count == 1 && entries[0]?["message"] is JsonNode message
+            && !message.GetValue<string>().Contains("Email", StringComparison.OrdinalIgnoreCase),
+            "syntax message must scrub the declared column");
+    }
+    else
+    {
+        Check(entries.Count >= 2 && entries.All(e => e?["class"]?.GetValue<string>() == "UNKNOWN_OBJECT")
+            && result["resolution_errors_total"]?.GetValue<int>() == entries.Count,
+            "multiple fixture must produce multiple reference errors");
+    }
+}
+
+faultHook.SetValue(null, (Func<Exception?>)(() => injected));
+try
+{
+    Run("syntax");
+    Check(false, "syntax with CollectNames fault returned a result");
+}
+catch (IOException ex) when (ReferenceEquals(ex, injected))
+{
+    Check(collects == 1, $"syntax fault CollectNames count: {collects}, expected 1");
+}
+try
+{
+    Check(Run("valid")["valid"]!.GetValue<bool>(), "valid fixture with fault hook");
+}
+catch (IOException ex) when (ReferenceEquals(ex, injected))
+{
+    Check(false, "valid fixture triggered CollectNames fault");
+}
+Check(collects == 0, $"valid fault CollectNames count: {collects}, expected 0");
+faultHook.SetValue(null, null);
+
+foreach (var failure in failures) Console.Error.WriteLine("FAIL: " + failure);
+return failures.Count == 0 ? 0 : 1;
+"""
 
 
 if __name__ == '__main__':
