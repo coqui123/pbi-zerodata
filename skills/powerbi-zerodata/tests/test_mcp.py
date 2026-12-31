@@ -3695,11 +3695,20 @@ class T303T0811Tests(unittest.TestCase):
         self.assertEqual(tm.selected_tests(["--installer-transactions"]), "InstallerTransactionTests")
         self.assertIsNone(tm.selected_tests([]))
 
+def selected_tests(argv):
+    if "--installer-transactions" in argv:
+        return "InstallerTransactionTests"
+    if "--output-budget-only" in argv:
+        return ("OutputBudgetTests",)
+    if "--output-budget" in argv:
+        return ("OutputBudgetTests", "GitHookTests", "InstallerTransactionTests")
+    return None
+
+
 if __name__ == "__main__":
-    if "--installer-transactions" in sys.argv:
-        unittest.main(argv=[sys.argv[0]], defaultTest="InstallerTransactionTests")
-    if "--output-budget" in sys.argv:
-        unittest.main(argv=[sys.argv[0]], defaultTest=("OutputBudgetTests", "GitHookTests", "InstallerTransactionTests"))
+    selection = selected_tests(sys.argv)
+    if selection is not None:
+        unittest.main(argv=[sys.argv[0]], defaultTest=selection)
     if "--installer-ownership" in sys.argv:
         spec = importlib.util.spec_from_file_location("pbz_install", os.path.join(SKILL, "install", "install.py"))
         inst = importlib.util.module_from_spec(spec)
