@@ -3685,6 +3685,16 @@ def installer_ownership_checks(check, tmp, inst):
                           "Codex settings status missing")
 
 
+class T303T0811Tests(unittest.TestCase):
+    def test_budget_only_selector(self):
+        import test_mcp as tm
+        self.assertEqual(tm.selected_tests(["--output-budget-only"]), ("OutputBudgetTests",),
+                         "T08-11: budget-only selector must load only OutputBudgetTests")
+        self.assertEqual(tm.selected_tests(["--output-budget"]),
+                         ("OutputBudgetTests", "GitHookTests", "InstallerTransactionTests"))
+        self.assertEqual(tm.selected_tests(["--installer-transactions"]), "InstallerTransactionTests")
+        self.assertIsNone(tm.selected_tests([]))
+
 if __name__ == "__main__":
     if "--installer-transactions" in sys.argv:
         unittest.main(argv=[sys.argv[0]], defaultTest="InstallerTransactionTests")
