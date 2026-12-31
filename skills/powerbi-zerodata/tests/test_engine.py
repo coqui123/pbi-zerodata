@@ -2369,6 +2369,64 @@ Console.WriteLine("numeric precision acceptance passed");
         _expect_sources_unchanged(f"numeric precision build {attempt + 1}: source trees unchanged", source_manifests)
 
 
+def test_engine_minor_t245(tmp: Path) -> None:
+    """Offline .NET acceptance skeleton and E04-3 source pin for ADOMD disposal."""
+    # ADOMD cannot be faked offline. Scope the pin to Dispose because Reopen already uses finally.
+    connect = (S / "engine" / "Connect.cs").read_text("utf-8")
+    dispose = re.search(r"^    public void Dispose\(\)\n    \{\n(.*?)^    \}", connect, re.MULTILINE | re.DOTALL)
+    expect("E04-3: Dispose closes with disposal in finally",
+           dispose is not None and "try { c.Close(); } finally { c.Dispose(); }" in dispose[1])
+    expect("E04-3: Dispose has no sequential close and dispose",
+           dispose is not None and "{ c.Close(); c.Dispose(); }" not in dispose[1])
+
+    import xml.etree.ElementTree as ET
+    helper = tmp / "engine-minor-t245"
+    helper.mkdir()
+    artifacts = tmp / "engine-minor-t245-artifacts"
+    project = ET.Element("Project", Sdk="Microsoft.NET.Sdk")
+    properties = ET.SubElement(project, "PropertyGroup")
+    for key, value in {"OutputType": "Exe", "TargetFramework": "net10.0",
+                       "RuntimeIdentifier": "win-x64", "ImplicitUsings": "enable", "Nullable": "enable"}.items():
+        ET.SubElement(properties, key).text = value
+    refs = ET.SubElement(project, "ItemGroup")
+    ET.SubElement(refs, "ProjectReference", Include=str(S / "engine" / "PbzEngine.csproj"))
+    ET.ElementTree(project).write(helper / "EngineMinorT245.csproj", encoding="unicode")
+    (helper / "Program.cs").write_text(r'''
+using PbzEngine;
+using System.Reflection;
+
+static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
+var F = new List<string>();
+void T(bool ok, string label) { if (!ok) F.Add(label); }
+static MethodInfo? Method(Type type, string name) =>
+    type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+
+T(Dax.Cap("abc", 2) == "ab", "control cap");
+Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
+Console.WriteLine("engine minor t245 acceptance passed");
+''', "utf-8")
+    label = "offline engine minor t245"
+    # Global settings also apply to implicit restore and referenced projects. The engine
+    # sets BaseOutputPath itself, so override it along with the SDK artifacts layout.
+    source_manifests = {source: _tree_manifest(source) for source in (helper, S / "engine")}
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(["dotnet", "run", "--project", str(helper / "EngineMinorT245.csproj"),
+                                   "--artifacts-path", str(artifacts),
+                                   f"-p:BaseOutputPath={artifacts / 'bin'}/"],
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            expect(label, False, {"reason": f"{type(exc).__name__}: {exc}"})
+            _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged",
+                                      source_manifests, after_failure=True)
+            return
+        expect(f"{label} (build {attempt + 1})",
+               proc.returncode == 0 and b"engine minor t245 acceptance passed" in proc.stdout,
+               {"exit": proc.returncode, "stdout": proc.stdout.decode("utf-8", "replace"),
+                "stderr": proc.stderr.decode("utf-8", "replace")})
+        _expect_sources_unchanged(f"engine minor t245 build {attempt + 1}: source trees unchanged", source_manifests)
+
+
 def test_tmdl_cleanup(tmp: Path) -> None:
     """Offline .NET acceptance: exercise TMDL snapshot cleanup on Windows.
 
@@ -5151,6 +5209,7 @@ def test_offline(env: Env, tmp: Path) -> None:
     test_tuple_hmac_spec()
     test_snapshot_core(tmp)
     test_numeric_precision(tmp)
+    test_engine_minor_t245(tmp)
     test_tmdl_cleanup(tmp)
     test_truncation_seams(tmp)
     test_numeric_boundaries(tmp)
