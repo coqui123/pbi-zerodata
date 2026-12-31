@@ -316,8 +316,6 @@ def add_visual(ws, project, vtype: str, page: str, fields: list[str], pos: str |
             raise PbzError("BAD_REQUEST", "mirror tokens cannot be used in titles, text or alt text")
     if not os.path.isdir(project.mirror_report):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
-    mdef = os.path.join(project.mirror_model, "definition")
-    model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
     rdir = project.mirror_report
     pdir, _mp, _meta, pages = _pages(rdir)
     if _extra_pages:
@@ -341,6 +339,9 @@ def add_visual(ws, project, vtype: str, page: str, fields: list[str], pos: str |
     names = ", ".join(r["name"] for r in roles) or "none"
     state: dict = {}
     counts: dict[str, int] = {}
+    if fields:
+        mdef = os.path.join(project.mirror_model, "definition")
+        model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
     for f in fields:
         role, _, ref = f.partition("=") if "=" in f.split("[", 1)[0] else ("", "", f)
         kind, table, name, dtype = _parse_field(model, ref)
