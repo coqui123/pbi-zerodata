@@ -536,13 +536,14 @@ def _h(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
 
 
-def model_literals(project) -> set[str]:
+def model_literals(project, model=None) -> set[str]:
     """Literals in the pushed model. A literal that exists only in the unpushed mirror is not free."""
     out: set[str] = set()
-    mdef = os.path.join(project.model_dir, "definition")
-    if not os.path.isdir(mdef):
-        return out
-    model = tmdl.load_model(mdef)
+    if model is None:
+        mdef = os.path.join(project.model_dir, "definition")
+        if not os.path.isdir(mdef):
+            return out
+        model = tmdl.load_model(mdef)
     for doc in model.docs.values():
         for reg in doc.regions:
             if reg.kind not in ("dax", "m"):
@@ -613,8 +614,8 @@ def run_checks(ws, project, spec: dict) -> dict:
     tm = tokens.TokenMap(ws.private)
     with _StateLock(ws):
         st = _load_state(ws)
-        known = model_literals(project)
         real_model = tmdl.load_model(os.path.join(project.model_dir, "definition"))
+        known = model_literals(project, real_model)
         clf = Classifier(real_model, ws.private, pol, project.name)
         from . import deps
         mdef = os.path.join(project.mirror_model, "definition")
