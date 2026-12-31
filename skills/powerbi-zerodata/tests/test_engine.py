@@ -2402,6 +2402,79 @@ static MethodInfo? Method(Type type, string name) =>
     type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
 
 T(Dax.Cap("abc", 2) == "ab", "control cap");
+
+var dmvQueryText = typeof(Dax).Assembly.GetType("PbzEngine.Connect")?.GetMethod(
+    "DmvQueryText", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string[]) }, null);
+if (dmvQueryText == null)
+{
+    T(false, "E04-4 seam DmvQueryText missing");
+}
+else
+{
+    (string Dmv, string[] Columns, string? Expected)[] valid =
+    {
+        ("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" },
+            "SELECT [CATALOG_NAME], [COMPATIBILITY_LEVEL] FROM $SYSTEM.DBSCHEMA_CATALOGS"),
+        ("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" },
+            "SELECT [ID], [Name], [IsHidden], [IsPrivate], [ShowAsVariationsOnly] FROM $SYSTEM.TMSCHEMA_TABLES"),
+        ("TMSCHEMA_COLUMNS", new[] { "ID", "TableID", "ExplicitName", "InferredName", "ExplicitDataType",
+            "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }, null),
+        ("TMSCHEMA_COLUMNS", new[] { "ID", "Type" }, null),
+        ("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }, null),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }, null),
+        ("TMSCHEMA_PARTITIONS", new[] { "RefreshedTime" }, null),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Mode" }, null),
+        ("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }, null),
+        ("TMSCHEMA_HIERARCHIES", new[] { "ID", "TableID", "Name" }, null),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }, null),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "ID", "Name", "FromColumnID", "ToColumnID", "IsActive" }, null),
+        ("TMSCHEMA_MODEL", new[] { "DefaultMode" }, null),
+        ("TMSCHEMA_MODEL", new[] { "ModifiedTime", "StructureModifiedTime" }, null),
+    };
+    foreach (var (dmv, columns, expected) in valid)
+    {
+        string label = $"E04-4 accepts {dmv} ({string.Join(", ", columns)})";
+        try
+        {
+            var query = dmvQueryText.Invoke(null, new object[] { dmv, columns }) as string;
+            T(!string.IsNullOrEmpty(query), label);
+            if (expected != null) T(query == expected, $"E04-4 exact query text for {dmv}");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(false, $"{label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+
+    (string? Dmv, string?[]? Columns, string Label)[] invalid =
+    {
+        ("TMSCHEMA_EVIL", new[] { "Name" }, "TMSCHEMA_EVIL"),
+        ("tmschema_tables", new[] { "Name" }, "tmschema_tables"),
+        ("DBSCHEMA_CATALOGS_X", new[] { "Name" }, "DBSCHEMA_CATALOGS_X"),
+        (null, new[] { "Name" }, "null DMV"),
+        ("TMSCHEMA_TABLES", null, "null columns"),
+        ("TMSCHEMA_TABLES", Array.Empty<string>(), "empty columns"),
+        ("TMSCHEMA_TABLES", new string?[] { null }, "null column"),
+        ("TMSCHEMA_TABLES", new[] { "Name\n" }, "trailing newline"),
+        ("TMSCHEMA_TABLES", new[] { "Name];x" }, "Name];x"),
+        ("TMSCHEMA_TABLES", new[] { "1Name" }, "1Name"),
+        ("TMSCHEMA_TABLES", new[] { "" }, "empty column"),
+    };
+    foreach (var (dmv, columns, label) in invalid)
+    {
+        try
+        {
+            dmvQueryText.Invoke(null, new object?[] { dmv, columns });
+            T(false, $"E04-4 rejects {label}: returned normally");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(ex.InnerException is InvalidOperationException,
+                $"E04-4 rejects {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+}
 Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
 Console.WriteLine("engine minor t245 acceptance passed");
 ''', "utf-8")
