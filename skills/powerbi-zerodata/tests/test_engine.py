@@ -2370,7 +2370,7 @@ Console.WriteLine("numeric precision acceptance passed");
 
 
 def test_engine_minor_t245(tmp: Path) -> None:
-    """Offline .NET acceptance skeleton and E04-3 source pin for ADOMD disposal."""
+    """Offline .NET acceptance and source pins for engine minor fixes."""
     # ADOMD cannot be faked offline. Scope the pin to Dispose because Reopen already uses finally.
     connect = (S / "engine" / "Connect.cs").read_text("utf-8")
     dispose = re.search(r"^    public void Dispose\(\)\n    \{\n(.*?)^    \}", connect, re.MULTILINE | re.DOTALL)
@@ -2378,6 +2378,14 @@ def test_engine_minor_t245(tmp: Path) -> None:
            dispose is not None and "try { c.Close(); } finally { c.Dispose(); }" in dispose[1])
     expect("E04-3: Dispose has no sequential close and dispose",
            dispose is not None and "{ c.Close(); c.Dispose(); }" not in dispose[1])
+
+    perf = (S / "engine" / "Perf.cs").read_text("utf-8")
+    run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                    perf, re.MULTILINE | re.DOTALL)
+    expect("E06-6: Perf.Run calls ValidateBaselineIdentity",
+           run is not None and "ValidateBaselineIdentity(" in run[1])
+    expect("E06-6: Perf.Run calls BaselineKey",
+           run is not None and "BaselineKey(" in run[1])
 
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245"
@@ -2473,6 +2481,64 @@ else
             T(ex.InnerException is InvalidOperationException,
                 $"E04-4 rejects {label}: threw {ex.InnerException?.GetType().Name}");
         }
+    }
+}
+var validateBaselineIdentity = typeof(Perf).GetMethod(
+    "ValidateBaselineIdentity", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string) }, null);
+if (validateBaselineIdentity == null)
+{
+    T(false, "E06-6 seam ValidateBaselineIdentity missing");
+}
+else
+{
+    (string? Project, string Baseline, bool Reject, string Label)[] identities =
+    {
+        ("a\nb", "c", true, "rejects LF in project"),
+        ("a", "b\nc", true, "rejects LF in baseline"),
+        ("a\r", "b", true, "rejects CR in project"),
+        (null, "b", true, "rejects null project"),
+        ("a", " ", true, "rejects whitespace baseline"),
+        ("a", "b", false, "accepts valid identity"),
+    };
+    foreach (var (project, baseline, reject, label) in identities)
+    {
+        try
+        {
+            validateBaselineIdentity.Invoke(null, new object?[] { project, baseline });
+            T(!reject, $"E06-6 {label}: returned normally");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(reject && ex.InnerException is BadRequestException,
+                $"E06-6 {label}: threw {ex.InnerException?.GetType().Name}");
+        }
+    }
+}
+
+var baselineKey = typeof(Perf).GetMethod(
+    "BaselineKey", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string), typeof(string) }, null);
+if (baselineKey == null)
+{
+    T(false, "E06-6 seam BaselineKey missing");
+}
+else
+{
+    string? Key(string project, string baseline) =>
+        baselineKey.Invoke(null, new object[] { project, baseline, "abc123" }) as string;
+    try
+    {
+        var key = Key("a", "b");
+        var otherProject = Key("c", "b");
+        var otherBaseline = Key("a", "c");
+        T(!string.IsNullOrEmpty(key) && key == Key("a", "b"), "E06-6 key is non-empty and deterministic");
+        T(!string.IsNullOrEmpty(otherProject) && key != otherProject, "E06-6 project changes key");
+        T(!string.IsNullOrEmpty(otherBaseline) && key != otherBaseline, "E06-6 baseline changes key");
+    }
+    catch (TargetInvocationException ex)
+    {
+        T(false, $"E06-6 derives keys for valid identities: threw {ex.InnerException?.GetType().Name}");
     }
 }
 Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
