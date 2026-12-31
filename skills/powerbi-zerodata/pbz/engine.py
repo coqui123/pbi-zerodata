@@ -680,7 +680,11 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
                         child.stdin.close()
                     except OSError:
                         pass
-                if child.stdout is not None:
+                # S01-5: closing stdout while a communicate reader thread
+                # may still be blocked on the pipe (unconfirmed child)
+                # can itself block; only close when no reader can be
+                # active or termination is confirmed.
+                if child.stdout is not None and (confirmed or phase != "communicate"):
                     try:
                         child.stdout.close()
                     except OSError:
