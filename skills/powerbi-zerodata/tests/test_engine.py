@@ -2775,6 +2775,13 @@ def test_engine_minor_t245_split2(tmp: Path) -> None:
            run is not None and run[1].count("RequirePrivateDir()") == 1)
     expect("E08-18: ValueIndex uses LinkGuard.IsLinkDeep", "LinkGuard.IsLinkDeep" in value_index)
 
+    boundary = (engine / "boundary-tests" / "Program.cs").read_text("utf-8")
+    deps = (engine / "Deps.cs").read_text("utf-8")
+    expect("E16-3: boundary tests use DepsScrub",
+           "DepsScrub" in boundary and "v as string" not in boundary)
+    expect("E16-3: Deps uses DepsScrub", "DepsScrub" in deps and "Convert.ToString" not in deps)
+
+
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245-split2"
     helper.mkdir()

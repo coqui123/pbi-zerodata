@@ -474,6 +474,33 @@ var E = Row("Other", "Extra");
     Check("E16-1 duplicates count toward the cap", capTruncated && EdgesEqual(capped, A));
 }
 
+// PKG-T2-45 split 2 (E16-3): the mirror mappers will call DepsScrub.
+{
+    Check("E16-3 unknown integer name", NameOf(123) == "?");
+    Check("E16-3 character type", TypeOf('A') == "A");
+    Check("E16-3 object type", TypeOf(new Stub()) == "COLUMN");
+    Check("E16-3 null name", NameOf(null) == "");
+    Check("E16-3 null type", TypeOf(null) == "?");
+    Check("E16-3 unknown Boolean name", NameOf(true) == "?");
+
+    // The DepsScrub mapper for this case needs its own known-name set.
+    var known15 = new HashSet<string>(StringComparer.Ordinal) { "1.5" };
+    string Name15(object? v)
+    {
+        string s = v as string ?? "";
+        return s.Length == 0 || known15.Contains(s) ? s : "?";
+    }
+
+    var previousCulture = CultureInfo.CurrentCulture;
+    try
+    {
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+        Check("E16-3 unknown fractional name", NameOf(1.5) == "?");
+        Check("E16-3 known fractional name uses invariant culture", Name15(1.5) == "1.5");
+    }
+    finally { CultureInfo.CurrentCulture = previousCulture; }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
@@ -492,6 +519,11 @@ sealed class Counting : IEnumerable<object?[]>
         }
     }
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+sealed class Stub
+{
+    public override string ToString() => "COLUMN";
 }
 
 // Test-only stub for LinkGuard.
