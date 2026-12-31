@@ -3832,7 +3832,8 @@ class T303T5416Tests(unittest.TestCase):
         self.assertEqual(status[0], 0)
         self.assertLess(elapsed, 1.0, "T54-16: kill_instance must poll, not sleep a fixed 3s")
         for malformed in ("[{}]", '[{"ProcessId": null}]', '[{"ProcessId": "4242"}]',
-                          '[{"ProcessId": true}]'):
+                          '[{"ProcessId": true}]', '[{"ProcessId": 0}]',
+                          '[{"ProcessId": -1}]'):
             responses = iter([(0, listing, ""), (0, "", ""), (0, malformed, "")])
             clock = {"t": 0.0, "slept": 0.0}
             fake_time = SimpleNamespace(
