@@ -873,8 +873,8 @@ class CanaryScanCleanupProbeTests(unittest.TestCase):
 class T303T4212Tests(unittest.TestCase):
     def test_prepared_canary_matchers(self):
         import test_parity as tp
-        strings = ["AlphaCanary", "BetaCanary_NOCOL_1", "GammaCanary"]
-        numbers = ["123456", "78.9"]
+        strings = ["AlphaMarker", "BetaMarker_NOCOL_1", "GammaMarker"]
+        numbers = ["654321", "78.9"]
         exempt = {s for s in strings if "_NOCOL_" in s}
         prepared = tp.prepare_canary_matchers(strings, numbers, exempt)
         class CountingStr(str):
@@ -882,9 +882,9 @@ class T303T4212Tests(unittest.TestCase):
             def lower(self):
                 CountingStr.lowers += 1
                 return super().lower()
-        blob = CountingStr("xx ALPHACANARY yy 1234567 z 123456 w BetaCanary_NOCOL_1")
+        blob = CountingStr("xx ALPHAMARKER yy 6543217 z 654321 w BetaMarker_NOCOL_1")
         leaks = tp.canary_leaks(blob, prepared)
-        self.assertEqual(sorted(leaks), ["123456", "AlphaCanary"])
+        self.assertEqual(sorted(leaks), ["654321", "AlphaMarker"])
         self.assertEqual(CountingStr.lowers, 1, "T42-12: one lower() per blob, matchers prepared once")
         self.assertEqual(tp.canary_leaks("clean text 78.90", prepared), [])
 
