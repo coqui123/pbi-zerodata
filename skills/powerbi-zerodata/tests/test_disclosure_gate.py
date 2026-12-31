@@ -3883,6 +3883,26 @@ class T303AModeling3Tests(unittest.TestCase):
         self.assertEqual(len(calls), 1,
                          "A-modeling-3: function_list must lex each DAX region once, not per function")
 
+class T303ATokens5Tests(unittest.TestCase):
+    def test_free_text_window_capped_by_index_max_words(self):
+        c = Classifier.__new__(Classifier)
+        c.key = b"synthetic-key"; c.mode = "index"
+        c.model_words = set(); c.model_names = set(); c.word_hmac_to_col = {}
+        c.col_kind = {"T[Title]": "title"}
+        c.hmac_to_col = {dpapi.hmac_hex(c.key, "Alpha Beta Gamma"): "T[Title]"}
+        c.max_index_words = 3
+        calls = []
+        real = c.hmac_column
+        def counting(value):
+            calls.append(value); return real(value)
+        c.hmac_column = counting
+        text = " ".join(f"word{i}" for i in range(100))
+        self.assertEqual(c.free_text(text), [])
+        self.assertLessEqual(len(calls), 300,
+                             f"A-tokens-5: window must cap at index max_words, got {len(calls)} calls")
+        spans = c.free_text("see Alpha Beta Gamma now")
+        self.assertEqual([(s, e) for s, e, _ in spans], [(4, 20)])
+
 if __name__ == "__main__":
     unittest.main()
 
