@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using PbzEngine;
 
@@ -20,21 +21,11 @@ string[] Row(string obj, string refObj) =>
 
 object?[] Raw(string[] cells) => Array.ConvertAll(cells, c => (object?)c);
 
-// Test mapper mirroring Deps.Run's scrubbing: a name passes only when it is
-// in the known set (or empty), else "?"; a type must match ^[A-Z_]{1,40}$,
-// else "?".
+// Use the production dependency scrubbers with synthetic names.
 var known = new HashSet<string>(StringComparer.Ordinal) { "Sales", "Amount", "Total", "Other", "Extra" };
-string NameOf(object? v)
-{
-    string s = v as string ?? "";
-    return s.Length == 0 || known.Contains(s) ? s : "?";
-}
-string TypeOf(object? v)
-{
-    string s = v as string ?? "";
-    return System.Text.RegularExpressions.Regex.IsMatch(s, "\\A[A-Z_]{1,40}\\z") ? s : "?";
-}
-string Identity(object? v) => v as string ?? "";
+string NameOf(object? v) => DepsScrub.Name(v, known);
+string TypeOf(object? v) => DepsScrub.Type(v);
+string Identity(object? v) => v is string s ? s : "";
 
 bool EdgesEqual(JsonArray edges, params string[][] expected)
 {
@@ -455,6 +446,47 @@ var E = Row("Other", "Extra");
     }
 }
 
+// PKG-T2-45 split 2 (E16-1): distinct tuples survive embedded separators.
+{
+    var r1 = new[] { "MEASURE", "A\u0001B", "C", "COLUMN", "Sales", "Amount" };
+    var r2 = new[] { "MEASURE", "A", "B\u0001C", "COLUMN", "Sales", "Amount" };
+    var (edges, truncated) = DepsCollect.Collect(Rows(r1, r2), 2, Identity, Identity);
+    Check("E16-1 embedded separators", !truncated && EdgesEqual(edges, r1, r2));
+
+    var (duplicates, duplicateTruncated) = DepsCollect.Collect(Rows(r1, (string[])r1.Clone()), 2, Identity, Identity);
+    Check("E16-1 exact duplicate", !duplicateTruncated && EdgesEqual(duplicates, r1));
+
+    var lowerCase = Row("total", "Amount");
+    var (caseEdges, caseTruncated) = DepsCollect.Collect(Rows(A, lowerCase), 2, Identity, Identity);
+    Check("E16-1 case-sensitive identity", !caseTruncated && EdgesEqual(caseEdges, A, lowerCase));
+
+    var (capped, capTruncated) = DepsCollect.Collect(Rows(A, A, B), 2, Identity, Identity);
+    Check("E16-1 duplicates count toward the cap", capTruncated && EdgesEqual(capped, A));
+}
+
+// PKG-T2-45 split 2 (E16-3): the mirror mappers will call DepsScrub.
+{
+    Check("E16-3 unknown integer name", NameOf(123) == "?");
+    Check("E16-3 character type", TypeOf('A') == "A");
+    Check("E16-3 object type", TypeOf(new Stub()) == "COLUMN");
+    Check("E16-3 null name", NameOf(null) == "");
+    Check("E16-3 null type", TypeOf(null) == "?");
+    Check("E16-3 unknown Boolean name", NameOf(true) == "?");
+
+    // The DepsScrub mapper for this case needs its own known-name set.
+    var known15 = new HashSet<string>(StringComparer.Ordinal) { "1.5" };
+    string Name15(object? v) => DepsScrub.Name(v, known15);
+
+    var previousCulture = CultureInfo.CurrentCulture;
+    try
+    {
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+        Check("E16-3 unknown fractional name", NameOf(1.5) == "?");
+        Check("E16-3 known fractional name uses invariant culture", Name15(1.5) == "1.5");
+    }
+    finally { CultureInfo.CurrentCulture = previousCulture; }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
@@ -473,6 +505,11 @@ sealed class Counting : IEnumerable<object?[]>
         }
     }
     System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+}
+
+sealed class Stub
+{
+    public override string ToString() => "COLUMN";
 }
 
 // Test-only stub for LinkGuard.
