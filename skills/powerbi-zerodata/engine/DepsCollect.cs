@@ -1,6 +1,27 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace PbzEngine;
+
+public static class DepsScrub
+{
+    static readonly Regex TypeRe = new(@"\A[A-Z_]{1,40}\z", RegexOptions.CultureInvariant);
+
+    public static string Name(object? v, IReadOnlySet<string> known)
+    {
+        string s = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
+        return s.Length == 0 || known.Contains(s) ? s : "?";
+    }
+
+    public static string Type(object? v)
+    {
+        string s = v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "";
+        return TypeRe.IsMatch(s) ? s : "?";
+    }
+
+    public static Func<object?, string> NameMapper(IReadOnlySet<string> known) => v => Name(v, known);
+}
 
 /// <summary>
 /// deps enumeration: deduplicate a raw DISCOVER_CALC_DEPENDENCY row stream

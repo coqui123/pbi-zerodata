@@ -21,20 +21,10 @@ string[] Row(string obj, string refObj) =>
 
 object?[] Raw(string[] cells) => Array.ConvertAll(cells, c => (object?)c);
 
-// Test mapper mirroring Deps.Run's scrubbing: a name passes only when it is
-// in the known set (or empty), else "?"; a type must match ^[A-Z_]{1,40}$,
-// else "?".
+// Use the production dependency scrubbers with synthetic names.
 var known = new HashSet<string>(StringComparer.Ordinal) { "Sales", "Amount", "Total", "Other", "Extra" };
-string NameOf(object? v)
-{
-    string s = v as string ?? "";
-    return s.Length == 0 || known.Contains(s) ? s : "?";
-}
-string TypeOf(object? v)
-{
-    string s = v as string ?? "";
-    return System.Text.RegularExpressions.Regex.IsMatch(s, "\\A[A-Z_]{1,40}\\z") ? s : "?";
-}
+string NameOf(object? v) => DepsScrub.Name(v, known);
+string TypeOf(object? v) => DepsScrub.Type(v);
 string Identity(object? v) => v is string s ? s : "";
 
 bool EdgesEqual(JsonArray edges, params string[][] expected)
@@ -485,11 +475,7 @@ var E = Row("Other", "Extra");
 
     // The DepsScrub mapper for this case needs its own known-name set.
     var known15 = new HashSet<string>(StringComparer.Ordinal) { "1.5" };
-    string Name15(object? v)
-    {
-        string s = v as string ?? "";
-        return s.Length == 0 || known15.Contains(s) ? s : "?";
-    }
+    string Name15(object? v) => DepsScrub.Name(v, known15);
 
     var previousCulture = CultureInfo.CurrentCulture;
     try
