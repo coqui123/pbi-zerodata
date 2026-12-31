@@ -14,6 +14,7 @@ import uuid
 from .common import (PbzError, _contained, _path_inside, read_checked, remove_file, replace_bytes, sha)
 
 _active = ContextVar("mirror_edit", default=None)
+_entry_index = ContextVar("mirror_entry_index", default=None)
 
 
 def _save(directory, journal):
@@ -43,6 +44,20 @@ def _hash(data):
     return None if data is None else sha(data)
 
 
+def _lookup_entry(journal, rel):
+    bound = _entry_index.get()
+    if bound is None or bound[0] is not journal:
+        bound = (journal, {}, False)
+        _entry_index.set(bound)
+    _, index, authoritative = bound
+    if authoritative:
+        return index.get(str(rel)), index
+    entry = next((e for e in journal["entries"] if e["path"] == rel), None)
+    if entry is not None:
+        index[str(rel)] = entry
+    return entry, index
+
+
 def enlist(path, before, after):
     """Record first-touch before-image and next expected version before the writer applies it."""
     active = _active.get()
@@ -57,12 +72,13 @@ def enlist(path, before, after):
     if not any(_path_inside(path, root)
                for root in (project.mirror_model, project.mirror_report)):
         raise PbzError("RECOVERY_REQUIRED", rel)
-    entry = next((e for e in journal["entries"] if e["path"] == rel), None)
+    entry, index = _lookup_entry(journal, rel)
     if entry is None:
         entry = {"scope": "mirror", "path": rel, "before": _hash(before),
                  "data": None if before is None else base64.b64encode(before).decode("ascii"),
                  "after": _hash(before), "applied": _hash(before)}
         journal["entries"].append(entry)
+        index[str(rel)] = entry
     if entry["after"] != _hash(before):
         raise PbzError("RECOVERY_REQUIRED", rel)
     entry["after"] = _hash(after)
@@ -79,7 +95,9 @@ def mark_intended(path, after):
         rel = os.path.relpath(os.path.abspath(path), ws.mirror).replace("\\", "/")
     except ValueError:
         raise PbzError("RECOVERY_REQUIRED", os.path.basename(path)) from None
-    entry = next(e for e in journal["entries"] if e["path"] == rel)
+    entry, _ = _lookup_entry(journal, rel)
+    if entry is None:
+        raise StopIteration
     entry["after"] = _hash(after)
     _save(directory, journal)
 
@@ -94,7 +112,9 @@ def mark_applied(path, after):
         rel = os.path.relpath(os.path.abspath(path), ws.mirror).replace("\\", "/")
     except ValueError:
         raise PbzError("RECOVERY_REQUIRED", os.path.basename(path)) from None
-    entry = next(e for e in journal["entries"] if e["path"] == rel)
+    entry, _ = _lookup_entry(journal, rel)
+    if entry is None:
+        raise StopIteration
     entry["applied"] = _hash(after)
     _save(directory, journal)
 
@@ -693,7 +713,7 @@ def transaction(root, fn, *, ws=None, project=None):
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         raise PbzError("COMMIT_BUSY", "project commit lock is held") from None
-    token = None
+    token = index_token = None
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(str(os.getpid()))
@@ -704,6 +724,7 @@ def transaction(root, fn, *, ws=None, project=None):
         journal = {"version": 1, "kind": "mirror_edit", "state": "APPLYING", "entries": []}
         _save(directory, journal)
         token = _active.set((ws, project, directory, journal))
+        index_token = _entry_index.set((journal, {}, True))
         committed = False
         try:
             result = fn()
@@ -735,6 +756,8 @@ def transaction(root, fn, *, ws=None, project=None):
             shutil.rmtree(directory, ignore_errors=True)
             raise
     finally:
+        if index_token is not None:
+            _entry_index.reset(index_token)
         if token is not None:
             _active.reset(token)
         remove_file(lock, root=ws.private)

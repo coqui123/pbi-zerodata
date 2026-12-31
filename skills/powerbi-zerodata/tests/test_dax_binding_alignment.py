@@ -44,6 +44,24 @@ class BindingTests(unittest.TestCase):
         self.model = tmdl.load_model("", texts=texts())
         self.res = deps.Resolver(self.model)
 
+    def test_sumx_bare_columns_share_row_table_list(self):
+        bare_full = deps._bare_full
+        retained = []
+
+        def record(name, home, res, row_home, row_tables, extension):
+            retained.append(row_tables)
+            return bare_full(name, home, res, row_home, row_tables, extension)
+
+        expr = "SUMX(Sales, [Qty] + [Price] + [Qty])"
+        with patch.object(deps, "_bare_full", side_effect=record):
+            bound = deps.dax_bindings(expr, "Sales", self.res)
+        qty = deps.Ref("column", "Sales", "Qty")
+        price = deps.Ref("column", "Sales", "Price")
+        self.assertEqual([b.ref for b in bound.bindings if b.ref.kind == "column"], [qty, price, qty])
+        self.assertEqual({ref for ref in bound.refs if ref.kind == "column"}, {qty, price})
+        self.assertGreaterEqual(len(retained), 3)
+        self.assertEqual(len({id(row_tables) for row_tables in retained}), 1)
+
     def assert_applied(self, expr, edits, expected_edits, expected_expr):
         # T13-1: pin exact occurrence spans and replacement strings
         # (order-independent) and the complete resulting expression,

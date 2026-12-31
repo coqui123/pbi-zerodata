@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -384,6 +385,17 @@ def _write(path: str, text: str) -> None:
 
 
 class SimilarScopeTests(unittest.TestCase):
+
+    def test_run_collects_refs_and_measures_at_most_once_per_measure(self):
+        refs, measures = similar.Canon.refs, similar.Canon.measures
+        with (patch.object(similar.Canon, "refs", autospec=True, side_effect=refs) as refs_calls,
+              patch.object(similar.Canon, "measures", autospec=True, side_effect=measures) as measures_calls):
+            result = similar.run(self.ws, self.project, threshold=0, max_pairs=10000)
+        with self.subTest(method="refs"):
+            self.assertLessEqual(refs_calls.call_count, result["measures"])
+        with self.subTest(method="measures"):
+            self.assertLessEqual(measures_calls.call_count, result["measures"])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
