@@ -1284,9 +1284,11 @@ var error = new Exception("syntax error near SECRETEXPR end");
 string[] queryOnly = { "EVALUATE ROW(\"Result\", SECRETEXPR)" };
 string[] echoes = { queryOnly[0], expr };
 Check(Errors.Classify(error, echoes) == ErrorClass.SYNTAX, "E12-7 measured: expression echo preserves SYNTAX");
-var dupError = new Exception("failure duplicate value SECRETEXPR end");
-Check(Errors.Classify(dupError, echoes) != ErrorClass.DUPLICATE_KEY
-    && Errors.Classify(dupError, queryOnly) == ErrorClass.DUPLICATE_KEY,
+var dupError = new Exception("failure duplicate value end");
+string[] dupQueryOnly = { "EVALUATE ROW(\"Result\", duplicate value)" };
+string[] dupEchoes = { dupQueryOnly[0], "duplicate value" };
+Check(Errors.Classify(dupError, dupEchoes) == ErrorClass.OTHER
+    && Errors.Classify(dupError, dupQueryOnly) == ErrorClass.DUPLICATE_KEY,
     "E12-7 measured: dropping expression echo misclassifies as DUPLICATE_KEY");
 var echoScrubber = new Scrubber(new[] { expr });
 Check(!echoScrubber.Scrub(error.Message, echoes).Contains(expr)
