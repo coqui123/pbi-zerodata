@@ -103,14 +103,6 @@ class SynthAtomicTests(unittest.TestCase):
                         synth.query(self.ws, self.project, 'EVALUATE ROW("x", 7)')
                     self.assertEqual(caught.exception.code, "ENGINE_UNAVAILABLE")
 
-    def test_engine_wrapper_preserves_verification_and_reason(self):
-        from pbz import engine
-        result = engine._project("synth-query", {"ok": False, "verb": "synth-query", "class": "OTHER", "reason": "SYNTH_DEFINITION_CHANGED"})
-        self.assertEqual(result["reason"], "SYNTH_DEFINITION_CHANGED")
-        result = engine._project("synth-bind", {"ok": True, "verb": "synth-bind", "verified": True, "rows": [[1]]})
-        self.assertIs(result["verified"], True)
-        self.assertNotIn("rows", result)
-
     def test_open_binds_only_the_owned_build_and_requires_verification(self):
         with patch("pbz.synth.engine_call", _ok):
             synth.build(self.ws, self.project, rows=20, seed=1)
@@ -678,6 +670,17 @@ class SynthEnvRestoreWitnessTests(unittest.TestCase):
             os.environ.pop("PBZ_SYNTH_ROOT", None)
             self._exercise()
             self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
+
+
+
+class EngineProjectionTests(unittest.TestCase):
+    def test_engine_wrapper_preserves_verification_and_reason(self):
+        from pbz import engine
+        result = engine._project("synth-query", {"ok": False, "verb": "synth-query", "class": "OTHER", "reason": "SYNTH_DEFINITION_CHANGED"})
+        self.assertEqual(result["reason"], "SYNTH_DEFINITION_CHANGED")
+        result = engine._project("synth-bind", {"ok": True, "verb": "synth-bind", "verified": True, "rows": [[1]]})
+        self.assertIs(result["verified"], True)
+        self.assertNotIn("rows", result)
 
 
 
