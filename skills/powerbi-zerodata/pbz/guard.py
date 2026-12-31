@@ -780,9 +780,13 @@ def dir_has_denied(d: str, name_filter: re.Pattern | None = None, cap_is_deny: b
             return True
         for cur, dirs, files in os.walk(d, onerror=_unreadable):
             ncur = norm(cur)
+            # Count directories as encountered, including mirror directories in their own budget.
             for name in dirs:
                 path = ncur + "/" + name
                 if MIRROR_DIR not in path.lower().split("/"):
+                    main_count += 1
+                    if main_count > MAX_WALK_ENTRIES:
+                        return cap_is_deny
                     continue
                 mirror_count += 1
                 if mirror_count > MAX_WALK_ENTRIES:
