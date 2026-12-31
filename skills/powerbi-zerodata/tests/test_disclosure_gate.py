@@ -3860,6 +3860,29 @@ class T303AGuard10Tests(unittest.TestCase):
             with patch.object(guard, "MAX_WALK_ENTRIES", 10000):
                 self.assertFalse(guard.dir_has_denied(td))
 
+class T303AModeling3Tests(unittest.TestCase):
+    def test_function_list_lexes_each_region_once(self):
+        from pbz import modeling
+        text = "(x) => F1(1) + f2(2) + F1(3)"
+        region = SimpleNamespace(kind="dax", prop="expression", start=0, end=len(text))
+        class Doc:
+            def __init__(self): self.text = text; self.regions = [region]
+            def regions_for(self, node): return [region]
+        doc = Doc()
+        model = SimpleNamespace(
+            docs={"f.tmdl": doc},
+            functions={"F1": SimpleNamespace(file="f.tmdl"), "F2": SimpleNamespace(file="f.tmdl")})
+        calls = []
+        real_lex = modeling.lexers.lex_dax
+        def counting_lex(*a, **k):
+            calls.append(1); return real_lex(*a, **k)
+        with patch.object(modeling, "_model", lambda project: ("mdef", model)), \
+             patch.object(modeling.lexers, "lex_dax", counting_lex):
+            out = modeling.function_list(None, None)
+        self.assertEqual({r["function"]: r["calls"] for r in out["functions"]}, {"F1": 2, "F2": 1})
+        self.assertEqual(len(calls), 1,
+                         "A-modeling-3: function_list must lex each DAX region once, not per function")
+
 if __name__ == "__main__":
     unittest.main()
 
