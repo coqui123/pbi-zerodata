@@ -1712,7 +1712,7 @@ def _admin_log_lines(path, value) -> list[str]:
     try:
         if value is not None and type(value) not in (str, int):
             raise ValueError()
-        n = 20 if value in (None, "") else int(value)
+        n = 20 if value is None else int(value)
         if n <= 0:
             raise ValueError()
     except ValueError:
