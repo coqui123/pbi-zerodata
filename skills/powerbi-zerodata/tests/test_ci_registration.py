@@ -28138,7 +28138,7 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
         # W02-4: every step in all three jobs is named, so the hosted log
         # identifies each phase without reading the workflow.
         jobs = self._shadow_jobs()
-        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate'})
+        self.assertEqual(set(jobs), {'reference', 'shard', 'aggregate', 'build-engine'})
         unnamed = [(job, index, step) for job, steps in jobs.items()
                    for index, step in enumerate(steps)
                    if not step.get('name', '').strip()]
