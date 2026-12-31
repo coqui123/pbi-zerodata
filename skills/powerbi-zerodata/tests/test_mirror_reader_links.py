@@ -2878,6 +2878,12 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertNotIn("INERT_ERROR_PAYLOAD", str(caught.exception))
         self.assertNotIn("INERT_ERROR_PAYLOAD", caught.exception.detail)
 
+
+
+
+class DirectoryModelLoadTests(unittest.TestCase):
+    """T26-14: source-parsing check, no workspace fixture."""
+
     def test_directory_model_loads_are_rooted_or_explicitly_allowed(self):
         # Real-side reads intentionally operate outside the sanitized mirror. Counts are pinned per function, so a
         # second unrooted load in an allowed function, or one anywhere else, fails the check.
@@ -2907,7 +2913,6 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
             found_counts.update((name, fn) for fn in _unrooted_load_calls(text))
         mismatches = _recorded_count_mismatches(found_counts, allowed_counts)
         self.assertEqual(mismatches, {}, mismatches)
-
 
 
 class DirectoryModelLoadFixtureProbeTests(unittest.TestCase):
