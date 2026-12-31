@@ -217,8 +217,11 @@ public static class TmdlValidate
     {
         if (LinkGuard.IsLink(path)) return;
         var attributes = File.GetAttributes(path);
-        AttributeWriteForTests?.Invoke(path);
-        File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+        if (attributes.HasFlag(FileAttributes.ReadOnly))
+        {
+            AttributeWriteForTests?.Invoke(path);
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+        }
         if (attributes.HasFlag(FileAttributes.Directory))
             foreach (var entry in Directory.EnumerateFileSystemEntries(path)) ClearReadOnly(entry);
     }
