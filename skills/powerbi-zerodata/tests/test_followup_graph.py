@@ -816,6 +816,55 @@ class PerfIncompleteActionTests(unittest.TestCase):
         self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
         self.assertEqual(rc, 3)
 
+    def test_baseline_hashing_reads_in_bounded_chunks(self):
+        # A-perf-3: hashing the expected baseline must not load it whole.
+        import builtins
+        import hashlib
+
+        payload = b"x" * (192 * 1024 + 13)
+        os.makedirs(self.perf_dir)
+        with open(self.expected_path, "wb") as handle:
+            handle.write(payload)
+        sizes = []
+        real_open = builtins.open
+
+        class Recording:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return self._handle.read(size)
+
+            def fileno(self):
+                return self._handle.fileno()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._handle.__exit__(*exc)
+
+        def recording_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if os.path.abspath(str(path)) == os.path.abspath(self.expected_path) and "b" in mode:
+                return Recording(handle)
+            return handle
+
+        def during():
+            with tempfile.NamedTemporaryFile(dir=self.perf_dir, delete=False) as handle:
+                handle.write(payload[:-1] + b"y")
+            os.replace(handle.name, self.expected_path)
+
+        with patch("builtins.open", recording_open):
+            out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save", during=during)
+        self.assertEqual(out, {**self.CLOSED_FULL, "baseline": "SAVED"})
+        self.assertEqual(rc, 0)
+        self.assertTrue(sizes)
+        self.assertTrue(all(0 < size <= 65536 for size in sizes), sizes)
+        state = perf._baseline_file_state(self.ws, self.expected_name)
+        self.assertEqual(state[0], hashlib.sha256(payload[:-1] + b"y").hexdigest())
+
     def test_deletion_only_does_not_confirm_save(self):
         os.makedirs(self.perf_dir)
         path = self.expected_path
