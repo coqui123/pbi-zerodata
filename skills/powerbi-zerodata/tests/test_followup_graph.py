@@ -865,6 +865,59 @@ class PerfIncompleteActionTests(unittest.TestCase):
         state = perf._baseline_file_state(self.ws, self.expected_name)
         self.assertEqual(state[0], hashlib.sha256(payload[:-1] + b"y").hexdigest())
 
+    def test_post_open_failure_is_incomplete_observation(self):
+        # Final gate r1: FileNotFoundError after a successful open is an
+        # incomplete observation, not "missing"; it must not confirm.
+        import builtins
+
+        os.makedirs(self.perf_dir)
+        with open(self.expected_path, "wb") as handle:
+            handle.write(b"unchanged")
+        real_open = builtins.open
+        state = {"failed": False}
+
+        class Failing:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def read(self, size=-1):
+                raise FileNotFoundError("vanished mid-observation")
+
+            def fileno(self):
+                return self._handle.fileno()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._handle.__exit__(*exc)
+
+        def flaky_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if (not state["failed"] and "b" in mode
+                    and os.path.abspath(str(path)) == os.path.abspath(self.expected_path)):
+                state["failed"] = True
+                return Failing(handle)
+            return handle
+
+        with patch("builtins.open", flaky_open):
+            out, rc = self._call({**self.FULL, "baseline": "SAVED"}, action="save")
+        self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
+        self.assertEqual(rc, 3)
+
+    def test_lone_surrogate_claimed_save_not_confirmed(self):
+        # Final gate r1: derivation failure downgrades a claimed SAVED.
+        from pbz.outcomes import envelope
+
+        with patch("pbz.perf.desktop.require_port", return_value=1), \
+                patch("pbz.perf.checks.spend", return_value=True), \
+                patch("pbz.perf.engine_call",
+                      return_value={**self.FULL, "baseline": "SAVED", "ok": True}):
+            out = perf.run(self.ws, self.project, "EVALUATE {\ud800}",
+                           baseline="b1", action="save")
+        self.assertEqual(out, {**self.CLOSED_FULL, "status": "INCOMPLETE", "note": self.NOTCONF})
+        self.assertEqual(envelope(out)[1], 3)
+
     def test_deletion_only_does_not_confirm_save(self):
         os.makedirs(self.perf_dir)
         path = self.expected_path
