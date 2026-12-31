@@ -2379,6 +2379,17 @@ def test_engine_minor_t245(tmp: Path) -> None:
     expect("E04-3: Dispose has no sequential close and dispose",
            dispose is not None and "{ c.Close(); c.Dispose(); }" not in dispose[1])
 
+    dmv_names = {
+        name
+        for source in (S / "engine").glob("*.cs")
+        for name in re.findall(r'\bDmv\s*\(\s*"([^"]*)"', source.read_text("utf-8"))
+    }
+    expect("E04-4: engine DMV literals match the allowlist",
+           dmv_names == {
+               "DBSCHEMA_CATALOGS", "TMSCHEMA_TABLES", "TMSCHEMA_COLUMNS", "TMSCHEMA_MEASURES",
+               "TMSCHEMA_PARTITIONS", "TMSCHEMA_HIERARCHIES", "TMSCHEMA_RELATIONSHIPS", "TMSCHEMA_MODEL",
+           }, sorted(dmv_names))
+
     perf = (S / "engine" / "Perf.cs").read_text("utf-8")
     run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
                     perf, re.MULTILINE | re.DOTALL)
@@ -2400,6 +2411,8 @@ def test_engine_minor_t245(tmp: Path) -> None:
                           probe, re.MULTILINE | re.DOTALL)
     expect("E17-3: Probe.Run calls ProbeColumn",
            probe_run is not None and "ProbeColumn(" in probe_run[1])
+    expect("E17-3: Probe.Run passes row count to ProbeColumn",
+           probe_run is not None and "ctx.Strict, rows" in probe_run[1])
 
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245"
@@ -2493,34 +2506,33 @@ if (dmvQueryText == null)
 }
 else
 {
-    (string Dmv, string[] Columns, string? Expected)[] valid =
+    (string Dmv, string[] Columns)[] valid =
     {
-        ("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" },
-            "SELECT [CATALOG_NAME], [COMPATIBILITY_LEVEL] FROM $SYSTEM.DBSCHEMA_CATALOGS"),
-        ("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" },
-            "SELECT [ID], [Name], [IsHidden], [IsPrivate], [ShowAsVariationsOnly] FROM $SYSTEM.TMSCHEMA_TABLES"),
+        ("DBSCHEMA_CATALOGS", new[] { "CATALOG_NAME", "COMPATIBILITY_LEVEL" }),
+        ("TMSCHEMA_TABLES", new[] { "ID", "Name", "IsHidden", "IsPrivate", "ShowAsVariationsOnly" }),
         ("TMSCHEMA_COLUMNS", new[] { "ID", "TableID", "ExplicitName", "InferredName", "ExplicitDataType",
-            "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }, null),
-        ("TMSCHEMA_COLUMNS", new[] { "ID", "Type" }, null),
-        ("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }, null),
-        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }, null),
-        ("TMSCHEMA_PARTITIONS", new[] { "RefreshedTime" }, null),
-        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Mode" }, null),
-        ("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }, null),
-        ("TMSCHEMA_HIERARCHIES", new[] { "ID", "TableID", "Name" }, null),
-        ("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }, null),
-        ("TMSCHEMA_RELATIONSHIPS", new[] { "ID", "Name", "FromColumnID", "ToColumnID", "IsActive" }, null),
-        ("TMSCHEMA_MODEL", new[] { "DefaultMode" }, null),
-        ("TMSCHEMA_MODEL", new[] { "ModifiedTime", "StructureModifiedTime" }, null),
+            "InferredDataType", "Type", "State", "ErrorMessage", "IsHidden" }),
+        ("TMSCHEMA_COLUMNS", new[] { "ID", "Type" }),
+        ("TMSCHEMA_MEASURES", new[] { "ID", "TableID", "Name", "State", "ErrorMessage" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Name", "State", "ErrorMessage", "RefreshedTime", "Type" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "RefreshedTime" }),
+        ("TMSCHEMA_PARTITIONS", new[] { "TableID", "Mode" }),
+        ("TMSCHEMA_HIERARCHIES", new[] { "TableID", "Name", "State" }),
+        ("TMSCHEMA_HIERARCHIES", new[] { "ID", "TableID", "Name" }),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "Name", "FromColumnID", "ToColumnID", "State", "IsActive" }),
+        ("TMSCHEMA_RELATIONSHIPS", new[] { "ID", "Name", "FromColumnID", "ToColumnID", "IsActive" }),
+        ("TMSCHEMA_MODEL", new[] { "DefaultMode" }),
+        ("TMSCHEMA_MODEL", new[] { "ModifiedTime", "StructureModifiedTime" }),
     };
-    foreach (var (dmv, columns, expected) in valid)
+    foreach (var (dmv, columns) in valid)
     {
         string label = $"E04-4 accepts {dmv} ({string.Join(", ", columns)})";
+        string expected = $"SELECT {string.Join(", ", columns.Select(column => $"[{column}]"))} FROM $SYSTEM.{dmv}";
         try
         {
             var query = dmvQueryText.Invoke(null, new object[] { dmv, columns }) as string;
             T(!string.IsNullOrEmpty(query), label);
-            if (expected != null) T(query == expected, $"E04-4 exact query text for {dmv}");
+            T(query == expected, $"{label}: exact query text");
         }
         catch (TargetInvocationException ex)
         {
@@ -2570,6 +2582,7 @@ else
         ("a\nb", "c", true, "rejects LF in project"),
         ("a", "b\nc", true, "rejects LF in baseline"),
         ("a\r", "b", true, "rejects CR in project"),
+        ("a", "b\rc", true, "rejects CR in baseline"),
         (null, "b", true, "rejects null project"),
         ("a", " ", true, "rejects whitespace baseline"),
         ("a", "b", false, "accepts valid identity"),
@@ -2679,7 +2692,6 @@ if (probeColumn != null)
         new ColStats { Blanks = 2, Distinct = 12, Negatives = true, Future = false },
         new ColStats { Blanks = 0, Distinct = 3, Negatives = false, Future = true },
     };
-    var blankBuckets = new[] { "none", "<1%", "1-10%", "10-50%", ">50%" };
     foreach (var stats in statsCases)
     foreach (bool strict in new[] { true, false })
     foreach (var (numeric, date, binary) in new[]
@@ -2710,13 +2722,7 @@ if (probeColumn != null)
                 if (date) expected["has_future_dates"] = stats.Future;
                 if (!strict)
                 {
-                    // The seam has no row count, so a positive blank share cannot be pinned exactly.
-                    string? blankBucket = null;
-                    if (result?["blank_bucket"] is JsonValue value)
-                        value.TryGetValue<string>(out blankBucket);
-                    T(stats.Blanks == 0 ? blankBucket == Buckets.Share(0, 1) :
-                        blankBucket != null && blankBuckets.Contains(blankBucket), $"{label}: blank bucket");
-                    expected["blank_bucket"] = blankBucket;
+                    expected["blank_bucket"] = Buckets.Share(stats.Blanks, stats.Blanks);
                     expected["card_bucket"] = Buckets.Count(stats.Distinct);
                 }
             }
