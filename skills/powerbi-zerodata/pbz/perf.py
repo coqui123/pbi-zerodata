@@ -126,14 +126,17 @@ def run(ws, project, query: str, runs: int = 1, baseline: str | None = None, act
         raise PbzError("BAD_REQUEST", "baseline must be a string")
     if action is not None and not (baseline and baseline.strip()):
         raise PbzError("BAD_REQUEST", "baseline name is required")
+    pbip = getattr(project, "pbip", None)
+    if not isinstance(pbip, str) or not pbip:
+        raise PbzError("BAD_REQUEST", "project pbip path is required")
+    identity = hashlib.sha256(os.path.normcase(os.path.abspath(pbip)).encode("utf-8")).hexdigest()
     port = desktop.require_port(project)
     if not checks.spend(ws, "probes"):
         return {"verb": "perf", "status": "BUDGET", "note": "daily probe budget reached; the user can reset it"}
     before = _baseline_store_state(ws) if action == "save" else None
     res = engine_call("perf", {"private_dir": ws.private, "port": port, "dax": query, "runs": runs,
                                "baseline": baseline, "action": action,
-                               "project_identity": hashlib.sha256(os.path.normcase(os.path.abspath(os.path.join(
-                                   ws.root, getattr(project, "name", "") + ".pbip"))).encode("utf-8")).hexdigest()}, timeout=600)
+                               "project_identity": identity}, timeout=600)
     if not isinstance(res, dict) or res.get("ok") is not True:
         klass = res.get("class") if isinstance(res, dict) else None
         if not isinstance(klass, str) or klass not in {

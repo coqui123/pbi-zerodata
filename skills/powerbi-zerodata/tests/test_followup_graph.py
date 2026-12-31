@@ -400,11 +400,13 @@ class PerfDisclosureTests(unittest.TestCase):
             self.assertNotIn("fingerprint", str(out))
 
     def test_run_uses_workspace_policy(self):
+        from pbz import common
+
         self._strict()
         with patch("pbz.perf.engine_call", return_value=_perf_body(verdict="SLOWER", baseline="SAVED")), \
                 patch("pbz.perf.desktop.require_port", return_value=1), \
                 patch("pbz.perf.checks.spend", return_value=True):
-            out = perf.run(self.ws, object(), "EVALUATE {1}")
+            out = perf.run(self.ws, common.Project(self.ws, "One"), "EVALUATE {1}")
         self.assertEqual(out["verdict"], "SLOWER")
         self.assertEqual(out["baseline"], "SAVED")
         self.assertNotIn("duration_band", out)
