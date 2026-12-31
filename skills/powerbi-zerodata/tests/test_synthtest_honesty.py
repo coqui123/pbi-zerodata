@@ -200,11 +200,6 @@ class SynthtestHonestyTests(unittest.TestCase):
         self.assertNotIn("drift", fresh)
         self.assertEqual(self.calls["query"], 1)
 
-    def test_identical_errors_are_not_same(self):
-        compared = synthtest.compare({"error": "SYNTAX"}, {"error": "SYNTAX"})
-        self.assertNotEqual(compared["result"], "SAME")
-        self.assertTrue(str(compared["result"]).startswith("ERROR"))
-
     def _grouped_stub(self, truncated, grouped, total):
         """Synth-query stub: grouped (SUMMARIZECOLUMNS) answers carry `truncated`; ROW totals never do."""
         def stub(ws, project, dax, max_rows=500):
@@ -329,10 +324,18 @@ class SynthtestHonestyTests(unittest.TestCase):
                         self.assertNotIn(needle, surface)
 
 
+class SynthtestCompareTests(unittest.TestCase):
+    def test_identical_errors_are_not_same(self):
+        compared = synthtest.compare({"error": "SYNTAX"}, {"error": "SYNTAX"})
+        self.assertNotEqual(compared["result"], "SAME")
+        self.assertTrue(str(compared["result"]).startswith("ERROR"))
+
+
+
 class SynthRootRestoreProbeTests(unittest.TestCase):
     def _run_honesty_case(self):
         # DPAPI can fail in setUp on Linux. Observe the env after unittest cleanups either way.
-        case = SynthtestHonestyTests("test_identical_errors_are_not_same")
+        case = SynthtestHonestyTests("test_list_reports_array_document_as_unreadable")
         case.run(unittest.TestResult())
 
     def test_restores_existing_synth_root(self):
