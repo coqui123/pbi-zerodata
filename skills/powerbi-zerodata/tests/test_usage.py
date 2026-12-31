@@ -339,6 +339,36 @@ class ConcurrencyAtomicityTests(unittest.TestCase):
             with self.subTest(blocks=blocks, alive=alive):
                 self.assertEqual(usage._tables_on_alive_subtree(blocks, alive), expected)
 
+    def test_prop_edit_does_not_slice_table_lines(self):
+        class CountingList(list):
+            def __init__(self, lines):
+                super().__init__(lines)
+                self.slices = []
+
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    self.slices.append((index.start, index.stop))
+                return super().__getitem__(index)
+
+        doc = tmdl.parse("Sales.tmdl", "table Sales\n\tdisplayFolder: Old\n" + "\t// filler\n" * 5000)
+        node = doc.nodes[0]
+        doc.lines = CountingList(doc.lines)
+
+        self.assertEqual(tmdl.prop_edit(doc, node, "displayFolder", "New"), [(28, 31, "New")])
+        self.assertEqual(doc.lines.slices, [])
+
+    def test_prop_edit_parity(self):
+        cases = (
+            ("table Sales\n", "displayFolder", "New", [(12, 12, "\tdisplayFolder: New\n")]),
+            ("table Sales\n\tisHidden\n", "isHidden", None, []),
+            ("table Sales\n\tdisplayFolder: Old\n", "displayFolder", "Old", []),
+        )
+        for text, prop, value, expected in cases:
+            with self.subTest(text=text, prop=prop, value=value):
+                doc = tmdl.parse("Sales.tmdl", text)
+                self.assertEqual(tmdl.prop_edit(doc, doc.nodes[0], prop, value), expected)
+
+
 if __name__ == '__main__':
     unittest.main()
 
