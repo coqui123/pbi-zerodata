@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from dataclasses import dataclass, field
 
 from . import deps, pbir, tmdl
@@ -365,17 +366,23 @@ def _tables_on_alive_subtree(blocks, alive_tables):
             terminals.add(("c", vertex))
     if not terminals:
         return set()
-    while True:
-        leaves = [node for node, neis in tree.items() if node not in terminals and len(neis) <= 1]
-        if not leaves:
-            break
-        for node in leaves:
-            for other in tree[node]:
-                tree[other].discard(node)
-            del tree[node]
+    degree = {node: len(neis) for node, neis in tree.items()}
+    queue = deque(node for node in tree if node not in terminals and degree[node] <= 1)
+    removed = set()
+    while queue:
+        node = queue.popleft()
+        if node in removed or node in terminals or degree[node] > 1:
+            continue
+        removed.add(node)
+        for other in tree[node]:
+            if other in removed:
+                continue
+            degree[other] -= 1
+            if other not in terminals and degree[other] <= 1:
+                queue.append(other)
     retained = set()
     for node in tree:
-        if node[0] != "b":
+        if node[0] != "b" or node in removed:
             continue
         for vertex in blocks[node[1]]:
             if vertex not in alive_tables:
