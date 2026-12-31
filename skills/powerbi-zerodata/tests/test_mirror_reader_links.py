@@ -1181,7 +1181,7 @@ READER_EXEMPTIONS = {
     ('checks.py', '_snapshot_open_lock', 'os.open', 'path'): (3, 'private snapshot lock/guard fd, flock only'),
     ('checks.py', '_snapshot_sync_dir', 'os.open', 'directory'): (1, 'private snapshot directory fd for fsync'),
     ('classify.py', 'common_english', 'open', 'path'): (1, 'local Hunspell dictionary file'),
-    ('cli.py', 'admin', 'open', 'path'): (1, 'private engine log under ws.private, link refused first'),
+    ('cli.py', '_admin_log_lines', 'open', 'path'): (1, 'private engine log under ws.private, link refused first'),
     ('cli.py', 'cmd_status', 'open', 'settings'): (1, 'fixed home Claude settings file'),
     ('common.py', '_append_existing', 'os.open', 'path'): (1, 'checked append primitive, single-link verified'),
     ('common.py', 'append_checked', 'os.open', 'path'): (2, 'checked append primitive, preflight and containment verified'),
