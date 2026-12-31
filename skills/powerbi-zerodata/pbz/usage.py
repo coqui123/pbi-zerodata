@@ -164,6 +164,7 @@ class Graph:
         locked = self.closure(self.locks) - used - ext
         # structural needs that depend on what survives: kept relationships keep their key columns,
         # a kept marked date table keeps its key column
+        topology = _filter_topology(self)
         changed = True
         while changed:
             changed = False
@@ -181,7 +182,7 @@ class Graph:
                     self._derive_lock(k, "date table key")
                     locked |= self.closure([k]) - used - ext
                     changed = True
-            if _retain_filter_paths(self, alive, locked, used, ext):
+            if _retain_filter_paths(self, alive, locked, used, ext, topology):
                 changed = True
         for k, o in self.objects.items():
             if k in used:
@@ -390,7 +391,7 @@ def _tables_on_alive_subtree(blocks, alive_tables):
     return retained
 
 
-def _definite_filter_tables(directed, alive_tables):
+def _definite_filter_tables(adj, alive_tables):
     """Tables that sit strictly inside a simple directed path between two alive tables.
 
     One budget for the whole search, read from `_PATH_REASON_BUDGET` now. An extension is one
@@ -398,7 +399,6 @@ def _definite_filter_tables(directed, alive_tables):
     and does not end the path. The search stops once the budget cannot pay for the next extension.
     """
     budget = _PATH_REASON_BUDGET
-    adj = {node: sorted(neis) for node, neis in directed.items()}
     definite = set()
     alive = set(alive_tables)
     if budget <= 0:
@@ -455,7 +455,13 @@ def _components(undirected):
         yield comp
 
 
-def _retain_filter_paths(graph, alive, locked, used, ext):
+def _filter_topology(graph):
+    undirected, directed = _active_relationship_graphs(graph)
+    adj = {node: sorted(neighbors) for node, neighbors in directed.items()}
+    return undirected, directed, adj, list(_components(undirected)), {}
+
+
+def _retain_filter_paths(graph, alive, locked, used, ext, topology=None):
     """Lock non-alive tables on the active-filter block-cut between alive tables.
 
     `alive` is the fixpoint snapshot from the start of this iteration. A table already in it is
@@ -463,19 +469,23 @@ def _retain_filter_paths(graph, alive, locked, used, ext):
     """
     snapshot = set(alive)
     alive_tables = {k for k in snapshot if k in graph.objects and graph.objects[k].kind == "table"}
-    undirected, directed = _active_relationship_graphs(graph)
+    if topology is None:
+        topology = _filter_topology(graph)
+    undirected, _, adj, components, blocks = topology
     retained = set()
-    for comp in _components(undirected):
+    for index, comp in enumerate(components):
         alive_here = alive_tables.intersection(comp)
         if len(alive_here) < 2:
             continue
-        sub = {node: sorted(undirected[node]) for node in comp}
-        retained |= _tables_on_alive_subtree(_biconnected_blocks(sub), alive_here)
+        if index not in blocks:
+            sub = {node: sorted(undirected[node]) for node in comp}
+            blocks[index] = _biconnected_blocks(sub)
+        retained |= _tables_on_alive_subtree(blocks[index], alive_here)
     retained = {table for table in retained if table not in snapshot and table in graph.objects
                 and graph.objects[table].kind == "table"}
     if not retained:
         return False
-    definite = _definite_filter_tables(directed, alive_tables)
+    definite = _definite_filter_tables(adj, alive_tables)
     added = False
     for table in sorted(retained):
         reason = _FILTER_PATH_DEFINITE if table in definite else _FILTER_PATH_MANUAL
