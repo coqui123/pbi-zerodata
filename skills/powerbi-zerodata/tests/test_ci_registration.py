@@ -18892,6 +18892,42 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertFalse(any(problem.startswith('None:')
                              for problem in problems), problems)
 
+    def test_shard_boundary_steps_run_once(self):
+        root = Path(__file__).resolve().parents[3]
+        text = (root / '.github/workflows/tests.yml').read_text()
+
+        self.assertEqual(text.count('        shard: [0, 1]'), 1)
+        self.assertEqual(text.count(
+            '      - name: Deps boundary tests\n'
+            '        if: ${{ !cancelled() && matrix.shard == 0 }}\n'
+            '        timeout-minutes: 10\n'
+            '        run: dotnet run --project engine/boundary-tests -c Release'
+        ), 1)
+        self.assertEqual(text.count(
+            '      - name: Tmdl boundary tests\n'
+            '        if: ${{ !cancelled() && matrix.shard == 0 }}\n'
+            '        run: dotnet run --project engine/boundary-tests/tmdl -c Release'
+        ), 1)
+        self.assertEqual(text.count(
+            '      - name: Deps boundary tests\n'
+            '        if: ${{ !cancelled() }}\n'
+            '        timeout-minutes: 10\n'
+            '        run: dotnet run --project engine/boundary-tests -c Release'
+        ), 1)
+        self.assertIn("  tmdl-boundary:\n    if: vars.PBZ_OFFLINE_MODE != 'sharded'", text)
+        self.assertEqual(text.count(
+            '        run: dotnet run --project engine/boundary-tests/tmdl -c Release'
+        ), 2)
+        self.assertEqual(text.count('    needs: [serial, rollout-gate, shard, tmdl-boundary]'), 1)
+        self.assertEqual(text.count(
+            "            if ('${{ needs.rollout-gate.result }}' -ne 'success' -or "
+            "'${{ needs.shard.result }}' -ne 'success') { throw 'shards failed or incomplete' }"
+        ), 1)
+        self.assertEqual(text.count(
+            "          } elseif ('${{ needs.serial.result }}' -ne 'success' -or "
+            "'${{ needs.tmdl-boundary.result }}' -ne 'success') { throw 'serial failed or incomplete' }"
+        ), 1)
+
     def test_executor_rejects_a_commented_runner_reference(self):
         run = 'Write-Output "ok" # note; python tests/run_offline.py'
         self.assertFalse(_is_runner(run))
