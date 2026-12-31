@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -928,7 +929,7 @@ def _rebuild_summary(private_dir, tables, idx=None):
 def harden_index(ws, pol: dict) -> tuple[int, dict[str, bytes | None]]:
     """Low-cardinality columns with personal or ID names are sensitive whatever their size: move their
     values out of categories.bin into HMAC sets (whole values + name words) so free text can be checked."""
-    from .classify import is_id_column, is_pii_column
+    from .classify import INDEX_WORD, WORD_RE, is_id_column, is_pii_column
     idx_path = os.path.join(ws.private, "index.json")
     cat_path = os.path.join(ws.private, "categories.bin")
     try:
@@ -959,6 +960,13 @@ def harden_index(ws, pol: dict) -> tuple[int, dict[str, bytes | None]]:
             continue
         vals = [v for v in cats.pop(lab) if v not in (None, "")]
         info = idx.setdefault("columns", {}).setdefault(lab, {})
+        # Existing whole-value hashes without metadata must keep their legacy unbounded scan.
+        if "max_words" in info or not info.get("hmacs"):
+            # Bound both token streams, including decomposed spellings that hash to the same value.
+            forms = (form for v in vals for form in (str(v), unicodedata.normalize("NFD", dpapi.normalize(v))))
+            max_words = max((len(WORD_RE.findall(form)) + len(INDEX_WORD.findall(form))
+                             for form in forms), default=0)
+            info["max_words"] = max(info.get("max_words", 0), max_words, int(bool(info.get("word_hmacs"))))
         info["hmacs"] = sorted(set(info.get("hmacs", [])) | {dpapi.hmac_hex(key, v) for v in vals})
         if is_pii_column(col):
             words = set(info.get("word_hmacs", []))

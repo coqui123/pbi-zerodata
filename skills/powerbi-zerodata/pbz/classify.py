@@ -242,6 +242,8 @@ class Classifier:
                         if (not isinstance(info, dict)
                                 or any(not isinstance(info[field], str) for field in ("type", "class") if field in info)):
                             raise ValueError()
+                        if "max_words" in info and (type(info["max_words"]) is not int or info["max_words"] < 0):
+                            raise ValueError()
                         for field in ("hmacs", "word_hmacs"):
                             digests = info.get(field, [])
                             if not isinstance(digests, list) or not all(isinstance(digest, str) for digest in digests):
@@ -270,6 +272,7 @@ class Classifier:
         # Unbound-text recognizers: only sensitive person / identifier / title columns qualify.
         # Category labels, free-text columns and numbers or dates stored as text never do.
         self.col_kind: dict[str, str] = {}
+        word_limits: list[int] = []
         if self.index:
             for col, info in (self.index.get("columns") or {}).items():
                 if "[" not in col or not col.endswith("]"):
@@ -279,11 +282,15 @@ class Classifier:
                 if not kind or self.column_class(table, cname) != "sensitive":
                     continue
                 self.col_kind[col] = kind
+                if "max_words" in info:
+                    word_limits.append(info["max_words"])
                 for h in info.get("hmacs", []) or []:
                     self.hmac_to_col.setdefault(h, col)
                 if kind == "person":
                     for h in info.get("word_hmacs", []) or []:
                         self.word_hmac_to_col.setdefault(h, col)
+        self.max_index_words = (max(word_limits)
+                                if word_limits and len(word_limits) == len(self.col_kind) else None)
 
     # -------------------------------------------------------------- columns
 
@@ -467,7 +474,10 @@ class Classifier:
             i = 0
             while i < len(words):
                 hit = None
-                for k in range(len(words) - i, 0, -1):
+                window = len(words) - i
+                if self.max_index_words is not None:
+                    window = min(window, self.max_index_words)
+                for k in range(window, 0, -1):
                     s, e = words[i].start(), words[i + k - 1].end()
                     col = self.hmac_column(text[s:e])
                     if not col and k == 1 and self.word_hmac_to_col:
