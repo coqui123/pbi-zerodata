@@ -180,15 +180,21 @@ def _baseline_file_state(ws, filename: str | None):
         return None
     path = os.path.join(ws.private, "perf", filename)
     try:
-        with open(path, "rb") as handle:
+        handle = open(path, "rb")
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return None
+    try:
+        with handle:
             info = os.fstat(handle.fileno())
             hasher = hashlib.sha256()
             for chunk in iter(lambda: handle.read(65536), b""):
                 hasher.update(chunk)
             digest = hasher.hexdigest()
-    except FileNotFoundError:
-        return "missing"
     except OSError:
+        # Any failure after a successful open, including FileNotFoundError,
+        # is an incomplete observation, never "missing".
         return None
     return (digest, info.st_dev, info.st_ino)
 
@@ -197,8 +203,8 @@ def _save_confirmed(before, after) -> bool:
     """A claimed save is confirmed only by the expected baseline file itself:
     creation, content replacement, or atomic replacement (new file identity,
     matching the engine temp-file + move-overwrite write). Timestamp-only
-    changes, deletions, unchanged content, and incomplete observations on
-    either side never confirm. A concurrent writer to the same baseline can
+    changes, deletions, unchanged content and file identity, and incomplete
+    observations on either side never confirm. A concurrent writer to the same baseline can
     still confirm; attribution beyond the expected file is not established.
     """
     if not isinstance(after, tuple):
