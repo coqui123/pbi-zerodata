@@ -26,10 +26,11 @@ public sealed class Scrubber
 
     static readonly string[] EngineNames = { "__pbz_c", "__pbz_l", "__pbz_r", "__pbz_v", "__pbz_x" };
 
+    private static readonly HashSet<string> SharedWords = new(Allowlist.Words.Concat(EngineNames), StringComparer.OrdinalIgnoreCase);
+
     public Scrubber(IEnumerable<string> knownNames)
     {
-        foreach (var w in Allowlist.Words) _words.Add(w);
-        foreach (var n in EngineNames) { _names.Add(n); _words.Add(n); }
+        foreach (var n in EngineNames) _names.Add(n);
         foreach (var n in knownNames)
         {
             if (string.IsNullOrEmpty(n)) continue;
@@ -113,7 +114,7 @@ public sealed class Scrubber
                 {
                     string w = m.Value;
                     if (DigitsRx.IsMatch(w)) sb.Append("«n»");
-                    else if (_words.Contains(w)) sb.Append(w);
+                    else if (_words.Contains(w) || SharedWords.Contains(w)) sb.Append(w);
                     else sb.Append("«w»");
                     i += m.Length;
                     continue;
