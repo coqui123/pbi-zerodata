@@ -45,6 +45,15 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
     if not os.path.isdir(mdef):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
+
+    entities = None
+
+    def load_entities():
+        nonlocal entities
+        if entities is None:
+            entities = _extension_entities(project.mirror_report)
+        return entities
+
     if kind == "measure":
         _validate_new_name(new, kind)
         m = next((mm for mm in model.all_measures() if _fold(mm.name) == _fold(old)), None)
@@ -58,9 +67,10 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
             raise PbzError("AMBIGUOUS", f"a column is also named {old}; rename it in Desktop")
         home = m.table
         old = m.name
-        if _fold(new) != _fold(old) and _fold(f"{home}.{new}") in _extension_qualified(project.mirror_report, home):
+        if _fold(new) != _fold(old) and _fold(f"{home}.{new}") in _extension_qualified(
+                project.mirror_report, home, entities=load_entities()):
             raise PbzError("NAME_TAKEN", new)
-        ext_names = {_fold(mn) for _e, ms in _extension_entities(project.mirror_report) for mn in ms}
+        ext_names = {_fold(mn) for _e, ms in load_entities() for mn in ms}
         if _fold(new) != _fold(old) and _fold(new) in ext_names:
             raise PbzError("NAME_TAKEN", new)
     elif kind == "column":
@@ -74,28 +84,24 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
                                               for c in model.all_columns())
                                          or any(_fold(mm.name) == _fold(new) for mm in model.all_measures())):
             raise PbzError("NAME_TAKEN", new)
-        if _fold(new) != _fold(old) and _fold(f"{home}.{new}") in _extension_qualified(project.mirror_report, home):
+        if _fold(new) != _fold(old) and _fold(f"{home}.{new}") in _extension_qualified(
+                project.mirror_report, home, entities=load_entities()):
             raise PbzError("NAME_TAKEN", new)
-        ext_names = {_fold(mn) for _e, ms in _extension_entities(project.mirror_report) for mn in ms}
+        ext_names = {_fold(mn) for _e, ms in load_entities() for mn in ms}
         if _fold(new) != _fold(old) and _fold(new) in ext_names:
             raise PbzError("NAME_TAKEN", new)
     elif kind == "table":
         return rename_table(ws, project, model, old, new)
     else:
         raise PbzError("UNSUPPORTED", "rename supports measure, column and table")
-    if _fold(new) != _fold(old) and (
-            _other_table_owns(
-                model, home, f"{home}.{new}",
-                _extension_owned_others(project.mirror_report, home),
-                _extension_owned(project.mirror_report, home),
-                extra_tables=_extension_tables(project.mirror_report))
-            or _other_table_owns(
-                model, home, new,
-                _extension_owned_others(project.mirror_report, home),
-                _extension_owned(project.mirror_report, home),
-                extensions_any=True,
-                extra_tables=_extension_tables(project.mirror_report))):
-        raise PbzError("NAME_TAKEN", f"{home}.{new}")
+    if _fold(new) != _fold(old):
+        ext_owned = _extension_owned_others(project.mirror_report, home, entities=load_entities())
+        ext_ext = _extension_owned(project.mirror_report, home, entities=load_entities())
+        ext_tables = _extension_tables(project.mirror_report, entities=load_entities())
+        if (_other_table_owns(model, home, f"{home}.{new}", ext_owned, ext_ext, extra_tables=ext_tables)
+                or _other_table_owns(model, home, new, ext_owned, ext_ext,
+                                     extensions_any=True, extra_tables=ext_tables)):
+            raise PbzError("NAME_TAKEN", f"{home}.{new}")
     ext = _external_users(ws, project, kind, home, old)
 
     res = deps.Resolver(model)
@@ -136,9 +142,9 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
             ops.append(("write", path, apply_edits(text, edits), bom))
             changed.append(f"{project.name}.SemanticModel/definition/{rel}")
     from .move import plan_pbir
-    ext_owned = _extension_owned_others(project.mirror_report, home)
-    ext_ext = _extension_owned(project.mirror_report, home)
-    ext_tables = _extension_tables(project.mirror_report)
+    ext_owned = _extension_owned_others(project.mirror_report, home, entities=load_entities())
+    ext_ext = _extension_owned(project.mirror_report, home, entities=load_entities())
+    ext_tables = _extension_tables(project.mirror_report, entities=load_entities())
     claims = _selector_claims(ws, project, model, kind, home, old)
     for path, text, bom, rel in plan_pbir(
             ws, project.mirror_report,
@@ -147,7 +153,8 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
                                                 extra_extending=ext_ext,
                                                 extra_tables=ext_tables,
                                                 selector_claims=claims,
-                                                ext_bare=_extension_bare_names(project.mirror_report)), False)):
+                                                ext_bare=_extension_bare_names(
+                                                    project.mirror_report, entities=load_entities())), False)):
         ops.append(("write", path, text, bom))
         changed.append(rel)
     from .governance import culture_rename_texts
@@ -156,7 +163,7 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
         _t, bom = mirror.read_mirror_text(path, root=ws.mirror)
         ops.append(("write", path, text, bom))
         changed.append(f"{project.name}.SemanticModel/definition/{rel}")
-    _verify_plan(ws, project, model, mdef, ops, kind, home, old, new)
+    _verify_plan(ws, project, model, mdef, ops, kind, home, old, new, load_entities)
     commit_bytes(ops, root=ws.mirror)
     return {"verb": "rename", "kind": kind, "table": home, "from": old, "to": new, "files": changed,
             "next": "pbz diff, then pbz push", **ext}
@@ -256,7 +263,7 @@ def _selector_claims(ws, project, model, kind, home, old):
     return claims
 
 
-def _verify_plan(ws, project, model, mdef, ops, kind, home, old, new):
+def _verify_plan(ws, project, model, mdef, ops, kind, home, old, new, load_entities=None):
     before = _inventory(model)
     texts = {rel: doc.text for rel, doc in model.docs.items()}
     moved = {}
@@ -336,7 +343,7 @@ def _verify_plan(ws, project, model, mdef, ops, kind, home, old, new):
             for level in levels:
                 add_owner(f"{table.name}.{hierarchy}.{level}",
                           ("hierarchy", _fold(table.name), _fold(hierarchy), _fold(level)))
-    entities = _extension_entities(project.mirror_report)
+    entities = _extension_entities(project.mirror_report) if load_entities is None else load_entities()
     for entity, measures in entities:
         for measure in measures:
             add_owner(f"{entity}.{measure}", ("extension", _fold(entity), _fold(measure)), measure)
@@ -1117,57 +1124,69 @@ def _extension_entities(report_dir):
     return out
 
 
-def _extension_qualified(report_dir, old):
+def _extension_qualified(report_dir, old, entities=None):
     """Qualified paths of the report-extension measures defined for a table.
 
     reportExtensions.json can attach measures to a model table inside the
     report. They are not model objects, but reference strings naming them
     belong to the table and must follow its rename like model measures do."""
+    if entities is None:
+        entities = _extension_entities(report_dir)
     return {_fold(f"{name}.{m}")
-            for name, measures in _extension_entities(report_dir)
+            for name, measures in entities
             if _fold(name) == _fold(old) for m in measures}
 
 
-def _extension_owned(report_dir, home):
+def _extension_owned(report_dir, home, entities=None):
     """Qualified paths of report-extension measures on tables whose dotted
     name extends home: strings the longer-table reading owns."""
+    if entities is None:
+        entities = _extension_entities(report_dir)
     return {_fold(f"{name}.{m}")
-            for name, measures in _extension_entities(report_dir)
+            for name, measures in entities
             if _fold(name).startswith(_fold(home) + ".") for m in measures}
 
 
-def _extension_bare_names(report_dir):
+def _extension_bare_names(report_dir, entities=None):
     """Folded names of every report-extension measure on every entity:
     the bare-name ownership universe for an unanchored bare reference,
     which the flattened qualified paths cannot be split back into."""
-    return {_fold(m) for _name, measures in _extension_entities(report_dir)
+    if entities is None:
+        entities = _extension_entities(report_dir)
+    return {_fold(m) for _name, measures in entities
             for m in measures}
 
 
-def _extension_owned_dest(report_dir, old, new):
+def _extension_owned_dest(report_dir, old, new, entities=None):
     """Qualified paths of report-extension measures on entities extending
     the destination name, excluding the renamed entity itself: ownership
     in the destination namespace, where the renamed table's own extension
     paths are not another table's."""
+    if entities is None:
+        entities = _extension_entities(report_dir)
     return {_fold(f"{name}.{m}")
-            for name, measures in _extension_entities(report_dir)
+            for name, measures in entities
             if _fold(name).startswith(_fold(new) + ".") and _fold(name) != _fold(old)
             for m in measures}
 
 
-def _extension_owned_others(report_dir, home):
+def _extension_owned_others(report_dir, home, entities=None):
     """Qualified paths of report-extension measures on any entity other
     than home: strings another table's reading owns."""
+    if entities is None:
+        entities = _extension_entities(report_dir)
     return {_fold(f"{name}.{m}")
-            for name, measures in _extension_entities(report_dir)
+            for name, measures in entities
             if _fold(name) != _fold(home) for m in measures}
 
 
-def _extension_tables(report_dir):
+def _extension_tables(report_dir, entities=None):
     """Entity names defined in reportExtensions.json, including report-only
     entities the model does not know: a fresh reference to one must stop a
     partial rewrite like a model table reference does."""
-    return [name for name, _measures in _extension_entities(report_dir)]
+    if entities is None:
+        entities = _extension_entities(report_dir)
+    return [name for name, _measures in entities]
 
 
 def _doc_anchored(root, kind, home, old):
@@ -1979,10 +1998,20 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
     t = _find_table(model, old)
     if t is None:
         raise PbzError("NOT_FOUND", f"table {old}")
+
+    entities = None
+
+    def load_entities():
+        nonlocal entities
+        if entities is None:
+            entities = _extension_entities(project.mirror_report)
+        return entities
+
     old = t.name
     if _fold(new) != _fold(old) and (any(_fold(t2.name) == _fold(new) for t2 in model.tables.values())
                                      or any(_fold(nm) == _fold(new)
-                                            for nm in _extension_tables(project.mirror_report))):
+                                            for nm in _extension_tables(
+                                                project.mirror_report, entities=load_entities()))):
         raise PbzError("NAME_TAKEN", new)
     _validate_new_name(new, "table")
     if any(_fold(n) == _fold(old) for n in translated_names(project)):
@@ -1992,17 +2021,17 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
     if _fold(new) != _fold(old):
         rests = [o.name for o in list(t.columns.values()) + list(t.measures.values())]
         rests += [f"{h}.{lvl}" for h, levels in t.hierarchies.items() for lvl in levels]
-        rests += [mn for ent, ms in _extension_entities(project.mirror_report)
+        rests += [mn for ent, ms in load_entities()
                   if _fold(ent) == _fold(old) for mn in ms]
+        ext_owned = _extension_owned_others(project.mirror_report, old, entities=load_entities())
+        dest_extending = _extension_owned_dest(project.mirror_report, old, new, entities=load_entities())
+        ext_tables = [new if _fold(e) == _fold(old) else e
+                      for e in _extension_tables(project.mirror_report, entities=load_entities())]
+        dest_tables = [new if _fold(t2.name) == _fold(old) else t2.name
+                       for t2 in model.tables.values()]
         for rest in rests:
-            if _other_table_owns(model, old, f"{new}.{rest}",
-                                 _extension_owned_others(project.mirror_report, old),
-                                 _extension_owned_dest(project.mirror_report, old, new),
-                                 extra_tables=[new if _fold(e) == _fold(old) else e
-                                               for e in _extension_tables(project.mirror_report)],
-                                 head=new,
-                                 dest_tables=[new if _fold(t2.name) == _fold(old) else t2.name
-                                              for t2 in model.tables.values()]):
+            if _other_table_owns(model, old, f"{new}.{rest}", ext_owned, dest_extending,
+                                 extra_tables=ext_tables, head=new, dest_tables=dest_tables):
                 raise PbzError("NAME_TAKEN", f"{new}.{rest}")
     ext = _external_users(ws, project, "table", "", old)
     mdef = os.path.join(project.mirror_model, "definition")
@@ -2117,18 +2146,21 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
         visit(root)
         _tbl, _qualified = _table_qualified(model, old)
         if _tbl is not None:
-            ext_q = _extension_qualified(project.mirror_report, old)
-            ext_owned = _extension_owned_others(project.mirror_report, old)
+            ext_q = _extension_qualified(project.mirror_report, old, entities=load_entities())
+            ext_owned = _extension_owned_others(project.mirror_report, old, entities=load_entities())
             for site, (node, field) in _report_string_sites(root, model).items():
                 if site[-1] in ("queryRef", "metadata", "queryName", "nativeQueryRef"):
                     nv = _report_string_rename(site[-1], node.value, "table", "", old, new,
                                                field, model, extra_qualified=ext_q,
                                                extra_owned=ext_owned,
-                                               extra_extending=_extension_owned(project.mirror_report, old),
-                                               extra_tables=_extension_tables(project.mirror_report),
+                                               extra_extending=_extension_owned(
+                                                   project.mirror_report, old, entities=load_entities()),
+                                               extra_tables=_extension_tables(
+                                                   project.mirror_report, entities=load_entities()),
                                                dest_owned=ext_owned,
-                                               dest_extending=_extension_owned_dest(project.mirror_report, old, new),
-                                               ext_bare=_extension_bare_names(project.mirror_report))
+                                               dest_extending=_extension_owned_dest(
+                                                   project.mirror_report, old, new, entities=load_entities()),
+                                               ext_bare=_extension_bare_names(project.mirror_report, entities=load_entities()))
                     if nv != node.value:
                         edits.append((node.start, node.end, json.dumps(nv, ensure_ascii=False)))
             edits.extend(_measure_expression_edits(root, model, "table", "", old, new))
@@ -2144,7 +2176,7 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
         _t, bom = mirror.read_mirror_text(path, root=ws.mirror)
         ops.append(("write", path, text, bom))
         changed.append(f"{project.name}.SemanticModel/definition/{rel}")
-    _verify_plan(ws, project, model, mdef, ops, "table", "", old, new)
+    _verify_plan(ws, project, model, mdef, ops, "table", "", old, new, load_entities)
     commit_bytes(ops, root=ws.mirror)
     out = {"verb": "rename", "kind": "table", "from": old, "to": new, "files": sorted(set(changed)),
            "next": "pbz diff, pbz validate, then pbz push", **ext}
