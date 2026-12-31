@@ -43,7 +43,11 @@ def _tree(root: Path) -> tuple:
             rows.append((path.relative_to(root).as_posix(), "dir", ""))
         for name in filenames:
             path = Path(dirpath) / name
-            rows.append((path.relative_to(root).as_posix(), "file", hashlib.sha256(path.read_bytes()).hexdigest()))
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    digest.update(chunk)
+            rows.append((path.relative_to(root).as_posix(), "file", digest.hexdigest()))
     return tuple(sorted(rows))
 
 
