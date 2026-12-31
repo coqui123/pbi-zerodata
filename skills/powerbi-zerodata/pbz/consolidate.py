@@ -596,6 +596,26 @@ def _item_name(members: dict) -> str:
     return ""
 
 
+def _cluster_candidates(cands, bases_by_key, min_bases):
+    base_sets = {k: {base.lower() for base in bases_by_key[k]} for k in cands}
+    parent = {k: k for k in cands}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(cands):
+        for b in cands[i + 1:]:
+            if len(base_sets[a] & base_sets[b]) >= min_bases:
+                parent[find(b)] = find(a)
+    clusters: dict[str, list] = {}
+    for k in cands:
+        clusters.setdefault(find(k), []).append(k)
+    return clusters, len(base_sets)
+
+
 def families(model, min_bases: int = 3) -> list[dict]:
     """Calculation-group candidates: measures that apply one pattern to at least `min_bases` base measures.
     Names and DAX only."""
@@ -628,21 +648,7 @@ def families(model, min_bases: int = 3) -> list[dict]:
             grp["text"][base] = _dedent(tmpl)
     cands = sorted((k for k, grp in groups.items() if len(grp["bases"]) >= min_bases),
                    key=lambda k: (-len(groups[k]["bases"]), sorted(v.lower() for v in groups[k]["bases"].values())))
-    parent = {k: k for k in cands}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for i, a in enumerate(cands):
-        for b in cands[i + 1:]:
-            if len({x.lower() for x in groups[a]["bases"]} & {x.lower() for x in groups[b]["bases"]}) >= min_bases:
-                parent[find(b)] = find(a)
-    clusters: dict[str, list] = {}
-    for k in cands:
-        clusters.setdefault(find(k), []).append(k)
+    clusters, _ = _cluster_candidates(cands, {k: groups[k]["bases"] for k in cands}, min_bases)
     out = []
     for keys in clusters.values():
         assigned: set[str] = set()
