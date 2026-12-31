@@ -574,6 +574,8 @@ foreach (var pair in new[] {
 }) Assert((Normalize(pair.Item1) == Normalize(pair.Item2)) == pair.Item3, "query normalization: " + pair.Item1);
 // PKG-T2-32 A-perf-2: exact NormalizeQuery outputs pinned against pbz/perf.py port.
 foreach (var pair in new[] {
+    ("EVALUATE {1+2}", "EVALUATE\u001f{\u001f1\u001f+\u001f2\u001f}"),
+    ("-- note\rEVALUATE {1}", "-- note\u001fEVALUATE\u001f{\u001f1\u001f}"),
     ("a--b", "a\u001f--b"), ("a-b", "a\u001f-\u001fb"), ("a/b", "a\u001f/\u001fb"),
     ("a//b\nc", "a\u001f//b\u001fc"), ("a/*x*/b", "a\u001f/*x*/\u001fb"),
     ("a/*x", "a\u001f/*x"), ("EVALUATE \"a \"\"b\" c", "EVALUATE\u001f\"a \"\"b\"\u001fc"),

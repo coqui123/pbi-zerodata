@@ -201,8 +201,8 @@ def _baseline_file_state(ws, filename: str | None):
 
 def _save_confirmed(before, after) -> bool:
     """A claimed save is confirmed only by the expected baseline file itself:
-    creation, content replacement, or atomic replacement (new file identity,
-    matching the engine temp-file + move-overwrite write). Timestamp-only
+    creation, content replacement, or replacement evidenced by changed file
+    identity, including the engine atomic temp-file move-overwrite write. Timestamp-only
     changes, deletions, unchanged content and file identity, and incomplete
     observations on either side never confirm. A concurrent writer to the same baseline can
     still confirm; attribution beyond the expected file is not established.
