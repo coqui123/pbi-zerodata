@@ -86,9 +86,14 @@ class _Pairs(list):
     """A JSON object as its (key, value) pairs, so duplicate keys are all scanned."""
 
 
-def _occurrences(needle: str, text: str) -> list[tuple[int, int]]:
+def _occurrence_pattern(needle: str) -> re.Pattern:
+    return re.compile(f"(?=({re.escape(needle)}))", re.I)
+
+
+def _occurrences(needle: str | re.Pattern, text: str) -> list[tuple[int, int]]:
     """Overlapping case-insensitive occurrences, as offsets into text."""
-    return [(m.start(1), m.end(1)) for m in re.finditer(f"(?=({re.escape(needle)}))", text, re.I)]
+    pattern = _occurrence_pattern(needle) if isinstance(needle, str) else needle
+    return [(m.start(1), m.end(1)) for m in pattern.finditer(text)]
 
 
 def _get(node, key):
@@ -350,6 +355,9 @@ def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_ex
     if pairs:
         return [], [f"{len(pairs)} canary containment pair(s)"]
 
+    string_patterns = [(s, _occurrence_pattern(s)) for s in strings]
+    stem_patterns = [(st, _occurrence_pattern(st)) for st in stems]
+    number_patterns = [(n, re.compile(rf"(?<![\d.]){re.escape(n)}(?![\d])")) for n in numbers]
     leaks, errors = [], []
     for kind, label, text in records:
         src = f"{kind}:{label}"
@@ -360,8 +368,8 @@ def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_ex
         views, joined, off = [], [], 0
         for t, spans in segs:
             ok = []
-            for s in strings:
-                for a, b in _occurrences(s, t):
+            for s, pattern in string_patterns:
+                for a, b in _occurrences(pattern, t):
                     if any(sa <= a and b <= sb and (s in category_exempt.get(c, ()) if k == "category"
                                                     else k == "identifier" and s in identifier_exempt)
                            for sa, sb, k, c in spans):
@@ -374,10 +382,10 @@ def scan_corpus(records, strings, numbers, stems, category_exempt, identifier_ex
         if len(segs) > 1:  # anti-splice: the tokens joined with NUL separators too
             views.append(("\x00".join(t for t, _ in segs), joined))
         for t in [text] + [t for t, _ in views]:  # numbers also on the raw text: re-serialized JSON numbers differ
-            leaks += [(n, src) for n in numbers if re.search(rf"(?<![\d.]){re.escape(n)}(?![\d])", t)]
+            leaks += [(n, src) for n, pattern in number_patterns if pattern.search(t)]
         for t, ok in views:
-            leaks += [(st, src) for st in stems
-                      if any(not any(ea <= a and b <= eb for ea, eb in ok) for a, b in _occurrences(st, t))]
+            leaks += [(st, src) for st, pattern in stem_patterns
+                      if any(not any(ea <= a and b <= eb for ea, eb in ok) for a, b in _occurrences(pattern, t))]
     return leaks, errors
 
 
@@ -921,8 +929,8 @@ def outcome_witness(expect) -> None:
         expect(not payload_ok(res, checks), f"T54-3 witness: payload_ok {label} mismatch must fail")
 
 
-def ps(cmd: str) -> tuple[int, str, str]:
-    result = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=120)
+def ps(cmd: str, *, timeout: float = 120) -> tuple[int, str, str]:
+    result = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=timeout)
     return result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")
 
 
@@ -984,10 +992,11 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
     Process selection happens in Python on complete command-line arguments, so a
     sibling-prefix workspace can never match; PowerShell only enumerates and stops by ID.
     """
-    listing = ps(
+    list_processes = (
         "Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe' OR Name='msmdsrv.exe'\" | "
         "Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
     )
+    listing = ps(list_processes)
     if listing[0] != 0:
         return listing
     try:
@@ -1010,7 +1019,26 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
             result = (1, "", f"Stop-Process -Id {int(pid)} raised: {exc}")
         if result[0] != 0 and status[0] == 0:
             status = result
-    time.sleep(3)
+    if status[0] == 0:
+        matched_ids = set(engine_ids + desktop_ids)
+        deadline = time.monotonic() + 3
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                rc, stdout, _ = ps(list_processes, timeout=remaining)
+                if rc != 0:
+                    break
+                records = json.loads(stdout or "[]")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                break
+            if isinstance(records, dict):
+                records = [records]
+            if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+                break
+            if not any(r.get("ProcessId") in matched_ids for r in records):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.1, remaining))
     return status
 
 
