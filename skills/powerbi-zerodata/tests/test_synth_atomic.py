@@ -680,5 +680,32 @@ class SynthEnvRestoreWitnessTests(unittest.TestCase):
             self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
 
 
+
+class SynthAtomicT317WitnessTests(unittest.TestCase):
+    def test_engine_wrapper_needs_no_project_fixture(self):
+        method = "test_engine_wrapper_preserves_verification_and_reason"
+        loader = unittest.TestLoader()
+        owners = [
+            case for case in vars(sys.modules[__name__]).values()
+            if isinstance(case, type) and issubclass(case, unittest.TestCase)
+            and method in loader.getTestCaseNames(case)
+        ]
+        self.assertEqual(len(owners), 1, owners)
+        with (
+            patch.dict(os.environ, PBZ_FAKE_DPAPI="1", PBZ_TEST_HARNESS="1"),
+            patch.object(test_parity, "build", wraps=test_parity.build) as build,
+            patch.object(mirror, "pull", wraps=mirror.pull) as pull,
+            patch.object(synth, "synth_project", wraps=synth.synth_project) as project,
+        ):
+            result = owners[0](method).run()
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors + result.failures + result.skipped, [])
+        self.assertEqual(
+            {"build": build.call_count, "pull": pull.call_count, "synth_project": project.call_count},
+            {"build": 0, "pull": 0, "synth_project": 0},
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main()

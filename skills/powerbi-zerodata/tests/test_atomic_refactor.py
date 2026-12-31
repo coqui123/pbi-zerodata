@@ -711,5 +711,39 @@ class MoveBindingTests(unittest.TestCase):
         self.assertEqual(fresh, pre)
 
 
+
+class MoveBindingT317WitnessTests(unittest.TestCase):
+    def test_unrelated_measure_reuses_pre_move_model(self):
+        original_load = tmdl.load_model
+        original_move = move.move_measure
+        in_move = False
+        loads = 0
+
+        def count_load(*args, **kwargs):
+            nonlocal loads
+            if not in_move:
+                loads += 1
+            return original_load(*args, **kwargs)
+
+        def track_move(*args, **kwargs):
+            nonlocal in_move
+            in_move = True
+            try:
+                return original_move(*args, **kwargs)
+            finally:
+                in_move = False
+
+        case = MoveBindingTests("test_unrelated_measure_text_is_left_alone")
+        with (
+            patch.object(tmdl, "load_model", side_effect=count_load),
+            patch.object(move, "move_measure", side_effect=track_move),
+        ):
+            result = case.run()
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors + result.failures + result.skipped, [])
+        self.assertEqual(loads, 2)
+
+
+
 if __name__ == "__main__":
     unittest.main()
