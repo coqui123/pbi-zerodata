@@ -112,6 +112,7 @@ jobs:
           path: |
             skills/powerbi-zerodata/engine/bin
             skills/powerbi-zerodata/engine/pbz-engine-manifest.json
+            skills/powerbi-zerodata/engine/obj/project.assets.json
           if-no-files-found: error
           retention-days: 1
   shard:

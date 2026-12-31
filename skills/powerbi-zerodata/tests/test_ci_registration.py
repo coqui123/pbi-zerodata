@@ -28319,9 +28319,10 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
             self.assertIn(option, options)
         self.assertIn('path: |', options)
         path_index = options.index('path: |')
-        self.assertCountEqual(options[path_index + 1:path_index + 3], [
+        self.assertCountEqual(options[path_index + 1:path_index + 4], [
             'skills/powerbi-zerodata/engine/bin',
             'skills/powerbi-zerodata/engine/pbz-engine-manifest.json',
+            'skills/powerbi-zerodata/engine/obj/project.assets.json',
         ])
         self.assertLess(steps.index(publish), steps.index(manifest))
         self.assertLess(steps.index(manifest), steps.index(upload))
