@@ -353,6 +353,15 @@ class FollowupAuthorTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(_bytes(self.project.mirror_model), before)
 
+    def test_script_apply_missing_outside_workspace_refused(self):
+        self._script_model()
+        outside = os.path.join(self.tmp.name, "missing-outside.json")
+        before = _bytes(self.project.mirror_model)
+        with self.assertRaises(PbzError) as caught:
+            scripts.apply(self.ws, self.project, outside)
+        self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertEqual(_bytes(self.project.mirror_model), before)
+
     def test_script_apply_oversize_refused(self):
         self._script_model()
         path = os.path.join(self.root, "big.json")
