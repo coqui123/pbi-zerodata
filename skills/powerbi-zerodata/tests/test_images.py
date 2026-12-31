@@ -1670,6 +1670,93 @@ class T235ImagesTests(unittest.TestCase):
             handle.write(data)
         return path
 
+    def test_t235_add_bounded_read_refuses_grown_file(self):
+        ws, project, rep, _ = self._mirror("grown")
+        data = png(8, 8) + b"\x00" * 4096
+        src = self._asset("grown.png", data)
+        reads = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._handle.__exit__(*exc)
+
+            def read(self, size=-1):
+                reads.append(size)
+                return self._handle.read(size)
+
+        def spy_open(path, mode="r", *args, **kw):
+            handle = real_open(path, mode, *args, **kw)
+            return Spy(handle) if os.path.abspath(path) == os.path.abspath(src) else handle
+
+        with patch.object(images, "MAX_BYTES", 1024), \
+                patch.object(images.os.path, "getsize",
+                             side_effect=lambda p, _r=os.path.getsize:
+                             100 if os.path.abspath(p) == os.path.abspath(src) else _r(p)), \
+                patch("builtins.open", spy_open):
+            with self.assertRaises(PbzError) as caught:
+                images.add(ws, project, src)
+        self.assertEqual(caught.exception.code, "TOO_LARGE")
+        self.assertIn("more than", str(caught.exception))
+        self.assertTrue(reads and all(0 < size <= 1025 for size in reads),
+                        f"upload read not bounded to MAX_BYTES + 1: {reads}")
+
+    def test_t235_add_exact_limit_and_one_over(self):
+        ws, project, rep, _ = self._mirror("boundary")
+        base = png(4, 4)
+        exact = self._asset("exact.png", base + b"\x00" * (2048 - len(base)))
+        over = self._asset("over.png", base + b"\x00" * (2049 - len(base)))
+        with patch.object(images, "MAX_BYTES", 2048):
+            out = images.add(ws, project, exact)
+            self.assertEqual(out["result"], "STAGED")
+            self.refused(images.add, ws, project, over, code="TOO_LARGE")
+
+    def test_t235_add_size_metadata_from_actual_bytes(self):
+        ws, project, rep, _ = self._mirror("shrink")
+        src = self._asset("small.png", png(4, 4))
+        with patch.object(images, "LARGE_BYTES", 1024), \
+                patch.object(images.os.path, "getsize",
+                             side_effect=lambda p, _r=os.path.getsize:
+                             4096 if os.path.abspath(p) == os.path.abspath(src) else _r(p)):
+            out = images.add(ws, project, src)
+        self.assertEqual(out["size_kib"], max(1, round(len(png(4, 4)) / 1024)))
+        self.assertNotIn("warning", out)
+
+    def test_t235_add_warning_from_actual_bytes(self):
+        ws, project, rep, _ = self._mirror("warn")
+        data = png(8, 8) + b"\x00" * 4096
+        src = self._asset("big.png", data)
+        with patch.object(images, "LARGE_BYTES", 1024), \
+                patch.object(images.os.path, "getsize",
+                             side_effect=lambda p, _r=os.path.getsize:
+                             100 if os.path.abspath(p) == os.path.abspath(src) else _r(p)):
+            out = images.add(ws, project, src)
+        self.assertIn("warning", out)
+        self.assertEqual(out["size_kib"], round(len(data) / 1024))
+
+
+    def test_t235_add_present_size_metadata_from_actual_bytes(self):
+        ws, project, rep, item = self._mirror("present")
+        data = png(8, 8) + b"\x00" * 4096
+        rr = os.path.join(project.report_dir, "StaticResources", "RegisteredResources")
+        os.makedirs(rr, exist_ok=True)
+        with open(os.path.join(rr, item), "wb") as handle:
+            handle.write(data)
+        src = self._asset("same.png", data)
+        with patch.object(images.os.path, "getsize",
+                          side_effect=lambda p, _r=os.path.getsize:
+                          100 if os.path.abspath(p) == os.path.abspath(src) else _r(p)):
+            out = images.add(ws, project, src)
+        self.assertEqual(out["result"], "PRESENT")
+        self.assertEqual(out["size_kib"], round(len(data) / 1024))
+        self.assertNotIn("warning", out)
+
 
 class ImageCleanupProbeTests(unittest.TestCase):
     def test_source_cleanup(self):
