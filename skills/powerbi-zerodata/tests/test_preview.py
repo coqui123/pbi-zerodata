@@ -141,6 +141,22 @@ class PreviewTests(unittest.TestCase):
         result = preview.run(self.ws, self.project, spec={'allow_overlaps': [['under','over']]})
         self.assertNotIn('UNDECLARED_OVERLAP', self.codes(result))
 
+    def test_overlap_pruning_and_original_pair_order(self):
+        with self.subTest("original pair order and allowed overlap"):
+            for name, x in (("a", 20), ("b", 0), ("c", 10), ("d", 5)):
+                self.visual(name, "card", [x, 0, 40, 20])
+            result = preview.run(self.ws, self.project, spec={"allow_overlaps": [["a", "c"]]})
+            self.assertEqual([f["visuals"] for f in result["findings"] if f["code"] == "UNDECLARED_OVERLAP"],
+                             [["a", "b"], ["a", "d"], ["b", "c"], ["b", "d"], ["c", "d"]])
+        with self.subTest("separated visuals"):
+            for index in range(200):
+                name = "abcd"[index] if index < 4 else f"v{index:03}"
+                self.visual(name, "card", [index * 2, 0, 1, 20])
+            with patch.object(preview, "_overlap", wraps=preview._overlap) as overlap:
+                result = preview.run(self.ws, self.project)
+            self.assertNotIn("UNDECLARED_OVERLAP", self.codes(result))
+            self.assertEqual(overlap.call_count, 0, "A-preview-4")
+
     def test_font_fit_and_regions_use_numeric_geometry_only(self):
         self.visual('long', 'textbox', [100,10,80,22], 'CANARY' * 40, font=22)
         self.visual('sparse', 'card', [110,80,20,30], 'Metric', font=7)

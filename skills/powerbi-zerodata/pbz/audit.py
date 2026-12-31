@@ -99,6 +99,22 @@ RULES = {
                            "measures live in many tables and the model has no measure table"),
 }
 
+STEP_RULES = (
+    ("iterators", {"ITERATOR_MEASURE_CALL", "NESTED_ITERATOR"}),
+    ("summarize", {"SUMMARIZE_EXTENSION_COLUMNS"}),
+    ("calc_columns", {"CALC_COLUMN_AS_MEASURE", "CALC_COLUMN_UPSTREAM", "COPY_COLUMN", "RELATED_COPY_COLUMN"}),
+    ("relationships", {"HIGH_CARDINALITY_BIDIRECTIONAL", "MIXED_STORAGE_DIMENSION"}),
+    ("memory", {"MEMORY_HOTSPOT", "DATETIME_TIME_PART", "DOUBLE_WITHOUT_FRACTIONS", "LONG_TEXT",
+                "DICTIONARY_HEAVY", "LARGE_RELATIONSHIP", "AUTO_DATETIME_STORAGE"}),
+    ("unused_columns", {"UNUSED_HIGH_CARDINALITY"}),
+    ("power_query", {"M_BUFFER_BEFORE_FILTER", "M_SHARED_STEPS"}),
+    ("duplicates_and_families", {"DUPLICATE_MEASURE", "CALC_GROUP_FAMILY", "FILTERED_FAMILY",
+                                "PARAMETERIZED_FAMILY"}),
+    ("subexpressions", {"REPEATED_SUBEXPRESSION"}),
+    ("tables", {"DUPLICATE_TABLE", "MULTIPLE_DATE_TABLES"}),
+    ("design", {"UNFOLDERED_MEASURES", "MEASURES_SCATTERED"}),
+)
+
 KEYWORDS = {"VAR", "RETURN", "DEFINE", "EVALUATE", "MEASURE", "ORDER", "BY", "ASC", "DESC", "START", "AT", "IN",
             "COLUMN", "TABLE", "FUNCTION"}
 ITERATORS = {"SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "COUNTAX", "PRODUCTX", "MEDIANX", "GEOMEANX",
@@ -1154,9 +1170,12 @@ def run(ws, project, rules: list[str] | None = None, category: str | None = None
     memory_incomplete = mem_raw is _MEMORY_INCOMPLETE
     mem = None if memory_incomplete else mem_raw
     a = Audit(ws, project, g, idx, mem)
-    for step in (a.iterators, a.summarize, a.calc_columns, a.relationships, a.memory, a.unused_columns,
-                 a.power_query, a.duplicates_and_families, a.subexpressions, a.tables, a.design):
-        step()
+    # Baseline resolution needs findings from every step, even with output filters.
+    select_steps = since is None and bool(rules or category)
+    selected = {rid for rid in (rules or RULES) if not category or RULES[rid][0] == category}
+    for step, step_rules in STEP_RULES:
+        if not select_steps or step_rules & selected:
+            getattr(a, step)()
     out_f = [f.out() for f in a.findings]
     seen_ids, uniq = set(), []
     for f in out_f:
@@ -1230,7 +1249,9 @@ def run(ws, project, rules: list[str] | None = None, category: str | None = None
     skipped = []
     for rid, (cat, need, src, about) in sorted(RULES.items()):
         status = "ran"
-        if need == "memory" and memory_incomplete:
+        if select_steps and rid not in selected:
+            status = "not run: filtered out"
+        elif need == "memory" and memory_incomplete:
             status = "incomplete: memory evidence is unreadable"
         elif need == "memory" and mem is None:
             status = "skipped: needs pbz audit memory (Desktop open)"

@@ -12,7 +12,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 from . import deps, lexers, mirror, pbir, tmdl, tokens, usage
@@ -229,22 +229,24 @@ def _match(a: list, b: list, keyfns) -> tuple[list, list, list]:
     for entry in keyfns:
         fn, unique = entry if isinstance(entry, tuple) else (entry, False)
         idx: dict = {}
-        for r in right:
+        for pos, r in enumerate(right):
             k = fn(r)
             if k is not None:
-                idx.setdefault(k, []).append(r)
+                idx.setdefault(k, deque()).append(pos)
+        matched = set()
         nl = []
         left_keys = [fn(r) for r in left]
         left_counts = Counter(left_keys) if unique else None
         for r, k in zip(left, left_keys):
             cand = idx.get(k) if k is not None else None
             if cand and (left_counts is None or (left_counts[k] == 1 and len(cand) == 1)):
-                other = cand.pop(0)
-                pairs.append((r, other))
-                right.remove(other)
+                pos = cand.popleft()
+                pairs.append((r, right[pos]))
+                matched.add(pos)
             else:
                 nl.append(r)
         left = nl
+        right = [r for pos, r in enumerate(right) if pos not in matched]
     return pairs, left, right
 
 
