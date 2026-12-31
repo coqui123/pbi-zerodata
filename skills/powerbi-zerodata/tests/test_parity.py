@@ -856,5 +856,23 @@ class CanaryScanCleanupProbeTests(unittest.TestCase):
         self.assertFalse("mkd" + "temp" in body, "canary scan still uses mkdtemp")
 
 
+class T303T4212Tests(unittest.TestCase):
+    def test_prepared_canary_matchers(self):
+        import test_parity as tp
+        strings = ["AlphaCanary", "BetaCanary_NOCOL_1", "GammaCanary"]
+        numbers = ["123456", "78.9"]
+        exempt = {s for s in strings if "_NOCOL_" in s}
+        prepared = tp.prepare_canary_matchers(strings, numbers, exempt)
+        class CountingStr(str):
+            lowers = 0
+            def lower(self):
+                CountingStr.lowers += 1
+                return super().lower()
+        blob = CountingStr("xx ALPHACANARY yy 1234567 z 123456 w BetaCanary_NOCOL_1")
+        leaks = tp.canary_leaks(blob, prepared)
+        self.assertEqual(sorted(leaks), ["123456", "AlphaCanary"])
+        self.assertEqual(CountingStr.lowers, 1, "T42-12: one lower() per blob, matchers prepared once")
+        self.assertEqual(tp.canary_leaks("clean text 78.90", prepared), [])
+
 if __name__ == "__main__":
     unittest.main()
