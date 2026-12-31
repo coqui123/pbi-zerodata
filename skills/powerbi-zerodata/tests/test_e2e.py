@@ -13,7 +13,9 @@ Run: python tests/test_e2e.py     (opens a Desktop instance on a temp copy; seve
 """
 from __future__ import annotations
 
+import inspect
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -919,26 +921,304 @@ def outcome_witness(expect) -> None:
         expect(not payload_ok(res, checks), f"T54-3 witness: payload_ok {label} mismatch must fail")
 
 
-def ps(cmd: str) -> str:
-    return subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=120).stdout.decode(
-        "utf-8", errors="replace")
+def ps(cmd: str) -> tuple[int, str, str]:
+    result = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], capture_output=True, timeout=120)
+    return result.returncode, result.stdout.decode("utf-8", errors="replace"), result.stderr.decode("utf-8", errors="replace")
 
 
-def kill_instance(ws: str) -> None:
-    """Test harness only: end the Desktop instance holding THIS temp copy (and its engine child)."""
-    pat = ws.replace("\\", "\\\\")
-    ps("$procs = Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe'\" | Where-Object { $_.CommandLine -like '*"
-       + ws.replace("'", "''") + "*' }; foreach ($p in $procs) { Get-CimInstance Win32_Process -Filter \"Name='msmdsrv.exe'\" | "
-       "Where-Object { $_.ParentProcessId -eq $p.ProcessId } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }; "
-       "Stop-Process -Id $p.ProcessId -Force }")
+def _command_line_args(command_line: str) -> list[str]:
+    """Split a Windows command line into arguments (quotes group, adjacent quoted and
+    unquoted segments concatenate into one argument, backslash escapes a quote)."""
+    args, current, in_quotes, started = [], [], False, False
+    i = 0
+    while i < len(command_line):
+        ch = command_line[i]
+        if ch == "\\":
+            run = 0
+            while i < len(command_line) and command_line[i] == "\\":
+                run += 1
+                i += 1
+            if i < len(command_line) and command_line[i] == '"':
+                current.append("\\" * (run // 2))
+                if run % 2:
+                    current.append('"')
+                else:
+                    in_quotes = not in_quotes
+                started = True
+                i += 1
+            else:
+                current.append("\\" * run)
+                started = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            started = True
+        elif ch in " \t" and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(ch)
+            started = True
+        i += 1
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _workspace_matches(command_line: str | None, ws: str) -> bool:
+    """True only when a complete argument is the workspace path or a descendant of it."""
+    if not command_line:
+        return False
+    root = ntpath.normcase(ntpath.normpath(ws.replace("/", "\\")))
+    for arg in _command_line_args(command_line):
+        path = ntpath.normcase(ntpath.normpath(arg.replace("/", "\\")))
+        if path == root or path.startswith(root + "\\"):
+            return True
+    return False
+
+
+def kill_instance(ws: str) -> tuple[int, str, str]:
+    """Test harness only: end the Desktop instance holding THIS temp copy (and its engine child).
+
+    Process selection happens in Python on complete command-line arguments, so a
+    sibling-prefix workspace can never match; PowerShell only enumerates and stops by ID.
+    """
+    listing = ps(
+        "Get-CimInstance Win32_Process -Filter \"Name='PBIDesktop.exe' OR Name='msmdsrv.exe'\" | "
+        "Select-Object ProcessId, ParentProcessId, Name, CommandLine | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
+    )
+    if listing[0] != 0:
+        return listing
+    try:
+        records = json.loads(listing[1] or "[]")
+    except ValueError:
+        return (1, listing[1], listing[2] or "malformed process enumeration JSON")
+    if isinstance(records, dict):
+        records = [records]
+    desktop_ids = [r["ProcessId"] for r in records
+                   if r.get("Name") == "PBIDesktop.exe" and _workspace_matches(r.get("CommandLine"), ws)]
+    engine_ids = [r["ProcessId"] for r in records
+                  if r.get("Name") == "msmdsrv.exe" and r.get("ParentProcessId") in desktop_ids]
+    if not desktop_ids:
+        return (1, listing[1], "no Desktop process matched the workspace")
+    status = listing
+    for pid in engine_ids + desktop_ids:
+        try:
+            result = ps(f"Stop-Process -Id {int(pid)} -Force")
+        except Exception as exc:
+            result = (1, "", f"Stop-Process -Id {int(pid)} raised: {exc}")
+        if result[0] != 0 and status[0] == 0:
+            status = result
     time.sleep(3)
+    return status
 
 
 def close_desktop(r: Runner) -> dict:
-    res = r.pbz("desktop", "close", timeout=300)
-    if res.get("open"):
-        kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
+    try:
+        res = r.pbz("desktop", "close", timeout=300)
+    except BaseException as close_error:
+        try:
+            status = kill_instance(r.ws)
+            if status[0] != 0:
+                close_error.add_note(f"Desktop cleanup also failed: {status[2] or status[1]}")
+        except Exception as kill_error:
+            close_error.add_note(f"Desktop cleanup also raised: {kill_error}")
+        raise
+    if res.get("open") is not False or res.get("action") not in ("closed", "not_open"):
+        status = kill_instance(r.ws)  # Desktop asked to save (it upgrades the compat level on open); fixture copy only
+        if status[0] != 0:
+            raise RuntimeError(f"Desktop cleanup failed: {status[2] or status[1]}")
     return res
+
+
+def desktop_cleanup_witness(expect) -> None:
+    """T54-8: verify Desktop cleanup with synthetic responses and process stubs."""
+    global kill_instance, ps
+
+    class FakeRunner:
+        def __init__(self, ws, response):
+            self.ws = ws
+            self.response = response
+
+        def pbz(self, *args, **kwargs):
+            return self.response
+
+    ws = r"C:\tmp\pbz-e2e-a[b]*?'x"
+    kill_calls = []
+    real_kill_instance = kill_instance
+    kill_instance = lambda target: kill_calls.append(target) or (0, "", "")
+    try:
+        for label, response, should_kill in (
+                ("unparsed", {"_unparsed": True, "_rc": 1}, True),
+                ("empty", {}, True),
+                ("waiting", {"open": True, "action": "WAITING_ON_DIALOG"}, True),
+                ("no action", {"open": False}, True),
+                ("missing open", {"action": "closed"}, True),
+                ("closed", {"open": False, "action": "closed"}, False),
+                ("not open", {"open": False, "action": "not_open"}, False)):
+            kill_calls.clear()
+            close_desktop(FakeRunner(ws, response))
+            expected_calls = [ws] if should_kill else []
+            expect(kill_calls == expected_calls,
+                   f"T54-8 witness: close_desktop {label} expected kill calls {expected_calls!r}, got {kill_calls!r}")
+    finally:
+        kill_instance = real_kill_instance
+
+    base = r"C:\tmp\pbz-e2e-123"
+    for label, command_line, expected in (
+            ("exact quoted", f'PBIDesktop.exe "{base}"', True),
+            ("descendant quoted", f'PBIDesktop.exe "{base}\\report.pbip"', True),
+            ("exact unquoted", f"PBIDesktop.exe {base}", True),
+            ("descendant unquoted", f"PBIDesktop.exe {base}\\report.pbip", True),
+            ("sibling unquoted", f"PBIDesktop.exe {base}-other\\report.pbip", False),
+            ("sibling quoted space", f'PBIDesktop.exe "{base} backup\\report.pbip"', False),
+            ("quoted prefix concatenated", f'PBIDesktop.exe "{base}"-other\\report.pbix', False),
+            ("nonmatching then valid", f'PBIDesktop.exe "{base}-other" "{base}\\report.pbip"', True),
+            ("traversal quoted", f'PBIDesktop.exe "{base}\\..\\other\\report.pbip"', False),
+            ("traversal unquoted", f"PBIDesktop.exe {base}\\..\\other\\report.pbip", False),
+            ("traversal mixed separators", f'PBIDesktop.exe "{base}/../other/report.pbip"', False),
+            ("dot descendant", f'PBIDesktop.exe "{base}\\.\\report.pbip"', True),
+            ("missing command line", None, False),
+            ("empty command line", "", False)):
+        expect(_workspace_matches(command_line, base) is expected,
+               f"T54-8 witness: workspace match {label} expected {expected}")
+    uni = "C:\\tmp\\\U0001F4C1\U0001F4C1 a"
+    expect(_workspace_matches(f'PBIDesktop.exe "{uni}\\report.pbip"', uni),
+           "T54-8 witness: supplementary Unicode workspace must match")
+    expect(not _workspace_matches(f'PBIDesktop.exe "{uni} backup\\report.pbip"', uni),
+           "T54-8 witness: supplementary Unicode sibling must not match")
+    expect(not _workspace_matches(r'PBIDesktop.exe "C:\tmp\strasse\r.pbip"', r"C:\tmp\straße"),
+           "T54-8 witness: casefold-expansion sibling must not match")
+    expect(not _workspace_matches('PBIDesktop.exe "C:\\tmp\\ﬁx\\r.pbip"', r"C:\tmp\fix"),
+           "T54-8 witness: ligature sibling must not match")
+
+    commands = []
+    sentinel = (7, "kill stdout", "kill stderr")
+    records = [
+        {"ProcessId": 11, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+         "CommandLine": f'PBIDesktop.exe "{ws}\\report.pbip"'},
+        {"ProcessId": 12, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+         "CommandLine": f'PBIDesktop.exe "{ws}-other\\report.pbip"'},
+        {"ProcessId": 21, "ParentProcessId": 11, "Name": "msmdsrv.exe", "CommandLine": "msmdsrv.exe"},
+        {"ProcessId": 22, "ParentProcessId": 12, "Name": "msmdsrv.exe", "CommandLine": "msmdsrv.exe"},
+    ]
+
+    def fake_ps(command):
+        commands.append(command)
+        if "ConvertTo-Json" in command:
+            return (0, json.dumps(records), "")
+        return sentinel
+
+    real_ps, real_sleep = ps, time.sleep
+    ps, time.sleep = fake_ps, lambda _: None
+    try:
+        status = kill_instance(ws)
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    expect(status is sentinel, "T54-8 witness: kill_instance must return the ps status tuple")
+    expect("-EscapeHandling EscapeNonAscii" in commands[0],
+           "T54-8 witness: process listing must escape non-ASCII JSON")
+    expect(commands[1:] == ["Stop-Process -Id 21 -Force", "Stop-Process -Id 11 -Force"],
+           f"T54-8 witness: kill_instance must stop only the matched Desktop and its engine child, got {commands[1:]!r}")
+    expect(not re.search(r"\s-(?:[ci])?like\b", "\n".join(commands), re.IGNORECASE),
+           "T54-8 witness: kill_instance must avoid wildcard matching")
+
+    class RaisingRunner:
+        ws = base
+
+        def pbz(self, *args, **kwargs):
+            raise RuntimeError("close exploded")
+
+    kill_calls.clear()
+    kill_instance = lambda target: kill_calls.append(target) or (0, "", "")
+    try:
+        try:
+            close_desktop(RaisingRunner())
+            expect(False, "T54-8 witness: close exception must propagate")
+        except RuntimeError:
+            pass
+        expect(kill_calls == [base],
+               "T54-8 witness: kill fallback must run after a close exception")
+    finally:
+        kill_instance = real_kill_instance
+
+    def malformed_ps(command):
+        return (0, "not json", "")
+
+    ps, time.sleep = malformed_ps, lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0,
+               "T54-8 witness: malformed enumeration JSON must report failure")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    attempts = []
+
+    def raising_ps(command):
+        attempts.append(command)
+        if "ConvertTo-Json" in command:
+            return (0, json.dumps(records), "")
+        if "-Id 21" in command:
+            raise subprocess.TimeoutExpired(command, 120)
+        return (0, "", "")
+
+    ps, time.sleep = raising_ps, lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0 and len(attempts) == 3,
+               "T54-8 witness: a raising child stop must not skip the Desktop stop")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    kill_instance = lambda target: (5, "", "enumeration failed")
+    try:
+        try:
+            close_desktop(RaisingRunner())
+            expect(False, "T54-8 witness: close exception must propagate with cleanup failure")
+        except RuntimeError as exc:
+            expect(any("enumeration failed" in note for note in getattr(exc, "__notes__", [])),
+                   "T54-8 witness: cleanup failure must be noted on the close exception")
+    finally:
+        kill_instance = real_kill_instance
+
+    ps, time.sleep = lambda command: (0, "[]", ""), lambda _: None
+    try:
+        expect(kill_instance(ws)[0] != 0,
+               "T54-8 witness: zero matched Desktop processes must report failure")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    kill_instance = lambda target: (5, "", "stop failed")
+    try:
+        try:
+            close_desktop(FakeRunner(base, {"open": True, "action": "WAITING_ON_DIALOG"}))
+            expect(False, "T54-8 witness: unsuccessful fallback cleanup must raise")
+        except RuntimeError:
+            pass
+    finally:
+        kill_instance = real_kill_instance
+
+    stop_results = iter([(0, json.dumps(records), ""), (5, "", "child stop failed"), (0, "", "")])
+    ps, time.sleep = lambda command: next(stop_results), lambda _: None
+    try:
+        expect(kill_instance(ws)[0] == 5,
+               "T54-8 witness: first stop failure must survive a later success")
+    finally:
+        ps, time.sleep = real_ps, real_sleep
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 7, b"out", b"err")
+
+    real_run = subprocess.run
+    subprocess.run = fake_run
+    try:
+        expect(ps("x") == (7, "out", "err"), "T54-8 witness: ps must return exit code, stdout, and stderr")
+    finally:
+        subprocess.run = real_run
+
+    expect(not re.search(r"^\s*pat\s*=", inspect.getsource(kill_instance), re.MULTILINE),
+           "T54-8 witness: kill_instance still has a dead pat assignment")
 
 
 def corpus_sources(r: Runner) -> list[tuple[str, str, str]]:
@@ -961,6 +1241,7 @@ def main() -> int:
     scan_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     outcome_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     utf8_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
+    desktop_cleanup_witness(lambda cond, msg: witness_fails.append(msg) if not cond else None)
     b = blocks()
     strings = b["canary-strings"] + b["canary-blob-strings"] + b["canary-request-strings"]
     numbers = b["canary-numbers"] + b["canary-derived-numbers"]

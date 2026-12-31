@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import uuid
+from types import SimpleNamespace
 
 from .common import PbzError, _reparse_link, read_checked, write_text
 
@@ -92,6 +93,13 @@ def load_strict(private_dir, project):
 
 def publish(private_dir, project, summary, expected=None, blobs=None):
     """The manifest commits a complete generation with pinned hardened bytes."""
+    from .checks import _StateLock
+
+    with _StateLock(SimpleNamespace(private=private_dir), "index-publish.lock"):
+        return _publish_locked(private_dir, project, summary, expected, blobs)
+
+
+def _publish_locked(private_dir, project, summary, expected, blobs):
     supplied = blobs
     blobs = {}
     for name in FILES:

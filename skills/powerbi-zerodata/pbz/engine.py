@@ -602,14 +602,31 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
             startup = subprocess.STARTUPINFO()
             startup.lpAttributeList = {"handle_list": list(handles)}
             options.update(startupinfo=startup, close_fds=True)
+            get_flags = kernel.GetHandleInformation
+            get_flags.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            get_flags.restype = ctypes.c_int
             toggle = kernel.SetHandleInformation
             toggle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
             toggle.restype = ctypes.c_int
 
-            def set_inheritable(enabled):
-                for handle in handles:
-                    if not toggle(handle, 1, int(enabled)):
-                        raise ctypes.WinError(ctypes.get_last_error())
+            recorded_flags = []
+            for handle in startup.lpAttributeList["handle_list"]:
+                flags = ctypes.c_ulong()
+                if not get_flags(handle, ctypes.byref(flags)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                recorded_flags.append((handle, flags.value))
+
+            def restore_inherit_flags():
+                first_error = None
+                for handle, flags in recorded_flags:
+                    try:
+                        if not toggle(handle, 1, flags & 1):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                    except Exception as error:
+                        if first_error is None:
+                            first_error = error
+                if first_error is not None:
+                    raise first_error
         elif pass_fds:
             options["pass_fds"] = pass_fds
 
@@ -618,14 +635,16 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
 
         try:
             if handles:
-                set_inheritable(True)
+                for handle, _ in recorded_flags:
+                    if not toggle(handle, 1, 1):
+                        raise ctypes.WinError(ctypes.get_last_error())
             phase = "spawn"
             child = subprocess.Popen(argv, stdin=subprocess.PIPE, **options)
         finally:
             if handles:
                 previous_phase = phase
                 phase = "clear"
-                set_inheritable(False)
+                restore_inherit_flags()
                 phase = previous_phase
 
         phase = "assign"
@@ -663,7 +682,7 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
                         pass
                 if phase == "clear":
                     try:
-                        set_inheritable(False)
+                        restore_inherit_flags()
                     except Exception:
                         pass
         if not isinstance(error, Exception):

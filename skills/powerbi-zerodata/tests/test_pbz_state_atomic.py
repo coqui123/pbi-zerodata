@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -233,11 +234,54 @@ class StateAtomicTests(unittest.TestCase):
                 Path(definition, rel).write_bytes(text.encode("utf-8"))
         return root, private
 
+    def _start_process(self, process):
+        process.start()
+        self.addCleanup(self._cleanup_process, process)
+        return process
+
+    def _cleanup_process(self, process):
+        try:
+            if getattr(process, "pid", None) is None:
+                return
+        except Exception:
+            return
+        with suppress(Exception):
+            if process.is_alive():
+                process.terminate()
+        with suppress(Exception):
+            process.join(5)
+        with suppress(Exception):
+            if not process.is_alive():
+                return
+        with suppress(Exception):
+            process.kill()
+        with suppress(Exception):
+            process.join(5)
+        with suppress(Exception):
+            if not process.is_alive():
+                return
+        raise AssertionError(f"child process {process.pid} survived terminate and kill")
+
+    def _cleanup_children_and_output(self, children, output):
+        first_error = None
+        for child in children:
+            try:
+                self._cleanup_process(child)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        try:
+            output.close()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
+
     def _join_process(self, process, expected=0):
         process.join(30)
         if process.is_alive():
-            process.terminate()
-            process.join(5)
+            self._cleanup_process(process)
             self.fail("allocator process deadlocked")
         self.assertEqual(process.exitcode, expected)
 
@@ -279,7 +323,7 @@ class StateAtomicTests(unittest.TestCase):
         processes = [ctx.Process(target=allocation_pull, args=(root, private, name, barrier))
                      for name in ("A", "B")]
         for process in processes:
-            process.start()
+            self._start_process(process)
         for process in processes:
             self._join_process(process)
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
@@ -323,7 +367,7 @@ class StateAtomicTests(unittest.TestCase):
                 # Pull must complete while the engine call is still outstanding.
                 ctx = multiprocessing.get_context("spawn")
                 process = ctx.Process(target=allocation_pull, args=(root, private, "B"))
-                process.start()
+                self._start_process(process)
                 self._join_process(process)
                 return {"ok": True, "checks": [{"id": "c", "status": "PASS",
                         "groups": [{"T[C]": {"hmac": "digest"}}]}]}
@@ -348,10 +392,10 @@ class StateAtomicTests(unittest.TestCase):
         output = ctx.Queue()
         holder = ctx.Process(target=lock_worker, args=(private, ready, None, None, True))
         waiter = ctx.Process(target=lock_worker, args=(private, attempted, completed, output, False))
-        holder.start()
         try:
+            self._start_process(holder)
             self.assertTrue(ready.wait(10), "holder did not acquire lock")
-            waiter.start()
+            self._start_process(waiter)
             self.assertTrue(attempted.wait(10), "waiter did not attempt lock")
             self.assertFalse(completed.wait(0.3), "waiter bypassed live holder")
             self.assertTrue(waiter.is_alive())
@@ -361,17 +405,13 @@ class StateAtomicTests(unittest.TestCase):
             self.assertTrue(completed.is_set())
             self.assertEqual(output.get(timeout=5), "acquired-after-holder")
         finally:
-            for child in (holder, waiter):
-                if child.pid and child.is_alive():
-                    child.terminate()
-                    child.join(5)
-            output.close()
+            self._cleanup_children_and_output((holder, waiter), output)
 
     def test_kill_after_map_save_before_publication(self):
         root, private = self._allocation_projects()
         ctx = multiprocessing.get_context("spawn")
         process = ctx.Process(target=allocation_pull, args=(root, private, "A", None, True))
-        process.start()
+        self._start_process(process)
         self._join_process(process, 77)
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private}):
             ws = Workspace(root)
@@ -1286,6 +1326,168 @@ class StateAtomicTests(unittest.TestCase):
             os.makedirs(dest)
 
         self._assert_memory_run_refuses_before_desktop(setup)
+
+
+class FakeProcess:
+    def __init__(self, *, ignore_terminate=False, ignore_kill=False, terminate_raises=False):
+        self.pid = id(self)
+        self.exitcode = None
+        self.alive = False
+        self.calls = []
+        self.ignore_terminate = ignore_terminate
+        self.ignore_kill = ignore_kill
+        self.terminate_raises = terminate_raises
+
+    def start(self):
+        self.calls.append("start")
+        self.alive = True
+
+    def join(self, timeout=None):
+        self.calls.append("join")
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.terminate_raises:
+            raise RuntimeError("injected terminate failure")
+        if not self.ignore_terminate:
+            self.alive = False
+            self.exitcode = -15
+
+    def kill(self):
+        self.calls.append("kill")
+        if not self.ignore_kill:
+            self.alive = False
+            self.exitcode = -9
+
+    def is_alive(self):
+        return self.alive
+
+
+class ChildCleanupWitnessTests(unittest.TestCase):
+    def test_start_helper_registers_cleanup_immediately_and_joins_second_after_first_failure(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        first = FakeProcess()
+        second = FakeProcess()
+        self.assertIs(inner._start_process(first), first)
+        self.assertIs(inner._start_process(second), second)
+        self.assertTrue(second.is_alive())
+        first.exitcode = 3
+        first.alive = False
+
+        with self.assertRaises(AssertionError):
+            inner._join_process(first)
+
+        self.assertTrue(inner.doCleanups())
+        self.assertFalse(second.is_alive())
+        self.assertIn("join", second.calls[second.calls.index("terminate") + 1:])
+
+    def test_join_process_escalates_terminate_to_kill_and_verifies_death(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        for ignore_kill in (False, True):
+            with self.subTest(ignore_kill=ignore_kill):
+                child = FakeProcess(ignore_terminate=True, ignore_kill=ignore_kill)
+                child.start()
+                with self.assertRaises(AssertionError):
+                    inner._join_process(child)
+
+                self.assertIn("kill", child.calls)
+                if not ignore_kill:
+                    terminate = child.calls.index("terminate")
+                    kill = child.calls.index("kill")
+                    self.assertIn("join", child.calls[terminate + 1:kill])
+                    self.assertIn("join", child.calls[kill + 1:])
+                self.assertEqual(child.is_alive(), ignore_kill)
+
+    def test_cleanup_reports_surviving_child_and_cleans_others(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        survivor = FakeProcess(ignore_terminate=True, ignore_kill=True)
+        other = FakeProcess()
+        inner._start_process(other)
+        inner._start_process(survivor)
+        self.assertFalse(inner.doCleanups())
+        self.assertFalse(other.is_alive())
+
+    def test_cleanup_children_and_output_survivor_still_cleans_rest(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        survivor = FakeProcess(ignore_terminate=True, ignore_kill=True)
+        other = FakeProcess()
+        survivor.start()
+        other.start()
+        closed = []
+
+        class Output:
+            def close(self):
+                closed.append(True)
+
+        with self.assertRaises(AssertionError):
+            inner._cleanup_children_and_output((survivor, other), Output())
+        self.assertFalse(other.is_alive())
+        self.assertEqual(closed, [True])
+
+    def test_cleanup_joins_every_child_even_if_first_terminate_raises(self):
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        first = FakeProcess(terminate_raises=True)
+        second = FakeProcess()
+        # TestCase runs cleanups in reverse registration order.
+        inner._start_process(second)
+        inner._start_process(first)
+
+        self.assertTrue(inner.doCleanups())
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertIn("join", first.calls[first.calls.index("kill") + 1:])
+        self.assertIn("join", second.calls[second.calls.index("terminate") + 1:])
+
+    def test_class_level_env_tmp_stub_and_child_restored_after_injected_failure(self):
+        key = "PBZ_T212_CLASS"
+        inner = StateAtomicTests("test_parallel_workspace_allocations_roundtrip_after_restart")
+        original_token_map = tokens.TokenMap
+        stub = object()
+        child = FakeProcess()
+        with patch.dict(os.environ, {key: "sentinel"}):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "^injected failure$"):
+                    inner.enterContext(patch.dict(os.environ, {key: "inner"}))
+                    directory = Path(inner.enterContext(tempfile.TemporaryDirectory()))
+                    marker = directory / "marker"
+                    marker.write_text("inside", encoding="utf-8")
+                    inner.enterContext(patch.object(tokens, "TokenMap", stub))
+                    inner._start_process(child)
+                    self.assertEqual(os.environ[key], "inner")
+                    self.assertEqual(marker.read_text(encoding="utf-8"), "inside")
+                    self.assertIs(tokens.TokenMap, stub)
+                    self.assertTrue(child.is_alive())
+                    raise RuntimeError("injected failure")
+            finally:
+                cleaned = inner.doCleanups()
+
+            self.assertTrue(cleaned)
+            self.assertEqual(os.environ[key], "sentinel")
+            self.assertFalse(directory.exists())
+            self.assertIs(tokens.TokenMap, original_token_map)
+            self.assertFalse(child.is_alive())
+            self.assertIn("join", child.calls[child.calls.index("terminate") + 1:])
+
+    def test_all_process_starts_use_cleanup_helper(self):
+        import ast
+        import inspect
+
+        state_atomic = ast.parse(inspect.getsource(StateAtomicTests)).body[0]
+        methods = {node.name: node for node in state_atomic.body if isinstance(node, ast.FunctionDef)}
+        for name in (
+            "test_parallel_workspace_allocations_roundtrip_after_restart",
+            "test_checks_reload_allocator_after_engine_and_concurrent_pull",
+            "test_allocator_lock_released_on_process_death",
+            "test_kill_after_map_save_before_publication",
+        ):
+            with self.subTest(method=name):
+                calls = [
+                    node.func.attr
+                    for node in ast.walk(methods[name])
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                ]
+                self.assertIn("_start_process", calls)
+                self.assertNotIn("start", calls)
 
 
 if __name__ == "__main__":

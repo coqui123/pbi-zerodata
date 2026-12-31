@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,7 +28,7 @@ sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.join(SKILL, "tests"))
 
 import test_parity  # noqa: E402
-from pbz import common, desktop, mirror, synth, synthtest, tmdl  # noqa: E402
+from pbz import common, desktop, dpapi, mirror, synth, synthtest, tmdl  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
 
 FIXTURE = os.path.join(SKILL, "tests", "fixture")
@@ -215,7 +217,175 @@ def _generate_units(check) -> None:
           f"key sort target was rewritten: {_col(gen, 'Dim', 'Key')}")
 
 
+_T29_1_WITNESS_ACTIVE = False
+
+
+def _check_t29_1_cleanup(check) -> None:
+    import test_synth
+
+    global _T29_1_WITNESS_ACTIVE
+    sentinel = "T29-1 synth root sentinel"
+    sentinel_query = object()
+    real_mkdtemp = tempfile.mkdtemp
+
+    def pull_fixture(_ws, project):
+        for source, target in ((project.model_dir, project.mirror_model),
+                               (project.report_dir, project.mirror_report)):
+            shutil.copytree(source, target)
+            for path in Path(target).rglob("*"):
+                if path.is_file():
+                    original = path.read_text(encoding="utf-8")
+                    scrubbed = original
+                    for i, secret in enumerate(test_parity.SECRETS):
+                        scrubbed = scrubbed.replace(secret, f"«Secret{i}#1»")
+                    if scrubbed != original:
+                        path.write_text(scrubbed, encoding="utf-8")
+
+    @contextmanager
+    def probe(prefix, *, is_live=False):
+        allocated = []
+
+        def track_tmp(*args, **kwargs):
+            tmp = real_mkdtemp(*args, **kwargs)
+            if kwargs.get("prefix", args[1] if len(args) > 1 else None) == prefix:
+                allocated.append(tmp)
+            return tmp
+
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=sentinel))
+                stack.enter_context(patch.object(tempfile, "mkdtemp", track_tmp))
+                if is_live:
+                    stack.enter_context(patch.object(mirror, "pull", return_value=None))
+                    stack.enter_context(patch(f"{__name__}._desktop_running", return_value=False))
+                else:
+                    stack.enter_context(patch.object(synthtest, "QUERY", sentinel_query))
+                    stack.enter_context(patch.object(mirror, "pull", side_effect=pull_fixture))
+                    stack.enter_context(patch.object(synth, "engine_call", return_value={"ok": True}))
+                    stack.enter_context(patch.object(desktop, "find_instance", return_value=None))
+                    stack.enter_context(patch.object(desktop, "status", return_value={}))
+                    stack.enter_context(patch.object(dpapi, "load_key", return_value=b"k" * 32))
+                yield allocated
+        finally:
+            for tmp in allocated:
+                if os.path.exists(tmp):
+                    shutil.rmtree(tmp)
+
+    def saw_fault(run, inner_fails, *faults):
+        try:
+            run(inner_fails)
+        except RuntimeError as exc:
+            if exc not in faults:
+                raise
+            return True
+        return False
+
+    def check_env(label):
+        check(os.environ.get("PBZ_SYNTH_ROOT") == sentinel,
+              f"T29-1 {label}: PBZ_SYNTH_ROOT was not restored")
+
+    def check_query(label):
+        check(synthtest.QUERY is sentinel_query, f"T29-1 {label}: QUERY was not restored")
+
+    def check_removed(label, allocated):
+        check(bool(allocated) and all(not os.path.exists(tmp) for tmp in allocated),
+              f"T29-1 {label}: temporary workspace was not removed")
+
+    offline_fault = RuntimeError("T29-1 injected offline check failure")
+    build_fault = RuntimeError("T29-1 injected live build failure")
+    open_fault = RuntimeError("T29-1 injected live open failure")
+    close_fault = RuntimeError("T29-1 injected Desktop close failure")
+
+    _T29_1_WITNESS_ACTIVE = True
+    try:
+        inner_fails = []
+        with probe("pbzsynthedge-") as allocated:
+            offline(inner_fails)
+            # Green guards on base.
+            check(not inner_fails, f"T29-1 offline normal: inner checks failed: {inner_fails}")
+            check_removed("offline normal", allocated)
+            # RED on base.
+            check_env("offline normal")
+            check_query("offline normal")
+
+        inner_fails = []
+        renames = []
+        real_rename = os.rename
+
+        def track_rename(src, dst, *args, **kwargs):
+            real_rename(src, dst, *args, **kwargs)
+            renames.append((os.fspath(src), os.fspath(dst)))
+
+        with probe("pbzsynthedge-") as allocated, \
+                patch.object(synthtest, "check", side_effect=offline_fault) as fault_site, \
+                patch.object(os, "rename", track_rename):
+            propagated = saw_fault(offline, inner_fails, offline_fault)
+            # Green guards on base.
+            check(fault_site.called, "T29-1 offline exception: check fault was not reached")
+            check(propagated, "T29-1 offline exception: check fault did not propagate")
+            # RED on base.
+            check_env("offline exception")
+            check_query("offline exception")
+            check_removed("offline exception", allocated)
+            away = next(((src, dst) for src, dst in renames if dst.endswith("-gone")), None)
+            check(away is not None and (away[1], away[0]) in renames,
+                  "T29-1 offline exception: renamed synthetic directory was not restored")
+
+        inner_fails = []
+        shutdown_checks = []
+        with probe("pbzsynthedgelive-", is_live=True) as allocated, \
+                patch.object(synth, "build", side_effect=build_fault), \
+                patch.object(desktop, "close", return_value=None) as close:
+            def find_during_shutdown(_project):
+                shutdown_checks.append(any(os.path.exists(tmp) for tmp in allocated))
+                return None
+
+            with patch.object(desktop, "find_instance", side_effect=find_during_shutdown):
+                propagated = saw_fault(live, inner_fails, build_fault)
+            # Green guards on base.
+            check(propagated, "T29-1 live build: build fault did not propagate")
+            check(any(shutdown_checks), "T29-1 live build: Desktop shutdown was not checked while workspace existed")
+            check(not close.called, "T29-1 live build: Desktop close was called without an instance")
+            # RED on base: the build exception also skips rmtree after finally.
+            check_env("live build")
+            check_removed("live build", allocated)
+
+        inner_fails = []
+        built = {"valid": True, "profile": "edge", "edge_cases": {"Hours": [1]}}
+        with probe("pbzsynthedgelive-", is_live=True) as allocated, \
+                patch.object(synth, "build", return_value=built), \
+                patch.object(synth, "open_", side_effect=open_fault) as open_project, \
+                patch.object(desktop, "find_instance", return_value={"pid": 1}), \
+                patch.object(desktop, "close", side_effect=close_fault) as close, \
+                patch.object(test_synth, "_kill", return_value=None):
+            propagated = saw_fault(live, inner_fails, open_fault, close_fault)
+            # Green guards on base.
+            check(open_project.called, "T29-1 live open: open fault was not reached")
+            check(close.called, "T29-1 live open: close fault was not reached")
+            check(propagated, "T29-1 live open: neither open nor close fault propagated")
+            check(not inner_fails, f"T29-1 live open: inner checks failed: {inner_fails}")
+            # RED on base.
+            check_env("live open")
+            check_removed("live open", allocated)
+    finally:
+        _T29_1_WITNESS_ACTIVE = False
+
+
 def offline(fails: list) -> None:
+    def check(cond, msg):
+        if not cond:
+            fails.append(msg)
+
+    if not _T29_1_WITNESS_ACTIVE:
+        _check_t29_1_cleanup(check)
+
+    with ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzsynthedge-"))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        _offline_body(fails, tmp, stack)
+
+
+def _offline_body(fails: list, tmp: str, stack: ExitStack) -> None:
     def check(cond, msg):
         if not cond:
             fails.append(msg)
@@ -229,8 +399,6 @@ def offline(fails: list) -> None:
         except PbzError as e:
             check(e.code == code, f"{fn.__name__}: {e.code} {e.detail} (want {code})")
 
-    tmp = tempfile.mkdtemp(prefix="pbzsynthedge-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
     root = os.path.join(tmp, "ws")
     test_parity.build(root)
     ws = common.Workspace(root)
@@ -286,7 +454,7 @@ def offline(fails: list) -> None:
 
     # ---------------------------------------------------------------- profile drift in synth tests
     stub = Stub([("SUMMARIZECOLUMNS", [["Retail", 1.0]])])
-    synthtest.QUERY = stub
+    stack.enter_context(patch.object(synthtest, "QUERY", stub))
     sroot = sp.ws.root
     with open(os.path.join(sroot, ".pbz", "synth.json"), encoding="utf-8") as f:
         sj = json.load(f)
@@ -347,9 +515,11 @@ def offline(fails: list) -> None:
         {"id": "nc", "kind": "unique"}]}
     refused_root = sp.ws.root + "-gone"
     os.rename(sp.ws.root, refused_root)
-    refused(synthtest.check, ws, project, spec, code="UNSAFE")
-    check(not stub.calls, "a query ran before the synthetic folder was verified")
-    os.rename(refused_root, sp.ws.root)
+    try:
+        refused(synthtest.check, ws, project, spec, code="UNSAFE")
+        check(not stub.calls, "a query ran before the synthetic folder was verified")
+    finally:
+        os.rename(refused_root, sp.ws.root)
     res = synthtest.check(ws, project, json.dumps(spec))
     # T29-4: complete accounting. Expected counts derived from the spec and
     # the per-id statuses pinned below: FAIL eq/nb/uq/fk/sg/ad/bk/fi/ne (9),
@@ -391,8 +561,6 @@ def offline(fails: list) -> None:
     refused(synthtest.check, ws, project, {"checks": [{"id": "e", "kind": "executes", "expr": "[Ship Sales]"}]},
             code="ENGINE_UNAVAILABLE")
     check(stub.bound_to(ws, project, synthtest.MAX_ROWS), "the aborting query got another workspace, project or row cap")
-    synthtest.QUERY = synth.query
-    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def check_spec_shapes(fails: list) -> None:
@@ -447,6 +615,23 @@ def _desktop_running() -> bool:
     return "PBIDesktop.exe" in out
 
 
+def _close_desktop(sp, kill) -> None:
+    first_error = None
+    try:
+        if desktop.find_instance(sp):
+            desktop.close(sp, wait=30)
+    except BaseException as exc:
+        first_error = exc
+    try:
+        if desktop.find_instance(sp):
+            kill(sp.ws.root)
+    except BaseException as exc:
+        if first_error is None:
+            first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def live(fails: list) -> None:
     from test_synth import _kill
 
@@ -456,16 +641,19 @@ def live(fails: list) -> None:
 
     if _desktop_running():
         raise RuntimeError("live tests require an idle Desktop session; refusing to skip")
-    tmp = tempfile.mkdtemp(prefix="pbzsynthedgelive-")
-    os.environ["PBZ_SYNTH_ROOT"] = os.path.join(tmp, "synth")
-    ws_dir = os.path.join(tmp, "ws")
-    shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
-    ws = common.Workspace(ws_dir)
-    ws.private = os.path.join(tmp, "private")
-    project = ws.project()
-    mirror.pull(ws, project)
-    sp = synth.synth_project(ws, project)
+    sp = None
+    stack = ExitStack()
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="pbzsynthedgelive-", ignore_cleanup_errors=True))
+        stack.enter_context(patch.dict(os.environ, PBZ_SYNTH_ROOT=os.path.join(tmp, "synth")))
+        ws_dir = os.path.join(tmp, "ws")
+        shutil.copytree(FIXTURE, ws_dir, ignore=shutil.ignore_patterns(".pbi", "pbz-workspace", ".pbz", "CANARIES.md"))
+        ws = common.Workspace(ws_dir)
+        ws.private = os.path.join(tmp, "private")
+        project = ws.project()
+        sp = synth.synth_project(ws, project)
+        mirror.pull(ws, project)
         b = synth.build(ws, project, rows=60, seed=3, edge=True)
         check(b["valid"] and b["profile"] == "edge" and b.get("edge_cases", {}).get("Hours"), f"edge build: {b}")
         op = synth.open_(ws, project, wait=480)
@@ -489,12 +677,12 @@ def live(fails: list) -> None:
         check(r["sum"]["status"] == "PASS", f"live equal: {r['sum']}")
         check(r["neg"]["status"] == "FAIL" and r["neg"]["sign"] == "NEG", f"live negative amount: {r['neg']}")
     finally:
-        if desktop.find_instance(sp):
-            desktop.close(sp, wait=30)
-        if desktop.find_instance(sp):
-            _kill(sp.ws.root)
-    check(not desktop.find_instance(sp), "the synthetic Desktop instance stayed open")
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            if sp is not None:
+                _close_desktop(sp, _kill)
+                check(not desktop.find_instance(sp), "the synthetic Desktop instance stayed open")
+        finally:
+            stack.close()
 
 
 def main() -> int:

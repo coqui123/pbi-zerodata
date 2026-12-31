@@ -107,6 +107,7 @@ class SynthtestStatePathTests(unittest.TestCase):
             os.link(outside, leaf)
         except OSError:
             self.skipTest("hardlink is unavailable")
+        original = os.stat(leaf)
         opened = []
         # Watch the leaf alias and the external target spelling alike.
         watch = self._watcher(opened, leaf, outside, os.path.realpath(leaf))
@@ -124,7 +125,10 @@ class SynthtestStatePathTests(unittest.TestCase):
         self.assertEqual(opened, [])
         self.assertEqual(listed["tests"], [{"name": "golden", "error": "unreadable"}])
         self.assertEqual(open(outside, "rb").read(), b"CANARY")
-        self.assertEqual(list(Path(self.ws.pbz_dir).glob("*.pbz-tmp")), [])
+        self.assertEqual(list(Path(self.ws.pbz_dir).rglob("*.pbz-tmp")), [])
+        self.assertTrue(os.path.lexists(leaf))
+        self.assertTrue(os.path.samestat(os.stat(leaf), original))
+        self.assertTrue(os.path.samefile(leaf, outside))
 
     def test_junctioned_pbz_refuses_save(self):
         from _junction import make_junction
@@ -214,6 +218,42 @@ class PrivateRootRestoreProbeTests(unittest.TestCase):
             os.environ.pop("PBZ_PRIVATE_ROOT", None)
             self._run_one_case()
             self.assertNotIn("PBZ_PRIVATE_ROOT", os.environ)
+
+
+class HardlinkRefusalProbeTests(unittest.TestCase):
+    # T30-3 RED: the original case passes even when either defect is present.
+
+    def test_detects_nested_temp_residue(self):
+        case = SynthtestStatePathTests("test_hardlink_refuses_before_build_and_is_unreadable")
+        try:
+            case.setUp()
+            golden_dir = Path(case.ws.pbz_dir) / "synth-tests"
+            golden_dir.mkdir(parents=True, exist_ok=True)
+            (golden_dir / "planted.pbz-tmp").touch()
+            with self.assertRaises(
+                AssertionError, msg="T30-3: hardlink case did not detect nested .pbz-tmp residue"
+            ):
+                case.test_hardlink_refuses_before_build_and_is_unreadable()
+        finally:
+            case.doCleanups()
+
+    def test_detects_hardlink_replacement(self):
+        def fake(ws, name):
+            leaf = Path(os.path.join(ws.pbz_dir, "synth-tests", "golden.json"))
+            leaf.unlink()
+            # Path.write_bytes bypasses the case's builtins.open watcher.
+            leaf.write_bytes(b"CANARY")
+            raise PbzError("UNSAFE_PATH", "simulated refusal after replacing the hardlink")
+
+        case = SynthtestStatePathTests("test_hardlink_refuses_before_build_and_is_unreadable")
+        try:
+            case.setUp()
+            with patch.object(synthtest, "remove", fake), self.assertRaises(
+                AssertionError, msg="T30-3: hardlink case did not detect replacement with identical bytes"
+            ):
+                case.test_hardlink_refuses_before_build_and_is_unreadable()
+        finally:
+            case.doCleanups()
 
 
 if __name__ == "__main__":

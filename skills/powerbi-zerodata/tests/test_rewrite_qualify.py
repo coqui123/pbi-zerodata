@@ -111,8 +111,9 @@ class QualifyRunValidationTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="pbzqualify-")
         self.addCleanup(self.tmp.cleanup)
         private = os.path.join(self.tmp.name, "private")
-        os.environ["PBZ_PRIVATE_ROOT"] = private
-        self.addCleanup(lambda: os.environ.pop("PBZ_PRIVATE_ROOT", None))
+        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.root = os.path.join(self.tmp.name, "ws")
         test_parity.build(self.root)
         self.ws = common.Workspace(self.root)
@@ -247,6 +248,26 @@ class CompileCandidatePatchProbeTests(unittest.TestCase):
             self.assertNotIn("create", keywords,
                              "compile_candidate patch uses create=True")
         self.assertTrue(hasattr(rewrite, "compile_candidate"))
+
+
+class QualifyPrivateRootProbeTests(unittest.TestCase):
+    # T47-1 checks the private root binding and fixture cleanup.
+    def test_private_root_and_cleanup(self):
+        sentinel = os.path.abspath("pbz-t47-1-sentinel")
+        with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": sentinel}):
+            case = QualifyRunValidationTests()
+            self.addCleanup(case.doCleanups)
+            with patch.object(mirror, "pull", return_value={}):
+                case.setUp()
+
+            with self.subTest(clause="private root during setup"):
+                self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], case.ws.private)
+
+            case.doCleanups()
+            with self.subTest(clause="restore sentinel"):
+                self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+            with self.subTest(clause="remove temporary directory"):
+                self.assertFalse(os.path.exists(case.tmp.name))
 
 
 if __name__ == "__main__":

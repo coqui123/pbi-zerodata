@@ -7,11 +7,13 @@ Run: python tests/test_visuals.py
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
 import tempfile
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -114,8 +116,7 @@ def check_pbircheck_roots(check) -> None:
     """A-pbircheck-1: non-object roots of definition.pbir, page.json and visual.json are named error
     findings and the run continues; missing and unreadable documents keep today's results; a PbzError
     from a read propagates unchanged; _tooltip_sections is total."""
-    import shutil
-    tmp = tempfile.mkdtemp(prefix="pbzvis-pbircheck-")
+    stack = ExitStack()
     page_where, visual_where = "definition/pages/p1", "definition/pages/p1/visuals/v1"
     # Page and visual roots include truthy non-objects: amendment 1 brings images.scan's
     # `(doc or {}).get` reads of the same documents into this finding's scope.
@@ -147,6 +148,7 @@ def check_pbircheck_roots(check) -> None:
         return [{k: f[k] for k in ("severity", "code", "where", "message")} for f in found if f["code"] == code]
 
     try:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="pbzvis-pbircheck-"))
         named = {"PBIR_NO_DATASET_REFERENCE", "PAGE_JSON_MISSING", "VISUAL_JSON_MISSING", "TOOLTIP_PAGE_MISSING"}
         control = run(fresh(), "well-formed control")
         if control is not None:
@@ -242,7 +244,7 @@ def check_pbircheck_roots(check) -> None:
         except Exception as e:  # noqa: BLE001
             check(False, f"A-pbircheck-1 _tooltip_sections raised {type(e).__name__}")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        stack.close()
 
 
 class VisualTests(unittest.TestCase):
@@ -779,6 +781,42 @@ class VisualTests(unittest.TestCase):
         self.assertIn(CANARY_JS, json.dumps(self.outputs, ensure_ascii=False),
                       "T51-4 witness: refusal detail is missing from the scanned outputs")
         self.assertTrue(privacy_problems([json.dumps(self.outputs, ensure_ascii=False)]))
+
+
+class VisualCleanupProbeTests(unittest.TestCase):
+    def test_source_cleanup(self):
+        source = Path(__file__).read_text(encoding="utf-8")
+        with self.subTest(clause="no mk" "dtemp"):
+            self.assertFalse("mk" "dtemp" in source, "Use TemporaryDirectory for visual fixtures")
+        with self.subTest(clause="check_pbircheck_roots uses TemporaryDirectory"):
+            self.assertTrue(
+                "TemporaryDirectory(" in inspect.getsource(check_pbircheck_roots),
+                "check_pbircheck_roots must use TemporaryDirectory",
+            )
+        with self.subTest(clause="VisualTests fixture uses TemporaryDirectory"):
+            self.assertIn("TemporaryDirectory(", inspect.getsource(VisualTests._fixture))
+        with self.subTest(clause="no bare open read or write"):
+            self.assertNotRegex(source, r"\bopen\s*\([^\n]*\)\s*\.\s*(?:read|write)\s*\(")
+        with self.subTest(clause="report_author patch is scoped"):
+            self.assertRegex(
+                inspect.getsource(VisualTests._fixture),
+                r"""enterContext\(\s*patch\.object\(\s*validate,\s*['"]report_author['"]""",
+            )
+            self.assertNotRegex(source, r"(?m)^\s*validate\.report_author\s*=(?!=)")
+
+    def test_pbircheck_cleanup_on_completion(self):
+        temp_root = Path(tempfile.gettempdir())
+        before = {path for path in temp_root.glob("pbzvis-pbircheck-*") if path.is_dir()}
+        failures = []
+
+        def check(condition, message):
+            if not condition:
+                failures.append(message)
+
+        check_pbircheck_roots(check)
+        after = {path for path in temp_root.glob("pbzvis-pbircheck-*") if path.is_dir()}
+        self.assertEqual(failures, [])
+        self.assertEqual(after - before, set())
 
 
 if __name__ == "__main__":

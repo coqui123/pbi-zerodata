@@ -8,11 +8,13 @@ Run: python tests/test_reportedit.py
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +24,21 @@ sys.path.insert(0, os.path.join(SKILL, "tests"))
 import test_parity  # noqa: E402
 from pbz import author, common, filters, mirror, pbircheck, usage, validate  # noqa: E402
 from pbz.common import PbzError  # noqa: E402
+
+
+def _read_text(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _write_text(path, text):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def tom_evidence_ok(findings) -> bool:
@@ -64,7 +81,7 @@ def _filters(ctx):
     r = filters.add(ws, project, "'Sales'[Comment]", page=pg)
     check(r["condition"] == "no condition", f"empty filter: {r}")
     r = filters.add(ws, project, "'Customer'[Segment]", page=pg, values_in=["«Customer[Segment]#1»"])
-    lit = json.load(open(os.path.join(ws.mirror, r["files"][0]), encoding="utf-8"))["filterConfig"]["filters"][-1]
+    lit = _load_json(os.path.join(ws.mirror, r["files"][0]))["filterConfig"]["filters"][-1]
     check(lit["filter"]["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"] == "«Customer[Segment]#1»",
           "a mirror token must stand for the whole literal")
     filters.remove(ws, project, r["name"], page=pg)  # an invented token: push would refuse it (UNKNOWN_TOKEN)
@@ -110,11 +127,11 @@ def _tooltip_and_links(ctx):
     pg = ctx.pg
     ch = ctx.ch
     tip = author.add_page(ws, project, "Hover Tip", tooltip=True)
-    tpj = json.load(open(os.path.join(ws.mirror, tip["files"][0]), encoding="utf-8"))
+    tpj = _load_json(os.path.join(ws.mirror, tip["files"][0]))
     check(tpj["width"] == 320 and tpj["height"] == 240 and tpj["visibility"] == "HiddenInViewMode"
           and tpj["pageBinding"]["type"] == "Tooltip" and tpj["type"] == "Tooltip", f"tooltip page: {tpj}")
     dt = author.add_page(ws, project, "Detail", drillthrough=["'Customer'[Segment]"])
-    dpj = json.load(open(os.path.join(ws.mirror, dt["files"][0]), encoding="utf-8"))
+    dpj = _load_json(os.path.join(ws.mirror, dt["files"][0]))
     par = dpj["pageBinding"]["parameters"][0]
     dflt = dpj["filterConfig"]["filters"][0]
     check(dpj["pageBinding"]["type"] == "Drillthrough" and par["boundFilter"] == dflt["name"]
@@ -126,12 +143,12 @@ def _tooltip_and_links(ctx):
     r = author.link(ws, project, pg, btn["id"], to_page="Detail")
     check(r["set"] == ["page Detail"], f"page link: {r}")
     r = author.link(ws, project, pg, btn["id"], drillthrough="Detail")
-    vl = json.load(open(os.path.join(ws.mirror, btn["files"][0]), encoding="utf-8"))["visual"]["visualContainerObjects"]["visualLink"]
+    vl = _load_json(os.path.join(ws.mirror, btn["files"][0]))["visual"]["visualContainerObjects"]["visualLink"]
     check(vl[0]["properties"]["drillthroughSection"] == {"expr": {"Literal": {"Value": f"'{dt['id']}'"}}}, f"drillthrough link: {vl}")
     r = author.link(ws, project, pg, btn["id"], url="https://example.com/help")
     check(r["set"] == ["web link"], f"url: {r}")
     r = author.link(ws, project, pg, ch["id"], tooltip="Hover Tip")
-    vt = json.load(open(os.path.join(ws.mirror, ch["files"][0]), encoding="utf-8"))["visual"]["visualContainerObjects"]["visualTooltip"]
+    vt = _load_json(os.path.join(ws.mirror, ch["files"][0]))["visual"]["visualContainerObjects"]["visualTooltip"]
     check(vt[0]["properties"]["type"] == {"expr": {"Literal": {"Value": "'Canvas'"}}}, f"tooltip link: {vt}")
     refused(author.link, ws, project, pg, btn["id"], drillthrough="Lab", code="BAD_REQUEST")
     refused(author.link, ws, project, pg, btn["id"], to_page="Nowhere", code="NOT_FOUND")
@@ -154,16 +171,16 @@ def _bookmarks(ctx):
     fails = ctx.fails
     from pbz import bookmarks
     bm = bookmarks.add(ws, project, "Chart only", pg, hide=[tb["id"]])
-    bj = json.load(open(os.path.join(ws.mirror, bm["files"][0]), encoding="utf-8"))
+    bj = _load_json(os.path.join(ws.mirror, bm["files"][0]))
     cont = bj["explorationState"]["sections"][next(iter(bj["explorationState"]["sections"]))]["visualContainers"]
     check(bm["hidden"] == [tb["id"]] and cont[tb["id"]]["singleVisual"]["display"] == {"mode": "hidden"}
           and "display" not in cont[ch["id"]]["singleVisual"] and bj["options"]["suppressData"] is True, f"bookmark: {bj}")
-    meta = json.load(open(os.path.join(ws.mirror, bm["files"][1]), encoding="utf-8"))
+    meta = _load_json(os.path.join(ws.mirror, bm["files"][1]))
     check({"name": bm["name"]} in meta["items"], "bookmark not listed in bookmarks.json")
     r = author.link(ws, project, pg, btn["id"], bookmark="Chart only")
     check(r["set"] == ["bookmark Chart only"], f"bookmark link: {r}")
     only = bookmarks.add(ws, project, "Table off", pg, hide=[tb["id"]], only=[tb["id"]])
-    check(json.load(open(os.path.join(ws.mirror, only["files"][0]), encoding="utf-8"))["options"]["targetVisualNames"] == [tb["id"]],
+    check(_load_json(os.path.join(ws.mirror, only["files"][0]))["options"]["targetVisualNames"] == [tb["id"]],
           "bookmark scope")
     refused(bookmarks.add, ws, project, "Chart only", pg, code="NAME_TAKEN")
     refused(bookmarks.add, ws, project, "Bad", pg, hide=["nope"], code="NOT_FOUND")
@@ -178,12 +195,12 @@ def _bookmarks(ctx):
           f"authored report fails checks: {pbircheck.run(project.mirror_report)}")
     author.link(ws, project, pg, btn["id"], to_page="Detail")
     bp = os.path.join(ws.mirror, btn["files"][0])
-    doc = json.load(open(bp, encoding="utf-8"))
+    doc = _load_json(bp)
     doc["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"] = {"expr": {"Literal": {"Value": "'gone'"}}}
-    saved = open(bp, encoding="utf-8").read()
-    open(bp, "w", encoding="utf-8").write(json.dumps(doc, indent=2))
+    saved = _read_text(bp)
+    _write_text(bp, json.dumps(doc, indent=2))
     check("PBIR_LINK_TARGET_MISSING" in {f["code"] for f in pbircheck.run(project.mirror_report)}, "dangling link not flagged")
-    open(bp, "w", encoding="utf-8").write(saved)
+    _write_text(bp, saved)
     res = mirror.push(ws, project)
     fails.extend(_final_push_problems(res))
 
@@ -295,6 +312,7 @@ def main() -> int:
     suite = unittest.TestSuite((
         loader.loadTestsFromTestCase(ReportEditTests),
         loader.loadTestsFromTestCase(ReportEditDiscoverabilityProbeTests),
+        loader.loadTestsFromTestCase(CleanupWitnessTests),
     ))
     return int(not unittest.TextTestRunner().run(suite).wasSuccessful())
 
@@ -310,6 +328,48 @@ class ReportEditDiscoverabilityProbeTests(unittest.TestCase):
                 names.add(case._testMethodName)
         for required in ('test_filters', 'test_interactions', 'test_tooltip_and_links', 'test_bookmarks'):
             self.assertIn(required, names)
+
+
+class CleanupWitnessTests(unittest.TestCase):
+    def _source_before_witness(self):
+        return Path(__file__).read_text(encoding="utf-8").split(
+            "\nclass CleanupWitnessTests(", 1
+        )[0]
+
+    def test_no_bare_open_calls(self):
+        nodes = list(ast.walk(ast.parse(self._source_before_witness())))
+        managed = {
+            expression
+            for node in nodes
+            if isinstance(node, ast.With)
+            for item in node.items
+            for expression in ast.walk(item.context_expr)
+        }
+        bare_lines = sorted(
+            node.lineno
+            for node in nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "open"
+            and node not in managed
+        )
+        self.assertFalse(bare_lines, f"Bare open() calls at lines {bare_lines}")
+
+    def test_temporary_directory_cleanup_is_exception_safe_green_guard(self):
+        source = self._source_before_witness()
+        self.assertIn("enterContext(tempfile.TemporaryDirectory", source)
+        self.assertNotIn("mkdtemp", source)
+        self.assertNotIn("rmtree", source)
+
+        inner = unittest.TestCase()
+        directory = inner.enterContext(tempfile.TemporaryDirectory())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                self.assertTrue(os.path.isdir(directory))
+                raise RuntimeError("injected failure")
+        finally:
+            inner.doCleanups()
+        self.assertFalse(os.path.exists(directory))
 
 
 if __name__ == "__main__":

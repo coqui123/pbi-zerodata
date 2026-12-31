@@ -262,16 +262,16 @@ public static class TmdlValidate
         {
             ctx.Log(fe, "tmdl");
             errors.Add(Entry(fe.HasDocumentSourceInfo ? fe.Document : null, fe.HasDocumentSourceInfo ? fe.Line : 0,
-                ErrorClass.SYNTAX, scrub.Scrub(CleanMessage(fe.Message, fe.HasDocumentSourceInfo ? fe.LineText : null))));
+                ErrorClass.SYNTAX, MessageProjection.Project(scrub, fe.Message, fe.HasDocumentSourceInfo ? fe.LineText : null)));
         }
         catch (TmdlDeserializationWithReferenceErrorsException re)
         {
             ctx.Log(re, "tmdl");
             int total = re.ResolutionErrors.Count;
-            var projection = re.ResolutionErrors.Select(e => Entry(FileOfObjectPath(e.SourceObject?.ToString()), 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(e.Error)));
+            var projection = re.ResolutionErrors.Select(e => Entry(FileOfObjectPath(e.SourceObject?.ToString()), 0, ErrorClass.UNKNOWN_OBJECT, MessageProjection.Project(scrub, e.Error, null)));
             var (entries, truncated) = CapEntries(projection, total);
             foreach (var entry in entries) errors.Add(entry);
-            if (total == 0) errors.Add(Entry(null, 0, ErrorClass.UNKNOWN_OBJECT, scrub.Scrub(CleanMessage(re.Message, null))));
+            if (total == 0) errors.Add(Entry(null, 0, ErrorClass.UNKNOWN_OBJECT, MessageProjection.Project(scrub, re.Message, null)));
             resolutionTotal = total;
             resolutionTruncated = truncated;
         }
@@ -281,12 +281,12 @@ public static class TmdlValidate
             var cls = Errors.ClassifyMessage(se.Message);
             if (cls == ErrorClass.OTHER) cls = ErrorClass.SYNTAX;
             errors.Add(Entry(se.HasDocumentSourceInfo ? se.Document : null, se.HasDocumentSourceInfo ? se.Line : 0, cls,
-                scrub.Scrub(CleanMessage(se.Message, null))));
+                MessageProjection.Project(scrub, se.Message, null)));
         }
         catch (Exception ex) when (ex is not TimeoutException)
         {
             ctx.Log(ex, "tmdl");
-            errors.Add(Entry(null, 0, Errors.Classify(ex), scrub.Scrub(CleanMessage(ex.Message, null))));
+            errors.Add(Entry(null, 0, Errors.Classify(ex), MessageProjection.Project(scrub, ex.Message, null)));
         }
 
         BeforeInventoryForTests?.Invoke();
@@ -364,23 +364,6 @@ public static class TmdlValidate
         if (path.Contains("Expression", StringComparison.Ordinal)) return "expressions.tmdl";
         if (path.Contains("DataSource", StringComparison.Ordinal)) return "dataSources.tmdl";
         return "model.tmdl";
-    }
-
-    /// <summary>Drops the Document / Line Number / Line parts (the line text may hold literals).</summary>
-    static string CleanMessage(string message, string? lineText)
-    {
-        var kept = new List<string>();
-        foreach (var raw in message.Split('\n'))
-        {
-            string l = raw.Trim();
-            if (l.StartsWith("Document -", StringComparison.OrdinalIgnoreCase)) continue;
-            if (l.StartsWith("Line Number -", StringComparison.OrdinalIgnoreCase)) continue;
-            if (l.StartsWith("Line -", StringComparison.OrdinalIgnoreCase)) continue;
-            kept.Add(l);
-        }
-        string s = string.Join(" ", kept);
-        if (!string.IsNullOrEmpty(lineText)) s = s.Replace(lineText, " ");
-        return s;
     }
 
     /// <summary>Object names declared in the TMDL (role members excluded: they are data).</summary>
