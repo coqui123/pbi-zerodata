@@ -680,6 +680,11 @@ def _run_inheriting(argv, payload, timeout, options, pass_fds, handles, job):
                         child.stdin.close()
                     except OSError:
                         pass
+                if child.stdout is not None:
+                    try:
+                        child.stdout.close()
+                    except OSError:
+                        pass
                 if phase == "clear":
                     try:
                         restore_inherit_flags()
