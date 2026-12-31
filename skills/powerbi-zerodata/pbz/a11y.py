@@ -179,11 +179,18 @@ def _mutation_page(project, page: str):
             except (OSError, ValueError, UnicodeDecodeError):
                 continue
         name = doc.get("displayName") or pid
-        if forced or page.lower() in (pid.lower(), str(name).lower()):
-            hits.append((pid, name, doc, os.path.join(root, pid)))
+        if page == pid:
+            priority = 0
+        elif forced:
+            priority = 1
+        elif page.lower() == str(name).lower():
+            priority = 2
+        else:
+            continue
+        hits.append((priority, pid, name, doc, os.path.join(root, pid)))
     if not hits:
         raise PbzError("NOT_FOUND", f"page {page}")
-    pid, pname, pjson, pdir = hits[0]
+    _, pid, pname, pjson, pdir = min(hits, key=lambda hit: hit[0])
     return pid, pname, pjson, pdir, _mutation_visuals(project, pdir)
 
 
