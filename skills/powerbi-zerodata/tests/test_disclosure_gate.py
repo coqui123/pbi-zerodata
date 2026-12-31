@@ -3787,6 +3787,24 @@ class T303R0107Tests(unittest.TestCase):
             self.assertEqual([c for c in calls if c.endswith((".cs", ".exe"))], [],
                              "R01-7: identity must stream hashed files, not read_bytes them")
 
+class T303T0407Tests(unittest.TestCase):
+    def test_tree_manifest_hashes_incrementally(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        spec = _ilu.spec_from_file_location("test_engine_t303", os.path.join(os.path.dirname(__file__), "test_engine.py"))
+        te = _ilu.module_from_spec(spec); spec.loader.exec_module(te)
+        with tempfile.TemporaryDirectory() as td:
+            root = _P(td); big = b"y" * 200000
+            (root / "big.bin").write_bytes(big); (root / "a.txt").write_bytes(b"a")
+            calls = []; real = _P.read_bytes
+            def counting(self):
+                calls.append(str(self)); return real(self)
+            with patch.object(_P, "read_bytes", counting):
+                manifest = te._tree_manifest(root)
+            self.assertEqual(manifest, {"big.bin": hashlib.sha256(big).hexdigest(),
+                                        "a.txt": hashlib.sha256(b"a").hexdigest()})
+            self.assertEqual(calls, [], "T04-7: _tree_manifest must stream files, not read_bytes them")
+
 if __name__ == "__main__":
     unittest.main()
 
