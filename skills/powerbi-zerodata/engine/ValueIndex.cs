@@ -116,7 +116,7 @@ public static class ColumnStats
 
 /// <summary>
 /// index: column classes for the mirror. Writes index.json (HMACs only) and categories.bin (DPAPI) in private_dir.
-/// v1.1: name-like text columns also get word_hmacs (every word of every distinct value).
+/// v2: name-like text columns also get word_hmacs (every word of every distinct value).
 /// </summary>
 public static class ValueIndex
 {
@@ -151,10 +151,10 @@ public static class ValueIndex
         if (requested is int asked && (asked < 0 || asked > 100000))
             throw new BadRequestException("category_max out of range");
         // Policy owns the class boundary. A lower request value must not move it.
-        int categoryMax = PolicyFile.CategoryMax(ctx.RequirePrivateDir());
+        string pd = ctx.RequirePrivateDir();
+        int categoryMax = PolicyFile.CategoryMax(pd);
         int valueCap = req.Int("value_cap") ?? 50000;
         if (valueCap < 1 || valueCap > 5000000) throw new BadRequestException("value_cap out of range");
-        string pd = ctx.RequirePrivateDir();
         var vault = Vault.Open(pd);
         using var conn = Conn.Open(ctx, port);
         string stampBefore = IndexFile.ModelStamp(conn);
