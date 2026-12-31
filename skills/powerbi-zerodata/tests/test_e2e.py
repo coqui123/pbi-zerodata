@@ -1035,10 +1035,10 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
             break
         if isinstance(records, dict):
             records = [records]
-        if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        if not isinstance(records, list) or not all(
+                isinstance(r, dict) and type(r.get("ProcessId")) is int for r in records):
             break
-        if not any(isinstance(r.get("ProcessId"), int) and r["ProcessId"] in matched_ids
-                   for r in records):
+        if not any(r["ProcessId"] in matched_ids for r in records):
             confirmed = True
             break
         remaining = deadline - time.monotonic()
