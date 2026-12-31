@@ -7,6 +7,7 @@ Run: python tests/test_bpa.py
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -1089,7 +1090,6 @@ def check_catalog(check):
 
 def main() -> int:
     fails: list[str] = []
-    outputs: list[str] = []
 
     def check(cond, msg):
         if not cond:
@@ -1104,7 +1104,10 @@ def main() -> int:
 
         def run(project, **kw):
             out = bpa.run(ws, project, **kw)
-            outputs.append(json.dumps(out, ensure_ascii=False))
+            text = json.dumps(out, ensure_ascii=False)
+            for secret in SECRETS:
+                check(secret not in text, f"secret in bpa output for {project.name} options {kw!r}: {secret!r}")
+            del text
             return out
 
         def check_mirror(check, project):
@@ -1139,10 +1142,6 @@ def main() -> int:
                 scenario(scenario_check, *args)
             except Exception as exc:
                 scenario_check(False, f"{type(exc).__name__}: {exc}")
-
-        blob = "\n".join(outputs)
-        for s in SECRETS:
-            check(s not in blob, f"secret in bpa output: {s!r}")
 
     for f in fails:
         print("FAIL", f)
@@ -1216,9 +1215,38 @@ def test_main_isolates_analysis_failure():
     assert not failures, "\n".join(failures)
 
 
+def test_secret_scan_names_each_project_and_options():
+    real_run = bpa.run
+    expected = []
+
+    def run(ws, project, **kwargs):
+        result = real_run(ws, project, **kwargs)
+        # Only main()'s nested run() scans; direct bpa.run calls in other
+        # scenarios use their own projects and were never in the retained set.
+        if project.name in ("Bpa", "Lite"):
+            expected.append(f"FAIL secret in bpa output for {project.name} options {kwargs!r}: 'Zed Quill'")
+        return {**result, "leak": "Zed Quill"}
+
+    with patch.object(bpa, "run", run), redirect_stdout(io.StringIO()) as stdout:
+        status = main()
+
+    assert status == 1
+    lines = [line for line in stdout.getvalue().splitlines()
+             if line.startswith("FAIL ") and "secret in bpa output" in line]
+    source = inspect.getsource(main)
+    failures = []
+    if len(lines) != 12 or sorted(lines) != sorted(expected):
+        failures.append(f"Expected 12 named secret FAIL lines, got {len(lines)}: {lines!r}")
+    for name in ("outputs", "blob"):
+        if name in source:
+            failures.append(f"main source contains {name!r}")
+    assert not failures, "\n".join(failures)
+
+
 if __name__ == "__main__":
     status = main()
     if status == 0:
         test_main_isolates_analysis_failure()
         test_table_lineage_tag_is_stable_across_hash_seeds()
+        test_secret_scan_names_each_project_and_options()
     sys.exit(status)

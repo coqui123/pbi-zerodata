@@ -328,7 +328,8 @@ def prop_edit(doc: TmdlDoc, node: Node, prop: str, value: str | None) -> list[tu
     # descendants are body text (fenced bodies have no indentation limit),
     # never properties. A genuine property line starts before its region.
     regions = node_regions(doc, node)
-    for off, ln in lines[bisect_left(doc.line_offsets, s):bisect_left(doc.line_offsets, e)]:
+    for index in range(bisect_left(doc.line_offsets, s), bisect_left(doc.line_offsets, e)):
+        off, ln = lines[index]
         if off < s or off >= e or _indent(ln) != node.indent + 1:
             continue
         if any(r.start <= off < r.end for r in regions):

@@ -334,6 +334,38 @@ class _ChecksHarness:
         return checks._h(checks._norm_expr(expr))
 
 
+class LoadOnceTests(_ChecksHarness, unittest.TestCase):
+    def test_run_checks_loads_pushed_definition_once(self):
+        definition = os.path.join(self.real_dir, "definition")
+        real_load = checks.tmdl.load_model
+        pushed_loads = 0
+
+        def load_model(path, *args, **kwargs):
+            nonlocal pushed_loads
+            if path == definition:
+                pushed_loads += 1
+            return real_load(path, *args, **kwargs)
+
+        with patch.object(checks.tmdl, "load_model", load_model):
+            out = self._run([self._additive(["[Total]"])])
+
+        self.assertEqual(self._status(out), "PASS")
+        self.assertEqual(pushed_loads, 1)
+
+    def test_model_literals_matches_with_supplied_model(self):
+        self._reset(known='"known-lit"')
+        loaded = checks.tmdl.load_model(os.path.join(self.real_dir, "definition"))
+        literals = checks.model_literals(self.project, model=loaded)
+        self.assertEqual(literals, checks.model_literals(self.project))
+        self.assertIn("known-lit", literals)
+
+    def test_model_literals_with_missing_definition(self):
+        project = SimpleNamespace(model_dir=os.path.join(self.tmp.name, "missing"))
+        self.assertEqual(checks.model_literals(project), set())
+        with patch.object(checks.tmdl, "load_model", side_effect=AssertionError("unexpected model load")):
+            self.assertEqual(checks.model_literals(project, model=checks.tmdl.Model()), set())
+
+
 class ByAccountingTests(_ChecksHarness, unittest.TestCase):
     """A-checks-3: grouping (by) expressions are constant-accounted.
 
