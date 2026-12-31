@@ -3782,7 +3782,7 @@ class T303R0107Tests(unittest.TestCase):
             with patch.object(ro, "SKILL", skill), patch.object(_P, "read_bytes", counting), \
                  patch.object(ro.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="v")):
                 ident = ro.identity()
-            h = hashlib.sha256(); h.update(b"engine/A.cs"); h.update(big)
+            h = hashlib.sha256(); h.update(str(_P("engine") / "A.cs").encode()); h.update(big)
             self.assertEqual(ident["source"], h.hexdigest())
             self.assertEqual([c for c in calls if c.endswith((".cs", ".exe"))], [],
                              "R01-7: identity must stream hashed files, not read_bytes them")
@@ -3817,7 +3817,7 @@ class T303T5416Tests(unittest.TestCase):
         def counting_finditer(pat, *a, **k):
             calls["finditer"] += 1; return real_finditer(pat, *a, **k)
         with patch.object(re, "search", counting_search), patch.object(re, "finditer", counting_finditer):
-            leaks, errors = te.scan_corpus(records, ["SYNTH-SECRET-7"], ["123456"], ["SYNTH"],
+            leaks, errors = te.scan_corpus(records, ["SYNTH-SECRET-7"], ["654321"], ["SYNTH"],
                                            {}, set())
         self.assertEqual(errors, [])
         self.assertIn(("SYNTH-SECRET-7", "output:verb3"), leaks)
