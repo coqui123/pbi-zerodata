@@ -3805,6 +3805,30 @@ class T303T0407Tests(unittest.TestCase):
                                         "a.txt": hashlib.sha256(b"a").hexdigest()})
             self.assertEqual(calls, [], "T04-7: _tree_manifest must stream files, not read_bytes them")
 
+class T303T5416Tests(unittest.TestCase):
+    def test_scan_corpus_precompiles_and_kill_polls(self):
+        import test_e2e as te
+        records = [("output", f"verb{i}", f"clean text {i} with SYNTH-SECRET-7" if i == 3 else f"clean {i}")
+                   for i in range(20)]
+        calls = {"search": 0, "finditer": 0}
+        real_search, real_finditer = re.search, re.finditer
+        def counting_search(pat, *a, **k):
+            calls["search"] += 1; return real_search(pat, *a, **k)
+        def counting_finditer(pat, *a, **k):
+            calls["finditer"] += 1; return real_finditer(pat, *a, **k)
+        with patch.object(re, "search", counting_search), patch.object(re, "finditer", counting_finditer):
+            leaks, errors = te.scan_corpus(records, ["SYNTH-SECRET-7"], ["123456"], ["SYNTH"],
+                                           {}, set())
+        self.assertEqual(errors, [])
+        self.assertIn(("SYNTH-SECRET-7", "output:verb3"), leaks)
+        self.assertLessEqual(calls["search"] + calls["finditer"], 4,
+                             f"T54-16: patterns must be precompiled once, got {calls} for 20 records")
+        import time as _time
+        with patch.object(te, "ps", lambda cmd: (0, "[]", "")):
+            start = _time.monotonic(); status = te.kill_instance("/tmp/synth-ws"); elapsed = _time.monotonic() - start
+        self.assertEqual(status[0], 0)
+        self.assertLess(elapsed, 1.0, "T54-16: kill_instance must poll, not sleep a fixed 3s")
+
 if __name__ == "__main__":
     unittest.main()
 
