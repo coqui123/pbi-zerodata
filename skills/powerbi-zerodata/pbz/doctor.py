@@ -1787,6 +1787,16 @@ def _list_sidecar_files(candidate_dir: Path) -> list[Path] | None:
         return None
 
 
+def _bounded_sample(pairs, limit=20):
+    sample = []
+    for record, n in sorted(pairs, key=lambda pair: pair[0]):
+        remaining = limit - len(sample)
+        if remaining <= 0:
+            break
+        sample.extend([record] * min(n, remaining))
+    return sample
+
+
 def get_skips_status(
     skill_dir: Path | None = None,
     observed_sidecars_dir: Path | None = None,
@@ -2021,13 +2031,12 @@ def get_skips_status(
         return _res(approved_count, obs_count, "mismatch", "UNEXPECTED_SKIPS", unexp=[f"suite:{s}" for s in sorted(unexpected_suites)])
 
     # Unexpected skip records in observed approved suites trigger UNEXPECTED_SKIPS (exit 1)
-    all_unexpected: list[str] = []
+    unexpected = Counter()
     for s, obs_counter in observed_by_suite.items():
-        extra = obs_counter - approved_suites.get(s, Counter())
-        for record, n in sorted(extra.items()):
-            all_unexpected.extend([record] * n)
-    if all_unexpected:
-        return _res(approved_count, obs_count, "mismatch", "UNEXPECTED_SKIPS", unexp=sorted(all_unexpected)[:20])
+        unexpected.update(obs_counter - approved_suites.get(s, Counter()))
+    if unexpected:
+        return _res(approved_count, obs_count, "mismatch", "UNEXPECTED_SKIPS",
+                    unexp=_bounded_sample(unexpected.items()))
 
     # Affirmative provenance execution completion required when provenance present
     if prov_data:
@@ -2042,13 +2051,12 @@ def get_skips_status(
         return _res(approved_count, obs_count, "unknown", "MISSING_SKIPS", miss=[f"suite:{s}" for s in sorted(missing_suites)])
 
     # Missing skip records in observed approved suites
-    all_missing: list[str] = []
+    missing = Counter()
     for s, app_counter in approved_suites.items():
-        missing_counter = app_counter - observed_by_suite.get(s, Counter())
-        for record, n in sorted(missing_counter.items()):
-            all_missing.extend([record] * n)
-    if all_missing:
-        return _res(approved_count, obs_count, "mismatch", "MISSING_SKIPS", miss=sorted(all_missing)[:20])
+        missing.update(app_counter - observed_by_suite.get(s, Counter()))
+    if missing:
+        return _res(approved_count, obs_count, "mismatch", "MISSING_SKIPS",
+                    miss=_bounded_sample(missing.items()))
 
     return _res(approved_count, obs_count, "match", None)
 

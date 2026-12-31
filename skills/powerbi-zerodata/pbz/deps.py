@@ -271,6 +271,10 @@ def _function_header(text: str) -> tuple[str, str]:
     return m.group("params") + ")", text[m.end():]
 
 
+def _scan_row_tables(stack) -> list[str]:
+    return [fr["row_table"] for fr in reversed(stack) if fr["fn"] in ROW_CONTEXT and fr["arg"] >= 1 and fr["row_table"]]
+
+
 def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                  function: bool = False, base: int = 0) -> DaxDeps:
     """References made by one DAX expression whose home table is `home`.
@@ -287,6 +291,9 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
     extension = _extension_names(sig)
     out = DaxDeps()
     stack: list[dict] = []   # {"fn", "arg", "row_table"}
+    stack_version = 0
+    row_tables_version = -1
+    cached_row_tables: list[str] = []
     rel_calls: list[dict] = []
     n = len(sig)
 
@@ -306,6 +313,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
         return False
 
     def add(ref: Ref, at: int, uncertain: bool = False, veto_teach: bool = False):
+        nonlocal stack_version
         tok = sig[at]
         qualified = at + 1 < n and sig[at + 1].kind == "bracket" and tok.kind in ("table", "ident")
         name = sig[at + 1] if qualified else tok
@@ -363,6 +371,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                     elif not teaching_vetoed(k, ref):
                         if fr["row_table"] is None and not fr.get("has_crossjoin"):
                             fr["row_table"] = ref.table
+                            stack_version += 1
                         if any(_is_predicate_pos(g) for g in frames) or any(g.get("arg", 0) != 0 for g in frames[:-1]):
                             pass
                         elif (
@@ -399,7 +408,11 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                 rc["cols"].append((ref.table, ref.name))
 
     def row_tables() -> list[str]:
-        return [fr["row_table"] for fr in reversed(stack) if fr["fn"] in ROW_CONTEXT and fr["arg"] >= 1 and fr["row_table"]]
+        nonlocal row_tables_version, cached_row_tables
+        if row_tables_version != stack_version:
+            cached_row_tables = _scan_row_tables(stack)
+            row_tables_version = stack_version
+        return cached_row_tables
 
     i = 0
     while i < n:
@@ -409,6 +422,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
             prev = sig[i - 1] if i else None
             fn = prev.text.upper() if prev is not None and prev.kind == "ident" else ""
             stack.append({"fn": fn, "arg": 0, "row_table": None})
+            stack_version += 1
             if fn in RELATIONSHIP_FUNCS:
                 rel_calls.append({"fn": fn, "depth": len(stack), "cols": []})
         elif t.kind == "op" and t.text == ")":
@@ -418,6 +432,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                     out.relationships.append((rc["fn"], rc["cols"][0], rc["cols"][1]))
             if stack:
                 popped = stack.pop()
+                stack_version += 1
                 if popped.get("fn") == "CROSSJOIN":
                     total = popped["arg"] + 1
                     ops = popped.get("ops", {})
@@ -446,6 +461,7 @@ def dax_bindings(expr: str, home: str, res: Resolver, row_home: bool = False,
                         path_from_top.append(fr)
         elif t.kind == "op" and t.text == "," and stack:
             stack[-1]["arg"] += 1
+            stack_version += 1
         elif t.kind in ("table", "ident") and nxt is not None and nxt.kind == "bracket" and (
                 t.kind == "table" or t.text.lower() in local[i] or res.table(t.text)):
             qual = t.value if t.kind == "table" else t.text

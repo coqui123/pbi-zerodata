@@ -1141,6 +1141,14 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
                 objs[k] = (a, b)
                 shared[k] = shared.get(k, 0) + 1
     pairs = []
+    refs = {}
+    measures = {}
+
+    def measure_refs(candidate):
+        if candidate not in measures:
+            measures[candidate] = canons[candidate].measures()
+        return measures[candidate]
+
     for (pa, pb), cnt in shared.items():
         a, b = objs[(pa, pb)]
         if cnt < 2:
@@ -1152,9 +1160,12 @@ def run(ws, project, threshold: float = 0.80, max_pairs: int = 100) -> dict:
         if frozenset((lab[pa].lower(), lab[pb].lower())) in alias_pairs:
             continue
         wa, wb = words[pa], words[pb]
+        for candidate in (pa, pb):
+            if candidate not in refs:
+                refs[candidate] = canons[candidate].refs()
         expr = 0.5 * difflib.SequenceMatcher(None, wa, wb, autojunk=False).ratio() + \
-            0.25 * _jaccard(grams[pa], grams[pb]) + 0.25 * _jaccard(canons[pa].refs(), canons[pb].refs())
-        dependent = lab[pb] in canons[pa].measures() or lab[pa] in canons[pb].measures()
+            0.25 * _jaccard(grams[pa], grams[pb]) + 0.25 * _jaccard(refs[pa], refs[pb])
+        dependent = lab[pb] in measure_refs(pa) or lab[pa] in measure_refs(pb)
         if dependent and expr < 0.95:
             continue
         name = difflib.SequenceMatcher(None, a.name.casefold(), b.name.casefold(), autojunk=False).ratio()

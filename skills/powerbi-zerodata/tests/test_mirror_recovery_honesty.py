@@ -904,6 +904,34 @@ class MirrorEditJournalTests(unittest.TestCase):
     def _write(self, path, data):
         common.commit_bytes([("write_bytes", path, data)], root=self.ws.mirror)
 
+    def test_edit_journal_operations_do_not_scan_entry_paths(self):
+        class CountingStr(str):
+            comparisons = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                CountingStr.comparisons += 1
+                return super().__eq__(other)
+
+        def edit():
+            tables = os.path.dirname(self.path)
+            paths = [os.path.join(tables, f"F{i}.tmdl") for i in range(31)]
+            for path in paths[:-1]:
+                mirror_txn.enlist(path, before=None, after=b"x")
+            journal = mirror_txn._active.get()[3]
+            for entry in journal["entries"]:
+                entry["path"] = CountingStr(entry["path"])
+
+            CountingStr.comparisons = 0
+            existing, new = paths[-2:]
+            mirror_txn.mark_intended(existing, b"x")
+            mirror_txn.mark_applied(existing, b"x")
+            mirror_txn.enlist(existing, before=b"x", after=b"x")
+            mirror_txn.enlist(new, before=None, after=b"x")
+            return CountingStr.comparisons
+
+        self.assertEqual(self._run(edit), 0)
+
     def test_failed_replace_restores_only_own_writes_after_other_project_push(self):
         import shutil
         from unittest.mock import patch
