@@ -7,6 +7,7 @@ Run: python tests/test_a11y.py
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
@@ -504,6 +505,40 @@ class AuthorStubScopeProbeTests(unittest.TestCase):
                   encoding="utf-8") as handle:
             audit_src = handle.read()
         self.assertFalse('saved = open(' in audit_src, "audit bare read remains")
+
+
+
+class TabOrderAuditReuseProbeTests(unittest.TestCase):
+    """T50-14 pin: post-fix absence check audits once for both tab-order codes.
+
+    Already satisfied at base (single codes() call); this pin passes on base
+    by design and claims no improvement.
+    """
+
+    def test_post_fix_absence_uses_one_codes_call(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for method in cls.body:
+                if not (isinstance(method, ast.FunctionDef)
+                        and method.name == "test_tab_order_flags_and_fix"):
+                    continue
+                for node in ast.walk(method):
+                    if not (isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "assertTrue"):
+                        continue
+                    segment = ast.dump(node)
+                    if "A11Y_TAB_ORDER_DUPLICATE" in segment and "still flagged" in segment:
+                        calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)
+                                 and isinstance(n.func, ast.Attribute)
+                                 and n.func.attr == "codes"]
+                        self.assertEqual(len(calls), 1)
+                        self.assertIn("A11Y_TAB_ORDER", segment)
+                        return
+        self.fail("post-fix tab-order absence assertion not found")
 
 
 if __name__ == "__main__":
