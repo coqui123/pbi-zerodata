@@ -2395,6 +2395,12 @@ def test_engine_minor_t245(tmp: Path) -> None:
     expect("E13-5: refresh logs unsupported table only inside the Unsupported branch",
            unsupported is not None and diagnostic in unsupported[2] and refresh.count(diagnostic) == 1)
 
+    probe = (S / "engine" / "Probe.cs").read_text("utf-8")
+    probe_run = re.search(r"^    public static JsonObject Run\(Req req, Ctx ctx\)\n    \{\n(.*?)^    \}",
+                          probe, re.MULTILINE | re.DOTALL)
+    expect("E17-3: Probe.Run calls ProbeColumn",
+           probe_run is not None and "ProbeColumn(" in probe_run[1])
+
     import xml.etree.ElementTree as ET
     helper = tmp / "engine-minor-t245"
     helper.mkdir()
@@ -2410,6 +2416,7 @@ def test_engine_minor_t245(tmp: Path) -> None:
     (helper / "Program.cs").write_text(r'''
 using PbzEngine;
 using System.Reflection;
+using System.Text.Json.Nodes;
 
 static void Assert(bool ok, string label) { if (!ok) throw new Exception(label); }
 var F = new List<string>();
@@ -2657,6 +2664,71 @@ if (retryLogWrite != null)
         "log-id", 3, 2);
     CheckRetry("non-transient", _ => throw accessDenied, null, 1, 0);
     CheckRetry("always transient", _ => throw lockViolation, null, 100, 99);
+}
+
+var probeColumn = typeof(Probe).GetMethod(
+    "ProbeColumn", BindingFlags.NonPublic | BindingFlags.Static, null,
+    new[] { typeof(string), typeof(string), typeof(bool), typeof(bool), typeof(bool), typeof(ColStats), typeof(bool) },
+    null);
+T(probeColumn != null, "E17-3 seam ProbeColumn missing");
+if (probeColumn != null)
+{
+    var statsCases = new ColStats?[]
+    {
+        null,
+        new ColStats { Blanks = 2, Distinct = 12, Negatives = true, Future = false },
+        new ColStats { Blanks = 0, Distinct = 3, Negatives = false, Future = true },
+    };
+    var blankBuckets = new[] { "none", "<1%", "1-10%", "10-50%", ">50%" };
+    foreach (var stats in statsCases)
+    foreach (bool strict in new[] { true, false })
+    foreach (var (numeric, date, binary) in new[]
+    {
+        (false, false, true), (false, false, false), (true, false, false),
+        (false, true, false), (true, true, false),
+    })
+    {
+        const string name = "SampleColumn";
+        string type = binary ? "Binary" : "SampleType";
+        string label = $"E17-3 numeric={numeric}, date={date}, binary={binary}, strict={strict}, blanks={stats?.Blanks}";
+        bool missingRequiredStats = stats == null && !binary;
+        try
+        {
+            var result = probeColumn.Invoke(null, new object?[] { name, type, numeric, date, binary, stats, strict })
+                as JsonObject;
+            if (missingRequiredStats)
+            {
+                T(false, $"{label}: returned normally with missing stats");
+                continue;
+            }
+
+            var expected = new JsonObject { ["column"] = name, ["type"] = type };
+            if (stats != null)
+            {
+                expected["has_blanks"] = stats.Blanks > 0;
+                if (numeric) expected["has_negatives"] = stats.Negatives;
+                if (date) expected["has_future_dates"] = stats.Future;
+                if (!strict)
+                {
+                    // The seam has no row count, so a positive blank share cannot be pinned exactly.
+                    string? blankBucket = null;
+                    if (result?["blank_bucket"] is JsonValue value)
+                        value.TryGetValue<string>(out blankBucket);
+                    T(stats.Blanks == 0 ? blankBucket == Buckets.Share(0, 1) :
+                        blankBucket != null && blankBuckets.Contains(blankBucket), $"{label}: blank bucket");
+                    expected["blank_bucket"] = blankBucket;
+                    expected["card_bucket"] = Buckets.Count(stats.Distinct);
+                }
+            }
+            T(JsonNode.DeepEquals(result, expected), $"{label}: exact column shape and values");
+        }
+        catch (TargetInvocationException ex)
+        {
+            T(missingRequiredStats && ex.InnerException is EngineException error &&
+                error.Class == ErrorClass.OTHER && error.Message == "probe stats missing for column",
+                $"{label}: unexpected exception {ex.InnerException?.GetType().Name}");
+        }
+    }
 }
 Assert(F.Count == 0, "engine minor t245 failures: " + string.Join("; ", F));
 Console.WriteLine("engine minor t245 acceptance passed");
