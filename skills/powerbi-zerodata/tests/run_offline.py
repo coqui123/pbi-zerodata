@@ -31,7 +31,9 @@ def identity():
         h = hashlib.sha256()
         for p in sorted(p for p in paths if p.is_file()):
             h.update(str(p.relative_to(SKILL)).encode())
-            h.update(p.read_bytes())
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
         return h.hexdigest()
     assets = SKILL / 'engine/obj/project.assets.json'
     nuget = sorted(json.loads(assets.read_text(encoding='utf-8'))['libraries']) if assets.is_file() else None
