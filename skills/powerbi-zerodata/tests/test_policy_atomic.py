@@ -356,6 +356,19 @@ SCENARIOS = {
 }
 
 
+def _child_exit_failure(children) -> str | None:
+    for index, child in enumerate(children):
+        if child.poll() is not None:
+            try:
+                stdout, stderr = child.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired as exc:
+                stdout, stderr = exc.output, exc.stderr
+            stdout = stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout or ""
+            stderr = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr or ""
+            return f"concurrency child {index} exited before handshake rc={child.returncode} stderr={stderr!r} stdout={stdout!r}"
+    return None
+
+
 class PolicyAtomicTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -604,6 +617,9 @@ policy.tighten(ws, sensitive_hosts=[sys.argv[5]])
                 finished = [child for child in children if child.poll() is not None]
                 if len(held) > 1:
                     self.fail("both tighteners passed load before save: " + " ".join(held))
+                failure = _child_exit_failure(children)
+                if failure:
+                    self.fail(failure)
                 blocked = [name for name in names if name.startswith("blocked-")]
                 if len(held) == 1 and blocked and not finished:
                     time.sleep(0.3)
@@ -611,6 +627,9 @@ policy.tighten(ws, sensitive_hosts=[sys.argv[5]])
                     held = [name for name in names if name.startswith("held-")]
                     blocked = [name for name in names if name.startswith("blocked-")]
                     finished = [child for child in children if child.poll() is not None]
+                    failure = _child_exit_failure(children)
+                    if failure:
+                        self.fail(failure)
                     if len(held) == 1 and blocked and not finished:
                         collided = True
                         break
