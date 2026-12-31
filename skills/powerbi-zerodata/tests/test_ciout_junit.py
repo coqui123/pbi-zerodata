@@ -548,6 +548,19 @@ class CioutTruncationAndSeverityDisclosureTests(unittest.TestCase):
                                  f"Report truncated: 500 of {count} findings shown ({count - 500} omitted)")
 
 
+    def test_trx_test_name_xml_sanitized(self):
+        cases = [
+            ({"rule": "RULE\x01\x02X"}, "RULEX"),
+            ({"rule": "\x01\x02"}, "pbz"),
+            ({"code": "CO\x0bDE"}, "CODE"),
+        ]
+        for finding, expected in cases:
+            with self.subTest(finding=finding):
+                root = self._trx([finding])
+                units = _find_all_local(root, "UnitTestResult")
+                self.assertEqual([unit.get("testName") for unit in units], [expected])
+
+
 class CioutBaselineNameEncodingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
