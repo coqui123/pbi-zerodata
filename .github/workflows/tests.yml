@@ -131,11 +131,11 @@ jobs:
           path: skills/powerbi-zerodata/ci-results/*.json
           if-no-files-found: error
       - name: Deps boundary tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         timeout-minutes: 10
         run: dotnet run --project engine/boundary-tests -c Release
       - name: Tmdl boundary tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         run: dotnet run --project engine/boundary-tests/tmdl -c Release
   offline:
     if: always()
