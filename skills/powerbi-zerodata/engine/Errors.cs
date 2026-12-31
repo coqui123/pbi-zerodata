@@ -133,33 +133,47 @@ public static class EngineLog
             LinkGuard.Refuse(path);
             string prefix = "e-" + DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "-";
             string b64 = Convert.ToBase64String(Dpapi.Protect(Encoding.UTF8.GetBytes(text)));
-            for (int attempt = 0; attempt < 100; attempt++)
+            return RetryLogWrite(() =>
             {
-                try
+                using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                int n = 0;
+                using (var sr = new StreamReader(fs, new UTF8Encoding(false), false, 4096, leaveOpen: true))
                 {
-                    using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                    int n = 0;
-                    using (var sr = new StreamReader(fs, new UTF8Encoding(false), false, 4096, leaveOpen: true))
-                    {
-                        string? line;
-                        while ((line = sr.ReadLine()) != null)
-                            if (line.StartsWith(prefix, StringComparison.Ordinal)) n++;
-                    }
-                    string id = prefix + (n + 1).ToString("D4", CultureInfo.InvariantCulture);
-                    fs.Seek(0, SeekOrigin.End);
-                    var bytes = Encoding.UTF8.GetBytes(id + "\t" + b64 + "\n");
-                    fs.Write(bytes, 0, bytes.Length);
-                    return id;
+                    string? line;
+                    while ((line = sr.ReadLine()) != null)
+                        if (line.StartsWith(prefix, StringComparison.Ordinal)) n++;
                 }
-                catch (IOException)
-                {
-                    Thread.Sleep(30);
-                }
-            }
+                string id = prefix + (n + 1).ToString("D4", CultureInfo.InvariantCulture);
+                fs.Seek(0, SeekOrigin.End);
+                var bytes = Encoding.UTF8.GetBytes(id + "\t" + b64 + "\n");
+                fs.Write(bytes, 0, bytes.Length);
+                return id;
+            }, Thread.Sleep);
         }
         catch
         {
             // logging must never break the response
+        }
+        return null;
+    }
+
+    internal static bool IsTransientLogError(IOException ex) =>
+        ex.HResult == unchecked((int)0x80070020) || ex.HResult == unchecked((int)0x80070021);
+
+    internal static string? RetryLogWrite(Func<string?> op, Action<int> sleep)
+    {
+        const int maxAttempts = 100;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                return op();
+            }
+            catch (IOException ex)
+            {
+                if (!IsTransientLogError(ex) || attempt == maxAttempts) return null;
+                sleep(30);
+            }
         }
         return null;
     }
