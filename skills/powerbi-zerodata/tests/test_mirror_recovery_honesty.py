@@ -3163,3 +3163,34 @@ class T107WitnessTests(unittest.TestCase):
                 )
         self.assertFalse(missing, "\n".join(missing))
 
+# PKG-T4-01 RED WITNESS T10-11
+class T1011WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_pending_recovery_blocks_every_pull",
+             ("mirror.pull(", "APPLYING", "PREPARING", "PREPARED", "INVALID", "UNREADABLE",
+              "ROLLED_BACK", "subTest(", "force", "rebase",
+              "file_map(self.ws.root)", "file_map(self.ws.mirror)")),
+        )
+        missing = []
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for method, markers in scenarios:
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+                if body.count("RECOVERY_REQUIRED") < 2:
+                    missing.append(f"{method} must cover RECOVERY_REQUIRED as a pending state")
+        self.assertFalse(missing, "\n".join(missing))
+
+
+if __name__ == "__main__":
+    unittest.main()
