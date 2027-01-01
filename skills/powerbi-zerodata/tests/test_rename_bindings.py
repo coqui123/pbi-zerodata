@@ -4,17 +4,20 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from xml.sax.saxutils import quoteattr
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pbz import consolidate, deps, rename, tmdl, pbir, usage, unused
+from pbz import consolidate, deps, describe, rename, tmdl, pbir, usage, unused
 from pbz.common import PbzError
 from pbz.tokens import apply_edits
 import test_modeling_atomic as fixtures
@@ -24,6 +27,87 @@ from test_modeling_atomic import _bytes, _write
 class RenameBindingsTests(unittest.TestCase):
     _project = fixtures.ModelingAtomicTests._project
     _column_project = fixtures.ModelingAtomicTests._column_project
+
+    _describe_usage = {
+        ("measure", "Sales", "Keep"): ["v1"],
+        ("column", "Sales", "Amount"): ["v2"],
+        ("column", "Other", "Alternate"): ["v3"],
+    }
+
+    def test_describe_usage_table(self):
+        ws, project, _ = self._column_project()
+        with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+            result = describe.describe(ws, project, "Sales")
+        self.assertEqual(result, {
+            "verb": "describe", "table": "Sales", "file": "tables/Sales.tmdl",
+            "hidden": False, "calculated": False, "partitions": [],
+            "rows_bucket": "unknown (run pbz index)",
+            "columns": [{"column": "Sales[Amount]", "type": "int64", "class": "numeric",
+                         "calculated": False, "hidden": False}],
+            "measures": [{"name": "Keep", "folder": ""}],
+            "hierarchies": {}, "relationships": [],
+        })
+        count.assert_not_called()
+
+    def test_describe_usage_not_found(self):
+        ws, project, _ = self._column_project()
+        for target in ("[Missing]", "Sales[Missing]", "Missing", "Amount"):
+            with self.subTest(target=target):
+                with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+                    with self.assertRaises(PbzError) as caught:
+                        describe.describe(ws, project, target)
+                self.assertEqual(caught.exception.code, "NOT_FOUND")
+                count.assert_not_called()
+
+    def test_describe_usage_resolved_fields(self):
+        ws, project, _ = self._column_project()
+        for target, visual in (("[Keep]", "v1"), ("Sales[Amount]", "v2"), ("Alternate", "v3")):
+            with self.subTest(target=target):
+                with patch.object(describe, "field_usage", return_value=self._describe_usage) as count:
+                    result = describe.describe(ws, project, target)
+                self.assertEqual(result["used_by_visuals"], [visual])
+                count.assert_called_once()
+
+    def test_extension_entities_reads_per_rename(self):
+        for kind, old, new in (("measure", "Keep", "Keep2"), ("column", "Amount", "Value"),
+                               ("table", "Sales", "Sales2")):
+            with self.subTest(kind=kind):
+                ws, project, _ = self._column_project()
+                before = _bytes(ws.mirror)
+                with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+                    result = rename.rename(ws, project, kind, old, new, table="Sales")
+                if kind == "measure":
+                    file = "Mini.SemanticModel/definition/tables/Sales.tmdl"
+                    self.assertEqual(result["files"], [file])
+                    key = os.path.normpath(file)
+                    before[key] = before[key].replace(b"measure Keep =", b"measure Keep2 =")
+                    self.assertEqual(_bytes(ws.mirror), before)
+                self.assertEqual(count.call_count, 1)
+
+    def test_extension_entities_early_refusal(self):
+        ws, project, _ = self._column_project()
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"), "{")
+        with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+            self._assert_refused(ws, "NAME_TAKEN",
+                                 lambda: rename.rename(ws, project, "measure", "Keep", "Elsewhere"))
+        count.assert_not_called()
+
+    def test_extension_entities_populated(self):
+        ws, project, _ = self._column_project()
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"),
+               json.dumps({"entities": [{"name": "Sales", "measures": [{"name": "Local", "expression": "1"}]}]}))
+        with patch.object(rename, "_extension_entities", wraps=rename._extension_entities) as count:
+            result = rename.rename(ws, project, "measure", "Keep", "Keep2")
+        self.assertEqual(result["to"], "Keep2")
+        self.assertEqual(count.call_count, 1)
+
+    def test_extension_entities_fresh_between_operations(self):
+        ws, project, _ = self._column_project()
+        rename.rename(ws, project, "measure", "Keep", "Keep2")
+        _write(os.path.join(project.mirror_report, "definition", "reportExtensions.json"),
+               json.dumps({"entities": [{"name": "Other", "measures": [{"name": "Local", "expression": "1"}]}]}))
+        self._assert_refused(ws, "NAME_TAKEN",
+                             lambda: rename.rename(ws, project, "measure", "Keep2", "Local"))
 
     def _assert_refused(self, ws, code, action):
         """Full refusal contract: `action()` raises `code`, commits nothing, and leaves the mirror byte-identical."""
@@ -3557,6 +3641,181 @@ class RenameResidualContainerTests(unittest.TestCase):
                     with self.assertRaises(PbzError) as caught:
                         rename._refuse_file_collision(mdef, table_file, new)
                     self.assertEqual(caught.exception.code, 'NAME_TAKEN')
+
+
+class TmdlValidationBoundaryTests(unittest.TestCase):
+    def test_validation_boundaries(self):
+        dotnet = shutil.which("dotnet")
+        if os.name != "nt" or not dotnet:
+            self.skipTest("requires Windows and the .NET 10 SDK")
+
+        with tempfile.TemporaryDirectory(prefix="pbz-tmdl-boundaries-") as tmp:
+            root = Path(tmp)
+            engine = Path(SKILL, "engine", "PbzEngine.csproj")
+            project = root / "Boundary.csproj"
+            project.write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+                '<TargetFramework>net10.0</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier>'
+                '<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>'
+                '</PropertyGroup><ItemGroup><ProjectReference Include=' + quoteattr(str(engine))
+                + ' /></ItemGroup></Project>', encoding="utf-8")
+            fixture = Path(SKILL, "tests", "fixture", "Canary.SemanticModel", "definition")
+            for name in ("valid", "syntax", "multiple"):
+                shutil.copytree(fixture, root / name)
+
+            syntax = root / "syntax" / "tables" / "Person.tmdl"
+            source = syntax.read_text(encoding="utf-8")
+            self.assertIn("sourceColumn: [Email]", source)
+            syntax.write_text(source.replace("sourceColumn: [Email]", "Email === broken", 1),
+                              encoding="utf-8")
+            relationships = root / "multiple" / "relationships.tmdl"
+            source = relationships.read_text(encoding="utf-8")
+            for old, new in (("Person.Name", "Person.MissingOne"), ("Project.ProjectID", "Project.MissingTwo")):
+                self.assertIn("toColumn: " + old, source)
+                source = source.replace("toColumn: " + old, "toColumn: " + new, 1)
+            relationships.write_text(source, encoding="utf-8")
+
+            (root / "Program.cs").write_text(_TMDL_BOUNDARY_HARNESS, encoding="utf-8")
+            result = subprocess.run([dotnet, "run", "--project", str(project), "--", str(root)],
+                                    capture_output=True, text=True, timeout=300)
+            print(result.stdout, end="")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+_TMDL_BOUNDARY_HARNESS = r"""
+using System.Diagnostics;
+using System.Reflection;
+using System.Text.Json.Nodes;
+using PbzEngine;
+
+var root = args[0];
+const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+var type = typeof(TmdlValidate);
+FieldInfo Hook(string name) => type.GetField(name, flags)
+    ?? throw new Exception("Missing harness hook: " + name);
+var collect = Hook("CollectNamesForTests");
+var faultHook = Hook("CollectNamesFaultForTests");
+var attributeWrite = Hook("AttributeWriteForTests");
+var clear = type.GetMethod("ClearReadOnly", flags)
+    ?? throw new Exception("Missing ClearReadOnly");
+var failures = new List<string>();
+void Check(bool ok, string label)
+{
+    if (!ok) failures.Add(label);
+}
+
+int collects = 0;
+var writes = new List<string>();
+var injected = new IOException("Injected CollectNames fault");
+collect.SetValue(null, (Action)(() => collects++));
+attributeWrite.SetValue(null, (Action<string>)writes.Add);
+
+JsonObject Run(string name)
+{
+    collects = 0;
+    var req = Req.Parse(new JsonObject {
+        ["folder"] = Path.Combine(root, name),
+        ["private_dir"] = Path.Combine(root, "private"),
+        ["timeout_s"] = 60,
+    }.ToJsonString());
+    var ctx = new Ctx("tmdl-validate");
+    ctx.Init(req);
+    return TmdlValidate.Run(req, ctx);
+}
+
+var valid = Run("valid");
+Check(valid["ok"]!.GetValue<bool>() && valid["valid"]!.GetValue<bool>(), "valid fixture");
+Check(collects == 0, $"valid CollectNames count: {collects}, expected 0");
+
+foreach (var name in new[] { "syntax", "multiple" })
+{
+    var result = Run(name);
+    var entries = result["errors"]!.AsArray();
+    Console.WriteLine($"ENTRIES_JSON {name} {entries.ToJsonString()}");
+    Check(!result["valid"]!.GetValue<bool>(), name + " must be invalid");
+    Check(collects == 1, $"{name} CollectNames count: {collects}, expected 1");
+    if (name == "syntax")
+    {
+        Check(entries.ToJsonString() == "[{\"file\":\"tables/Person.tmdl\",\"line\":18,\"class\":\"SYNTAX\",\"message\":\"TMDL Format Error: Parsing error type - UnknownKeyword Detailed error - The keyword \\u0027Email\\u0027 is neither a property nor an object in the current context!\"}]",
+            "syntax entries must match the instrumentation baseline exactly");
+    }
+    else
+    {
+        Check(entries.ToJsonString() == "[{\"file\":\"relationships.tmdl\",\"class\":\"UNKNOWN_OBJECT\",\"message\":\"Property ToColumn of object \\u00ABq\\u00BB refers to an object which cannot be found\"},{\"file\":\"relationships.tmdl\",\"class\":\"UNKNOWN_OBJECT\",\"message\":\"Property ToColumn of object \\u00ABq\\u00BB refers to an object which cannot be found\"}]"
+            && result["resolution_errors_total"]?.GetValue<int>() == entries.Count,
+            "multiple entries must match the instrumentation baseline exactly");
+    }
+}
+
+faultHook.SetValue(null, (Func<Exception?>)(() => injected));
+try
+{
+    Run("syntax");
+    Check(false, "syntax with CollectNames fault returned a result");
+}
+catch (IOException ex) when (ReferenceEquals(ex, injected))
+{
+    Check(collects == 1, $"syntax fault CollectNames count: {collects}, expected 1");
+}
+try
+{
+    Check(Run("valid")["valid"]!.GetValue<bool>(), "valid fixture with fault hook");
+}
+catch (IOException ex) when (ReferenceEquals(ex, injected))
+{
+    Check(false, "valid fixture triggered CollectNames fault");
+}
+Check(collects == 0, $"valid fault CollectNames count: {collects}, expected 0");
+faultHook.SetValue(null, null);
+
+writes.Clear();
+var tree = Directory.CreateDirectory(Path.Combine(root, "mixed")).FullName;
+var readOnlyDir = Directory.CreateDirectory(Path.Combine(tree, "read-only")).FullName;
+var nested = Directory.CreateDirectory(Path.Combine(readOnlyDir, "writable")).FullName;
+var writable = Path.Combine(tree, "writable.txt");
+var readOnly = Path.Combine(nested, "read-only.txt");
+File.WriteAllText(writable, "synthetic");
+File.WriteAllText(readOnly, "synthetic");
+var outside = Directory.CreateDirectory(Path.Combine(root, "junction-target")).FullName;
+var outsideFile = Path.Combine(outside, "untouched.txt");
+File.WriteAllText(outsideFile, "synthetic");
+var junction = Path.Combine(tree, "junction");
+var paths = new[] { tree, readOnlyDir, nested, writable, readOnly };
+try
+{
+    foreach (var path in new[] { readOnlyDir, readOnly, outsideFile })
+        File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+    var before = paths.ToDictionary(path => path, File.GetAttributes);
+    var outsideBefore = File.GetAttributes(outsideFile);
+    var command = new ProcessStartInfo("cmd.exe", $"/d /c mklink /J \"{junction}\" \"{outside}\"")
+    {
+        UseShellExecute = false,
+    };
+    using var link = Process.Start(command) ?? throw new Exception("Could not start mklink");
+    link.WaitForExit();
+    if (link.ExitCode != 0) throw new Exception("Could not create fixture junction");
+    var junctionBefore = File.GetAttributes(junction);
+
+    clear.Invoke(null, new object[] { tree });
+    var expectedWrites = new[] { readOnlyDir, readOnly };
+    Check(writes.Order().SequenceEqual(expectedWrites.Order()),
+        $"attribute writes: {writes.Count}, expected only the {expectedWrites.Length} read-only entries");
+    foreach (var path in paths)
+        Check(File.GetAttributes(path) == (before[path] & ~FileAttributes.ReadOnly),
+            "attributes after traversal: " + path);
+    Check(File.GetAttributes(outsideFile) == outsideBefore
+        && File.GetAttributes(junction) == junctionBefore, "junction and target attributes must be preserved");
+}
+finally
+{
+    if (Directory.Exists(junction)) Directory.Delete(junction);
+    foreach (var path in new[] { readOnlyDir, readOnly, outsideFile })
+        File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+}
+
+foreach (var failure in failures) Console.Error.WriteLine("FAIL: " + failure);
+return failures.Count == 0 ? 0 : 1;
+"""
 
 
 if __name__ == '__main__':
