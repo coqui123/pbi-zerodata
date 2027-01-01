@@ -474,6 +474,7 @@ class IndexGenerationTests(unittest.TestCase):
         self.b = SimpleNamespace(name="B", mirror_model=self.tmp.name)
         self.pol = {"disclosure": "shape"}
         self.cls = "category"
+        self.engine_calls = []
         self.model = tmdl.Model()
         definition = Path(self.tmp.name) / "definition"
         (definition / "tables").mkdir(parents=True)
@@ -482,6 +483,7 @@ class IndexGenerationTests(unittest.TestCase):
         self.model = tmdl.load_model(str(definition))
 
     def engine(self, verb, payload, timeout=30):
+        self.engine_calls.append((verb, payload, timeout))
         cols = {"T[Status]": {"type": "string", "class": self.cls},
                 "T[Owner]": {"type": "string", "class": "category"}}
         (Path(self.ws.private) / "index.json").write_text(json.dumps({"columns": cols}))
@@ -499,6 +501,14 @@ class IndexGenerationTests(unittest.TestCase):
                 patch("pbz.checks.desktop.require_port", return_value=1), \
                 patch("pbz.checks.engine_call", self.engine):
             return checks.index(self.ws, project)
+
+    # PKG-T4-03 T05-12
+    def test_index_engine_call_contract(self):
+        self.run_index(self.a)
+        self.assertEqual(self.engine_calls, [
+            ("index", {"private_dir": self.ws.private, "port": 1, "category_max": 50,
+                       "value_cap": 50000, "disclosure": "shape"}, 1800),
+        ])
 
     def test_project_b_after_index_a_last_and_membership(self):
         self.cls = "high"
@@ -1268,6 +1278,23 @@ class TypedSensitivityTests(unittest.TestCase):
                 ws, project = self._m2_workspace(root, private, policy)
                 self._m2_pull_cache[key] = tuple(self._m2_pull(ws, project))
         return self._m2_pull_cache[key]
+
+    # PKG-T4-03 T05-12
+    def test_pull_keeps_sensitive_canaries_out_of_every_mirror_file(self):
+        canaries = (b"Canary Person", b"2024-03-05T00:00:00", b"2024-04-01T00:00:00",
+                    b"2024-03-05T06:30:00")
+        for policy in ({}, {"literals": "strict"}):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as private:
+                ws, project = self._m2_workspace(root, private, policy)
+                self._m2_pull(ws, project)
+                published = Path(ws.mirror)
+                self.assertTrue((published / self._m2_page_path).is_file())
+                for path in published.rglob("*"):
+                    if path.is_file():
+                        with self.subTest(file=path.relative_to(published)):
+                            body = path.read_bytes()
+                            for canary in canaries:
+                                self.assertNotIn(canary, body)
 
     def test_sensitive_datetime_hidden(self):
         for policy in ({}, {"literals": "strict"}):
