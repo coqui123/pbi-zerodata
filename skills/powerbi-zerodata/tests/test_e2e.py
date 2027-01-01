@@ -1037,8 +1037,10 @@ def kill_instance(ws: str) -> tuple[int, str, str]:
                         raise ValueError("duplicate key in process listing")
                     record[key] = value
                 return record
-            records = json.loads(stdout or "[]", object_pairs_hook=no_duplicates)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+            records = json.loads(stdout or "[]", object_pairs_hook=no_duplicates,
+                                 parse_constant=lambda c: (_ for _ in ()).throw(
+                                     ValueError("nonstandard JSON constant")))
+        except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
             break
         if isinstance(records, dict):
             records = [records]

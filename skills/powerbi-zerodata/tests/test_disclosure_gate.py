@@ -3834,7 +3834,10 @@ class T303T5416Tests(unittest.TestCase):
         for malformed in ("[{}]", '[{"ProcessId": null}]', '[{"ProcessId": "4242"}]',
                           '[{"ProcessId": true}]', '[{"ProcessId": 0}]',
                           '[{"ProcessId": -1}]', '[{"ProcessId": 4294967296}]',
-                          '[{"ProcessId": 4242, "ProcessId": 1234}]'):
+                          '[{"ProcessId": 4242, "ProcessId": 1234}]',
+                          '{"ProcessId": 1234, "ParentProcessId": NaN}',
+                          '{"ProcessId": 1234, "ParentProcessId": Infinity}',
+                          "[" * 5000 + "]" * 5000):
             responses = iter([(0, listing, ""), (0, "", ""), (0, malformed, "")])
             clock = {"t": 0.0, "slept": 0.0}
             fake_time = SimpleNamespace(
@@ -3989,6 +3992,24 @@ class T303ATokens5ProductionTests(unittest.TestCase):
         for bad in (-1, True, "4"):
             with self.assertRaises(PbzError):
                 self._classifier({"T[Title]": {**info, "max_words": bad}})
+
+    def test_harden_nfd_bound_and_loader_match(self):
+        import unicodedata
+        moved, cols = self._harden({}, {"T[Title]": ["Renée Alpha"]})
+        # Composed form counts 4 (WORD_RE + INDEX_WORD); the NFD form counts 6
+        # because the mid-word accent splits a token. Dropping the NFD form
+        # from harden_index makes this assertion fail.
+        self.assertEqual(cols["T[Title]"]["max_words"], 6)
+        info = {"type": "string", "class": "high",
+                "hmacs": [dpapi.hmac_hex(b"synthetic-key", "Renée Alpha")],
+                "max_words": cols["T[Title]"]["max_words"], "max_words_hmac_count": 1}
+        c = self._classifier({"T[Title]": info})
+        self.assertEqual(c.max_index_words, 6)
+        text = "see " + unicodedata.normalize("NFD", "Renée Alpha") + " now"
+        spans = c.free_text(text)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(text[spans[0][0]:spans[0][1]],
+                         unicodedata.normalize("NFD", "Renée Alpha"))
 
     def test_decomposed_variant_matched_under_cap(self):
         import unicodedata
