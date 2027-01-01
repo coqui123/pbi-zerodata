@@ -33,6 +33,11 @@ class WithheldFilesTests(unittest.TestCase):
         with self.real.open("a", encoding="utf-8") as handle:
             handle.write("\tlineageTag: «unmapped#1»\n")
         self.original = self.real.read_bytes()
+        # T26-14: patch Desktop discovery and validation before pulling, so the
+        # fixture stays hermetic on a machine running Desktop.
+        self.enterContext(patch.object(mirror.desktop, "find_instance", return_value=None))
+        # The tiny fixture is intentionally not a full Desktop report.
+        self.enterContext(patch.object(mirror.validate, "run_stage", return_value=[]))
         pulled = mirror.pull(self.ws, self.project)
         self.assertEqual(pulled["result"], "PULLED")
         self.assertEqual(pulled["lossy_files"], [self.withheld])
@@ -40,9 +45,6 @@ class WithheldFilesTests(unittest.TestCase):
         self.assertIsNone(self.entry["mirror"])
         self.assertIs(self.entry["lossy"], True)
         self.assertFalse(self.mine.exists())
-        self.enterContext(patch.object(mirror.desktop, "find_instance", return_value=None))
-        # The tiny fixture is intentionally not a full Desktop report.
-        self.enterContext(patch.object(mirror.validate, "run_stage", return_value=[]))
 
     def manifest(self):
         return mirror.load_manifest(self.ws, self.project)
@@ -345,44 +347,6 @@ class WithholdUnknownTests(unittest.TestCase):
         self.assertFalse(os.path.exists(Path(self.ws.mirror, self.PATH_A)))
         self._assert_withheld(self.PATH_A, original)
 
-    def test_predicate_table(self):
-        supported = mirror._publication_supported
-        for rel in (
-            "Canary.SemanticModel/.platform",
-            "Canary.Report/.platform",
-            "Canary.SemanticModel/definition.pbism",
-            "Canary.Report/definition.pbir",
-            self.TABLE,
-            "Canary.SemanticModel/definition/relationships.tmdl",
-            "Canary.SemanticModel/definition/roles/Admin.tmdl",
-            "Canary.SemanticModel/definition/cultures/en-US.tmdl",
-            self.REPORT,
-            "Canary.Report/definition/version.json",
-            "Canary.Report/definition/reportExtensions.json",
-            "Canary.Report/definition/pages/pages.json",
-            "Canary.Report/definition/pages/p1/page.json",
-            "Canary.Report/definition/pages/p1/visuals/v1/visual.json",
-            "Canary.Report/definition/pages/p1/visuals/v1/mobile.json",
-            "Canary.Report/definition/bookmarks/bookmarks.json",
-            "Canary.Report/definition/bookmarks/B1.bookmark.json",
-            self.THEME,
-            "Canary.Report/StaticResources/SharedResources/Theme.json",
-            "Canary.Report/StaticResources/SharedResources/BaseThemes/CY26SU09.json",
-        ):
-            with self.subTest(rel=rel):
-                self.assertTrue(supported(rel))
-        for rel in (
-            self.PATH_A, self.PATH_B, self.PATH_D, self.CASE_TABLE,
-            "Canary.Report/definition/pages/p1/notes.json",
-            "Canary.Report/definition/bookmarks/notes.json",
-            "Canary.Report/StaticResources/RegisteredResources/sub/x.json",
-            "Canary.Report/definition/tables/T.tmdl",
-            "Canary.Report/nested/.platform",
-            "Canary.Report/nested/definition.pbir",
-            "Canary.SemanticModel/StaticResources/x.json",
-        ):
-            with self.subTest(rel=rel):
-                self.assertFalse(supported(rel))
 
     def test_mixed_case_tmdl_withheld_on_disk(self):
         upper = self.root / "CaseProbeAA"
@@ -494,6 +458,83 @@ class WithholdUnknownTests(unittest.TestCase):
         self.assertIn("SYNTH-AGENT-LINE-2W7Q", rendered)
         self.assertNotIn(self.STR_A, rendered)
         self.assertNotIn(self.NUM, rendered)
+
+
+
+class PublicationPredicateTests(unittest.TestCase):
+    """T26-14: pure predicate table, no workspace fixture."""
+
+    def test_predicate_table(self):
+        supported = mirror._publication_supported
+        for rel in (
+            "Canary.SemanticModel/.platform",
+            "Canary.Report/.platform",
+            "Canary.SemanticModel/definition.pbism",
+            "Canary.Report/definition.pbir",
+            WithholdUnknownTests.TABLE,
+            "Canary.SemanticModel/definition/relationships.tmdl",
+            "Canary.SemanticModel/definition/roles/Admin.tmdl",
+            "Canary.SemanticModel/definition/cultures/en-US.tmdl",
+            WithholdUnknownTests.REPORT,
+            "Canary.Report/definition/version.json",
+            "Canary.Report/definition/reportExtensions.json",
+            "Canary.Report/definition/pages/pages.json",
+            "Canary.Report/definition/pages/p1/page.json",
+            "Canary.Report/definition/pages/p1/visuals/v1/visual.json",
+            "Canary.Report/definition/pages/p1/visuals/v1/mobile.json",
+            "Canary.Report/definition/bookmarks/bookmarks.json",
+            "Canary.Report/definition/bookmarks/B1.bookmark.json",
+            WithholdUnknownTests.THEME,
+            "Canary.Report/StaticResources/SharedResources/Theme.json",
+            "Canary.Report/StaticResources/SharedResources/BaseThemes/CY26SU09.json",
+        ):
+            with self.subTest(rel=rel):
+                self.assertTrue(supported(rel))
+        for rel in (
+            WithholdUnknownTests.PATH_A, WithholdUnknownTests.PATH_B, WithholdUnknownTests.PATH_D, WithholdUnknownTests.CASE_TABLE,
+            "Canary.Report/definition/pages/p1/notes.json",
+            "Canary.Report/definition/bookmarks/notes.json",
+            "Canary.Report/StaticResources/RegisteredResources/sub/x.json",
+            "Canary.Report/definition/tables/T.tmdl",
+            "Canary.Report/nested/.platform",
+            "Canary.Report/nested/definition.pbir",
+            "Canary.SemanticModel/StaticResources/x.json",
+        ):
+            with self.subTest(rel=rel):
+                self.assertFalse(supported(rel))
+
+
+class WithheldFixtureProbeTests(unittest.TestCase):
+    """T26-14 probe: predicate table is fixture-free; patches precede pull."""
+
+    def _classes(self):
+        import ast
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        return {cls.name: cls for cls in tree.body if isinstance(cls, ast.ClassDef)}
+
+    def test_predicate_table_is_fixture_free(self):
+        import ast
+        for cls in self._classes().values():
+            names = [m.name for m in cls.body if isinstance(m, ast.FunctionDef)]
+            if "test_predicate_table" not in names:
+                continue
+            setup = next((m for m in cls.body
+                          if isinstance(m, ast.FunctionDef) and m.name == "setUp"), None)
+            src = ast.dump(setup) if setup else ""
+            self.assertNotIn("make_workspace", src)
+            self.assertNotIn("make_project", src)
+            return
+        self.fail("predicate table test not found")
+
+    def test_withheld_patches_precede_pull(self):
+        import ast
+        cls = self._classes()["WithheldFilesTests"]
+        setup = next(m for m in cls.body
+                     if isinstance(m, ast.FunctionDef) and m.name == "setUp")
+        src = ast.get_source_segment(open(os.path.abspath(__file__), encoding="utf-8").read(), setup)
+        self.assertLess(src.index("enterContext"), src.index("mirror.pull"),
+                        "Desktop/validate patches must precede mirror.pull")
 
 
 if __name__ == "__main__":

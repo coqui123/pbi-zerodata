@@ -19,7 +19,7 @@ from pbz import common, governance as gv, mirror, modeling as md, tmdl, validate
 from pbz.common import PbzError  # noqa: E402
 
 
-def test_region_index(check):
+def test_region_index(check, benchmark=False):
     import statistics
     import time
     from unittest.mock import patch
@@ -158,6 +158,10 @@ def test_region_index(check):
             check(load.call_count == 1 and classifier.call_args.args[0] is model, "describe loads directory once")
             check(result["partitions"][0]["functions"] == ["Table.FromRows"], "describe sees source expression")
 
+    if not benchmark:
+        # T46-9: ordinary acceptance keeps the deterministic NoScan guards above;
+        # the timed scaling benchmark runs only in --regions-benchmark mode.
+        return
     # One large document, repeated measurements; setup is outside each measurement.
     timings = {}
     for size in (4000, 8000):
@@ -834,8 +838,9 @@ def _main_scenario() -> int:
         if not cond:
             fails.append(msg)
 
-    test_region_index(check)
-    if "--regions-only" in sys.argv:
+    benchmark = "--regions-benchmark" in sys.argv
+    test_region_index(check, benchmark=benchmark)
+    if "--regions-only" in sys.argv or benchmark:
         for failure in fails:
             print("FAIL " + failure)
         print(f"region acceptance: {len(fails)} failed")
@@ -1305,6 +1310,63 @@ def main() -> int:
             _ACTIVE_PATCHES.pop().stop()
 
 
+
+class RegionBenchmarkProbeTests(__import__("unittest").TestCase):
+    """T46-9 probe: ordinary paths run zero large loads; benchmark stays wired."""
+
+    def _count_large(self, invoke):
+        original = tmdl.load_model
+        counts = {"large": 0, "sizes": []}
+
+        def counting(path, texts=None, **kw):
+            if texts:
+                measures = sum(text.count("\tmeasure ") for text in texts.values())
+                if measures >= 4000:
+                    counts["large"] += 1
+                    counts["sizes"].append(measures)
+            return original(path, texts, **kw) if texts is not None else original(path, **kw)
+
+        with patch.object(tmdl, "load_model", counting):
+            invoke()
+        return counts
+
+    def test_default_region_index_has_no_large_loads(self):
+        fails = []
+        counts = self._count_large(lambda: test_region_index(
+            lambda cond, msg: fails.append(msg) if not cond else None))
+        self.assertEqual(fails, [])
+        self.assertEqual(counts["large"], 0, counts)
+
+    def test_regions_only_dispatch_has_no_large_loads(self):
+        argv = sys.argv
+        sys.argv = [argv[0], "--regions-only"]
+        try:
+            counts = self._count_large(lambda: self.assertEqual(_main_scenario(), 0))
+        finally:
+            sys.argv = argv
+        self.assertEqual(counts["large"], 0, counts)
+
+    def test_benchmark_mode_wiring(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            src = handle.read()
+        # Exclude this probe class (by AST node span) so its own literals
+        # cannot satisfy the checks.
+        import ast
+        lines = src.splitlines(keepends=True)
+        for node in ast.parse(src).body:
+            if isinstance(node, ast.ClassDef) and node.name == "RegionBenchmarkProbeTests":
+                del lines[node.lineno - 1:node.end_lineno]
+                break
+        src = "".join(lines)
+        self.assertIn("--regions-benchmark", src)
+        self.assertIn("ratio < 2.5", src)
+        self.assertIn("benchmark=benchmark", src)
+        workflow = os.path.join(os.path.dirname(os.path.dirname(SKILL)),
+                                ".github", "workflows", "tests.yml")
+        with open(workflow, encoding="utf-8") as handle:
+            self.assertIn("--regions-benchmark", handle.read())
+
+
 class MonolithHygieneProbeTests(__import__("unittest").TestCase):
     """T46-1 red probe: managed workspace, scoped validator, TestCase entry."""
 
@@ -1349,7 +1411,7 @@ if __name__ == "__main__":
     import unittest
 
     probes = unittest.TestSuite()
-    for probe_case in (MonolithHygieneProbeTests, ModelingContentProbeTests):
+    for probe_case in (MonolithHygieneProbeTests, ModelingContentProbeTests, RegionBenchmarkProbeTests):
         probes.addTests(unittest.TestLoader().loadTestsFromTestCase(probe_case))
     probe_result = unittest.TextTestRunner(verbosity=1).run(probes)
     raise SystemExit(main() if probe_result.wasSuccessful() else 1)

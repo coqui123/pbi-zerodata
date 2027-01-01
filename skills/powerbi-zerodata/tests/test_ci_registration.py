@@ -8329,8 +8329,10 @@ def _executor_problems(text):
                     terminated = True
                     del problems[pending_mark:]
                 pending_terminated = False
-        # Vendor validator and opt-in Desktop jobs have separate live contracts.
-        if job in ('vendor-validator', 'live-synth'):
+        # Vendor validator, opt-in Desktop, and region-benchmark jobs have separate
+        # contracts; region-benchmark success is council-enforced at the final gate,
+        # not test-enforced (T46-9).
+        if job in ('vendor-validator', 'live-synth', 'region-benchmark'):
             continue
         seen_lines = set()
         for line in list(run.split('\n')) + _logical_lines(run):
@@ -8376,7 +8378,7 @@ def _executor_problems(text):
     _section_kind = None
     _deferred = []
     def _flush_deferred(owner):
-        if owner not in ('vendor-validator', 'live-synth'):
+        if owner not in ('vendor-validator', 'live-synth', 'region-benchmark'):
             for _line_text in _deferred:
                 _problem = f'{owner}: direct suite invocation: {_line_text}'
                 if _problem not in problems:
@@ -8651,8 +8653,10 @@ def _executor_problems(text):
             if _section_kind == 'block':
                 _flush_deferred(_job_before)
         _boundary_feed(_state, line, _root, False)
-        # Vendor validator and opt-in Desktop jobs have separate live contracts.
-        if job in ('vendor-validator', 'live-synth'):
+        # Vendor validator, opt-in Desktop, and region-benchmark jobs have separate
+        # contracts; region-benchmark success is council-enforced at the final gate,
+        # not test-enforced (T46-9).
+        if job in ('vendor-validator', 'live-synth', 'region-benchmark'):
             continue
         _scope = _run_key_scope(line)
         _nested_key = False
@@ -12715,7 +12719,7 @@ class CiRegistrationTests(unittest.TestCase):
                 self.assertEqual(_runner_count(steps, job), 1, (name, job))
             self.assertEqual(_equivalence_suffix_problems(text, equivalence_job, expected_suffixes),
                              [], (name, equivalence_job))
-        for exempt in ('vendor-validator', 'live-synth'):
+        for exempt in ('vendor-validator', 'live-synth', 'region-benchmark'):
             text = ("jobs:\n    serial:\n        steps:\n"
                     "            - run: python tests/run_offline.py\n"
                     "    " + exempt + ":\n        steps:\n"
@@ -30809,7 +30813,7 @@ class PkgT244WorkflowTests(unittest.TestCase):
     def test_jsonschema_installs_are_pinned(self):
         installs = [line.strip() for line in self.text.splitlines()
                     if 'pip install' in line and 'jsonschema' in line]
-        self.assertEqual(len(installs), 4)
+        self.assertEqual(len(installs), 5)
         for line in installs:
             self.assertIn('jsonschema==4.26.0', line)
 
