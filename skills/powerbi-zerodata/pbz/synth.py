@@ -439,6 +439,7 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
         many_side[(r.from_table.lower(), r.from_column.lower())] = to
     dims = {k[0] for k in one_side}
     keys: dict[tuple, list] = {}
+    key_names: dict[tuple, tuple] = {}
     out = {}
     # Keep dimensions first where relationship dependencies allow it.
     preferred = sorted(plan, key=lambda t: t.name.lower() not in dims)
@@ -457,8 +458,13 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
             pool = pools.values.get(key, [])
             low = (t.name.lower(), c.name.lower())
             vals: list = []
+            pk = []
+            if low in many_side:
+                target_table, target_column = many_side[low]
+                original = key_names.get((target_table.lower(), target_column.lower()))
+                if original is not None:
+                    pk = keys[original]
             if low in one_side or (c.node is not None and c.node.flag("isKey")):
-                pk = _pk(keys, many_side[low]) if low in many_side else []
                 if pk and len(pk) >= n:
                     # Reuse the parent keys without introducing duplicates through padding.
                     vals = list(pk[:n])
@@ -476,8 +482,8 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
                     vals = [f"{c.name} {i}" for i in range(1, n + 1)]
                 vals += [vals[i % len(vals)] for i in range(n - len(vals))]
                 keys[key] = vals
-            elif low in many_side and _pk(keys, many_side[low]):
-                pk = _pk(keys, many_side[low])
+                key_names.setdefault(low, key)
+            elif pk:
                 odd = 2 if n > len(pk) + 3 else 0  # the last rows are orphans (and an empty text key) on purpose
                 for i in range(n):
                     if i >= n - odd:
@@ -496,11 +502,13 @@ def _generate(model, pools: _Pools, rows: int, seed: int, plan: list) -> dict:
                     else:
                         vals.append(rng.choice(pk))
             else:
+                choices = None
                 for i in range(n):
                     if i < len(pool):
                         vals.append(pool[i])
                     elif dtp == "string":
-                        choices = [v for v in pool if isinstance(v, str)] + [f"{c.name} {k}" for k in range(1, 6)]
+                        if choices is None:
+                            choices = [v for v in pool if isinstance(v, str)] + [f"{c.name} {k}" for k in range(1, 6)]
                         vals.append(rng.choice(choices))
                     elif dtp == "int64":
                         vals.append(rng.randint(0, 1000))

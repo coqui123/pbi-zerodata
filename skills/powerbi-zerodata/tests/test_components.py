@@ -38,6 +38,65 @@ def save(path, doc):
         json.dump(doc, f, indent=2)
 
 
+def page_snapshot_witness():
+    from pathlib import Path
+    from unittest import TestCase
+
+    case = TestCase()
+
+    def literal(value):
+        return {"expr": {"Literal": {"Value": f"'{value}'"}}}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "Synthetic.Report"
+        pages = report / "definition" / "pages"
+        for i in range(20):
+            page = pages / f"P{i}"
+            page.mkdir(parents=True)
+            (page / "page.json").write_text(json.dumps({"name": page.name, "displayName": f"Page {i}"}),
+                                            encoding="utf-8")
+        visual = pages / "P0" / "visuals" / "V" / "visual.json"
+        visual.parent.mkdir(parents=True)
+        body = {"name": "V", "position": {"x": 0, "y": 0, "width": 20, "height": 20}, "visual": {
+            "visualContainerObjects": {"visualTooltip": [{"properties": {"section": literal("Page 1")}}]}}}
+
+        def collect():
+            loads = []
+
+            def count(load):
+                def wrapped(path):
+                    if Path(path).name == "page.json":
+                        loads.append(Path(path).parent.name)
+                    return load(path)
+                return wrapped
+
+            with patch.object(pbircheck, "_load_outcome", count(pbircheck._load_outcome)), \
+                    patch.object(pbircheck, "_doc", count(pbircheck._doc)):
+                findings = pbircheck.run(str(report))
+            return findings, loads
+
+        visual.write_text(json.dumps(body), encoding="utf-8")
+        no_links, without_link = collect()
+        case.assertNotIn("TOOLTIP_PAGE_MISSING", {item["code"] for item in no_links})
+        vco = body["visual"]["visualContainerObjects"]
+        vco["visualLink"] = [{"properties": {"type": literal("Drillthrough"),
+                                             "drillthroughSection": literal("P1")}}]
+        visual.write_text(json.dumps(body), encoding="utf-8")
+        links, with_link = collect()
+        case.assertEqual([item for item in links if item["code"] != "PBIR_LINK_NOT_DRILLTHROUGH"], no_links)
+        case.assertEqual([item["message"] for item in links if item["code"] == "PBIR_LINK_NOT_DRILLTHROUGH"],
+                         ["drillthrough target P1 is not a drillthrough page"])
+        (pages / "P1" / "page.json").unlink()
+        (pages / "P2" / "page.json").write_text("{", encoding="utf-8")
+        (pages / "P3" / "page.json").write_text("[]", encoding="utf-8")
+        invalid, invalid_loads = collect()
+        case.assertEqual({item["where"] for item in invalid if item["code"] == "PAGE_JSON_MISSING"},
+                         {"definition/pages/P1", "definition/pages/P3"})
+        case.assertIn("TOOLTIP_PAGE_MISSING", {item["code"] for item in invalid})
+        case.assertEqual([len(loads) for loads in (with_link, without_link, invalid_loads)], [20, 20, 20])
+        for loads in (with_link, without_link, invalid_loads):
+            case.assertCountEqual(loads, [f"P{i}" for i in range(20)])
+
 def live_validator_lane(check, tmp, required):
     fxroot = os.path.join(tmp, "fxroot")
     st = os.path.join(fxroot, "pbz-workspace")
@@ -78,6 +137,7 @@ def live_validator_lane(check, tmp, required):
 
 
 def main() -> int:
+    page_snapshot_witness()
     fails: list[str] = []
 
     def check(cond, msg):

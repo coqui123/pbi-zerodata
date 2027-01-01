@@ -1977,5 +1977,54 @@ class LineageDisclosureTests(unittest.TestCase):
         self.assertEqual(self._count(out["trees"][0]), 500)
         self.assertIs(out.get("trees_truncated"), True)
 
+class UnusedImpactReuseTests(unittest.TestCase):
+    def report(self, requested, summary):
+        graph = usage.Graph()
+        for table, name in requested:
+            obj = graph.add(usage.Obj("column", table, name))
+            graph.state[obj.key] = "used"
+        self.assertEqual([(obj.table, obj.name) for obj in graph.objects.values()], requested)
+        project = SimpleNamespace(name="Synthetic")
+        with patch.object(usage, "build", return_value=graph), \
+                patch.object(unused, "translated", return_value=set()), \
+                patch.object(unused, "_index_summary", return_value=summary):
+            return unused.report(None, project, impact=True, include_all=True)["objects"]
+
+    def test_impact_scan_resumes_per_table(self):
+        class Columns(list):
+            visits = 0
+
+            def __iter__(self):
+                for entry in super().__iter__():
+                    self.visits += 1
+                    yield entry
+
+        tables = [f"T{i}" for i in range(200)]
+        names = [f"C{i}" for i in range(1, 51)]
+        summary = {t: {"rows_bucket": "rows", "columns": Columns(
+            {"column": c, "card_bucket": c + "-bucket"} for c in names)} for t in tables}
+        requested = [(t, c) for t in tables for c in names[22:27]]
+        impacts = self.report(requested, summary)
+        self.assertEqual({(o["table"], o["name"]): o["impact"] for o in impacts},
+                         {(t, c): {"distinct": c + "-bucket", "rows": "rows"} for t, c in requested})
+        self.assertEqual(sum(t["columns"].visits for t in summary.values()), 5400)
+
+    def test_impact_preserves_match_and_error_order(self):
+        class Alias(list):
+            def __eq__(self, other):
+                return other == "C"
+
+        columns = [{"column": Alias(), "card_bucket": "earliest"},
+                   {"column": "C", "card_bucket": "later"}, {"column": "X", "card_bucket": "middle"},
+                   None, {"column": "D", "card_bucket": "never"}]
+        summary = {"T": {"columns": columns, "rows_bucket": "rows"}, "Unreported": {"columns": None}}
+        results = self.report([("T", "X"), ("T", "C")], summary)
+        self.assertEqual([r["impact"]["distinct"] for r in results], ["earliest", "middle"])
+        with self.assertRaises(AttributeError):
+            self.report([("T", "C"), ("T", "D")], summary)
+        summary["T"]["columns"] = columns[:3]
+        results = self.report([("T", "C"), ("T", "Missing")], summary)
+        self.assertEqual(results[1]["impact"], {"distinct": "unknown", "rows": "rows"})
+
 if __name__ == "__main__":
     unittest.main()

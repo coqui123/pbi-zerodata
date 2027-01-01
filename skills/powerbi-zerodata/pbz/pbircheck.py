@@ -215,6 +215,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
     pages_dir = os.path.join(ddir, "pages")
     page_ids = sorted(d for d in list_names(pages_dir) if os.path.isdir(os.path.join(pages_dir, d))) \
         if os.path.isdir(pages_dir) else []
+    page_docs = {}
     visuals_of: dict[str, set] = {}
     bindings: dict[str, list] = {}
     sync_groups: dict[str, dict] = {}
@@ -222,6 +223,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
     for pid in page_ids:
         rel = f"definition/pages/{pid}/page.json"
         page, page_parsed = _load_outcome(os.path.join(pages_dir, pid, "page.json"))
+        page_docs[pid] = page if isinstance(page, dict) else {}
         if not page_parsed:
             if not os.path.exists(os.path.join(pages_dir, pid, "page.json")):
                 add("error", "PAGE_JSON_MISSING", f"definition/pages/{pid}", "page folder without page.json")
@@ -323,8 +325,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
             add("warning", "SYNC_GROUP_FIELDS_DIFFER", "definition/pages",
                 f"slicers in sync group {grp} bind different fields: {', '.join(sorted(members))}")
     names = {}
-    for pid in page_ids:
-        page = _doc(os.path.join(pages_dir, pid, "page.json")) or {}
+    for pid, page in page_docs.items():
         names[pid] = pid
         if page.get("displayName"):
             names[page["displayName"]] = pid
@@ -402,7 +403,7 @@ def run(report_dir: str, prefix: str = "", has_package=None, has_image=None, mas
     from . import images
     images.check(add, report_dir, has_image)
     _formatting(add, formatting)
-    _links(add, ddir, page_ids, links)
+    _links(add, ddir, page_docs, links)
     return out
 
 
@@ -413,13 +414,12 @@ def _lit_str(node) -> str | None:
     return None
 
 
-def _links(add, ddir: str, page_ids: list, links: list) -> None:
+def _links(add, ddir: str, page_docs: dict, links: list) -> None:
     """Button actions point at pages and bookmarks that exist (drillthrough targets are drillthrough pages)."""
     if not links:
         return
     kinds = {}
-    for pid in page_ids:
-        p = _doc(os.path.join(ddir, "pages", pid, "page.json")) or {}
+    for pid, p in page_docs.items():
         kinds[pid] = ((p.get("pageBinding") or {}).get("type") if isinstance(p.get("pageBinding"), dict) else None)
     bdir = os.path.join(ddir, "bookmarks")
     marks = {f[:-len(".bookmark.json")] for f in list_names(bdir) if f.endswith(".bookmark.json")} if os.path.isdir(bdir) else set()
