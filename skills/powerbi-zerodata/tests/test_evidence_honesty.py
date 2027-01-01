@@ -252,8 +252,8 @@ class EvidenceHonestyTests(unittest.TestCase):
         pieces = text[:-1].split("\n") if trailing else text.split("\n")
         if text == "":
             pieces = []
-        dicts = []
-        for piece in pieces:
+        dicts = {}
+        for index, piece in enumerate(pieces):
             if not piece.strip():
                 continue
             try:
@@ -261,33 +261,18 @@ class EvidenceHonestyTests(unittest.TestCase):
             except (ValueError, RecursionError):
                 continue
             if isinstance(obj, dict):
-                dicts.append(obj)
+                dicts[index] = obj
         if dicts:
             key = dpapi.load_key(self.ws.private)
             prev = evidence._anchor(self.ws)
-            stamped = []
-            for obj in dicts:
+            for index, obj in dicts.items():
                 clean = evidence._nocr(obj)
                 clean.pop("chain_mac", None)
                 clean["chain_prev"] = prev
                 clean["chain_mac"] = evidence._mac(key, prev, clean)
                 prev = clean["chain_mac"]
-                stamped.append(clean)
-            out_lines = []
-            index = 0
-            for piece in pieces:
-                parsed = None
-                if piece.strip():
-                    try:
-                        parsed = json.loads(piece)
-                    except (ValueError, RecursionError):
-                        parsed = None
-                if isinstance(parsed, dict):
-                    out_lines.append(json.dumps(stamped[index], ensure_ascii=False))
-                    index += 1
-                else:
-                    out_lines.append(piece)
-            text = "\n".join(out_lines) + ("\n" if trailing else "")
+                pieces[index] = json.dumps(clean, ensure_ascii=False)
+            text = "\n".join(pieces) + ("\n" if trailing else "")
         os.makedirs(self.ws.pbz_dir, exist_ok=True)
         path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
         with open(path, "wb") as handle:
@@ -1027,8 +1012,9 @@ class EvidenceHonestyTests(unittest.TestCase):
         payload = "a" * evidence.LOG_CAP
         append_checked(os.path.join(self.ws.pbz_dir, "evidence.jsonl"), payload, root=self.ws.root, max_bytes=evidence.LOG_CAP)
         path = os.path.join(self.ws.pbz_dir, "evidence.jsonl")
-        self.assertEqual(os.path.getsize(path), evidence.LOG_CAP)
-        self.assertNotIn(b"\r", open(path, "rb").read())
+        body = Path(path).read_bytes()
+        self.assertEqual(len(body), evidence.LOG_CAP)
+        self.assertNotIn(b"\r", body)
         with self.assertRaises(PbzError) as caught:
             append_checked(path, "b", root=self.ws.root, max_bytes=evidence.LOG_CAP)
         self.assertEqual(caught.exception.detail, "SIZE_CAP")
@@ -1082,7 +1068,7 @@ class EvidenceHonestyTests(unittest.TestCase):
     def test_growth_past_cap_between_read_and_accept_appends_nothing(self):
         path = self._write_log(_line("validate", "PARSED", "validate",
                                     {"errors": 0, "warnings": 0, "outcome": "PASS"}) + "\n")
-        before = open(path, "rb").read()
+        before = Path(path).read_bytes()
         real = evidence._append_lines
 
         def grow(ws, entries):
@@ -1096,8 +1082,9 @@ class EvidenceHonestyTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(self.accepts, [])
         self.assertEqual(self.packets, [])
-        self.assertTrue(open(path, "rb").read().startswith(before))
-        self.assertNotIn(b"HUMAN_ACCEPTED", open(path, "rb").read())
+        body = Path(path).read_bytes()
+        self.assertTrue(body.startswith(before))
+        self.assertNotIn(b"HUMAN_ACCEPTED", body)
 
     def test_under_cap_growth_is_not_rendered(self):
         path = self._write_log(_line("validate", "PARSED", "validate",
