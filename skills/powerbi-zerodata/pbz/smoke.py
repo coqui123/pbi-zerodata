@@ -240,25 +240,6 @@ def _read_pbir(path: str, rel: str):
         raise PbzError("INVALID", rel) from e
 
 
-def _page_has_slicers(page_dir: str) -> bool:
-    vdir = os.path.join(page_dir, "visuals")
-    if not os.path.isdir(vdir):
-        return False
-    mirror = page_dir
-    for _ in range(4):
-        mirror = os.path.dirname(mirror)
-    for vid in list_names(vdir):
-        path = os.path.join(vdir, vid, "visual.json")
-        if not os.path.isfile(path):
-            continue
-        root = _read_pbir(path, _mirror_rel(mirror, path))
-        v = root.get("visual") if isinstance(root, pbir.JObj) else None
-        vt = v.get("visualType") if isinstance(v, pbir.JObj) else None
-        if isinstance(vt, pbir.JStr) and vt.value in SLICER_TYPES:
-            return True
-    return False
-
-
 def build_query_detailed(visual_root, page_root, model, tm, report_root=None,
                          page_has_slicers=False) -> tuple[str | None, str, str | None]:
     """build_query plus a closed-vocabulary reason when no query is built."""
@@ -343,16 +324,31 @@ def run(ws, project, page: str | None = None) -> dict:
             continue
         proot = _read_pbir(pjson, _mirror_rel(mirror, pjson))
         pname = proot.get("displayName").value if isinstance(proot, pbir.JObj) and isinstance(proot.get("displayName"), pbir.JStr) else pid
-        if not page or page in (pid, pname):
-            matched = True
-        has_slicers = _page_has_slicers(pdir)
+        if page and page not in (pid, pname):
+            continue
+        matched = True
         visuals = []
+        cached = {}
+        has_slicers = False
         vdir = os.path.join(pdir, "visuals")
-        for vid in sorted(list_names(vdir)) if os.path.isdir(vdir) else []:
+        vids = list_names(vdir) if os.path.isdir(vdir) else []
+        for vid in vids:
             vjson = os.path.join(vdir, vid, "visual.json")
             if not os.path.isfile(vjson):
                 continue
-            visuals.append((vid, _read_pbir(vjson, _mirror_rel(mirror, vjson))))
+            root = cached[vid] = _read_pbir(vjson, _mirror_rel(mirror, vjson))
+            v = root.get("visual") if isinstance(root, pbir.JObj) else None
+            vt = v.get("visualType") if isinstance(v, pbir.JObj) else None
+            if isinstance(vt, pbir.JStr) and vt.value in SLICER_TYPES:
+                has_slicers = True
+                break
+        for vid in sorted(vids):
+            if vid in cached:
+                visuals.append((vid, cached[vid]))
+                continue
+            vjson = os.path.join(vdir, vid, "visual.json")
+            if os.path.isfile(vjson):
+                visuals.append((vid, _read_pbir(vjson, _mirror_rel(mirror, vjson))))
         loaded.append((pid, pname, proot, has_slicers, visuals))
     if page and not matched:
         raise PbzError("NOT_FOUND", f"page {page}")
@@ -363,8 +359,6 @@ def run(ws, project, page: str | None = None) -> dict:
     stopped = False
     budget_note = "daily smoke budget reached; the user can reset it"
     for pid, pname, proot, has_slicers, visuals in loaded:
-        if page and page not in (pid, pname):
-            continue
         for vid, vroot in visuals:
             v = vroot.get("visual") if isinstance(vroot, pbir.JObj) else None
             vt = v.get("visualType").value if isinstance(v, pbir.JObj) and isinstance(v.get("visualType"), pbir.JStr) else "?"
