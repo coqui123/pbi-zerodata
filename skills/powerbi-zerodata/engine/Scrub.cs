@@ -58,25 +58,40 @@ public sealed class Scrubber
         // A protected interior is never rewritten; Trim and the cap still apply to the joined text.
         var sb = new StringBuilder();
         var run = new StringBuilder();
-        foreach (var seg in Segments(s))
+        var names = _names.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (var seg in ScanSegments(s))
         {
-            switch (seg.Kind)
+            var content = s.AsSpan(seg.Start, seg.Length);
+            if (seg.Kind == SegKind.Plain)
             {
-                case SegKind.Double:
-                    run.Append("«q»");
-                    break;
-                case SegKind.Single:
-                    if (seg.Terminated && _names.Contains(seg.Text)) Flush(run, sb).Append('\'').Append(seg.Text.Replace("'", "''")).Append('\'');
-                    else run.Append("«q»");
-                    break;
-                case SegKind.Bracket:
-                    if (seg.Terminated && _names.Contains(seg.Text)) Flush(run, sb).Append('[').Append(seg.Text.Replace("]", "]]")).Append(']');
-                    else run.Append("«q»");
-                    break;
-                default:
-                    ScrubPlain(seg.Text, run);
-                    break;
+                ScrubPlain(content.ToString(), run);
+                continue;
             }
+            if (seg.Kind == SegKind.Double || !seg.Terminated)
+            {
+                run.Append("«q»");
+                continue;
+            }
+
+            char close = ClosingDelimiter(seg.Kind);
+            string? decoded = seg.HasDelimiter ? Decode(content, close) : null;
+            if (!names.Contains(decoded == null ? content : decoded.AsSpan()))
+            {
+                run.Append("«q»");
+                continue;
+            }
+
+            Flush(run, sb).Append(seg.Kind == SegKind.Single ? '\'' : '[');
+            if (decoded == null) sb.Append(content);
+            else
+            {
+                foreach (char c in decoded)
+                {
+                    sb.Append(c);
+                    if (c == close) sb.Append(c);
+                }
+            }
+            sb.Append(close);
         }
         string outText = Flush(run, sb).ToString().Trim();
         if (outText.Length > MaxLength)
@@ -136,8 +151,11 @@ public sealed class Scrubber
     public static string StripQuoted(string message)
     {
         var sb = new StringBuilder();
-        foreach (var seg in Segments(message))
-            sb.Append(seg.Kind == SegKind.Plain ? seg.Text : " q ");
+        foreach (var seg in ScanSegments(message))
+        {
+            if (seg.Kind == SegKind.Plain) sb.Append(message.AsSpan(seg.Start, seg.Length));
+            else sb.Append(" q ");
+        }
         return sb.ToString();
     }
 
@@ -145,81 +163,83 @@ public sealed class Scrubber
 
     public readonly record struct Seg(SegKind Kind, string Text, bool Terminated);
 
+    readonly record struct SegmentSpan(SegKind Kind, int Start, int Length, bool Terminated, bool HasDelimiter);
+
     static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    static char ClosingDelimiter(SegKind kind) => kind switch
+    {
+        SegKind.Single => '\'',
+        SegKind.Bracket => ']',
+        _ => '"'
+    };
+
+    static string Decode(ReadOnlySpan<char> content, char close)
+    {
+        var decoded = new StringBuilder();
+        for (int i = 0; i < content.Length; i++)
+        {
+            char c = content[i];
+            decoded.Append(c);
+            if (c == close && i + 1 < content.Length && content[i + 1] == close) i++;
+        }
+        return decoded.ToString();
+    }
 
     public static IEnumerable<Seg> Segments(string s)
     {
-        var plain = new StringBuilder();
-        int i = 0;
+        foreach (var seg in ScanSegments(s))
+        {
+            string text = seg.HasDelimiter
+                ? Decode(s.AsSpan(seg.Start, seg.Length), ClosingDelimiter(seg.Kind))
+                : s.Substring(seg.Start, seg.Length);
+            yield return new Seg(seg.Kind, text, seg.Terminated);
+        }
+    }
+
+    static IEnumerable<SegmentSpan> ScanSegments(string s)
+    {
+        int i = 0, plainStart = 0;
         while (i < s.Length)
         {
-            char c = s[i];
-            if (c == '"')
+            var kind = s[i] switch
             {
-                if (plain.Length > 0) { yield return new Seg(SegKind.Plain, plain.ToString(), true); plain.Clear(); }
-                int j = i + 1;
-                var content = new StringBuilder();
-                bool term = false;
-                while (j < s.Length)
-                {
-                    if (s[j] == '"')
-                    {
-                        if (j + 1 < s.Length && s[j + 1] == '"') { content.Append('"'); j += 2; continue; }
-                        term = true;
-                        break;
-                    }
-                    content.Append(s[j]);
-                    j++;
-                }
-                yield return new Seg(SegKind.Double, content.ToString(), term);
-                i = term ? j + 1 : s.Length;
+                '"' => SegKind.Double,
+                '\'' when i == 0 || !IsWordChar(s[i - 1]) => SegKind.Single,
+                '[' => SegKind.Bracket,
+                _ => SegKind.Plain
+            };
+            if (kind == SegKind.Plain)
+            {
+                i++;
                 continue;
             }
-            if (c == '\'' && (i == 0 || !IsWordChar(s[i - 1])))
+            if (i > plainStart) yield return new SegmentSpan(SegKind.Plain, plainStart, i - plainStart, true, false);
+
+            char close = ClosingDelimiter(kind);
+            int start = ++i;
+            bool hasDelimiter = false;
+            while (i < s.Length)
             {
-                if (plain.Length > 0) { yield return new Seg(SegKind.Plain, plain.ToString(), true); plain.Clear(); }
-                int j = i + 1;
-                var content = new StringBuilder();
-                bool term = false;
-                while (j < s.Length)
+                if (s[i] == close)
                 {
-                    if (s[j] == '\'')
+                    if (i + 1 < s.Length && s[i + 1] == close)
                     {
-                        if (j + 1 < s.Length && s[j + 1] == '\'') { content.Append('\''); j += 2; continue; }
-                        if (j + 1 >= s.Length || !IsWordChar(s[j + 1])) { term = true; break; }
+                        hasDelimiter = true;
+                        i += 2;
+                        continue;
                     }
-                    content.Append(s[j]);
-                    j++;
+                    if (kind != SegKind.Single || i + 1 == s.Length || !IsWordChar(s[i + 1])) break;
+                    hasDelimiter = true;
                 }
-                yield return new Seg(SegKind.Single, content.ToString(), term);
-                i = term ? j + 1 : s.Length;
-                continue;
+                i++;
             }
-            if (c == '[')
-            {
-                if (plain.Length > 0) { yield return new Seg(SegKind.Plain, plain.ToString(), true); plain.Clear(); }
-                int j = i + 1;
-                var content = new StringBuilder();
-                bool term = false;
-                while (j < s.Length)
-                {
-                    if (s[j] == ']')
-                    {
-                        if (j + 1 < s.Length && s[j + 1] == ']') { content.Append(']'); j += 2; continue; }
-                        term = true;
-                        break;
-                    }
-                    content.Append(s[j]);
-                    j++;
-                }
-                yield return new Seg(SegKind.Bracket, content.ToString(), term);
-                i = term ? j + 1 : s.Length;
-                continue;
-            }
-            plain.Append(c);
-            i++;
+            bool terminated = i < s.Length;
+            yield return new SegmentSpan(kind, start, i - start, terminated, hasDelimiter);
+            if (terminated) i++;
+            plainStart = i;
         }
-        if (plain.Length > 0) yield return new Seg(SegKind.Plain, plain.ToString(), true);
+        if (i > plainStart) yield return new SegmentSpan(SegKind.Plain, plainStart, i - plainStart, true, false);
     }
 }
 
