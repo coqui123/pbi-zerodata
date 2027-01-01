@@ -12,6 +12,13 @@ namespace PbzEngine;
 /// </summary>
 public static class ProvenanceVerdict
 {
+    public static int MaxAgeLimit(int? maxAgeHours)
+    {
+        int limit = maxAgeHours ?? 24;
+        if (limit < 1 || limit > 8760) throw new BadRequestException("invalid max age");
+        return limit;
+    }
+
     public static (string Refresh, string Coverage) Verdict(
         bool anyPartition, bool anyEmptyTable, bool stale, bool unknown)
     {

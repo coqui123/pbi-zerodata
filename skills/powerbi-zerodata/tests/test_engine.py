@@ -7860,6 +7860,51 @@ class ProjectionTests(unittest.TestCase):
         from pbz import engine
         self.engine = engine
 
+    def test_e10_5_validation_precedes_connection(self):
+        source = (S / "engine" / "Provenance.cs").read_text(encoding="utf-8")
+        limit = re.search(r"\bMaxAgeLimit\s*\(", source)
+        connection = re.search(r"\bConn\.Open\s*\(", source)
+        self.assertTrue(limit and connection and limit.start() < connection.start(),
+                        "Provenance.Run must call MaxAgeLimit before Conn.Open")
+
+    def test_a_engine_1_contract_schema_cache(self):
+        engine = self.engine
+        failure = {"ok": False, "verb": "probe", "class": "BAD_REQUEST"}
+        probe = {"ok": True, "verb": "probe", "table": "Sample", "columns": []}
+        unavailable = {**failure, "class": "ENGINE_UNAVAILABLE"}
+        read_text = Path.read_text
+        reads = 0
+
+        def count_reads(path, *args, **kwargs):
+            nonlocal reads
+            if path == schema:
+                reads += 1
+            return read_text(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory(dir=S) as tmp:
+            schema = Path(tmp) / "engine" / "contract.schema.json"
+            schema.parent.mkdir()
+            shutil.copyfile(S / "engine" / schema.name, schema)
+            with patch.object(engine, "__file__", str(Path(tmp) / "pbz" / "engine.py")), \
+                    patch.object(Path, "read_text", count_reads):
+                for _ in range(2):
+                    self.assertEqual(engine._project("probe", probe, {"table": "Sample"}), probe)
+                    self.assertEqual(engine._contract_project("probe", failure), failure)
+                initial_reads = reads
+                stamp = schema.stat()
+                os.utime(schema, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+                self.assertEqual(engine._project("probe", failure), failure)
+                self.assertEqual(reads - initial_reads, 1)
+                schema.write_text("{", encoding="utf-8")
+                with self.subTest(schema="malformed"):
+                    self.assertEqual(engine._project("probe", failure), unavailable)
+                shutil.copyfile(S / "engine" / schema.name, schema)
+                self.assertEqual(engine._project("probe", failure), failure)
+                schema.unlink()
+                with self.subTest(schema="deleted"):
+                    self.assertEqual(engine._project("probe", failure), unavailable)
+        self.assertEqual(initial_reads, 1)
+
     def test_check_identity_and_hard_ratio_fail_closed(self):
         from pbz import common, perf
         with tempfile.TemporaryDirectory() as root:

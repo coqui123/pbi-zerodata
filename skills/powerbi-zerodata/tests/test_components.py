@@ -9,9 +9,8 @@ Run: python tests/test_components.py
 from __future__ import annotations
 
 import json
-import io
+import inspect
 import hashlib
-from contextlib import redirect_stdout
 import os
 import shutil
 import sys
@@ -37,6 +36,45 @@ def load(path):
 def save(path, doc):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
+
+
+def live_validator_lane(check, tmp, required):
+    fxroot = os.path.join(tmp, "fxroot")
+    st = os.path.join(fxroot, "pbz-workspace")
+    shutil.copytree(os.path.join(SKILL, "tests", "fixture"), st)
+    fx = types.SimpleNamespace(name="Canary", mirror_report=os.path.join(st, "Canary.Report"),
+                               mirror_model=os.path.join(st, "Canary.SemanticModel"))
+    fws = types.SimpleNamespace(root=fxroot, mirror=st)
+    base = validate.report_author(st, fx, lambda s: s)
+    available = validate.validator_ran(base)
+    check(validator_gate(base, required), f"required validator cannot run: {base}")
+    fdir = os.path.join(fx.mirror_report, "definition", "pages")
+    src_pid = next(p for p in sorted(os.listdir(fdir)) if os.path.isdir(os.path.join(fdir, p)))
+    fvis = sorted(os.listdir(os.path.join(fdir, src_pid, "visuals")))
+    components.copy_page(fws, fx, "Canary Page", "Canary Copy")
+    dtp = author.add_page(fws, fx, "Canary Detail", drillthrough=["'Project'[Status]"])
+    check(dtp.get("back_button"), "fixture drillthrough page")
+    components.copy_page(fws, fx, "Canary Detail", "Canary Detail Copy")
+    components.copy_visual(fws, fx, "Canary Page", fvis[0], to_page="Canary Copy")
+    # Copy ids need no mapping: this lane requires a clean baseline. Any finding
+    # on any source or copied object is a regression, including duplicate findings.
+    meaningful = lambda fs: [f for f in fs if f.get("code") not in {"REPORT_SCHEMA_PASSED", "REPORT_SCHEMA_NOT_RUN"}]
+    if validate.validator_attempted(base):
+        check(not meaningful(base), f"validator baseline must be clean: {base}")
+    if available:
+        after = validate.report_author(st, fx, lambda s: s)
+        check(validate.validator_ran(after), f"validator cannot run after copy: {after}")
+        added = validate.diagnostic_counts(meaningful(after)) - validate.diagnostic_counts(meaningful(base))
+        check(not added, f"Microsoft's validator rejects the copies: {added}")
+        control_path = os.path.join(fdir, src_pid, "page.json")
+        control = load(control_path)
+        control.pop("displayName")
+        save(control_path, control)
+        invalid = validate.report_author(st, fx, lambda s: s, schema_only=True)
+        check(validator_gate(invalid, required), f"required control validator cannot run: {invalid}")
+        check(validate.invalid_control_rejected(invalid, src_pid), f"invalid control missing required displayName diagnostic: {invalid}")
+    else:
+        print("note: live vendor validation unavailable (required lane fails closed)")
 
 
 def main() -> int:
@@ -208,45 +246,9 @@ def main() -> int:
     else:
         check(res["result"] == "PUSHED" and not perr, f"push: {res.get('result')} {perr}")
 
-    # ---------------------------------------------------------------- Microsoft's validator on the Desktop-made fixture
     validate.report_author = real_author
-    fxroot = os.path.join(tmp, "fxroot")
-    st = os.path.join(fxroot, "pbz-workspace")
-    shutil.copytree(os.path.join(SKILL, "tests", "fixture"), st)
-    fx = types.SimpleNamespace(name="Canary", mirror_report=os.path.join(st, "Canary.Report"),
-                               mirror_model=os.path.join(st, "Canary.SemanticModel"))
-    fws = types.SimpleNamespace(root=fxroot, mirror=st)
-    base = validate.report_author(st, fx, lambda s: s)
     required = "--require-validator" in sys.argv
-    available = validate.validator_ran(base)
-    check(validator_gate(base, required), f"required validator cannot run: {base}")
-    fdir = os.path.join(fx.mirror_report, "definition", "pages")
-    src_pid = next(p for p in sorted(os.listdir(fdir)) if os.path.isdir(os.path.join(fdir, p)))
-    fvis = sorted(os.listdir(os.path.join(fdir, src_pid, "visuals")))
-    components.copy_page(fws, fx, "Canary Page", "Canary Copy")
-    dtp = author.add_page(fws, fx, "Canary Detail", drillthrough=["'Project'[Status]"])
-    check(dtp.get("back_button"), "fixture drillthrough page")
-    components.copy_page(fws, fx, "Canary Detail", "Canary Detail Copy")
-    components.copy_visual(fws, fx, "Canary Page", fvis[0], to_page="Canary Copy")
-    # Copy ids need no mapping: this lane requires a clean baseline. Any finding
-    # on any source or copied object is a regression, including duplicate findings.
-    meaningful = lambda fs: [f for f in fs if f.get("code") not in {"REPORT_SCHEMA_PASSED", "REPORT_SCHEMA_NOT_RUN"}]
-    if validate.validator_attempted(base):
-        check(not meaningful(base), f"validator baseline must be clean: {base}")
-    if available:
-        after = validate.report_author(st, fx, lambda s: s)
-        check(validate.validator_ran(after), f"validator cannot run after copy: {after}")
-        added = validate.diagnostic_counts(meaningful(after)) - validate.diagnostic_counts(meaningful(base))
-        check(not added, f"Microsoft's validator rejects the copies: {added}")
-        control_path = os.path.join(fdir, src_pid, "page.json")
-        control = load(control_path)
-        control.pop("displayName")
-        save(control_path, control)
-        invalid = validate.report_author(st, fx, lambda s: s, schema_only=True)
-        check(validator_gate(invalid, required), f"required control validator cannot run: {invalid}")
-        check(validate.invalid_control_rejected(invalid, src_pid), f"invalid control missing required displayName diagnostic: {invalid}")
-    else:
-        print("note: live vendor validation unavailable (required lane fails closed)")
+    live_validator_lane(check, tmp, required)
 
     # Independent real workspace: prove a valid Canary edit survives a staged push.
     canary_root = os.path.join(tmp, "canary-push")
@@ -529,6 +531,9 @@ def validator_gate(findings, required):
 
 
 def comparison_checks(check):
+    check(callable(globals().get("live_validator_lane")), "T40-7 live-validator helper missing")
+    suite_call = "main" + "()"
+    check(suite_call not in inspect.getsource(comparison_checks), "T40-7 nested suite invocation")
     finding = {"severity": "error", "code": "SCHEMA", "where": "a/page.json", "message": "x" * 201}
     check(bool(validate.diagnostic_counts([finding, finding]) - validate.diagnostic_counts([finding])),
           "duplicate diagnostic disappeared")
@@ -601,14 +606,16 @@ def comparison_checks(check):
         return [{"code": "REPORT_VALIDATOR_FAILED", "severity": "error"}] if kwargs.get("schema_only") else [
             {"code": "REPORT_SCHEMA_PASSED", "severity": "info"}]
 
-    output = io.StringIO()
+    failures = []
+
+    def record(cond, msg):
+        if not cond:
+            failures.append(f"FAIL {msg}")
+
     with tempfile.TemporaryDirectory(prefix="pbzcomp-scenario-") as scenario, \
-            patch.object(tempfile, "mkdtemp", return_value=scenario), \
-            patch.object(validate, "report_author", side_effect=report_author) as runner, \
-            patch.object(sys.modules[__name__], "comparison_checks"), \
-            patch.object(sys, "argv", [sys.argv[0]]), redirect_stdout(output):
-        result = main()
-    check(result == 1 and "FAIL invalid control missing required displayName diagnostic:" in output.getvalue(),
+            patch.object(validate, "report_author", side_effect=report_author) as runner:
+        live_validator_lane(record, scenario, required=False)
+    check(any(msg.startswith("FAIL invalid control missing required displayName diagnostic:") for msg in failures),
           "optional failed control escaped the live lane rejection assertion")
     check(any(call.kwargs.get("schema_only") for call in runner.call_args_list), "live lane never ran schema-only control")
 

@@ -191,8 +191,9 @@ def _bookmarks(ctx):
     g = usage.build(ws, project)
     bk = next((o for o in g.report_objects if o["kind"] == "bookmark" and o.get("name") == "Chart only"), {})
     check(bk.get("referenced"), f"a bookmark a button points at counts as referenced: {bk}")
-    check(not [f for f in pbircheck.run(project.mirror_report) if f["severity"] == "error"],
-          f"authored report fails checks: {pbircheck.run(project.mirror_report)}")
+    findings = pbircheck.run(project.mirror_report)
+    check(not [f for f in findings if f["severity"] == "error"],
+          f"authored report fails checks: {findings}")
     author.link(ws, project, pg, btn["id"], to_page="Detail")
     bp = os.path.join(ws.mirror, btn["files"][0])
     doc = _load_json(bp)
@@ -335,6 +336,12 @@ class CleanupWitnessTests(unittest.TestCase):
         return Path(__file__).read_text(encoding="utf-8").split(
             "\nclass CleanupWitnessTests(", 1
         )[0]
+
+    def test_t38_11_authored_report_checkpoint_runs_once(self):
+        source = self._source_before_witness()
+        checkpoint = source.split('a bookmark a button points at counts as referenced:', 1)[1]
+        checkpoint = checkpoint.split('author.link(ws, project, pg, btn["id"], to_page=', 1)[0]
+        self.assertEqual(checkpoint.count("pbircheck.run(project.mirror_report)"), 1)
 
     def test_no_bare_open_calls(self):
         nodes = list(ast.walk(ast.parse(self._source_before_witness())))

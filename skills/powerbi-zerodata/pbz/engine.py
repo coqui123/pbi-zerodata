@@ -442,9 +442,28 @@ def _type_matches(value, typ) -> bool:
     raise ValueError("unsupported")
 
 
+_contract_cache = None
+
+
+def _contract_defs():
+    global _contract_cache
+    path = (Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").resolve()
+    stamp = path.stat()
+    key = (path, stamp.st_mtime_ns, stamp.st_size)
+    reader = Path.read_text
+    cached = _contract_cache
+    # A replacement reader can provide a different document for the same file.
+    if cached is not None and cached[0] == key and cached[1] is reader:
+        # Access can change without changing the cache key.
+        with path.open():
+            return cached[2]
+    defs = _check_document(json.loads(reader(path)))
+    _contract_cache = (key, reader, defs)
+    return defs
+
+
 def _contract_project(verb, response):
-    schema = json.loads((Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").read_text())
-    defs = _check_document(schema)
+    defs = _contract_defs()
     if not isinstance(response, dict):
         raise ValueError("response")
     if response.get("ok") is False:
@@ -529,8 +548,7 @@ def _project(verb: str, response: dict, request: dict | None = None) -> dict:
     """Select the requested verb schema, drop unknown keys, and reject malformed known values."""
     try:
         if verb == "probe" and isinstance(response, dict) and response.get("ok") is True:
-            schema = json.loads((Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").read_text())
-            _check_document(schema)
+            _contract_defs()
             return _probe(response, request)
         return _contract_project(verb, response)
     except (ValueError, TypeError, RecursionError, OSError, KeyError, AttributeError):

@@ -13,6 +13,8 @@ appears in engine stdout/stderr, the wrapper result or the saved .pbz/memory.jso
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import argparse
 import contextlib
 import copy
@@ -25,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from itertools import islice
 from pathlib import Path
 
 import jsonschema
@@ -77,16 +80,16 @@ def _run_section(name: str, fn) -> bool:
     return True
 
 
-def engine(req: dict | None, label: str, raw: bytes | None = None) -> dict | None:
+def engine(req: dict | None, label: str, raw: bytes | None = None, timeout: int = 900) -> dict | None:
     payload = raw if raw is not None else json.dumps(req, ensure_ascii=False).encode("utf-8")
-    p = subprocess.run([str(EXE), "memory"], input=payload, capture_output=True, timeout=900)
+    p = subprocess.run([str(EXE), "memory"], input=payload, capture_output=True, timeout=timeout)
     OUTPUTS.append((label, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")))
     resp = None
     try:
         resp = json.loads(p.stdout.decode("utf-8"))
     except ValueError:
         pass
-    errors = [] if resp is None else [e.message[:120] for e in VALIDATOR.iter_errors(resp)][:3]
+    errors = [] if resp is None else [e.message[:120] for e in islice(VALIDATOR.iter_errors(resp), 3)]
     expect(f"[{label}] envelope: exit 0, no stderr, schema-valid",
            p.returncode == 0 and p.stderr == b"" and resp is not None and not errors,
            {"exit": p.returncode, "stderr_bytes": len(p.stderr), "schema": errors, "resp": resp})
@@ -405,19 +408,19 @@ def test_offline(tmp: Path) -> None:
 
     # engine envelopes without Desktop
     pd = str(tmp / "pd")
-    r = engine({"private_dir": pd, "port": 1}, "closed-port")
+    r = engine({"private_dir": pd, "port": 1}, "closed-port", timeout=180)
     expect("engine: closed port -> ENGINE_UNAVAILABLE, class and log id only",
            r and r.get("ok") is False and r.get("class") == "ENGINE_UNAVAILABLE" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
     # T45-10: the key-set bound's marginal value over schema validation is excluding
     # "reason" on these cases (none is synth-provenance, so no reason may be echoed);
     # equality cannot be asserted because log_id is optional.
-    r = engine({"private_dir": pd}, "no-port")
+    r = engine({"private_dir": pd}, "no-port", timeout=180)
     expect("engine: missing port -> BAD_REQUEST, ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
-    r = engine({"private_dir": pd, "port": 1, "predicates": "yes"}, "bad-predicates")
+    r = engine({"private_dir": pd, "port": 1, "predicates": "yes"}, "bad-predicates", timeout=180)
     expect("engine: non-boolean predicates -> BAD_REQUEST (before connecting), ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
-    r = engine({"private_dir": pd, "port": 1, "disclosure": "loose"}, "bad-disclosure")
+    r = engine({"private_dir": pd, "port": 1, "disclosure": "loose"}, "bad-disclosure", timeout=180)
     expect("engine: unknown disclosure -> BAD_REQUEST, ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
 
@@ -822,10 +825,23 @@ def test_live(ws_dir: Path, tmp: Path) -> None:
 # --------------------------------------------------------------------------- main
 
 
+def test_t45_16_engine_bounds() -> None:
+    expect("T45-16 engine limits schema errors with islice", "islice(" in inspect.getsource(engine))
+    timeout = inspect.signature(engine).parameters.get("timeout")
+    expect("T45-16 engine timeout defaults to 900", timeout is not None and timeout.default == 900)
+    calls = [node for node in ast.walk(ast.parse(inspect.getsource(test_offline)))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "engine"]
+    bounded = [call for call in calls if any(
+        kw.arg == "timeout" and isinstance(kw.value, ast.Constant) and kw.value.value == 180
+        for kw in call.keywords)]
+    expect("T45-16 four offline engine calls use timeout=180", len(calls) == len(bounded) == 4)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="also run the live verb (needs --ws)")
     ap.add_argument("--ws", help="workspace folder of a Canary fixture copy that is open in Power BI Desktop")
+    test_t45_16_engine_bounds()
     args = ap.parse_args()
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")

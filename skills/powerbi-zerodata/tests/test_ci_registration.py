@@ -30774,6 +30774,14 @@ class PkgT244WorkflowTests(unittest.TestCase):
         self.assertEqual(len(matches), 1, f'{job}: step containing {needle!r}')
         return matches[0]
 
+    def test_w01_6_setup_node_caches_vendor_dependencies(self):
+        step = self._step('vendor-validator', 'actions/setup-node@')
+        options = {line.strip() for line in step.splitlines()}
+        for option in ('cache: npm',
+                       'cache-dependency-path: skills/powerbi-zerodata/tools/package-lock.json'):
+            with self.subTest(option=option):
+                self.assertIn(option, options)
+
     def test_offline_suites_gated_on_python_dependencies_only(self):
         for job in ('serial', 'shard'):
             pip = self._step(job, 'pip install')

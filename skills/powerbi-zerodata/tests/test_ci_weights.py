@@ -285,6 +285,14 @@ class CiWeightsTests(unittest.TestCase):
                 code = exc.code
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_r04_6_main_collects_samples_once(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp, \
+                patch.object(ci_weights, '_samples', wraps=ci_weights._samples) as samples:
+            code, stdout, stderr = self._run_weights_main(tmp, entries())
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)['weights'], {'a': 2.0})
+        self.assertEqual(samples.call_count, 1)
+
     def test_r07_5_ci_weights_main_rejects_malformed_suites_doc(self):
         valid = [dict(id='a', argv=['tests/test_a.py'], windows=False, engine=False)]
         with tempfile.TemporaryDirectory() as tmp:

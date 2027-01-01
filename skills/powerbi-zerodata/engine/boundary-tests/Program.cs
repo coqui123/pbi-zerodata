@@ -745,6 +745,58 @@ long Allocated(Action run)
 }
 #endif
 
+// E12-5: DAX guard parity over synthetic expressions and queries.
+{
+    void GuardCase(string name, Action guard, string? expected = null)
+    {
+        string? actual = null;
+        try { guard(); }
+        catch (BadRequestException ex) { actual = ex.Message; }
+        Check(name, actual == expected, $"got {actual ?? "accepted"}, expected {expected ?? "accepted"}");
+    }
+
+    const string hidden = "\"a\"\"EVALUATE\" + 'b''DEFINE'[c]]INFO.X] // INFO.X\r\n"
+        + "-- EVALUATEANDLOG\n/* DEFINE \" */ + 1";
+    const string unclosed = "dax contains an unclosed delimiter";
+    const string forbidden = "dax uses a function that is not allowed";
+    GuardCase("dax-expression-escapes-and-comments", () => Dax.Guard(hidden, "dax"));
+    GuardCase("dax-query-escapes-and-comments", () => Dax.GuardQuery("/* DEFINE */ eVaLuAtE " + hidden, "dax"));
+    GuardCase("dax-query-define-first", () => Dax.GuardQuery("dEfInE MEASURE Sample[Count] = 1 EVALUATE {1}", "dax"));
+    foreach (string word in new[] { "eVaLuAtE", "dEfInE" })
+        GuardCase($"dax-expression-keyword-{word}", () => Dax.Guard(word, "dax"), "dax contains a query keyword");
+    foreach (string word in new[] { "iNfO.Sample()", "eVaLuAtEaNdLoG(1)" })
+    {
+        GuardCase($"dax-expression-forbidden-{word}", () => Dax.Guard(word, "dax"), forbidden);
+        GuardCase($"dax-query-forbidden-{word}", () => Dax.GuardQuery("EVALUATE " + word, "dax"), forbidden);
+    }
+    foreach (string tail in new[] { "\"sample", "'sample", "[sample", "/* sample" })
+    {
+        GuardCase($"dax-expression-unclosed-{tail}", () => Dax.Guard(tail, "dax"), unclosed);
+        GuardCase($"dax-query-unclosed-{tail}", () => Dax.GuardQuery("EVALUATE " + tail, "dax"), unclosed);
+    }
+    GuardCase("dax-expression-unclosed-precedes-forbidden", () => Dax.Guard("INFO.Sample() + [", "dax"), unclosed);
+    GuardCase("dax-query-unclosed-precedes-forbidden", () => Dax.GuardQuery("EVALUATE INFO.Sample() + [", "dax"), unclosed);
+    GuardCase("dax-query-first-token", () => Dax.GuardQuery("Sample EVALUATE {1}", "dax"),
+        "dax must be a DAX query (DEFINE or EVALUATE first)");
+    foreach (char prefix in new[] { '{', '<', '$' })
+        GuardCase($"dax-query-leading-{prefix}", () => Dax.GuardQuery(" \uFEFF" + prefix + "EVALUATE {1}", "dax"),
+            "dax must be a DAX query");
+}
+
+// E10-5: max-age validation table.
+{
+    Check("max-age-default", ProvenanceVerdict.MaxAgeLimit(null) == 24);
+    Check("max-age-min", ProvenanceVerdict.MaxAgeLimit(1) == 1);
+    Check("max-age-max", ProvenanceVerdict.MaxAgeLimit(8760) == 8760);
+    foreach (int bad in new[] { 0, 8761 })
+    {
+        string? msg = null;
+        try { ProvenanceVerdict.MaxAgeLimit(bad); }
+        catch (BadRequestException ex) { msg = ex.Message; }
+        Check($"max-age-reject-{bad}", msg == "invalid max age", msg ?? "accepted");
+    }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
@@ -774,7 +826,8 @@ sealed class Stub
     public override string ToString() => "COLUMN";
 }
 
-// Test-only stub for LinkGuard.
+// Test-only stub for LinkGuard (real types linked under BOUNDARY_TESTS).
+#if !BOUNDARY_TESTS
 namespace PbzEngine
 {
     public enum ErrorClass { OTHER }
@@ -785,3 +838,4 @@ namespace PbzEngine
         public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner) { Class = cls; }
     }
 }
+#endif
