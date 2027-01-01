@@ -252,5 +252,37 @@ class A11yAtomicTests(unittest.TestCase):
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
 
+# PKG-T4-01 RED WITNESS T20-5
+class T205WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_a11y_atomic.py", "test_tab_order_commits_distinct_positions",
+             ('a11y.fix_tab_order(', 'tabOrder', 'assertEqual(')),
+            ("test_a11y_atomic.py", "test_mobile_write_persists_phone_position",
+             ('a11y.mobile(', 'pos=', 'assertEqual(')),
+            ("test_a11y_atomic.py", "test_mobile_remove_commits_all_selected_targets",
+             ('a11y.mobile(', '"all"', 'remove=True', 'assertFalse(')),
+            ("test_style_atomic.py", "test_style_sets_title_show_on_both_visuals",
+             ('style.run(', 'all_=True', 'title.show=true', 'assertEqual(')),
+            ("test_images_atomic.py", "test_image_add_remove_preserves_pending_orphan",
+             ('images.add(', 'images.remove(', 'orphan', 'assertEqual(')),
+        )
+        missing = []
+        for filename, method, markers in scenarios:
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
+
+
 if __name__ == "__main__":
     unittest.main()
