@@ -8,10 +8,11 @@ import errno
 import json
 import os
 import shutil
+import stat
 import sys
 import uuid
 
-from .common import (PbzError, _contained, _path_inside, read_checked, remove_file, replace_bytes, sha)
+from .common import (PbzError, _contained, _path_inside, _reparse_link, read_checked, remove_file, replace_bytes, sha)
 
 _active = ContextVar("mirror_edit", default=None)
 _entry_index = ContextVar("mirror_entry_index", default=None)
@@ -74,7 +75,11 @@ def enlist(path, before, after):
         raise PbzError("RECOVERY_REQUIRED", rel)
     entry, index = _lookup_entry(journal, rel)
     if entry is None:
-        entry = {"scope": "mirror", "path": rel, "before": _hash(before),
+        parts = rel.split("/")
+        ancestors = ["/".join(parts[:end]) for end in range(1, len(parts))]
+        created_dirs = [ancestor for ancestor in ancestors
+                        if not os.path.lexists(os.path.join(ws.mirror, ancestor))]
+        entry = {"scope": "mirror", "created_dirs": created_dirs, "path": rel, "before": _hash(before),
                  "data": None if before is None else base64.b64encode(before).decode("ascii"),
                  "after": _hash(before), "applied": _hash(before)}
         journal["entries"].append(entry)
@@ -584,6 +589,36 @@ def _reconcile_retained(ws, project, directory, journal):
     return {"result": "RECOVERY_REQUIRED"}
 
 
+def _cleanup_created_dirs(ws, entries):
+    directories = set()
+    for entry in entries:
+        created = entry.get("created_dirs")
+        if isinstance(created, list) and all(isinstance(rel, str) for rel in created):
+            directories.update(created)
+
+    cleaned = True
+    for rel in sorted(directories, key=lambda rel: (len(rel.split("/")), rel), reverse=True):
+        path = os.path.join(ws.mirror, rel)
+        try:
+            if os.path.relpath(path, ws.mirror) == ".":
+                cleaned = False
+                continue
+            _contained(path, ws.mirror)
+            info = os.lstat(path)
+            if not stat.S_ISDIR(info.st_mode) or _reparse_link(path) or os.listdir(path):
+                continue
+            try:
+                os.rmdir(path)
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    cleaned = False
+        except FileNotFoundError:
+            pass
+        except (OSError, PbzError, ValueError):
+            cleaned = False
+    return cleaned
+
+
 def restore(ws, project, directory, journal, _live=False):
     """Undo only owned versions. A newer version is preserved and requires recovery.
 
@@ -687,6 +722,8 @@ def restore(ws, project, directory, journal, _live=False):
                 or not _completed_verifies(ws, entry, infos[index])
                 for index, entry in enumerate(authoritative["entries"])):
             failed = True
+    if not failed and not _cleanup_created_dirs(ws, authoritative["entries"]):
+        failed = True
     desired = "RECOVERY_REQUIRED" if failed else "ROLLED_BACK"
     status, authoritative = _transition(
         directory, authoritative,

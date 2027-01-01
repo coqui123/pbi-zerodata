@@ -542,8 +542,64 @@ class MirrorTransactionTests(unittest.TestCase):
         self.assertTrue(injected)
         self.assertTrue(mirror.pending_recovery(ws, project))
         self.assertTrue(os.path.isdir(newdir))
-        self.assertEqual(mirror.recover(ws, project)["result"], "RECOVERED")
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            self.assertEqual(mirror.recover(ws, project)["result"], "RECOVERED")
         self.assertFalse(os.path.lexists(newdir))
+
+    def test_deleted_file_restored_and_reraises(self):
+        ws, project, root = self._transaction_fixture()
+        deleted = os.path.join(root, "deleted.txt")
+        kept = os.path.join(root, "kept.txt")
+        for path, prior in ((deleted, b"deleted\x00\r\n"), (kept, b"prior\n")):
+            with open(path, "wb") as handle:
+                handle.write(prior)
+        boom = _Cut("stop")
+
+        def fn():
+            commit_bytes([("delete", deleted), ("write_bytes", kept, b"changed")], root=root)
+            raise boom
+
+        with self.assertRaises(_Cut) as caught:
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertIs(caught.exception, boom)
+        with open(deleted, "rb") as handle:
+            self.assertEqual(handle.read(), b"deleted\x00\r\n")
+        with open(kept, "rb") as handle:
+            self.assertEqual(handle.read(), b"prior\n")
+
+    def test_preexisting_empty_directory_preserved_on_rollback(self):
+        ws, project, root = self._transaction_fixture()
+        keepdir = os.path.join(root, "keepdir")
+        os.mkdir(keepdir)
+        created = os.path.join(keepdir, "file.txt")
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            raise _Cut("stop")
+
+        with self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(created))
+        self.assertTrue(os.path.isdir(keepdir))
+
+    def test_created_directory_with_external_file_preserved(self):
+        ws, project, root = self._transaction_fixture()
+        newdir = os.path.join(root, "newdir")
+        created = os.path.join(newdir, "file.txt")
+        external = os.path.join(newdir, "external.txt")
+
+        def fn():
+            commit_bytes([("write_bytes", created, b"new")], root=root)
+            with open(external, "wb") as handle:
+                handle.write(b"external\r\n")
+            raise _Cut("stop")
+
+        with self.assertRaises(_Cut):
+            mirror_txn.transaction(root, fn, ws=ws, project=project)
+        self.assertFalse(os.path.lexists(created))
+        self.assertTrue(os.path.isdir(newdir))
+        with open(external, "rb") as handle:
+            self.assertEqual(handle.read(), b"external\r\n")
 
     def _restore_fixture(self, current, recovery=None):
         ws, project, root = self._transaction_fixture()
