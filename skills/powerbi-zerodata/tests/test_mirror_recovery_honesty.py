@@ -333,6 +333,46 @@ class RecoveryHonestyTests(unittest.TestCase):
             self.assertEqual(json.load(handle)["state"], "ROLLED_BACK")
         self.assertFalse(mirror.pending_recovery(self.ws, self.project))
 
+    # PKG-T4-01 GREEN T10-4
+    def test_recover_mixed_transactions_then_retry(self):
+        before = b"original recoverable bytes"
+        _, target, directory, _ = self._push_journal(before)
+        recoverable_id = os.path.basename(directory)
+        conflict_id = "conflicted-push"
+        rel = self.project.name + ".Report/definition/conflicted.json"
+        conflicted = mirror._real_path(self.ws, rel)
+        conflict_before = b"original conflicted bytes"
+        push_bytes = b"conflicted push bytes"
+        editor = b"external editor bytes"
+        common.replace_bytes(conflicted, conflict_before, root=self.ws.root)
+        mirror._begin_transaction(
+            self.ws, self.project, conflict_id, [("workspace", rel, common.sha(push_bytes))])
+        common.replace_bytes(conflicted, push_bytes, root=self.ws.root)
+        common.replace_bytes(conflicted, editor, root=self.ws.root)
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            out = mirror.recover(self.ws, self.project)
+            self.assertEqual(out["result"], "RECOVERY_REQUIRED")
+            self.assertCountEqual(out["transactions"], [
+                {"id": recoverable_id, "result": "ROLLED_BACK"},
+                {"id": conflict_id, "result": "RECOVERY_CONFLICT", "conflicts": [rel]},
+            ])
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), before)
+            with open(conflicted, "rb") as handle:
+                self.assertEqual(handle.read(), editor)
+            self.assertEqual(mirror.pending_recovery(self.ws, self.project),
+                             [{"id": conflict_id, "state": "RECOVERY_REQUIRED"}])
+
+            common.replace_bytes(conflicted, push_bytes, root=self.ws.root)
+            retry = mirror.recover(self.ws, self.project)
+        self.assertEqual(retry["result"], "RECOVERED")
+        self.assertEqual(retry["transactions"], [{"id": conflict_id, "result": "ROLLED_BACK"}])
+        self.assertEqual(mirror.pending_recovery(self.ws, self.project), [])
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        with open(conflicted, "rb") as handle:
+            self.assertEqual(handle.read(), conflict_before)
+
     def test_recover_without_external_save_rolls_back(self):
         before = b"before bytes"
         _rel, target, directory, _journal = self._push_journal(before)
