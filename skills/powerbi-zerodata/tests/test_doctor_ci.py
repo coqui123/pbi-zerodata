@@ -3225,6 +3225,14 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             self.assertNotEqual(rc, 0)
             self.assertNotEqual(data["ci"]["artifact_provenance"], "authenticated")
 
+    def test_t01_9_hosted_artifact_replay_methods(self):
+        for survivor in ('ambiguous_attempt', 'expired', 'digest_mismatch'):
+            with self.subTest(survivor=survivor):
+                self.assertIn(f'test_hosted_artifact_reports_{survivor}', vars(type(self)))
+        for duplicate in ('stale_attempt', 'expired_artifact', 'digest_mismatch'):
+            with self.subTest(duplicate=duplicate):
+                self.assertFalse(hasattr(self, f'test_hosted_artifact_rejects_{duplicate}'))
+
     def test_hosted_artifact_rejects_stale_attempt(self):
         data, rc = self._replay_hosted_artifact(run_attempt=2, via_main=True)
         self.assertNotEqual(rc, 0)

@@ -13,6 +13,8 @@ appears in engine stdout/stderr, the wrapper result or the saved .pbz/memory.jso
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import argparse
 import contextlib
 import copy
@@ -822,10 +824,23 @@ def test_live(ws_dir: Path, tmp: Path) -> None:
 # --------------------------------------------------------------------------- main
 
 
+def test_t45_16_engine_bounds() -> None:
+    expect("T45-16 engine limits schema errors with islice", "islice(" in inspect.getsource(engine))
+    timeout = inspect.signature(engine).parameters.get("timeout")
+    expect("T45-16 engine timeout defaults to 900", timeout is not None and timeout.default == 900)
+    calls = [node for node in ast.walk(ast.parse(inspect.getsource(test_offline)))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "engine"]
+    bounded = [call for call in calls if any(
+        kw.arg == "timeout" and isinstance(kw.value, ast.Constant) and kw.value.value == 180
+        for kw in call.keywords)]
+    expect("T45-16 four offline engine calls use timeout=180", len(calls) == len(bounded) == 4)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="also run the live verb (needs --ws)")
     ap.add_argument("--ws", help="workspace folder of a Canary fixture copy that is open in Power BI Desktop")
+    test_t45_16_engine_bounds()
     args = ap.parse_args()
     if not EXE.is_file():
         print("FAIL engine not built: run dotnet publish (see engine/README.md)")

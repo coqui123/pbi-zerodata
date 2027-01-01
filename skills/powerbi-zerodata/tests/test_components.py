@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import io
+import inspect
 import hashlib
 from contextlib import redirect_stdout
 import os
@@ -529,6 +530,9 @@ def validator_gate(findings, required):
 
 
 def comparison_checks(check):
+    check(callable(globals().get("live_validator_lane")), "T40-7 live-validator helper missing")
+    suite_call = "main" + "()"
+    check(suite_call not in inspect.getsource(comparison_checks), "T40-7 nested suite invocation")
     finding = {"severity": "error", "code": "SCHEMA", "where": "a/page.json", "message": "x" * 201}
     check(bool(validate.diagnostic_counts([finding, finding]) - validate.diagnostic_counts([finding])),
           "duplicate diagnostic disappeared")

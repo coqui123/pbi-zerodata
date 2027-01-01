@@ -336,6 +336,12 @@ class CleanupWitnessTests(unittest.TestCase):
             "\nclass CleanupWitnessTests(", 1
         )[0]
 
+    def test_t38_11_authored_report_checkpoint_runs_once(self):
+        source = self._source_before_witness()
+        checkpoint = source.split('a bookmark a button points at counts as referenced:', 1)[1]
+        checkpoint = checkpoint.split('author.link(ws, project, pg, btn["id"], to_page=', 1)[0]
+        self.assertEqual(checkpoint.count("pbircheck.run(project.mirror_report)"), 1)
+
     def test_no_bare_open_calls(self):
         nodes = list(ast.walk(ast.parse(self._source_before_witness())))
         managed = {
