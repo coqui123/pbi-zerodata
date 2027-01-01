@@ -3788,6 +3788,267 @@ class E06_8E13_3CleanupTests(unittest.TestCase):
                     self.assertGreaterEqual(len(re.findall(r"\(\)\s*=>", cleanup)), 3)
 
 
+class T303R0107Tests(unittest.TestCase):
+    def test_identity_hashes_incrementally(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        spec = _ilu.spec_from_file_location("run_offline_t303", os.path.join(os.path.dirname(__file__), "run_offline.py"))
+        ro = _ilu.module_from_spec(spec); spec.loader.exec_module(ro)
+        with tempfile.TemporaryDirectory() as td:
+            skill = _P(td); (skill / "engine" / "bin").mkdir(parents=True)
+            big = b"x" * 200000
+            (skill / "engine" / "A.cs").write_bytes(big)
+            (skill / "engine" / "bin" / "pbz-engine.exe").write_bytes(big)
+            calls = []
+            real = _P.read_bytes
+            def counting(self):
+                calls.append(str(self)); return real(self)
+            with patch.object(ro, "SKILL", skill), patch.object(_P, "read_bytes", counting), \
+                 patch.object(ro.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="v")):
+                ident = ro.identity()
+            h = hashlib.sha256(); h.update(str(_P("engine") / "A.cs").encode()); h.update(big)
+            self.assertEqual(ident["source"], h.hexdigest())
+            self.assertEqual([c for c in calls if c.endswith((".cs", ".exe"))], [],
+                             "R01-7: identity must stream hashed files, not read_bytes them")
+
+class T303T0407Tests(unittest.TestCase):
+    def test_tree_manifest_hashes_incrementally(self):
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        spec = _ilu.spec_from_file_location("test_engine_t303", os.path.join(os.path.dirname(__file__), "test_engine.py"))
+        te = _ilu.module_from_spec(spec); spec.loader.exec_module(te)
+        with tempfile.TemporaryDirectory() as td:
+            root = _P(td); big = b"y" * 200000
+            (root / "big.bin").write_bytes(big); (root / "a.txt").write_bytes(b"a")
+            calls = []; real = _P.read_bytes
+            def counting(self):
+                calls.append(str(self)); return real(self)
+            with patch.object(_P, "read_bytes", counting):
+                manifest = te._tree_manifest(root)
+            self.assertEqual(manifest, {"big.bin": hashlib.sha256(big).hexdigest(),
+                                        "a.txt": hashlib.sha256(b"a").hexdigest()})
+            self.assertEqual(calls, [], "T04-7: _tree_manifest must stream files, not read_bytes them")
+
+class T303T5416Tests(unittest.TestCase):
+    def test_scan_corpus_precompiles_and_kill_polls(self):
+        import test_e2e as te
+        records = [("output", f"verb{i}", f"clean text {i} with SYNTH-SECRET-7" if i == 3 else f"clean {i}")
+                   for i in range(20)]
+        calls = {"search": 0, "finditer": 0}
+        real_search, real_finditer = re.search, re.finditer
+        def counting_search(pat, *a, **k):
+            calls["search"] += 1; return real_search(pat, *a, **k)
+        def counting_finditer(pat, *a, **k):
+            calls["finditer"] += 1; return real_finditer(pat, *a, **k)
+        with patch.object(re, "search", counting_search), patch.object(re, "finditer", counting_finditer):
+            leaks, errors = te.scan_corpus(records, ["SYNTH-SECRET-7"], ["654321"], ["SYNTH"],
+                                           {}, set())
+        self.assertEqual(errors, [])
+        self.assertIn(("SYNTH-SECRET-7", "output:verb3"), leaks)
+        self.assertLessEqual(calls["search"] + calls["finditer"], 4,
+                             f"T54-16: patterns must be precompiled once, got {calls} for 20 records")
+        import time as _time
+        listing = json.dumps([{"ProcessId": 4242, "ParentProcessId": 1, "Name": "PBIDesktop.exe",
+                               "CommandLine": 'PBIDesktop.exe "C:\\synth-ws\\report.pbix"'}])
+        responses = iter([(0, listing, ""), (0, "", ""), (0, "[]", "")])
+        with patch.object(te, "ps", lambda cmd, **k: next(responses)):
+            start = _time.monotonic(); status = te.kill_instance(r"C:\synth-ws"); elapsed = _time.monotonic() - start
+        self.assertEqual(status[0], 0)
+        self.assertLess(elapsed, 1.0, "T54-16: kill_instance must poll, not sleep a fixed 3s")
+        for malformed in ("[{}]", '[{"ProcessId": null}]', '[{"ProcessId": "4242"}]',
+                          '[{"ProcessId": true}]', '[{"ProcessId": 0}]',
+                          '[{"ProcessId": -1}]', '[{"ProcessId": 4294967296}]',
+                          '[{"ProcessId": 4242, "ProcessId": 1234}]',
+                          '{"ProcessId": 1234, "ParentProcessId": NaN}',
+                          '{"ProcessId": 1234, "ParentProcessId": Infinity}',
+                          "[" * 5000 + "]" * 5000):
+            responses = iter([(0, listing, ""), (0, "", ""), (0, malformed, "")])
+            clock = {"t": 0.0, "slept": 0.0}
+            fake_time = SimpleNamespace(
+                monotonic=lambda: clock["t"],
+                sleep=lambda d: clock.update(t=clock["t"] + d, slept=clock["slept"] + d))
+            with patch.object(te, "ps", lambda cmd, **k: next(responses)), \
+                 patch.object(te, "time", fake_time):
+                status = te.kill_instance(r"C:\synth-ws")
+            self.assertEqual(status[0], 0, malformed)
+            self.assertGreaterEqual(clock["slept"], 2.9,
+                                    f"T54-16: malformed listing {malformed} must keep the wait")
+        responses = iter([(0, listing, ""), (0, "", ""), (0, "", "synthetic listing error")])
+        clock = {"t": 0.0, "slept": 0.0}
+        fake_time = SimpleNamespace(
+            monotonic=lambda: clock["t"],
+            sleep=lambda d: clock.update(t=clock["t"] + d, slept=clock["slept"] + d))
+        with patch.object(te, "ps", lambda cmd, **k: next(responses)), \
+             patch.object(te, "time", fake_time):
+            status = te.kill_instance(r"C:\synth-ws")
+        self.assertEqual(status[0], 0)
+        self.assertGreaterEqual(clock["slept"], 2.9,
+                                "T54-16: listing stderr must keep the wait")
+
+class T303ACli6Tests(unittest.TestCase):
+    def test_admin_log_tail_bounded_and_validated(self):
+        import base64 as _b64
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(dpapi, "protect", lambda b: b), patch.object(dpapi, "unprotect", lambda b: b):
+            path = os.path.join(td, "engine.log")
+            with open(path, "w", encoding="utf-8") as f:
+                for i in range(10000):
+                    blob = _b64.b64encode(dpapi.protect(f"line-{i}".encode())).decode()
+                    f.write(f"id{i}\t{blob}\n")
+            lines = cli._admin_log_lines(path, "3")
+            self.assertEqual(lines, ["id9997\tline-9997", "id9998\tline-9998", "id9999\tline-9999"])
+            self.assertEqual(len(cli._admin_log_lines(path, None)), 20)
+            for bad in ("0", "-1", "garbage", ""):
+                with self.assertRaises(PbzError) as cm:
+                    cli._admin_log_lines(path, bad)
+                self.assertEqual(cm.exception.code, "BAD_REQUEST", bad)
+
+class T303AGuard10Tests(unittest.TestCase):
+    def test_dir_walk_budget_counts_directories(self):
+        from pbz import guard
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(30):
+                os.makedirs(os.path.join(td, f"d{i}", "sub"))
+            with patch.object(guard, "MAX_WALK_ENTRIES", 10):
+                self.assertTrue(guard.dir_has_denied(td),
+                                "A-guard-10: empty directories must consume the walk budget")
+                self.assertFalse(guard.dir_has_denied(td, cap_is_deny=False))
+            with patch.object(guard, "MAX_WALK_ENTRIES", 10000):
+                self.assertFalse(guard.dir_has_denied(td))
+
+class T303AModeling3Tests(unittest.TestCase):
+    def test_function_list_lexes_each_region_once(self):
+        from pbz import modeling
+        text = "(x) => F1(1) + f2(2) + F1(3)"
+        region = SimpleNamespace(kind="dax", prop="expression", start=0, end=len(text))
+        class Doc:
+            def __init__(self): self.text = text; self.regions = [region]
+            def regions_for(self, node): return [region]
+        doc = Doc()
+        model = SimpleNamespace(
+            docs={"f.tmdl": doc},
+            functions={"F1": SimpleNamespace(file="f.tmdl"), "F2": SimpleNamespace(file="f.tmdl")})
+        calls = []
+        real_lex = modeling.lexers.lex_dax
+        def counting_lex(*a, **k):
+            calls.append(1); return real_lex(*a, **k)
+        with patch.object(modeling, "_model", lambda project: ("mdef", model)), \
+             patch.object(modeling.lexers, "lex_dax", counting_lex):
+            out = modeling.function_list(None, None)
+        self.assertEqual({r["function"]: r["calls"] for r in out["functions"]}, {"F1": 2, "F2": 1})
+        for name in ("F1", "F2"):
+            self.assertEqual(modeling._call_counts(model)[name.lower()],
+                             sum(len(v) for v in modeling._call_edits(model, name, name).values()))
+        self.assertEqual(len(calls), 1,
+                         "A-modeling-3: function_list must lex each DAX region once, not per function")
+
+class T303ATokens5Tests(unittest.TestCase):
+    def test_free_text_window_capped_by_index_max_words(self):
+        c = Classifier.__new__(Classifier)
+        c.key = b"synthetic-key"; c.mode = "index"
+        c.model_words = set(); c.model_names = set(); c.word_hmac_to_col = {}
+        c.col_kind = {"T[Title]": "title"}
+        c.hmac_to_col = {dpapi.hmac_hex(c.key, "Alpha Beta Gamma"): "T[Title]"}
+        c.max_index_words = 3
+        calls = []
+        real = c.hmac_column
+        def counting(value):
+            calls.append(value); return real(value)
+        c.hmac_column = counting
+        text = " ".join(f"word{i}" for i in range(100))
+        self.assertEqual(c.free_text(text), [])
+        self.assertLessEqual(len(calls), 300,
+                             f"A-tokens-5: window must cap at index max_words, got {len(calls)} calls")
+        spans = c.free_text("see Alpha Beta Gamma now")
+        self.assertEqual([(s, e) for s, e, _ in spans], [(4, 20)])
+
+class T303ATokens5ProductionTests(unittest.TestCase):
+    def _harden(self, columns, cats):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as f:
+                json.dump({"columns": columns}, f)
+            with open(os.path.join(td, "categories.bin"), "wb") as f:
+                f.write(json.dumps(cats).encode())
+            ws = SimpleNamespace(private=td)
+            with patch.object(checks.dpapi, "unprotect", lambda b: b), \
+                 patch.object(checks.dpapi, "load_key", lambda d, create=True: b"synthetic-key"), \
+                 patch.object(checks.dpapi, "write_protected",
+                              lambda path, data: Path(path).write_bytes(data) or data):
+                moved, _pinned = checks.harden_index(ws, {"sensitive_columns": ["t[title]"]})
+            with open(os.path.join(td, "index.json"), encoding="utf-8") as f:
+                return moved, json.load(f)["columns"]
+
+    def test_harden_records_max_words_and_legacy_skip(self):
+        moved, cols = self._harden({}, {"T[Title]": ["Café Alpha Beta", "Solo"]})
+        self.assertEqual(moved, 1)
+        # WORD_RE + INDEX_WORD counts over composed and NFD forms: a safe upper bound.
+        self.assertEqual(cols["T[Title]"]["max_words"], 6)
+        moved, cols = self._harden({"T[Title]": {"hmacs": ["abc"]}}, {"T[Title]": ["Alpha Beta"]})
+        self.assertNotIn("max_words", cols["T[Title]"],
+                         "legacy hashes without metadata keep the unbounded scan")
+        moved, cols = self._harden(
+            {"T[Title]": {"hmacs": ["abc", "def"], "max_words": 2, "max_words_hmac_count": 1}},
+            {"T[Title]": ["Alpha Beta"]})
+        self.assertNotIn("max_words", cols["T[Title]"],
+                         "stale bound from older code must be dropped, not extended")
+
+    def _classifier(self, columns):
+        stored = {"index.json": json.dumps({"columns": columns}),
+                  "categories.bin": json.dumps({}).encode()}
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(dpapi, "unprotect", lambda b: b), \
+             patch.object(dpapi, "load_key", lambda d, create=False: b"synthetic-key"):
+            return Classifier(None, td, {"sensitive_columns": ["t[title]", "t[name]"]},
+                              stored=stored)
+
+    def test_loader_all_or_nothing_and_validation(self):
+        info = {"type": "string", "class": "high", "hmacs": ["abc"], "max_words": 4,
+                "max_words_hmac_count": 1}
+        c = self._classifier({"T[Title]": info})
+        self.assertEqual(c.max_index_words, 4)
+        stale = {**info, "hmacs": ["abc", "def"]}
+        c = self._classifier({"T[Title]": stale})
+        self.assertIsNone(c.max_index_words,
+                          "hashes added without updating max_words must disable the cap")
+        legacy = {"type": "string", "class": "high", "hmacs": ["def"]}
+        c = self._classifier({"T[Title]": info, "T[Name]": legacy})
+        self.assertIsNone(c.max_index_words)
+        for bad in (-1, True, "4"):
+            with self.assertRaises(PbzError):
+                self._classifier({"T[Title]": {**info, "max_words": bad}})
+
+    def test_harden_nfd_bound_and_loader_match(self):
+        import unicodedata
+        moved, cols = self._harden({}, {"T[Title]": ["Renée Alpha"]})
+        # Composed form counts 4 (WORD_RE + INDEX_WORD); the NFD form counts 6
+        # because the mid-word accent splits a token. Dropping the NFD form
+        # from harden_index makes this assertion fail.
+        self.assertEqual(cols["T[Title]"]["max_words"], 6)
+        info = {"type": "string", "class": "high",
+                "hmacs": [dpapi.hmac_hex(b"synthetic-key", "Renée Alpha")],
+                "max_words": cols["T[Title]"]["max_words"], "max_words_hmac_count": 1}
+        c = self._classifier({"T[Title]": info})
+        self.assertEqual(c.max_index_words, 6)
+        text = "see " + unicodedata.normalize("NFD", "Renée Alpha") + " now"
+        spans = c.free_text(text)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(text[spans[0][0]:spans[0][1]],
+                         unicodedata.normalize("NFD", "Renée Alpha"))
+
+    def test_decomposed_variant_matched_under_cap(self):
+        import unicodedata
+        c = Classifier.__new__(Classifier)
+        c.key = b"synthetic-key"; c.mode = "index"
+        c.model_words = set(); c.model_names = set(); c.word_hmac_to_col = {}
+        c.col_kind = {"T[Title]": "title"}
+        c.hmac_to_col = {dpapi.hmac_hex(c.key, "Café Alpha Beta"): "T[Title]"}
+        c.max_index_words = 6
+        text = "see " + unicodedata.normalize("NFD", "Café Alpha Beta") + " now"
+        spans = c.free_text(text)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(text[spans[0][0]:spans[0][1]],
+                         unicodedata.normalize("NFD", "Café Alpha Beta"))
+
 if __name__ == "__main__":
     unittest.main()
 

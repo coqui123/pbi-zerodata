@@ -447,15 +447,30 @@ def function_remove(ws, project, name: str, force: bool = False) -> dict:
     return {"verb": "function", "action": "remove", "function": node.name, "files": [_rel(project, node.file)]}
 
 
+def _call_counts(model) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for doc in model.docs.values():
+        for region in doc.regions:
+            if region.kind != "dax":
+                continue
+            sig = lexers.significant(lexers.lex_dax(doc.text[region.start:region.end], base=region.start))
+            for token, following in zip(sig, sig[1:]):
+                if token.kind == "ident" and following.text == "(":
+                    name = token.text.lower()
+                    counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
 def function_list(ws, project) -> dict:
     _mdef, model = _model(project)
+    counts = _call_counts(model) if model.functions else {}
     rows = []
     for name, node in sorted(model.functions.items(), key=lambda x: x[0].lower()):
         doc = model.docs[node.file]
         cur = "".join(doc.text[r.start:r.end] for r in doc.regions_for(node) if r.prop == "expression").strip()
         m = re.match(r"^\s*(\([^)]*\))", cur)
         rows.append({"function": name, "params": m.group(1) if m else "?",
-                     "calls": sum(len(v) for v in _call_edits(model, name, name).values()), "file": node.file})
+                     "calls": counts.get(name.lower(), 0), "file": node.file})
     return {"verb": "function", "action": "list", "functions": rows}
 
 
