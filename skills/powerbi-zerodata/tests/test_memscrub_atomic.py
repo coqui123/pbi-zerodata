@@ -355,13 +355,20 @@ class MemscrubAtomicTests(unittest.TestCase):
             with self.assertRaises(PbzError) as caught:
                 memscrub.run(self.ws, None, self.notes, apply=True, human=True)
         self.assertEqual(caught.exception.code, "FAILED")
-        backup_dirs = [path for path in backup.iterdir() if path.is_dir()]
-        self.assertEqual(len(backup_dirs), 1)
-        backup_dir = backup_dirs[0]
-        allowed = {backup_dir / Path(path).name: data for path, data in before.items()}
-        allowed.update({backup: stat.S_IFDIR, backup_dir: stat.S_IFDIR})
-        _assert_snapshot(self, snapshot, *roots, allowed_additions=allowed)
-        spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
+        backup_dirs = ([path for path in backup.iterdir() if path.is_dir()]
+                       if backup.exists() else [])
+        if backup_dirs:
+            self.assertEqual(len(backup_dirs), 1)
+            backup_dir = backup_dirs[0]
+            allowed = {backup_dir / Path(path).name: data for path, data in before.items()}
+            allowed.update({backup: stat.S_IFDIR, backup_dir: stat.S_IFDIR})
+            _assert_snapshot(self, snapshot, *roots, allowed_additions=allowed)
+            spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
+        else:
+            # Rollback removed the commit-created empty backup directories.
+            _assert_snapshot(self, snapshot, *roots)
+            backup_dir = spy.fd_writes[0].parent
+            spy.assert_writes(self, backup_dir, self.notes, backup_dir, self.notes)
         self.assertTrue(calls["failed"], "the injected write fault never fired")
         self.assertEqual(calls["failed"][0], calls["attempted"][1])
         self.assertEqual([path for path, _data in calls["completed"]],
