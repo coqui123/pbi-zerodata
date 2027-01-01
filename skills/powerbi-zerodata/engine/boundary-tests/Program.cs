@@ -550,7 +550,8 @@ sealed class Stub
     public override string ToString() => "COLUMN";
 }
 
-// Test-only stub for LinkGuard.
+// Test-only stub for LinkGuard (real types linked under BOUNDARY_TESTS).
+#if !BOUNDARY_TESTS
 namespace PbzEngine
 {
     public enum ErrorClass { OTHER }
@@ -561,3 +562,4 @@ namespace PbzEngine
         public EngineException(ErrorClass cls, string message, Exception? inner = null) : base(message, inner) { Class = cls; }
     }
 }
+#endif
