@@ -231,6 +231,74 @@ class MirrorWriterTests(unittest.TestCase):
         self.assertEqual(list(Path(self.ws.mirror).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(self.ws.mirror).rglob("*.md")), [])
 
+    def test_handoff_replace_failure_restores_existing_packet(self):
+        from pbz import mirror_txn
+
+        os.makedirs(self.ws.mirror)
+        alias = os.path.join(self.ws.mirror, "HANDOFF.md")
+        old_packet = handoff.write_packet(self.ws, "HANDOFF.md", "Original checklist\n", "handoffs")
+        with open(alias, "ab") as handle:
+            handle.write(b"Synthetic reviewer notes\n")
+        before = self._map(self.root)
+        self.assertEqual(Path(self.root, old_packet).read_bytes(), b"Original checklist\n")
+
+        def publish():
+            return handoff.write_packet(self.ws, "HANDOFF.md", "Updated checklist\n", "handoffs")
+
+        real_replace = os.replace
+        publication = []
+
+        def observe(source, destination):
+            real_replace(source, destination)
+            if str(source).endswith(".pbz-tmp"):
+                publication.append(destination)
+
+        with patch("os.replace", observe):
+            new_packet = os.path.join(self.root, *publish().split("/"))
+        self.assertCountEqual(publication, [alias, new_packet])
+        self.assertNotEqual(Path(alias).read_bytes(), before[alias])
+        Path(new_packet).unlink()
+        Path(alias).write_bytes(before[alias])
+        self.assertEqual(self._map(self.root), before)
+
+        real_mark = mirror_txn.mark_applied
+        # The immutable packet is new, and the alias is the last current publication.
+        # A post-apply fault also exercises replacing the alias with its original bytes.
+        for target in publication + [None]:
+            with self.subTest(destination=target, post_apply=target is None):
+                faults = []
+                replacements = []
+                rollback_replaces = []
+
+                def interrupt(source, destination):
+                    if not faults and destination == target and str(source).endswith(".pbz-tmp"):
+                        faults.append(destination)
+                        raise OSError("injected handoff replacement failure")
+                    real_replace(source, destination)
+                    if str(source).endswith(".pbz-tmp"):
+                        if faults:
+                            rollback_replaces.append(destination)
+                        else:
+                            replacements.append(destination)
+
+                def mark_applied(path, data):
+                    real_mark(path, data)
+                    if target is None and path == alias and not faults:
+                        self.assertNotEqual(Path(alias).read_bytes(), before[alias])
+                        faults.append(path)
+                        raise OSError("injected handoff post-apply failure")
+
+                with patch("os.replace", interrupt), patch.object(mirror_txn, "mark_applied", mark_applied):
+                    with self.assertRaises(PbzError) as caught:
+                        publish()
+                self.assertEqual(caught.exception.code, "FAILED")
+                self.assertEqual(faults, [alias if target is None else target])
+                expected_publications = publication if target is None else publication[:publication.index(target)]
+                self.assertEqual(replacements, expected_publications)
+                self.assertEqual(rollback_replaces, [path for path in reversed(replacements) if path in before])
+                self.assertEqual(self._map(self.root), before)
+                self.assertEqual(list(Path(self.root).rglob("*.pbz-tmp")), [])
+
     def test_workspace_junction_still_writes_and_docs_succeed(self):
         real = os.path.join(self.root, "real")
         os.makedirs(real)
