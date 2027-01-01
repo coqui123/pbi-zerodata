@@ -179,7 +179,7 @@ APPROVED_WINDOWS = {
 }
 
 
-def _reports(skip_map):
+def _base_and_rows(skip_map):
     entries = json.loads(MANIFEST.read_text())
     rows = [dict(entry, exit_code=0,
                  skip_reasons=list(skip_map.get(entry['id'], [])), error=None)
@@ -193,16 +193,24 @@ def _reports(skip_map):
         'scan': {'completed': True, 'ok': True},
     }
     base['identity']['os'] = 'Windows-2025'
+    return base, rows, entries
+
+
+def _reports(skip_map):
+    base, rows, entries = _base_and_rows(skip_map)
+    row_by_id = {}
+    for row in rows:
+        row_by_id.setdefault(row['id'], row)
     return dict(copy.deepcopy(base), shard='serial', executed=copy.deepcopy(rows)), [
         dict(copy.deepcopy(base), shard=i, executed=copy.deepcopy([
-            next(row for row in rows if row['id'] == entry['id']) for entry in group
+            row_by_id[entry['id']] for entry in group
         ])) for i, group in enumerate(allocate(entries, 2))
     ]
 
 
 def _serial_report(skip_map):
-    reference, _ = _reports(skip_map)
-    return reference
+    base, rows, _ = _base_and_rows(skip_map)
+    return dict(copy.deepcopy(base), shard='serial', executed=copy.deepcopy(rows))
 
 
 class SkipCaptureTests(unittest.TestCase):
