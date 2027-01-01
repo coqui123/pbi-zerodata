@@ -40,13 +40,16 @@ public static class Dax
     /// </summary>
     public static void Guard(string expr, string field)
     {
-        RequireClosed(expr, field);
-        foreach (var word in BareWords(expr))
+        string? error = null;
+        foreach (var word in Scan(expr, field + " contains an unclosed delimiter"))
         {
-            if (word.Equals("EVALUATE", StringComparison.OrdinalIgnoreCase) || word.Equals("DEFINE", StringComparison.OrdinalIgnoreCase))
-                throw new BadRequestException(field + " contains a query keyword");
-            GuardWord(word, field);
+            if (error != null) continue;
+            if (IsQueryKeyword(word))
+                error = " contains a query keyword";
+            else if (IsForbiddenFunction(word))
+                error = " uses a function that is not allowed";
         }
+        if (error != null) throw new BadRequestException(field + error);
     }
 
     /// <summary>
@@ -56,44 +59,79 @@ public static class Dax
     /// </summary>
     public static void GuardQuery(string query, string field)
     {
-        RequireClosed(query, field);
-        string? first = BareWords(query).FirstOrDefault();
-        if (first == null || !(first.Equals("EVALUATE", StringComparison.OrdinalIgnoreCase) || first.Equals("DEFINE", StringComparison.OrdinalIgnoreCase)))
+        int start = 0;
+        while (start < query.Length && (char.IsWhiteSpace(query[start]) || query[start] == '\uFEFF')) start++;
+        string? first = null;
+        bool forbidden = false;
+        foreach (var word in Scan(query, field + " contains an unclosed delimiter", start: start))
+        {
+            first ??= word;
+            forbidden |= IsForbiddenFunction(word);
+        }
+        if (first == null || !IsQueryKeyword(first))
             throw new BadRequestException(field + " must be a DAX query (DEFINE or EVALUATE first)");
-        int i = 0;
-        while (i < query.Length && (char.IsWhiteSpace(query[i]) || query[i] == '﻿')) i++;
-        if (i < query.Length && (query[i] == '{' || query[i] == '<' || query[i] == '$'))
+        if (query[start] is '{' or '<' or '$')
             throw new BadRequestException(field + " must be a DAX query");
-        foreach (var word in BareWords(query)) GuardWord(word, field);
-    }
-
-    static void GuardWord(string word, string field)
-    {
-        if (word.StartsWith("INFO.", StringComparison.OrdinalIgnoreCase) || word.Equals("EVALUATEANDLOG", StringComparison.OrdinalIgnoreCase))
+        if (forbidden)
             throw new BadRequestException(field + " uses a function that is not allowed");
     }
 
+    static bool IsQueryKeyword(string word) =>
+        word.Equals("EVALUATE", StringComparison.OrdinalIgnoreCase) || word.Equals("DEFINE", StringComparison.OrdinalIgnoreCase);
+
+    static bool IsForbiddenFunction(string word) =>
+        word.StartsWith("INFO.", StringComparison.OrdinalIgnoreCase) || word.Equals("EVALUATEANDLOG", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Bare identifiers/keywords of a DAX text (skips "strings", 'names', [names] and comments).</summary>
-    public static IEnumerable<string> BareWords(string s)
+    public static IEnumerable<string> BareWords(string s) => Scan(s);
+
+    /// <summary>Bracketed identifiers of a DAX text, unescaped. Skips strings, quoted names and comments.</summary>
+    public static IEnumerable<string> BracketedNames(string s) => Scan(s, bracketed: true);
+
+    public static void RequireClosed(string s, string field)
     {
-        int i = 0;
+        foreach (var _ in Scan(s, field + " contains an unclosed delimiter", emitWords: false)) { }
+    }
+
+    static IEnumerable<string> Scan(string s, string? unclosedMessage = null, int start = 0,
+                                    bool bracketed = false, bool emitWords = true)
+    {
+        int i = start;
         while (i < s.Length)
         {
             char c = s[i];
-            if (c == '"') { i = EndOrClose(SkipDelimited(s, i, '"', '"'), s.Length); continue; }
-            if (c == '\'') { i = EndOrClose(SkipDelimited(s, i, '\'', '\''), s.Length); continue; }
-            if (c == '[') { i = EndOrClose(SkipDelimited(s, i, '[', ']'), s.Length); continue; }
-            if (c == '/' && i + 1 < s.Length && s[i + 1] == '/') { i = SkipLine(s, i); continue; }
-            if (c == '-' && i + 1 < s.Length && s[i + 1] == '-') { i = SkipLine(s, i); continue; }
+            if ((c == '/' || c == '-') && i + 1 < s.Length && s[i + 1] == c)
+            {
+                i = SkipLine(s, i);
+                continue;
+            }
+            if (c is '"' or '\'' or '[')
+            {
+                int end = SkipDelimited(s, i, c == '[' ? ']' : c);
+                if (end < 0)
+                {
+                    if (unclosedMessage != null) throw new BadRequestException(unclosedMessage);
+                    yield break;
+                }
+                if (bracketed && c == '[')
+                    yield return s.Substring(i + 1, end - i - 2).Replace("]]", "]");
+                i = end;
+                continue;
+            }
             if (c == '/' && i + 1 < s.Length && s[i + 1] == '*')
             {
                 int end = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                i = end < 0 ? s.Length : end + 2;
+                if (end < 0)
+                {
+                    if (unclosedMessage != null) throw new BadRequestException(unclosedMessage);
+                    yield break;
+                }
+                i = end + 2;
                 continue;
             }
-            if (char.IsLetter(c) || c == '_')
+            if (emitWords && !bracketed && (char.IsLetter(c) || c == '_'))
             {
-                int j = i;
+                int j = i + 1;
                 while (j < s.Length && (char.IsLetterOrDigit(s[j]) || s[j] == '_' || s[j] == '.')) j++;
                 yield return s.Substring(i, j - i);
                 i = j;
@@ -103,38 +141,7 @@ public static class Dax
         }
     }
 
-    /// <summary>Bracketed identifiers of a DAX text, unescaped (same lexing walk as
-    /// BareWords: skips "strings", 'names' and comments, so bracket-shaped text inside
-    /// them is never read as a reference).</summary>
-    public static IEnumerable<string> BracketedNames(string s)
-    {
-        int i = 0;
-        while (i < s.Length)
-        {
-            char c = s[i];
-            if (c == '"') { i = EndOrClose(SkipDelimited(s, i, '"', '"'), s.Length); continue; }
-            if (c == '\'') { i = EndOrClose(SkipDelimited(s, i, '\'', '\''), s.Length); continue; }
-            if (c == '[')
-            {
-                int end = SkipDelimited(s, i, '[', ']');
-                if (end < 0) yield break;
-                yield return s.Substring(i + 1, end - i - 2).Replace("]]", "]");
-                i = end;
-                continue;
-            }
-            if (c == '/' && i + 1 < s.Length && s[i + 1] == '/') { i = SkipLine(s, i); continue; }
-            if (c == '-' && i + 1 < s.Length && s[i + 1] == '-') { i = SkipLine(s, i); continue; }
-            if (c == '/' && i + 1 < s.Length && s[i + 1] == '*')
-            {
-                int end = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                i = end < 0 ? s.Length : end + 2;
-                continue;
-            }
-            i++;
-        }
-    }
-
-    static int SkipDelimited(string s, int start, char open, char close)
+    static int SkipDelimited(string s, int start, char close)
     {
         int j = start + 1;
         while (j < s.Length)
@@ -147,44 +154,6 @@ public static class Dax
             j++;
         }
         return -1;
-    }
-
-    static int EndOrClose(int end, int length) => end < 0 ? length : end;
-
-    public static void RequireClosed(string s, string field)
-    {
-        int i = 0;
-        while (i < s.Length)
-        {
-            char c = s[i];
-            if (c == '"' || c == '\'')
-            {
-                int j = SkipDelimited(s, i, c, c);
-                if (j < 0) throw new BadRequestException(field + " contains an unclosed delimiter");
-                i = j;
-                continue;
-            }
-            if (c == '[')
-            {
-                int j = SkipDelimited(s, i, '[', ']');
-                if (j < 0) throw new BadRequestException(field + " contains an unclosed delimiter");
-                i = j;
-                continue;
-            }
-            if (c == '/' && i + 1 < s.Length && s[i + 1] == '*')
-            {
-                int end = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
-                if (end < 0) throw new BadRequestException(field + " contains an unclosed delimiter");
-                i = end + 2;
-                continue;
-            }
-            if ((c == '/' || c == '-') && i + 1 < s.Length && s[i + 1] == c)
-            {
-                i = SkipLine(s, i);
-                continue;
-            }
-            i++;
-        }
     }
 
     static int SkipLine(string s, int start)

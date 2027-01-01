@@ -189,6 +189,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: skills/powerbi-zerodata/tools/package-lock.json
       - name: Install locked vendor validator
         run: npm ci --prefix tools
       - name: Copy parity and invalid control (validator required)

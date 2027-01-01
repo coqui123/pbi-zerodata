@@ -110,15 +110,23 @@ def _samples(reports):
     return samples
 
 
+def _weights(samples):
+    return {name: round(max(0.1, median(values)), 1)
+            for name, values in sorted(samples.items()) if len(values) >= 3}
+
+
+def _counts(samples):
+    return {name: len(values) for name, values in sorted(samples.items())}
+
+
 def compute_weights(reports):
     """Return median shard-context seconds for suites with at least 3 samples."""
-    return {name: round(max(0.1, median(values)), 1)
-            for name, values in sorted(_samples(reports).items()) if len(values) >= 3}
+    return _weights(_samples(reports))
 
 
 def sample_counts(reports):
     """Return eligible sample counts with the same shard-context validation."""
-    return {name: len(values) for name, values in sorted(_samples(reports).items())}
+    return _counts(_samples(reports))
 
 
 def apply_weights(entries, weights):
@@ -136,8 +144,9 @@ def main():
     args = parser.parse_args()
     try:
         reports = load_reports(args.reports)
-        weights = compute_weights(reports)
-        counts = sample_counts(reports)
+        samples = _samples(reports)
+        weights = _weights(samples)
+        counts = _counts(samples)
         suites_path = Path(__file__).with_name('offline_suites.json')
         try:
             entries = json.loads(suites_path.read_text(encoding='utf-8'))
