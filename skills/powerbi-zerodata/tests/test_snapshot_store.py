@@ -1624,7 +1624,7 @@ class SnapshotPairPublicationTests(unittest.TestCase):
         )
 
     def _public_child_command(self, action, interruption=None, *, explicit=False,
-                              engine_failure=None, spec=None, result=None):
+                              engine_failure=None, spec=None, result=None, name="different"):
         script = """
 import json
 import os
@@ -1638,7 +1638,7 @@ from test_snapshot_store import SnapshotPairPublicationTests as Suite
 from pbz import checks
 from pbz import cli
 
-action, interruption, explicit, engine_failure, valid_spec, result = sys.argv[2:]
+action, interruption, explicit, engine_failure, valid_spec, result, name = sys.argv[2:]
 replace = os.replace
 real_unlink = os.unlink
 real_isfile = os.path.isfile
@@ -1719,7 +1719,7 @@ def fake_engine(verb, payload, timeout=1800, **kwargs):
             "project_id": payload["project_id"], "snapshot_layout": "project-v1",
             "queries": [{"id": "q1", "result": verdict}]}
 
-args = ["snapshot", action, "different"]
+args = ["snapshot", action, name]
 if action == "save" or explicit:
     args += ["--spec", valid_spec]
 with ExitStack() as stack:
@@ -1758,7 +1758,7 @@ with ExitStack() as stack:
         command = [
             sys.executable, "-I", "-c", script, str(Path(__file__).resolve().parent), action,
             interruption or "", str(int(explicit)) if explicit else "", engine_failure or "",
-            json.dumps(spec or self._NEW_SPEC), result.decode() if result else "",
+            json.dumps(spec or self._NEW_SPEC), result.decode() if result else "", name,
         ]
         return command, env
 
@@ -2420,6 +2420,35 @@ with ExitStack() as stack:
                 self._stop_child(second)
         finally:
             self._stop_child(first_process)
+
+    def test_different_name_completes_during_held_dispatch(self):
+        self._seed_pair()
+        first = self._start_public_child("save", "hold-at-engine")
+        self.assertEqual(self._child_signal(first), "ready")
+        other_result = self.result.with_name("other.json")
+        other_spec = self.spec.with_name("other.json")
+        self.assertFalse(other_result.exists())
+        self.assertFalse(other_spec.exists())
+
+        spec = {**self._OLD_SPEC, "queries": [
+            {**self._OLD_SPEC["queries"][0], "dax": "EVALUATE {3}"},
+        ]}
+        result = self._OLD_RESULT.replace(b'"good"', b'"other"')
+        second = self._start_public_child("save", None, name="other", spec=spec, result=result)
+        out, err = second.communicate(timeout=10)
+        self.assertEqual(second.returncode, 0, out + err)
+        self.assertIsNone(first.poll())
+        self.assertEqual(self.result.read_bytes(), self.old_result_bytes)
+        self.assertEqual(self.spec.read_bytes(), self.old_spec_bytes)
+        other_pair = (other_result.read_bytes(), other_spec.read_bytes())
+        self.assertEqual(json.loads(other_pair[0]), {**json.loads(result), "project_id": self.project_id})
+        self.assertEqual(json.loads(other_pair[1]), {**spec, "project_id": self.project_id})
+
+        out, err = first.communicate("\n", timeout=10)
+        self.assertEqual(first.returncode, 0, out + err)
+        self.assertEqual(json.loads(self.result.read_bytes()), json.loads(self.new_result_bytes))
+        self.assertEqual(json.loads(self.spec.read_bytes()), json.loads(self.new_spec_bytes))
+        self.assertEqual((other_result.read_bytes(), other_spec.read_bytes()), other_pair)
 
     def _start_public_child(self, action, interruption, **options):
         command, env = self._public_child_command(action, interruption, **options)
