@@ -181,5 +181,93 @@ class ComponentsAtomicTests(unittest.TestCase):
         self.assertIn("mobile.json", observed)
 
 
+    # PKG-T4-01 GREEN T19-5
+    def test_copy_page_commits_and_preserves_source(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        pages = Path(project.mirror_report, "definition", "pages")
+        result = components.copy_page(ws, project, "Page", "Copy")
+        destination = pages / result["id"]
+        self.assertNotEqual(destination.name, "p1")
+        page = json.loads((destination / "page.json").read_bytes())
+        self.assertEqual(page, {"name": destination.name, "displayName": "Copy",
+                                "width": 1280, "height": 720})
+        self.assertEqual(json.loads((pages / "pages.json").read_bytes())["pageOrder"],
+                         ["p1", destination.name])
+        copied = []
+        for path in (destination / "visuals").glob("*/visual.json"):
+            visual = json.loads(path.read_bytes())
+            self.assertEqual(visual.pop("name"), path.parent.name)
+            copied.append(visual)
+        expected = [_visual("v_ok", 0), _visual("v_next", 80)]
+        for visual in expected:
+            del visual["name"]
+        self.assertCountEqual(copied, expected)
+        del before[os.path.relpath(pages / "pages.json", ws.mirror)]
+        after = {key: data for key, data in _bytes(ws.mirror).items()
+                 if not Path(key).is_relative_to(destination.relative_to(ws.mirror))
+                 and key != os.path.relpath(pages / "pages.json", ws.mirror)}
+        self.assertEqual(after, before)
+        self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
+
+    def test_copy_visual_commits_mobile_and_preserves_source(self):
+        ws, project = self._project(mobile=True)
+        before = _bytes(ws.mirror)
+        visuals = Path(project.mirror_report, "definition", "pages", "p1", "visuals")
+        result = components.copy_visual(ws, project, "Page", "v_ok", pos="20,120,110,50")
+        self.assertNotIn(result["id"], {"v_ok", "v_next"})
+        destination = visuals / result["id"]
+        visual_path, mobile = destination / "visual.json", destination / "mobile.json"
+        visual = json.loads(visual_path.read_bytes())
+        self.assertEqual(visual["name"], destination.name)
+        self.assertEqual(visual["visual"], _visual("v_ok")["visual"])
+        self.assertEqual([visual["position"][key] for key in ("x", "y", "width", "height")],
+                         [20, 120, 110, 50])
+        self.assertEqual(json.loads(mobile.read_bytes()),
+                         json.loads((visuals / "v_ok" / "mobile.json").read_bytes()))
+        after = _bytes(ws.mirror)
+        for path in (visual_path, mobile):
+            del after[os.path.relpath(path, ws.mirror)]
+        self.assertEqual(after, before)
+
+
+
+
+# PKG-T4-01 RED WITNESS T19-5
+class T195WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_components_atomic.py", "test_copy_page_commits_and_preserves_source",
+             ('components.copy_page(', 'assertEqual(')),
+            ("test_components_atomic.py", "test_copy_visual_commits_mobile_and_preserves_source",
+             ('components.copy_visual(', 'mobile', 'assertEqual(')),
+            ("test_consolidate_atomic.py", "test_merge_rewrites_visual_measure_and_query_ref",
+             ('consolidate.merge(', 'queryRef', 'Sales.Copy', 'assertEqual(')),
+            ("test_consolidate_atomic.py", "test_calc_group_commits_model_and_verification_spec",
+             ('consolidate.calc_group(', 'model.tmdl', 'database.tmdl', 'assertEqual(')),
+            ("test_consumers_atomic.py", "test_add_commits_registry_and_cache",
+             ('consumers.add(', '_cache_path(', 'assertEqual(')),
+            ("test_consumers_atomic.py", "test_remove_commits_registry_and_cache",
+             ('consumers.remove(', '_cache_path(', 'assertEqual(')),
+            ("test_consumers_atomic.py", "test_discover_commits_batch_registry_and_cache",
+             ('consumers.discover(', 'add_matches=True', '_cache_path(', 'assertEqual(')),
+        )
+        missing = []
+        for filename, method, markers in scenarios:
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
+
+
 if __name__ == "__main__":
     unittest.main()

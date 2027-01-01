@@ -189,6 +189,21 @@ class StyleAtomicTests(unittest.TestCase):
         self.assertEqual(out["files"], [])
         self.assertEqual(_bytes(ws.mirror), before)
 
+    # PKG-T4-01 GREEN T20-5
+    def test_style_sets_title_show_on_both_visuals(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        visuals = Path(project.mirror_report, "definition", "pages", "p1", "visuals")
+        style.run(ws, project, page="Page", all_=True, sets=["title.show=true"])
+        after = _bytes(ws.mirror)
+        for name in ("v_ok", "v_next"):
+            key = os.path.relpath(visuals / name / "visual.json", ws.mirror)
+            actual = json.loads(after.pop(key))
+            title = actual["visual"].pop("visualContainerObjects")["title"]
+            self.assertEqual(title[0]["properties"]["show"]["expr"]["Literal"]["Value"], "true")
+            self.assertEqual(actual, json.loads(before.pop(key)))
+        self.assertEqual(after, before)
+
 
 class StyleMeasureQualifierTests(unittest.TestCase):
     """A table qualifier on a measure reference names that table (A-style-2)."""
