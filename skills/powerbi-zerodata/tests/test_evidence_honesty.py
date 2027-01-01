@@ -385,6 +385,9 @@ class EvidenceHonestyTests(unittest.TestCase):
         unsafe_row = _line("review --accept", "UNSAFE_ACCEPTED", "review:--accept", {"accepted": True})
         state = Path(self.ws.pbz_dir)
         real_append = evidence._append_lines
+        verified_tip = evidence._verified_tip
+        prune_lines = {"prune-junk": b"junk\n", "prune-unchained": b"{}\n"}
+        prune_fixtures = ("prune", "pending-prune", *prune_lines)
 
         def ledger():
             paths = [state / name for name in (
@@ -415,7 +418,7 @@ class EvidenceHonestyTests(unittest.TestCase):
                 record = json.loads(old_row if foreign == "prune" else row)
                 record["project"] = "ForeignFixture"
                 if foreign == "prune":
-                    with patch.object(evidence, "_prune"):
+                    with patch.object(evidence, "_prune", return_value=None):
                         real_append(ws, [record])
                     self.assertEqual(evidence.prune(ws)["pruned_segments"], 1)
                 elif foreign == "rotation":
@@ -431,7 +434,7 @@ class EvidenceHonestyTests(unittest.TestCase):
 
             def append(ws, entries):
                 if foreign == "prune":
-                    with patch.object(evidence, "_prune"):
+                    with patch.object(evidence, "_prune", return_value=None):
                         info = real_append(ws, entries)
                 else:
                     info = real_append(ws, entries)
@@ -456,7 +459,7 @@ class EvidenceHonestyTests(unittest.TestCase):
             for fixture, unsafe in product(
                 ("clean", "unsafe-history", "legacy", "active-junk", "active-array",
                  "active-unchained", "segment-junk", "segment-array", "segment-unchained",
-                 "invalid-link", "prune", "pending-prune"), (False, True))
+                 "invalid-link", *prune_fixtures), (False, True))
         ]
         cases.extend(("clean", True, False, unsafe, "none") for unsafe in (False, True))
         cases.extend(("unterminated", migrated, rotate, unsafe, "none")
@@ -472,7 +475,7 @@ class EvidenceHonestyTests(unittest.TestCase):
                 with self.subTest(fixture=fixture, migrated=migrated, rotate=rotate,
                                   unsafe=unsafe, foreign=foreign):
                     restore({})
-                    first = old_row if fixture in ("prune", "pending-prune") or foreign == "prune" else row
+                    first = old_row if fixture in prune_fixtures or foreign == "prune" else row
                     path = Path(self._write_log(first + "\n"))
                     if migrated:
                         path.write_text(row + "\n", encoding="utf-8")
@@ -499,9 +502,11 @@ class EvidenceHonestyTests(unittest.TestCase):
                         path.write_bytes(path.read_bytes() + malformed[fixture.split("-")[1]] + b"\n")
                         if fixture.startswith("segment-"):
                             evidence._rotate(self.ws)
-                    elif fixture in ("prune", "pending-prune") or foreign == "prune":
+                    elif fixture in prune_fixtures or foreign == "prune":
+                        if fixture in prune_lines:
+                            path.write_bytes(path.read_bytes() + prune_lines[fixture])
                         evidence._rotate(self.ws)
-                        with patch.object(evidence, "_prune"):
+                        with patch.object(evidence, "_prune", return_value=None):
                             real_append(self.ws, [json.loads(row)])
                         if fixture == "pending-prune":
                             with patch.object(evidence.os, "remove", side_effect=OSError("fixture interruption")):
@@ -515,7 +520,16 @@ class EvidenceHonestyTests(unittest.TestCase):
                             # Migration skips blank segments. Give this one a synthetic age
                             # so the real prune writes the retained genesis anchor.
                             stack.enter_context(patch.object(evidence, "_newest_day", return_value="2020-01-02"))
-                        expect_fallback = fixture in ("prune-anchor", "blank-suffix")
+                        if fixture in prune_lines:
+                            # Keep the defect visible to append and readers while
+                            # allowing the real prune to remove the synthetic segment.
+                            suffix = prune_lines[fixture].decode()
+                            stack.enter_context(patch.object(
+                                evidence, "_verified_tip",
+                                side_effect=lambda key, prev, text: verified_tip(
+                                    key, prev, text.removesuffix(suffix)),
+                            ))
+                        expect_fallback = fixture in ("prune-anchor", "blank-suffix", *prune_lines)
                         reference = run(True, unsafe, foreign, expect_fallback)
                         restore(initial)
                         actual = run(False, unsafe, foreign, expect_fallback)
@@ -527,7 +541,7 @@ class EvidenceHonestyTests(unittest.TestCase):
                     else:
                         self.assertEqual(len(packets), 1)
                         self.assertEqual(intervened, [foreign])
-                        if fixture in ("prune", "pending-prune", "prune-anchor") or foreign == "prune":
+                        if fixture in (*prune_fixtures, "prune-anchor") or foreign == "prune":
                             self.assertIn(Path("evidence.chain.json"), files)
                             self.assertNotIn(Path("evidence.d/0001.jsonl"), files)
                         if rotate or foreign == "rotation":

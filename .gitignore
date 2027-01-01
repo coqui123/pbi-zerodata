@@ -39,3 +39,5 @@ ci-results/
 # Local review artifacts (do not publish)
 council_doctor_ci*.json
 scratch/
+skills/powerbi-zerodata/engine/boundary-tests/bin/
+skills/powerbi-zerodata/engine/boundary-tests/obj/

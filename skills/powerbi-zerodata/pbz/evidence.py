@@ -923,10 +923,11 @@ def _append_lines(ws, entries: list[dict]) -> tuple[set[str], set[str]] | None:
     except (PbzError, OSError):
         # Let the acceptance reader resolve the state after a partial prune.
         return None
+    # A removed segment can change whether the reader reaches the appended records.
+    if pruned and pruned["pruned_segments"]:
+        return None
     if migrated and ((rotated and prefix["check_rotation"]) or (pruned and pruned["anchor_kept"])):
         return None
-    # Pruning only removes a verified prefix. Only the new batch can be
-    # eligible for this append's acceptance decision.
     if not (prefix["open"] and prefix["separated"]):
         return set(), set()
     return ({entry["chain_mac"] for entry in entries if entry.get("stage") != "UNSAFE_ACCEPTED"},
