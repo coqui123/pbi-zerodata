@@ -53,6 +53,8 @@ public static class Compiles
         var knownNames = conn.Meta.KnownNames().ToList();
         var scrub = new Scrubber(knownNames);
         var taken = new HashSet<string>(knownNames, StringComparer.OrdinalIgnoreCase);
+        // Successful binds can be reused while the model is stable within this request.
+        var cache = new CompileCache();
         var outItems = new JsonArray();
         foreach (var node in items)
         {
@@ -69,7 +71,7 @@ public static class Compiles
                 Dax.Guard(expr, "expression");
                 probeName = PickProbeName(expr, taken);
                 query = Query(table, expr, probeName);
-                conn.Rows(query, 1);
+                cache.Bind(query, () => conn.Rows(query, 1));
                 res["status"] = "PASS";
             }
             catch (Exception ex)
@@ -85,7 +87,11 @@ public static class Compiles
                     res["message"] = (probeName == null ? scrub : ItemScrubber(knownNames, probeName)).Scrub(Errors.Chain(ex), echoes);
                 var logId = ctx.Log(ex, id);
                 if (logId != null) res["log_id"] = logId;
-                if (cls == ErrorClass.TIMEOUT) conn.Reset();
+                if (cls == ErrorClass.TIMEOUT)
+                {
+                    cache.Clear();
+                    conn.Reset();
+                }
             }
             outItems.Add(res);
         }
