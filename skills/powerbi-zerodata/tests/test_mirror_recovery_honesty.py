@@ -601,6 +601,51 @@ class RecoveryHonestyTests(unittest.TestCase):
         with open(remaining[0], "rb") as handle:
             self.assertEqual(handle.read(), first_editor)
 
+    # PKG-T4-01 GREEN T10-7
+    def test_recover_again_preserves_quarantined_versions(self):
+        rel, target, directory, _ = self._push_journal(b"original bytes")
+        transaction_id = os.path.basename(directory)
+        first_editor = b"first editor version\n"
+        second_editor = b"second editor version\n"
+        real_rename = os.rename
+        real_install = mirror._install_before_image
+
+        def rename_with_first_save(source, destination, *args, **kwargs):
+            if source == target:
+                with open(target, "wb") as handle:
+                    handle.write(first_editor)
+            return real_rename(source, destination, *args, **kwargs)
+
+        def install_with_second_save(path, content):
+            with open(target, "wb") as handle:
+                handle.write(second_editor)
+            return real_install(path, content)
+
+        with patch.object(mirror.desktop, "find_instance", return_value=None):
+            with patch.object(os, "rename", rename_with_first_save), patch.object(
+                    mirror, "_install_before_image", side_effect=install_with_second_save) as install:
+                first = mirror.recover(self.ws, self.project)
+            install.assert_called_once_with(target, first_editor)
+            expected_conflict = [{"id": transaction_id, "result": "RECOVERY_CONFLICT",
+                                  "conflicts": [rel]}]
+            self.assertEqual(first["result"], "RECOVERY_REQUIRED")
+            self.assertEqual(first["transactions"], expected_conflict)
+            with open(target, "rb") as handle:
+                self.assertEqual(handle.read(), second_editor)
+            parent = os.path.dirname(target)
+            quarantined = file_map(parent)
+            self.assertIn(first_editor, quarantined.values())
+
+            retry = mirror.recover(self.ws, self.project)
+
+        self.assertEqual(retry["result"], "RECOVERY_REQUIRED")
+        self.assertEqual(retry["transactions"], expected_conflict)
+        self.assertEqual(mirror.pending_recovery(self.ws, self.project),
+                         [{"id": transaction_id, "state": "RECOVERY_REQUIRED"}])
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), second_editor)
+        self.assertLessEqual(set(quarantined.values()), set(file_map(parent).values()))
+
     @unittest.skipUnless(os.name == "posix", "open editor handle follows renamed inode")
     def test_open_editor_save_during_successful_quarantine_return_is_preserved(self):
         rel = self.project.name + ".Report/definition/restore.json"
