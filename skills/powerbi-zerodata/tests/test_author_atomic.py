@@ -246,5 +246,44 @@ class ZRollbackCensus(unittest.TestCase):
                             "missing fail-once author rollback")
 
 
+
+class T185WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_author_atomic.py": {
+                "test_page_and_visual_commit_once": (
+                    'author.add_page',
+                    'author.add_visual',
+                    'commit_bytes',
+                ),
+            },
+            "test_bookmarks_atomic.py": {
+                "test_bookmark_add_and_remove_commit_once": (
+                    'bookmarks.add',
+                    'bookmarks.remove',
+                    'commit_bytes',
+                ),
+            },
+            "test_bpafix_atomic.py": {
+                "test_fix_commit_matches_dry_run": (
+                    'fix.run',
+                    'dry_run=True',
+                    'commit_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
