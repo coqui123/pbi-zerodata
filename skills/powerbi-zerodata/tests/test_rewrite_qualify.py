@@ -20,8 +20,10 @@ from pbz.common import PbzError  # noqa: E402
 
 
 class QualifyUnitTests(unittest.TestCase):
-    def setUp(self):
-        self.model = tmdl.load_model("", texts={
+    @classmethod
+    def setUpClass(cls):
+        # T47-14: _qualify is read-only, so load the shared model once per class.
+        cls.model = tmdl.load_model("", texts={
             "tables/Sales.tmdl": (
                 "table Sales\n\n"
                 "\tmeasure M = SUM([Amount])\n\n"
@@ -41,8 +43,10 @@ class QualifyUnitTests(unittest.TestCase):
                 "\tcolumn Amount\n\t\tdataType: double\n"
             ),
         })
-        self.assertEqual(self.model.measure("Bob Margin").table, "Bob's Sales")
-        self.measure_m = self.model.measure("M")
+        actual = cls.model.measure("Bob Margin").table
+        if actual != "Bob's Sales":
+            raise AssertionError(f"Expected Bob's Sales, got {actual!r}")
+        cls.measure_m = cls.model.measure("M")
 
     def q(self, expr):
         return rewrite._qualify(expr, self.measure_m, self.model)
@@ -107,19 +111,21 @@ class QualifyUnitTests(unittest.TestCase):
 
 
 class QualifyRunValidationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.set_up_class(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.verify()
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="pbzqualify-")
-        self.addCleanup(self.tmp.cleanup)
-        private = os.path.join(self.tmp.name, "private")
-        env_patch = patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": private})
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
-        self.root = os.path.join(self.tmp.name, "ws")
-        test_parity.build(self.root)
-        self.ws = common.Workspace(self.root)
-        self.ws.private = private
-        self.project = self.ws.project()
-        mirror.pull(self.ws, self.project)
+        from mirror_helpers import ParityTemplate
+        self.ws, self.project, self.tmp = ParityTemplate.instantiate(
+            self, prefix="pbzqualify-")
+        self.root = self.ws.root
 
     def _model(self):
         return tmdl.load_model(os.path.join(self.project.mirror_model, "definition"))
@@ -256,18 +262,99 @@ class QualifyPrivateRootProbeTests(unittest.TestCase):
         sentinel = os.path.abspath("pbz-t47-1-sentinel")
         with patch.dict(os.environ, {"PBZ_PRIVATE_ROOT": sentinel}):
             case = QualifyRunValidationTests()
-            self.addCleanup(case.doCleanups)
-            with patch.object(mirror, "pull", return_value={}):
-                case.setUp()
+            template_dir = None
+            try:
+                QualifyRunValidationTests.setUpClass()
+                from mirror_helpers import ParityTemplate
+                template_dir = ParityTemplate._tmp.name
+                try:
+                    case.setUp()
+                    with self.subTest(clause="private root during setup"):
+                        self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], case.ws.private)
+                finally:
+                    case.doCleanups()
+                with self.subTest(clause="restore sentinel"):
+                    self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
+                with self.subTest(clause="remove temporary directory"):
+                    self.assertFalse(os.path.exists(case.tmp.name))
+            finally:
+                try:
+                    QualifyRunValidationTests.tearDownClass()
+                finally:
+                    QualifyRunValidationTests.doClassCleanups()
+            with self.subTest(clause="remove template directory"):
+                self.assertFalse(os.path.exists(template_dir))
 
-            with self.subTest(clause="private root during setup"):
-                self.assertEqual(os.environ["PBZ_PRIVATE_ROOT"], case.ws.private)
 
-            case.doCleanups()
-            with self.subTest(clause="restore sentinel"):
-                self.assertEqual(os.environ.get("PBZ_PRIVATE_ROOT"), sentinel)
-            with self.subTest(clause="remove temporary directory"):
-                self.assertFalse(os.path.exists(case.tmp.name))
+
+class QualifyFixtureProbeTests(unittest.TestCase):
+    """T47-14 probe: unit model loaded once; run fixture built once, copied per test."""
+
+    def test_unit_model_loaded_once_for_class(self):
+        import io
+        original = tmdl.load_model
+        calls = {"n": 0}
+
+        def counting(*args, **kw):
+            calls["n"] += 1
+            return original(*args, **kw)
+
+        suite = unittest.TestLoader().loadTestsFromTestCase(QualifyUnitTests)
+        with patch.object(tmdl, "load_model", counting):
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+        self.assertTrue(result.wasSuccessful())
+        # One setUpClass load plus one explicit in-test load that also
+        # existed at base (13 setUp loads plus that explicit load).
+        self.assertEqual(calls["n"], 2, "QualifyUnitTests load_model calls")
+        self.assertEqual(QualifyUnitTests.model.measure("M").expression.strip(),
+                         "SUM([Amount])", "shared model mutated by unit tests")
+
+    def test_run_fixture_built_once_copied_per_test(self):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.reset()
+        counts = {"build": 0, "pull": 0}
+        orig_build, orig_pull = test_parity.build, mirror.pull
+
+        def build(*args, **kw):
+            counts["build"] += 1
+            return orig_build(*args, **kw)
+
+        def pull(*args, **kw):
+            counts["pull"] += 1
+            return orig_pull(*args, **kw)
+
+        try:
+            with patch.object(test_parity, "build", build), \
+                    patch.object(mirror, "pull", pull):
+                QualifyRunValidationTests.setUpClass()
+                try:
+                    for _ in range(3):
+                        case = QualifyRunValidationTests()
+                        try:
+                            case.setUp()
+                        finally:
+                            case.doCleanups()
+                finally:
+                    try:
+                        QualifyRunValidationTests.tearDownClass()
+                    finally:
+                        QualifyRunValidationTests.doClassCleanups()
+        finally:
+            ParityTemplate.reset()
+        self.assertEqual(counts, {"build": 1, "pull": 1})
+
+    def test_template_reset_verifies_before_deletion(self):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.reset()
+        template = ParityTemplate.ensure()
+        marker = os.path.join(template, "mutation-marker.txt")
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("mutated")
+        with self.assertRaises(AssertionError):
+            ParityTemplate.reset()
+        self.assertFalse(os.path.exists(template),
+                         "reset must delete the template even when verification fails")
+
 
 
 if __name__ == "__main__":
