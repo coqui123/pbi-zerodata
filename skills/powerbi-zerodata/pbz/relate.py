@@ -245,30 +245,46 @@ def _table_arg(model, ref: str) -> str:
 
 def _active_paths(model, left: str, right: str) -> list[list[str]]:
     """Up to two simple paths of active relationship names. Inactive relationships are ignored."""
-    adj: dict[str, list[tuple[str, str]]] = {}
-    for rel in model.relationships:
+    adj: dict[str, list[tuple[str, str, int]]] = {}
+    for i, rel in enumerate(model.relationships):
         if not rel.active:
             continue
-        adj.setdefault(rel.to_table.lower(), []).append((rel.from_table.lower(), rel.name))
+        source, target = rel.to_table.lower(), rel.from_table.lower()
+        adj.setdefault(source, []).append((target, rel.name, 2 * i))
         if rel.both:
-            adj.setdefault(rel.from_table.lower(), []).append((rel.to_table.lower(), rel.name))
+            adj.setdefault(target, []).append((source, rel.name, 2 * i + 1))
     start, goal = left.lower(), right.lower()
     if start == goal:
         return []
-    found: list[list[str]] = []
-    stack = [(start, {start}, [])]
-    while stack and len(found) < 2:
-        cur, seen, rels = stack.pop()
-        for nxt, name in adj.get(cur, ()):
-            if nxt in seen:
-                continue
-            path = rels + [name]
-            if nxt == goal:
-                found.append(path)
-                if len(found) >= 2:
-                    break
-            else:
-                stack.append((nxt, seen | {nxt}, path))
+
+    def find_path(skip=None):
+        parents = {start: None}
+        stack = [start]
+        while stack and goal not in parents:
+            cur = stack.pop()
+            for nxt, name, edge in adj.get(cur, ()):
+                if edge != skip and nxt not in parents:
+                    parents[nxt] = (cur, name, edge)
+                    stack.append(nxt)
+        if goal not in parents:
+            return []
+        path = []
+        cur = goal
+        while cur != start:
+            cur, name, edge = parents[cur]
+            path.append((name, edge))
+        return path[::-1]
+
+    first = find_path()
+    if not first:
+        return []
+    found = [[name for name, _edge in first]]
+    # A different simple path must omit at least one edge of the first path.
+    for _name, edge in first:
+        second = find_path(edge)
+        if second:
+            found.append([name for name, _edge in second])
+            break
     return found
 
 
