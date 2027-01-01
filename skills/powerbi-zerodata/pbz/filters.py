@@ -197,11 +197,12 @@ def build(model, field: str, values_in: list[str] | None = None, values_out: lis
 
 # ---------------------------------------------------------------- scopes
 
-def _strict_docs(project) -> None:
+def _strict_docs(project, collect=False):
     """Mutation reads every filter document first. A bad sibling is REFUSED, path only."""
     ddir = os.path.join(project.mirror_report, "definition")
     if not os.path.isdir(ddir):
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
+    docs = {} if collect else None
     for cur, _d, fs in walk_tree(ddir):
         for name in fs:
             if name not in ("report.json", "page.json", "visual.json"):
@@ -209,9 +210,13 @@ def _strict_docs(project) -> None:
             path = os.path.join(cur, name)
             rel = os.path.relpath(path, project.ws.mirror).replace("\\", "/")
             try:
-                json.loads(read_text_checked(path, root=_mirror_root(project))[0])
+                text, bom = read_text_checked(path, root=_mirror_root(project))
+                doc = json.loads(text)
+                if docs is not None:
+                    docs[path] = (text, bom, doc)
             except (OSError, UnicodeError, ValueError):
                 raise PbzError("REFUSED", rel) from None
+    return docs
 
 
 def _dump(doc: dict) -> str:
@@ -304,17 +309,21 @@ def _summary(flt: dict) -> str:
 
 def add(ws, project, field: str, page: str | None = None, visual: str | None = None, report: bool = False,
         values_in=None, values_out=None, where=None, top=None, by=None, bottom=False, dry_run: bool = False) -> dict:
-    _strict_docs(project)
+    docs = _strict_docs(project, collect=True)
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
     path, scope = _scope_file(project, page, visual, report)
     flt = build(model, field, values_in, values_out, where, top, by, bottom)
     if "Measure" in flt["field"] and not visual:
         raise PbzError("BAD_REQUEST", "measure filters work at visual level only: name the visual")
-    taken = _all_filter_names(project)
+    taken = {x.get("name") for _, _, doc in docs.values()
+             for x in (doc.get("filterConfig") or {}).get("filters") or [] if isinstance(x, dict)}
     while flt["name"] in taken:
         flt["name"] = _id()
-    text, bom = read_text_checked(path, root=ws.mirror)
-    doc = json.loads(text)
+    if path in docs and os.path.abspath(_mirror_root(project)) == os.path.abspath(ws.mirror):
+        _, bom, doc = docs[path]
+    else:
+        text, bom = read_text_checked(path, root=ws.mirror)
+        doc = json.loads(text)
     filters = doc.setdefault("filterConfig", {}).setdefault("filters", [])
     filters.append(flt)
     return _commit_json(path, bom, _dump(doc), dry_run, {
