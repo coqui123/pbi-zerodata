@@ -134,6 +134,58 @@ class SynthtestAtomicTests(unittest.TestCase):
         self.assertEqual(saved["name"], "keep")
         self.assertEqual(saved["queries"][0]["id"], "q")
 
+    # PKG-T4-01 GREEN T24-8
+    def _seed_saved_synthtests(self):
+        built = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._mark(built)
+        with patch.object(synthtest, "QUERY", self._query):
+            for name in ("selected", "neighbor"):
+                synthtest.save(self.ws, self.project, name, SPEC)
+        return synthtest._path(self.ws, "selected")
+
+    def test_remove_only_selected_saved_synthtest(self):
+        target = self._seed_saved_synthtests()
+        directory = os.path.dirname(target)
+        before = file_map(directory)
+        self.assertIn(os.path.basename(synthtest._path(self.ws, "neighbor")), before)
+        del before[os.path.basename(target)]
+
+        with patch.object(synthtest, "QUERY", side_effect=AssertionError("remove queried")):
+            out = synthtest.remove(self.ws, "selected")
+
+        self.assertEqual(out["action"], "remove")
+        self.assertEqual(out["name"], "selected")
+        self.assertEqual(out["result"], "REMOVED")
+        self.assertEqual(file_map(directory), before)
+
+    def test_remove_delete_failure_preserves_both_saved_synthtests_and_retries(self):
+        target = self._seed_saved_synthtests()
+        directory = os.path.dirname(target)
+        before = file_map(directory)
+        self.assertIn(os.path.basename(synthtest._path(self.ws, "neighbor")), before)
+        real_remove = os.remove
+
+        def fail_target_remove(path, *args, **kwargs):
+            if path == target:
+                raise OSError("injected target deletion failure")
+            return real_remove(path, *args, **kwargs)
+
+        with patch.object(synthtest, "QUERY", side_effect=AssertionError("remove queried")):
+            with patch.object(os, "remove", side_effect=fail_target_remove) as remove:
+                with self.assertRaises(common.PbzError) as caught:
+                    synthtest.remove(self.ws, "selected")
+            remove.assert_any_call(target)
+            self.assertEqual(caught.exception.code, "FAILED")
+            self.assertEqual(file_map(directory), before)
+            self.assertFalse(any(name.endswith(".pbz-tmp")
+                                 for _, _, names in os.walk(self.ws.root) for name in names))
+
+            retry = synthtest.remove(self.ws, "selected")
+
+        self.assertEqual(retry["result"], "REMOVED")
+        del before[os.path.basename(target)]
+        self.assertEqual(file_map(directory), before)
+
     def test_unreadable_is_refused_and_run_short_circuits(self):
         path = synthtest._path(self.ws, "gone")
         os.makedirs(os.path.dirname(path), exist_ok=True)
