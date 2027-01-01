@@ -349,7 +349,52 @@ def scenario_cmd_init_concurrent_tighten(root: str, private: str) -> None:
         raise AssertionError("concurrent-init host missing")
 
 
+def scenario_tighten_save_failure(root: str, private: str) -> None:
+    ws = Workspace(root)
+    ws.private = private
+    path = Path(ws.policy_path)
+    before = path.read_bytes()
+    real_replace = os.replace
+    held = False
+    fired = []
+
+    class ObservedLock(tokens.WorkspaceLock):
+        def __enter__(self):
+            nonlocal held
+            result = super().__enter__()
+            held = True
+            return result
+
+        def __exit__(self, *exc):
+            nonlocal held
+            try:
+                return super().__exit__(*exc)
+            finally:
+                held = False
+
+    def fail_replace(source, destination):
+        if Path(destination) == path:
+            if not held or not Path(source).is_file():
+                raise AssertionError("policy save must stage its write under WorkspaceLock")
+            fired.append(destination)
+            raise OSError("injected policy publication failure")
+        return real_replace(source, destination)
+
+    case = unittest.TestCase()
+    with patch.object(tokens, "WorkspaceLock", ObservedLock), patch("os.replace", fail_replace):
+        with case.assertRaisesRegex(OSError, "injected policy publication failure"):
+            policy.tighten(ws, sensitive_hosts=["failed.example.com"])
+    case.assertEqual(fired, [ws.policy_path])
+    case.assertEqual(path.read_bytes(), before)
+    case.assertEqual(list(Path(ws.pbz_dir).rglob("*.pbz-tmp")), [])
+    result = policy.tighten(ws, sensitive_hosts=["retry.example.com"])
+    case.assertEqual(result["sensitive_hosts"], ["retry.example.com"])
+    case.assertEqual(policy.load(ws)["sensitive_hosts"], ["retry.example.com"])
+
+
+
 SCENARIOS = {
+    "scenario_tighten_save_failure": scenario_tighten_save_failure,
     "scenario_tighten_race_unlocked": scenario_tighten_race_unlocked,
     "scenario_tighten_concurrent_load_save_serialized": scenario_tighten_concurrent_load_save_serialized,
     "scenario_cmd_init_concurrent_tighten": scenario_cmd_init_concurrent_tighten,
@@ -418,6 +463,11 @@ class PolicyAtomicTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(open(secret, "rb").read(), b"EXTERNAL-LEAF")
         self.assertEqual(list(Path(self.ws.pbz_dir).glob("*.pbz-tmp")), [])
+
+    def test_tighten_save_failure_releases_lock_and_retry_persists(self):
+        policy.save(self.ws, dict(policy.DEFAULT))
+        self._run_supervised_scenario("scenario_tighten_save_failure", self.ws.root, self.ws.private)
+
 
     def test_failed_replace_keeps_old_policy_bytes(self):
         policy.save(self.ws, {"version": 1, "disclosure": "shape"})
