@@ -915,6 +915,30 @@ class IndexPublishLockTests(unittest.TestCase):
         kwargs.setdefault("blobs", self.blobs)
         return index_store.publish(str(self.private), "A", {}, **kwargs)
 
+    def test_a_index_2_publish_reuses_verified_digests(self):
+        summary = {"tables": []}
+        raw = dict(self.blobs, **{"index-summary.json": json.dumps(summary).encode("utf-8")})
+        expected = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+        generation = "index-" + "1" * 32
+        manifest = {"complete": True, "generation": generation, "project": "A",
+                    "sha256": {name: expected[name] for name in index_store.FILES}}
+        with patch.object(index_store.uuid, "uuid4", return_value=SimpleNamespace(hex="1" * 32)):
+            with self.assertRaises(PbzError) as caught:
+                index_store.publish(str(self.private), "A", summary,
+                                    expected={"categories.bin": "0" * 64}, blobs=self.blobs)
+            self.assertEqual(caught.exception.code, "REFUSED")
+            self.assertFalse(self.manifest.exists())
+            self.assertFalse(any(p.is_dir() for p in self.private.iterdir()))
+            for pins in (expected, {"categories.bin": expected["categories.bin"]}, None):
+                with self.subTest(pins=pins):
+                    with patch.object(index_store.hashlib, "sha256", wraps=hashlib.sha256) as digest:
+                        index_store.publish(str(self.private), "A", summary, expected=pins, blobs=self.blobs)
+                    self.assertEqual(self.manifest.read_bytes(), json.dumps(manifest).encode("utf-8"))
+                    for name, data in raw.items():
+                        self.assertEqual((self.private / generation / name).read_bytes(), data)
+                    shutil.rmtree(self.private / generation)
+                    self.assertEqual(digest.call_count, 3)
+
     def stage_blobs(self):
         for name, raw in self.blobs.items():
             (self.private / name).write_bytes(raw)

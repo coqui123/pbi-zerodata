@@ -79,9 +79,7 @@ public static class SyntheticProvenance
         {
             var result = new JsonArray();
             // Named TOM collections are unordered; other arrays may encode ordered definitions.
-            var values = array.Where(n => n is not JsonObject o || o["type"]?.ToString() != "rowNumber").ToList();
-            if (values.All(n => n is JsonObject o && o["name"] != null))
-                values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
+            var values = Canonicalize.Values(array);
             foreach (var value in values) result.Add(Canonical(value));
             return result;
         }
@@ -103,9 +101,7 @@ public static class SyntheticProvenance
     static JsonArray CanonicalExtendedProperties(JsonArray array)
     {
         var result = new JsonArray();
-        var values = array.Where(n => n is not JsonObject o || o["type"]?.ToString() != "rowNumber").ToList();
-        if (values.All(n => n is JsonObject o && o["name"] != null))
-            values = values.OrderBy(n => n!["name"]!.ToString(), StringComparer.Ordinal).ToList();
+        var values = Canonicalize.Values(array);
         foreach (var value in values)
             result.Add(value is JsonObject element && element.ContainsKey("value")
                 ? CanonicalBoundaryObject(element, "value")

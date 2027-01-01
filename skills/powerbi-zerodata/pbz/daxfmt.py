@@ -159,6 +159,7 @@ def run(ws, project, apply: bool = False, target: str | None = None) -> dict:
     edits: dict[str, list] = {}
     for rel, doc in model.docs.items():
         lines = doc.text.splitlines(keepends=True)
+        offsets = []
         for reg in doc.regions:
             node = reg.node
             if reg.kind != "dax" or reg.prop != "expression" or node.kind not in ("measure", "column", "calculationItem"):
@@ -177,7 +178,11 @@ def run(ws, project, apply: bool = False, target: str | None = None) -> dict:
                 skipped.append({"object": label, "reason": "comments or unparsed syntax"})
                 continue
             eol = "\r\n" if "\r\n" in doc.text else "\n"
-            decl_end = sum(len(l) for l in lines[:node.line + 1])
+            if not offsets:
+                offsets.append(0)
+                for line in lines:
+                    offsets.append(offsets[-1] + len(line))
+            decl_end = offsets[min(node.line + 1, len(lines))]
             on_decl = reg.start < decl_end
             if "\n" not in new and len(new) <= WIDTH:
                 if on_decl and old == new:

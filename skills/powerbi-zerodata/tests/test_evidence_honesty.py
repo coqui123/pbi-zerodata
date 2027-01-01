@@ -323,7 +323,7 @@ class EvidenceHonestyTests(unittest.TestCase):
             handle.write("".join(lines).encode("utf-8"))
         return path
 
-    def _review(self, accept=False, changes=None):
+    def _review(self, accept=False, changes=None, unsafe=False):
         def packet(ws, alias, text, folder):
             self.packets.append(text)
             return "pbz-workspace/REVIEW.md"
@@ -339,10 +339,222 @@ class EvidenceHonestyTests(unittest.TestCase):
              patch("pbz.handoff.write_packet", side_effect=packet), \
              patch("pbz.handoff.accept_generated", side_effect=accepted), \
              patch("pbz.cli._is_human", return_value=True):
-            return evidence.review(self.ws, self.project, accept=accept)
+            return evidence.review(self.ws, self.project, accept=accept, unsafe=unsafe)
 
     def _rendered(self, out) -> str:
         return json.dumps(out, ensure_ascii=False) + "\n".join(self.packets)
+
+    def test_a_evidence_6_acceptance_reuses_append_traversal(self):
+        row = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
+        path = Path(self._write_log((row + "\n") * 200))
+        before = path.read_bytes()
+        fixed = dt.datetime.fromisoformat(TS)
+        with patch.object(evidence.dt, "datetime", wraps=dt.datetime) as clock, \
+                patch.object(evidence, "_read_log", wraps=evidence._read_log) as read_log, \
+                patch.object(evidence, "_chain_ok", wraps=evidence._chain_ok) as chain_ok, \
+                patch.object(evidence, "_recover_prune", wraps=evidence._recover_prune) as recover:
+            clock.now.return_value = fixed
+            out = self._review(accept=True)
+        self.assertEqual(out["coverage"]["human_visual_review"], "CURRENT")
+        self.assertEqual(len(self.accepts), 1)
+        self.assertEqual(len(self.packets), 1)
+        self.assertTrue(path.read_bytes().startswith(before))
+        self.assertEqual(evidence.verify_chain(self.ws)["records"], 201)
+        with self.subTest(metric="ledger reads and recovery"):
+            self.assertEqual((read_log.call_count, recover.call_count), (2, 2))
+        with self.subTest(metric="chain validations"):
+            self.assertLessEqual(chain_ok.call_count, 405)
+
+    def test_a_evidence_6_acceptance_matches_post_append_reader(self):
+        from contextlib import ExitStack
+        from itertools import product
+
+        class FixedDate(dt.date):
+            @classmethod
+            def today(cls):
+                return cls(2026, 1, 3)
+
+        class FixedDatetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 3, 3, 4, 5, tzinfo=tz)
+
+        row = _line("validate", "PARSED", "validate", {"errors": 0, "warnings": 0, "outcome": "PASS"})
+        old_row = _line("validate", "PARSED", "validate",
+                        {"errors": 0, "warnings": 0, "outcome": "PASS"}, ts="2020-01-02T03:04:05")
+        unsafe_row = _line("review --accept", "UNSAFE_ACCEPTED", "review:--accept", {"accepted": True})
+        state = Path(self.ws.pbz_dir)
+        real_append = evidence._append_lines
+        verified_tip = evidence._verified_tip
+        prune_lines = {"prune-junk": b"junk\n", "prune-unchained": b"{}\n"}
+        prune_fixtures = ("prune", "pending-prune", *prune_lines)
+
+        def ledger():
+            paths = [state / name for name in (
+                "evidence.jsonl", "evidence.chain.json", "evidence.legacy-migration.json",
+            )]
+            paths.extend((state / "evidence.d").glob("*.jsonl"))
+            return {p.relative_to(state): p.read_bytes() for p in paths if p.is_file()}
+
+        def restore(files):
+            for path in ledger():
+                (state / path).unlink()
+            for path, data in files.items():
+                destination = state / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+
+        def run(reference, unsafe, foreign, expect_fallback=False):
+            self.accepts.clear()
+            self.packets.clear()
+            check_name = "_chain_macs" if unsafe else "_accepted_macs"
+            check = getattr(evidence, check_name)
+            intervened = []
+
+            def intervene(ws):
+                intervened.append(foreign)
+                if foreign == "none":
+                    return
+                record = json.loads(old_row if foreign == "prune" else row)
+                record["project"] = "ForeignFixture"
+                if foreign == "prune":
+                    with patch.object(evidence, "_prune", return_value=None):
+                        real_append(ws, [record])
+                    self.assertEqual(evidence.prune(ws)["pruned_segments"], 1)
+                elif foreign == "rotation":
+                    real_append(ws, [record])
+                    evidence._rotate(ws)
+                else:
+                    real_append(ws, [record])
+
+            def post_append(ws, **kwargs):
+                if reference and not intervened:
+                    intervene(ws)
+                return check(ws, **kwargs)
+
+            def append(ws, entries):
+                if foreign == "prune":
+                    with patch.object(evidence, "_prune", return_value=None):
+                        info = real_append(ws, entries)
+                else:
+                    info = real_append(ws, entries)
+                if expect_fallback:
+                    self.assertIsNone(info)
+                if not reference:
+                    intervene(ws)
+                    return info
+                # Force review through the original post-append reader on green too.
+                return None
+
+            with patch.object(evidence, "_append_lines", side_effect=append), \
+                    patch.object(evidence, check_name, side_effect=post_append):
+                try:
+                    out = self._review(accept=True, unsafe=unsafe)
+                except PbzError as exc:
+                    out = (exc.code, exc.detail)
+            return out, tuple(self.accepts), tuple(self.packets), ledger(), intervened
+
+        cases = [
+            (fixture, False, False, unsafe, "none")
+            for fixture, unsafe in product(
+                ("clean", "unsafe-history", "legacy", "active-junk", "active-array",
+                 "active-unchained", "segment-junk", "segment-array", "segment-unchained",
+                 "invalid-link", *prune_fixtures), (False, True))
+        ]
+        cases.extend(("clean", True, False, unsafe, "none") for unsafe in (False, True))
+        cases.extend(("unterminated", migrated, rotate, unsafe, "none")
+                     for migrated, rotate, unsafe in product((False, True), repeat=3))
+        cases.extend((fixture, True, rotate, unsafe, "none")
+                     for fixture, rotate in (("prune-anchor", False), ("blank-suffix", True))
+                     for unsafe in (False, True))
+        cases.extend(("clean", False, rotate, False, foreign)
+                     for foreign, rotate in (("append", False), ("prune", False), ("rotation", False)))
+        with patch.object(evidence.dt, "date", FixedDate), \
+                patch.object(evidence.dt, "datetime", FixedDatetime):
+            for fixture, migrated, rotate, unsafe, foreign in cases:
+                with self.subTest(fixture=fixture, migrated=migrated, rotate=rotate,
+                                  unsafe=unsafe, foreign=foreign):
+                    restore({})
+                    first = old_row if fixture in prune_fixtures or foreign == "prune" else row
+                    path = Path(self._write_log(first + "\n"))
+                    if migrated:
+                        path.write_text(row + "\n", encoding="utf-8")
+                        with patch("pbz.cli._is_human", return_value=True):
+                            self.assertEqual(evidence.migrate_legacy(self.ws)["result"], "MIGRATED")
+                        if fixture == "blank-suffix":
+                            path.write_bytes(path.read_bytes() + b" " * 512 + b"\n")
+                        else:
+                            real_append(self.ws, [json.loads(row)])
+                    if fixture == "prune-anchor":
+                        segment = state / "evidence.d/0001.jsonl"
+                        segment.parent.mkdir(exist_ok=True)
+                        segment.write_bytes(b"\n")
+                    if fixture == "unterminated":
+                        path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+                    elif fixture == "unsafe-history":
+                        real_append(self.ws, [json.loads(unsafe_row)])
+                    elif fixture == "invalid-link":
+                        path.write_bytes(path.read_bytes().replace(b'"warnings": 0', b'"warnings": 1'))
+                    elif fixture == "legacy":
+                        path.write_bytes(path.read_bytes() + row.encode() + b"\n")
+                    elif fixture.startswith(("active-", "segment-")):
+                        malformed = {"junk": b"junk", "array": b"[]", "unchained": b"{}"}
+                        path.write_bytes(path.read_bytes() + malformed[fixture.split("-")[1]] + b"\n")
+                        if fixture.startswith("segment-"):
+                            evidence._rotate(self.ws)
+                    elif fixture in prune_fixtures or foreign == "prune":
+                        if fixture in prune_lines:
+                            path.write_bytes(path.read_bytes() + prune_lines[fixture])
+                        evidence._rotate(self.ws)
+                        with patch.object(evidence, "_prune", return_value=None):
+                            real_append(self.ws, [json.loads(row)])
+                        if fixture == "pending-prune":
+                            with patch.object(evidence.os, "remove", side_effect=OSError("fixture interruption")):
+                                with self.assertRaises(PbzError):
+                                    evidence.prune(self.ws)
+                    initial = ledger()
+                    with ExitStack() as stack:
+                        if rotate:
+                            stack.enter_context(patch.object(evidence, "LOG_CAP", path.stat().st_size + 10))
+                        if fixture == "prune-anchor":
+                            # Migration skips blank segments. Give this one a synthetic age
+                            # so the real prune writes the retained genesis anchor.
+                            stack.enter_context(patch.object(evidence, "_newest_day", return_value="2020-01-02"))
+                        if fixture in prune_lines:
+                            # Keep the defect visible to append and readers while
+                            # allowing the real prune to remove the synthetic segment.
+                            suffix = prune_lines[fixture].decode()
+                            stack.enter_context(patch.object(
+                                evidence, "_verified_tip",
+                                side_effect=lambda key, prev, text: verified_tip(
+                                    key, prev, text.removesuffix(suffix)),
+                            ))
+                        expect_fallback = fixture in ("prune-anchor", "blank-suffix", *prune_lines)
+                        reference = run(True, unsafe, foreign, expect_fallback)
+                        restore(initial)
+                        actual = run(False, unsafe, foreign, expect_fallback)
+                    self.assertEqual(actual, reference)
+                    out, handoffs, packets, files, intervened = reference
+                    if fixture in ("active-junk", "invalid-link"):
+                        self.assertEqual(out[0], "REFUSED")
+                        self.assertEqual((handoffs, packets, files, intervened), ((), (), initial, []))
+                    else:
+                        self.assertEqual(len(packets), 1)
+                        self.assertEqual(intervened, [foreign])
+                        if fixture in (*prune_fixtures, "prune-anchor") or foreign == "prune":
+                            self.assertIn(Path("evidence.chain.json"), files)
+                            self.assertNotIn(Path("evidence.d/0001.jsonl"), files)
+                        if rotate or foreign == "rotation":
+                            self.assertIn(Path("evidence.d/0001.jsonl"), files)
+                        accepted = (fixture not in ("legacy", "active-array", "active-unchained",
+                                                    "segment-junk", "segment-array", "segment-unchained",
+                                                    "blank-suffix")
+                                    and (fixture != "unterminated" or migrated or rotate))
+                        self.assertEqual(len(handoffs), int(accepted and not unsafe))
+                        stage = "UNSAFE_ACCEPTED" if unsafe else "HUMAN_ACCEPTED"
+                        current = any(item["stage"] == stage and item["status"] == "CURRENT"
+                                      for item in out["evidence"])
+                        self.assertEqual(current, accepted)
 
     def test_returned_no_history_marks_edits_unknown(self):
         # A-evidence-3: a returned NO_HISTORY result is not a clean state.

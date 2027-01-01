@@ -126,17 +126,27 @@ public sealed class EngineTrace : IDisposable
     /// <summary>
     /// Copies events captured since <see cref="Arm"/>. When <paramref name="ready"/> is set, waits up to
     /// <paramref name="waitMs"/> for it to match, then a short beat for events that arrive with QueryEnd.
+    /// The predicate must be stable for each admitted hit during collection.
     /// </summary>
     public List<Hit> Collect(int waitMs, Func<Hit, bool>? ready)
     {
         lock (_gate)
             if (_disposed) throw new ObjectDisposedException(nameof(EngineTrace));
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var cursor = new ReadinessCursor<Hit>();
         while (ready != null && sw.ElapsedMilliseconds < waitMs)
         {
-            bool done;
-            lock (_gate) done = _hits.Any(ready);
-            if (done) break;
+            int generation;
+            IReadOnlyList<Hit> tail;
+            lock (_gate)
+            {
+                generation = _generation;
+                int offset = cursor.GetOffset(generation);
+                tail = offset == _hits.Count ? Array.Empty<Hit>() : _hits.GetRange(offset, _hits.Count - offset);
+            }
+            bool done = cursor.Poll(generation, tail, ready);
+            lock (_gate)
+                if (done && generation == _generation) break;
             Thread.Sleep(40);
         }
         if (waitMs > 0) Thread.Sleep(ready == null ? Math.Min(waitMs, 250) : 80);
@@ -168,6 +178,7 @@ public sealed class EngineTrace : IDisposable
         {
             _accept = false;
             _disposed = true;
+            _generation++;
             _hits.Clear();
             Started = false;
             trace = _trace;

@@ -37,6 +37,7 @@ public static class Memory
     const int LongTextChars = 100;
     const int MaxStorageRows = 5_000_000;
     const int RowNumberColumnType = 3;   // TOM ColumnType.RowNumber
+    const int MaxStorageResolutions = 262_144;
     const int MaxLoggedIds = 20;
 
     static readonly Regex StructureId = new(@"^(?<k>[HUR])\$(?<t>.*?) \((?<tid>\d+)\)\$(?<o>.*) \((?<oid>\d+)\)$",
@@ -112,8 +113,8 @@ public static class Memory
         bool predicates = req.Bool("predicates") ?? true;
         using var conn = Conn.Open(ctx, port);
         var ids = LoadIds(conn);
-        var st = ReadStorage(conn, ids);
-        try { ApplyEncodings(conn, ids, st); }
+        var st = ReadStorage(conn, ids, out var cache);
+        try { ApplyEncodings(conn, st, cache); }
         catch (Exception ex)
         {
             ctx.LogText("memory encoding omitted");
@@ -208,41 +209,73 @@ public static class Memory
 
     // ------------------------------------------------------------------ storage attribution
 
-    static Storage ReadStorage(Conn conn, Ids ids)
+    enum ResolutionMode { Attribute, DataColumn }
+    enum StorageKind { Unattributed, Private, TableRest, Column, ColumnHierarchy, Hierarchy, Relationship }
+
+    readonly record struct Resolution(StorageKind Kind, TableMeta? Table = null, ColumnMeta? Column = null, ulong Id = 0);
+
+    sealed class StorageResolutionCache(Ids ids)
+    {
+        readonly Dictionary<(string dimension, string tableId, string columnId, ResolutionMode mode), Resolution> _cache = new();
+
+        public Resolution Get(string dimension, string tableId, string columnId, ResolutionMode mode)
+        {
+            var key = (dimension, tableId, columnId, mode);
+            if (_cache.TryGetValue(key, out var resolved)) return resolved;
+            resolved = ResolveStorage(ids, dimension, tableId, columnId, mode);
+            if (_cache.Count < MaxStorageResolutions) _cache.Add(key, resolved);
+            return resolved;
+        }
+    }
+
+    static Storage ReadStorage(Conn conn, Ids ids, out StorageResolutionCache cache)
     {
         var st = new Storage();
-        bool dict = AttributeDictionaries(conn, ids, st);
-        bool seg = AttributeSegments(conn, ids, st);
+        cache = new StorageResolutionCache(ids);
+        bool dict = AttributeDictionaries(conn, cache, st);
+        bool seg = AttributeSegments(conn, cache, st);
         st.Truncated = dict || seg;
         return st;
     }
 
-    private static bool AttributeDictionaries(Conn conn, Ids ids, Storage st)
+    private static bool AttributeDictionaries(Conn conn, StorageResolutionCache cache, Storage st)
     {
         var dictionaries = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMNS", MaxStorageRows, out bool truncated);
-        // dictionaries of data columns only; the hierarchy and relationship structures hold no dictionary of their own
+        // Dictionaries of data columns only; hierarchy and relationship structures have no dictionary of their own.
         foreach (var r in dictionaries.Take(MaxStorageRows))
             if (string.Equals(S(r[3]), "BASIC_DATA", StringComparison.Ordinal))
-                Attribute(st, ids, S(r[0]), S(r[1]), S(r[2]), Bytes(r[4]), dictionary: true);
+                AttributeRow(st, cache, r, dictionary: true);
         return truncated;
     }
 
-    private static bool AttributeSegments(Conn conn, Ids ids, Storage st)
+    private static bool AttributeSegments(Conn conn, StorageResolutionCache cache, Storage st)
     {
         var segments = conn.StorageDmv("DISCOVER_STORAGE_TABLE_COLUMN_SEGMENTS", MaxStorageRows, out bool truncated);
         foreach (var r in segments.Take(MaxStorageRows))
-            Attribute(st, ids, S(r[0]), S(r[1]), S(r[2]), Bytes(r[3]), dictionary: false);
+            AttributeRow(st, cache, r, dictionary: false);
         return truncated;
     }
 
-    static void Attribute(Storage st, Ids ids, string dimension, string tableId, string columnId, long bytes, bool dictionary)
+    static void AttributeRow(Storage st, StorageResolutionCache cache, object?[] row, bool dictionary)
     {
-        st.Total = MemoryCounting.AddCap(st.Total, bytes, ref st.Saturated);
+        string dimension = S(row[0]), tableId = S(row[1]), columnId = S(row[2]);
+        long bytes = Bytes(row[dictionary ? 4 : 3]);
+        ApplyResolution(st, cache.Get(dimension, tableId, columnId, ResolutionMode.Attribute), tableId, columnId, bytes, dictionary);
+    }
+
+    // Uncached entry point for the synthetic relationship attribution checks.
+    static void Attribute(Storage st, Ids ids, string dimension, string tableId, string columnId, long bytes, bool dictionary)
+        => ApplyResolution(st, ResolveStorage(ids, dimension, tableId, columnId, ResolutionMode.Attribute),
+            tableId, columnId, bytes, dictionary);
+
+    static Resolution ResolveStorage(Ids ids, string dimension, string tableId, string columnId, ResolutionMode mode)
+    {
         char kind = 'T';
         TableMeta? table = null;
         ulong objId = 0;
         string objName = columnId;
         var m = StructureId.Match(tableId);
+        if (mode == ResolutionMode.DataColumn && (m.Success || StructureId.IsMatch(columnId))) return default;
         if (m.Success)
         {
             kind = m.Groups["k"].Value[0];
@@ -263,27 +296,14 @@ public static class Memory
         }
         // DIMENSION_NAME is the table's own name
         table ??= ids.Meta.Tables.FirstOrDefault(t => string.Equals(t.Name, dimension, StringComparison.Ordinal));
-        if (table == null)
-        {
-            Unattributed(st, null, tableId, columnId, bytes);
-            return;
-        }
-        if (table.IsPrivate)
-        {
-            st.Private = MemoryCounting.AddCap(st.Private, bytes, ref st.Saturated);
-            return;
-        }
+        if (table == null) return default;
+        if (table.IsPrivate) return new(StorageKind.Private);
         switch (kind)
         {
             case 'H':
             {
                 var col = FindColumn(ids, table, objId, objName);
-                if (col != null)
-                {
-                    var s = st.Of(col);
-                    s.Hierarchy = MemoryCounting.AddCap(s.Hierarchy, bytes, ref st.Saturated);
-                    return;
-                }
+                if (col != null) return new(StorageKind.ColumnHierarchy, Column: col);
                 break;
             }
             case 'U':
@@ -291,64 +311,74 @@ public static class Memory
                 var h = ids.Hierarchies.TryGetValue(objId, out var hi) && hi.Table == table
                     ? hi
                     : Unique(ids.Hierarchies.Values.Where(x => x.Table == table && SameName(x.Name, objName)));
-                if (h != null)
-                {
-                    st.Hierarchies[h.Id] = MemoryCounting.AddCap(st.Hierarchies.GetValueOrDefault(h.Id), bytes, ref st.Saturated);
-                    return;
-                }
+                if (h != null) return new(StorageKind.Hierarchy, Id: h.Id);
                 break;
             }
             case 'R':
             {
-                // E03-4: credit a relationship only when its From table is the
-                // storage table (or From is unknown, when the storage table is
-                // the only evidence). An ID match on another table falls
-                // through to Unattributed; the name fallback is filtered the
-                // same way, like the hierarchy branch above.
+                // Credit only the From table, or the storage table when From is unknown.
                 var rel = ids.Relationships.TryGetValue(objId, out var ri)
                     ? (ri.From == null || ri.From.Table == table ? ri : null)
                     : Unique(ids.Relationships.Values.Where(x =>
                         SameName(x.Name, objName) && (x.From == null || x.From.Table == table)));
                 if (rel != null)
-                {
-                    // relationships to auto date/time tables go with those tables
-                    if (rel.Private) st.Private = MemoryCounting.AddCap(st.Private, bytes, ref st.Saturated);
-                    else
-                    {
-                        st.Relationships[rel.Id] = MemoryCounting.AddCap(st.Relationships.GetValueOrDefault(rel.Id), bytes, ref st.Saturated);
-                        st.RelationshipHome.TryAdd(rel.Id, table);
-                    }
-                    return;
-                }
+                    return rel.Private ? new(StorageKind.Private) : new(StorageKind.Relationship, table, Id: rel.Id);
                 break;
             }
             default:
             {
-                var col = FindColumn(ids, table, objId, objName);
-                switch (MemoryCounting.Classify(ids.RowNumbers.Contains(objId), col != null))
+                bool rowNumber = ids.RowNumbers.Contains(objId);
+                var col = rowNumber && mode == ResolutionMode.DataColumn ? null : FindColumn(ids, table, objId, objName);
+                return MemoryCounting.Classify(rowNumber, col != null) switch
                 {
-                    case MemoryCounting.Attribution.TableRest:
-                        AddRest(st, table, bytes);
-                        return;
-                    case MemoryCounting.Attribution.Column:
-                    {
-                        var s = st.Of(col!);
-                        if (dictionary) s.Dictionary = MemoryCounting.AddCap(s.Dictionary, bytes, ref st.Saturated);
-                        else
-                        {
-                            s.Data = MemoryCounting.AddCap(s.Data, bytes, ref st.Saturated);
-                            // Segment rows already read here (dictionary:false, default kind). Not a new DMV.
-                            s.Segments++;
-                        }
-                        return;
-                    }
-                    case MemoryCounting.Attribution.Unattributed:
-                        break;
+                    MemoryCounting.Attribution.TableRest => new(StorageKind.TableRest, table),
+                    MemoryCounting.Attribution.Column => new(StorageKind.Column, Column: col),
+                    _ => new(StorageKind.Unattributed, table)
+                };
+            }
+        }
+        return new(StorageKind.Unattributed, table);
+    }
+
+    static void ApplyResolution(Storage st, Resolution resolved, string tableId, string columnId, long bytes, bool dictionary)
+    {
+        st.Total = MemoryCounting.AddCap(st.Total, bytes, ref st.Saturated);
+        switch (resolved.Kind)
+        {
+            case StorageKind.Private:
+                st.Private = MemoryCounting.AddCap(st.Private, bytes, ref st.Saturated);
+                break;
+            case StorageKind.TableRest:
+                AddRest(st, resolved.Table!, bytes);
+                break;
+            case StorageKind.Column:
+            {
+                var size = st.Of(resolved.Column!);
+                if (dictionary) size.Dictionary = MemoryCounting.AddCap(size.Dictionary, bytes, ref st.Saturated);
+                else
+                {
+                    size.Data = MemoryCounting.AddCap(size.Data, bytes, ref st.Saturated);
+                    size.Segments++;
                 }
                 break;
             }
+            case StorageKind.ColumnHierarchy:
+            {
+                var size = st.Of(resolved.Column!);
+                size.Hierarchy = MemoryCounting.AddCap(size.Hierarchy, bytes, ref st.Saturated);
+                break;
+            }
+            case StorageKind.Hierarchy:
+                st.Hierarchies[resolved.Id] = MemoryCounting.AddCap(st.Hierarchies.GetValueOrDefault(resolved.Id), bytes, ref st.Saturated);
+                break;
+            case StorageKind.Relationship:
+                st.Relationships[resolved.Id] = MemoryCounting.AddCap(st.Relationships.GetValueOrDefault(resolved.Id), bytes, ref st.Saturated);
+                st.RelationshipHome.TryAdd(resolved.Id, resolved.Table!);
+                break;
+            case StorageKind.Unattributed:
+                Unattributed(st, resolved.Table, tableId, columnId, bytes);
+                break;
         }
-        Unattributed(st, table, tableId, columnId, bytes);
     }
 
     static ColumnMeta? FindColumn(Ids ids, TableMeta table, ulong id, string name)
@@ -404,7 +434,7 @@ public static class Memory
     }
 
     /// <summary>Encoding is not on the StorageDmv allowlist. Failure leaves the field absent. Only Hash or Value is kept.</summary>
-    static void ApplyEncodings(Conn conn, Ids ids, Storage st)
+    static void ApplyEncodings(Conn conn, Storage st, StorageResolutionCache cache)
     {
         var rows = conn.TryColumnEncoding(MaxStorageRows);
         if (rows == null) return;
@@ -412,7 +442,7 @@ public static class Memory
         {
             string? enc = EncodingLabel(r.Length > 3 ? r[3] : null);
             if (enc == null) continue;
-            var col = DataColumn(ids, S(r[0]), S(r[1]), S(r[2]));
+            var col = cache.Get(S(r[0]), S(r[1]), S(r[2]), ResolutionMode.DataColumn).Column;
             if (col != null) st.Encoding[col] = enc;
         }
     }
@@ -424,25 +454,6 @@ public static class Memory
         if (s.Equals("HASH", StringComparison.OrdinalIgnoreCase)) return "Hash";
         if (s.Equals("VALUE", StringComparison.OrdinalIgnoreCase)) return "Value";
         return null;
-    }
-
-    static ColumnMeta? DataColumn(Ids ids, string dimension, string tableId, string columnId)
-    {
-        if (StructureId.IsMatch(tableId) || StructureId.IsMatch(columnId)) return null;
-        TableMeta? table = null;
-        ulong objId = 0;
-        string objName = columnId;
-        var p = PlainId.Match(tableId);
-        if (p.Success) ids.Tables.TryGetValue(Id(p.Groups["id"].Value), out table);
-        var c = PlainId.Match(columnId);
-        if (c.Success)
-        {
-            objId = Id(c.Groups["id"].Value);
-            objName = c.Groups["n"].Value;
-        }
-        table ??= ids.Meta.Tables.FirstOrDefault(t => string.Equals(t.Name, dimension, StringComparison.Ordinal));
-        if (table == null || table.IsPrivate || ids.RowNumbers.Contains(objId)) return null;
-        return FindColumn(ids, table, objId, objName);
     }
 
     sealed class RiMaps

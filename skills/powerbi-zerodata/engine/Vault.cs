@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -121,8 +122,25 @@ public sealed class Vault
 
     public string HmacOf(string normalized)
     {
-        using var h = new HMACSHA256(_key);
-        return Convert.ToHexString(h.ComputeHash(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
+        int length = Encoding.UTF8.GetByteCount(normalized);
+        byte[]? rented = null;
+        Span<byte> utf8 = length <= 512 ? stackalloc byte[length] : (rented = ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length);
+        try
+        {
+            Encoding.UTF8.GetBytes(normalized, utf8);
+            Span<byte> hash = stackalloc byte[32];
+            HMACSHA256.HashData(_key, utf8, hash);
+            return string.Create(64, (ReadOnlySpan<byte>)hash,
+                static (hex, bytes) => Convert.TryToHexStringLower(bytes, hex, out _));
+        }
+        finally
+        {
+            if (rented != null)
+            {
+                CryptographicOperations.ZeroMemory(utf8);
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     /// <summary>Writes DPAPI(utf8 text) atomically.</summary>

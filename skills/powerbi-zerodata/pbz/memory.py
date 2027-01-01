@@ -163,7 +163,6 @@ def run(ws, project, predicates: bool = True) -> dict:
     # Destination is checked before Desktop, budget or the engine, so an aliased .pbz spends nothing.
     path = _path(ws)
     preflight_regular(path, root=ws.root)
-    pol = policy_mod.load(ws)
     disclosure = _disclosure(ws)
     port = desktop.require_port(project)
     if not checks.spend(ws, "probes"):

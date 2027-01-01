@@ -113,8 +113,11 @@ def scan_patterns(for_files: bool) -> list[re.Pattern]:
 
 
 
+FILE_PATTERNS = scan_patterns(True)
+
+
 def scan(roots, excluded=(FIXTURE,), patterns=None, read=None, walk=None):
-    patterns = scan_patterns(True) if patterns is None else patterns
+    patterns = FILE_PATTERNS if patterns is None else patterns
     read = (lambda p: p.read_bytes()) if read is None else read
     walk = os.walk if walk is None else walk
     result = {'completed': True, 'files': 0, 'failures': []}
