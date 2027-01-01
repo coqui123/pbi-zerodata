@@ -177,7 +177,7 @@ class MirrorWriterTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             handoff.write_packet(self.ws, "HANDOFF.md", "checklist\n", "handoffs")
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(open(os.path.join(outside, "canary.txt"), "rb").read(), CANARY)
+        self.assertEqual(Path(os.path.join(outside, "canary.txt")).read_bytes(), CANARY)
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
 
     def test_handoff_symlink_is_not_opened(self):
@@ -209,7 +209,7 @@ class MirrorWriterTests(unittest.TestCase):
             with open(link, "rb") as handle:
                 seen["n"] = 1 if handle.read() == CANARY else 0
         self.assertEqual(seen["n"], 1)
-        self.assertEqual(open(secret, "rb").read(), CANARY)
+        self.assertEqual(Path(secret).read_bytes(), CANARY)
 
     def test_handoff_replace_failure_rolls_back(self):
         os.makedirs(self.ws.mirror)

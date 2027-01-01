@@ -205,7 +205,7 @@ def main() -> int:
             before = read_tree(os.path.join(root))
             res = mirror.pull(ws, project)
             check(not res["lossy_files"], f"lossy files: {res['lossy_files']}")
-            mtexts = {rel: open(os.path.join(ws.mirror, *rel.split("/")), encoding="utf-8").read()
+            mtexts = {rel: Path(os.path.join(ws.mirror, *rel.split("/"))).read_bytes().decode("utf-8")
                       for rel in mirror.load_manifest(ws, project)["files"]}
             blob = "\n".join(mtexts.values())
             for s in SECRETS:
@@ -221,27 +221,29 @@ def main() -> int:
 
             # zero-edit push is a no-op and real files are untouched
             check(mirror.push(ws, project)["result"] == "NOTHING_TO_PUSH", "zero-edit push not a no-op")
-            check(read_tree(root) == {**before, **{k: v for k, v in read_tree(root).items() if k.startswith(("pbz-workspace", ".pbz"))}},
+            after = read_tree(root)
+            workspace_files = {k: v for k, v in after.items() if k.startswith(("pbz-workspace", ".pbz"))}
+            check(after == {**before, **workspace_files},
                   "real files changed by pull")
 
             # edit the mirror: change a format string, copy a token into a new measure, add a visible literal
             pt = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Person.tmdl")
-            text = open(pt, encoding="utf-8", newline="").read()
+            text = Path(pt).read_bytes().decode("utf-8")
             tok = next(t for t in tokens.TOKEN_RE.findall(text) if t.startswith("«Person[Name]#"))
             text = text.replace("formatString: #,0", "formatString: #,0.0")
             text += f'\n\tmeasure \'Copy Hours\' = CALCULATE([Total Hours], Person[Name] = "{tok}", Project[Status] = "Closed")\n\t\tlineageTag: dddddddd-dddd-dddd-dddd-dddddddddddd\n'
-            open(pt, "w", encoding="utf-8", newline="").write(text)
+            Path(pt).write_bytes(text.encode("utf-8"))
             # Report validation needs a full Desktop-made report, covered in e2e.
             bypass.enter_context(patch.object(validate, "run_stage", side_effect=lambda *a, **k: []))
             out = mirror.push(ws, project)
             check(out["result"] == "PUSHED", f"push failed: {out}")
-            real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Person.tmdl"), encoding="utf-8").read()
+            real = Path(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Person.tmdl")).read_bytes().decode("utf-8")
             check("formatString: #,0.0" in real, "edit not pushed")
             check('Person[Name] = "Jane Doe"' in real and real.count("Jane Doe") >= 3, "token not restored in real file")
             check("«" not in real, "token leaked into real file")
             check("Closed" in real, "new literal not pushed")
             check(BLOB in real, "payload not restored exactly")
-            proj_real = open(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl"), "rb").read()
+            proj_real = Path(os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")).read_bytes()
             check(proj_real == before[os.path.join("Mini.SemanticModel", "definition", "tables", "Project.tmdl")], "untouched file changed")
 
             # rename a measure used by a visual, then push
@@ -249,9 +251,9 @@ def main() -> int:
             check(any("card1" in f for f in r["files"]), f"rename missed visual: {r}")
             out = mirror.push(ws, project)
             check(out["result"] == "PUSHED", f"rename push failed: {out}")
-            card = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read()
+            card = Path(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "visuals", "card1", "visual.json")).read_bytes().decode("utf-8")
             check('"Owner Hrs"' in card and "Person.Owner Hrs" in card and "Owner Hours" not in card, "visual refs not renamed")
-            page = open(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "page.json"), encoding="utf-8").read()
+            page = Path(os.path.join(root, "Mini.Report", "definition", "pages", "p1", "page.json")).read_bytes().decode("utf-8")
             check(page == json.dumps(PAGE, indent=2), "page.json not byte-identical after round trip")
 
             # describe / smoke query builder / handoff / scan (metadata only, no engine)
@@ -264,8 +266,8 @@ def main() -> int:
             check(dc["class"] == "category", f"describe column class: {dc}")
             model = tmdl_mod.load_model(os.path.join(project.mirror_model, "definition"))
             tm = tokens.TokenMap(ws.private)
-            vroot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals", "card1", "visual.json"), encoding="utf-8").read())
-            proot = pbir_mod.parse_json(open(os.path.join(project.mirror_report, "definition", "pages", "p1", "page.json"), encoding="utf-8").read())
+            vroot = pbir_mod.parse_json(Path(os.path.join(project.mirror_report, "definition", "pages", "p1", "visuals", "card1", "visual.json")).read_bytes().decode("utf-8"))
+            proot = pbir_mod.parse_json(Path(os.path.join(project.mirror_report, "definition", "pages", "p1", "page.json")).read_bytes().decode("utf-8"))
             dax, note = smoke.build_query(vroot, proot, model, tm)
             check(dax and "TREATAS" in dax and '"Jane Doe"' in dax and "[Owner Hrs]" in dax and "918273" in dax,
                   f"smoke query: {dax!r} {note!r}")
@@ -281,9 +283,11 @@ def main() -> int:
 
             # conflict: real file changes behind the mirror's back
             rp = os.path.join(root, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
-            open(rp, "ab").write(b"\r\n")
+            with open(rp, "ab") as handle:
+                handle.write(b"\r\n")
             mp = os.path.join(ws.mirror, "Mini.SemanticModel", "definition", "tables", "Project.tmdl")
-            open(mp, "a", encoding="utf-8", newline="").write("\r\n\t// note\r\n")
+            with open(mp, "a", encoding="utf-8", newline="") as handle:
+                handle.write("\r\n\t// note\r\n")
             check(mirror.push(ws, project)["result"] == "CONFLICT", "conflict not detected")
 
         scoped_visual_scenarios(check)
