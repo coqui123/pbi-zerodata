@@ -84,6 +84,36 @@ class RecipeRollbackTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertNotIn("displayFolder", self._evidence(ws))
 
+    def test_failed_step_rolls_back_create_delete_modify(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        definition = os.path.join(project.mirror_model, "definition")
+        sales = os.path.join(definition, "tables", "Sales.tmdl")
+        database = os.path.join(definition, "database.tmdl")
+        created = os.path.join(definition, "created.txt")
+        spec = _spec([
+            {"verb": "set", "args": ["[Keep]", "displayFolder=KPIs"]},
+            {"verb": "relationship", "args": ["add", "'No'[Such]", "'No'[Other]"]},
+        ])
+        calls = []
+
+        def spy(ws_, project_, verb, args):
+            calls.append(verb)
+            if len(calls) == 1:
+                with open(sales, "a", encoding="utf-8", newline="\n") as handle:
+                    handle.write("\tmeasure Partial = 2\n")
+                _write(created, "created\n")
+                os.remove(database)
+                return 0, {"result": "APPLIED"}
+            return 1, {"error": "NAME_TAKEN"}
+
+        with patch("pbz.recipes._call", spy):
+            out = recipes.run(ws, project, spec)
+        self.assertEqual(calls, ["set", "relationship"])
+        self.assertEqual(out["result"], "ROLLED_BACK")
+        self.assertEqual(_bytes(ws.mirror), before)
+        self.assertEqual(out["files_changed"], [])
+
     def test_failed_step_rolls_back(self):
         ws, project = self._project()
         before = _bytes(ws.mirror)
