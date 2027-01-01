@@ -1140,6 +1140,10 @@ def _restore_transaction(ws, project, directory, journal, *, preserve_external=F
                         content = f.read()
                     try:
                         _install_before_image(target, content)
+                    except FileExistsError:
+                        # An editor recreated the target after the rename; the
+                        # conflict path below retains the quarantine.
+                        pass
                     except OSError:
                         try:
                             _restore_quarantine(quarantine, target)

@@ -12623,9 +12623,20 @@ class CiRegistrationTests(unittest.TestCase):
             for case in suite:
                 if isinstance(case, unittest.TestSuite):
                     yield from identities(case)
-                elif not case.id().rsplit('.', 1)[-1].startswith('test_a_evidence_6_') and '.T310' not in case.id():
+                elif not case.id().rsplit('.', 1)[-1].startswith('test_a_evidence_6_') and '.T310' not in case.id() and case.id().rsplit('.', 1)[-1] not in {
+                    'test_created_directory_tree_removed_on_rollback',
+                    'test_created_sibling_subtrees_removed_on_rollback',
+                    'test_directory_cleanup_failure_retains_journal_and_retries',
+                    'test_deleted_file_restored_and_reraises',
+                    'test_preexisting_empty_directory_preserved_on_rollback',
+                    'test_created_directory_with_external_file_preserved',
+                    'test_restore_success_has_no_failures_key',
+                    'test_restore_reports_failure_stages_without_paths',
+                    'test_restore_marker_stage_vocabulary_is_closed',
+                }:
                     # The package adds A-evidence-6 cases outside the original inventory.
                     # PKG-T3-10 witness cases are likewise outside it.
+                    # PKG-T4-02 MirrorTransactionTests cases are likewise outside it.
                     yield case.id()
 
         evidence_ids, *other_ids = [
