@@ -198,6 +198,9 @@ def build(model, field: str, values_in: list[str] | None = None, values_out: lis
 # ---------------------------------------------------------------- scopes
 
 def _doc_signature(path):
+    if os.name == "nt":
+        # st_ctime_ns is creation time on supported Windows Python versions.
+        return None
     try:
         info = os.lstat(path)
     except OSError:
@@ -341,11 +344,20 @@ def add(ws, project, field: str, page: str | None = None, visual: str | None = N
             except (FileNotFoundError, ValueError):
                 continue
         taken |= _filter_names(cached)
+    signature = _doc_signature(path)
     text, bom = read_text_checked(path, root=ws.mirror)
-    doc = json.loads(text)
-    taken |= _filter_names(doc)
-    while flt["name"] in taken:
-        flt["name"] = _id()
+    while True:
+        doc = json.loads(text)
+        occupied = taken | _filter_names(doc)
+        while flt["name"] in occupied:
+            flt["name"] = _id()
+        current_signature = _doc_signature(path)
+        if signature is not None and current_signature == signature:
+            break
+        current_text, current_bom = read_text_checked(path, root=ws.mirror)
+        if current_signature is None and (current_text, current_bom) == (text, bom):
+            break
+        signature, text, bom = current_signature, current_text, current_bom
     filters = doc.setdefault("filterConfig", {}).setdefault("filters", [])
     filters.append(flt)
     return _commit_json(path, bom, _dump(doc), dry_run, {

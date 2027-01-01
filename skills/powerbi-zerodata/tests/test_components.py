@@ -188,9 +188,14 @@ def check_filter_document_reads(check):
         golden = (json.dumps(expected_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8-sig")
         check(result == expected_result, f"A-filters-3 exact result and sibling-name collision: {result}")
         check(report.read_bytes() == golden, "A-filters-3 exact report bytes and BOM")
-        check(read.call_count == docs + 1, f"A-filters-3 definition reads: {read.call_count} (want {docs + 1})")
+        expected_reads = 2 * docs + 1 if os.name == "nt" else docs + 1
+        check(read.call_count == expected_reads,
+              f"A-filters-3 definition reads: {read.call_count} (want {expected_reads})")
         actual_paths = [Path(call.args[0]).relative_to(definition).as_posix() for call in read.call_args_list]
-        check(sorted(actual_paths[:-1]) == sorted(paths) and actual_paths[-1:] == ["report.json"],
+        final_reads = actual_paths[docs:]
+        check(sorted(actual_paths[:docs]) == sorted(paths) and
+              (sorted(final_reads[:-2]) == sorted(paths[1:]) and final_reads[-2:] == ["report.json"] * 2
+               if os.name == "nt" else final_reads == ["report.json"]),
               f"A-filters-3 document read paths: {actual_paths}")
 
         build_filter = filters.build
@@ -256,28 +261,49 @@ def check_filter_document_reads(check):
         check(json.loads(report.read_text(encoding="utf-8-sig")) == late_report,
               "A-filters-3 preserves target content added during sibling reread and appends the filter")
 
-        # This witness needs metadata change time, which supported Windows Python versions lack in st_ctime_ns.
-        if os.name != "nt":
-            def build_after_restored_mtime_edit(*args, **kwargs):
-                before = sibling.stat()
-                sibling.write_text(sibling_edit.replace("new_filter", "mtime_edit"), encoding="utf-8")
+        def build_after_restored_mtime_edit(*args, **kwargs):
+            before = sibling.stat()
+            sibling.write_text(sibling_edit.replace("new_filter", "mtime_edit"), encoding="utf-8")
+            os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = sibling.stat()
+            if os.name != "nt" and after.st_ctime_ns == before.st_ctime_ns:
+                time.sleep(1.01)  # Allow coarse filesystem timestamps to advance.
                 os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
                 after = sibling.stat()
-                if after.st_ctime_ns == before.st_ctime_ns:
-                    time.sleep(1.01)  # Allow coarse filesystem timestamps to advance.
-                    os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
-                    after = sibling.stat()
-                check((after.st_mtime_ns, after.st_size, after.st_ino) ==
-                      (before.st_mtime_ns, before.st_size, before.st_ino),
-                      "A-filters-3 sibling edit retains mtime, size and inode")
+            check((after.st_mtime_ns, after.st_size, after.st_ino) ==
+                  (before.st_mtime_ns, before.st_size, before.st_ino),
+                  "A-filters-3 sibling edit retains mtime, size and inode")
+            if os.name != "nt":
                 check(after.st_ctime_ns != before.st_ctime_ns, "A-filters-3 sibling edit changes ctime")
-                return build_filter(*args, **kwargs)
+            return build_filter(*args, **kwargs)
 
-            report.write_text("{}", encoding="utf-8-sig")
-            with patch.object(filters, "build", side_effect=build_after_restored_mtime_edit), \
-                    patch.object(filters, "_id", side_effect=["mtime_edit", "replacement_filter"]):
-                result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
-            check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision after mtime restoration")
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "build", side_effect=build_after_restored_mtime_edit), \
+                patch.object(filters, "_id", side_effect=["mtime_edit", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision after mtime restoration")
+        check(json.loads(sibling.read_text(encoding="utf-8"))["filterConfig"]["filters"] ==
+              [{"name": "mtime_edit"}] and json.loads(report.read_text(encoding="utf-8-sig")) ==
+              {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
+              "A-filters-3 avoids a persisted duplicate after mtime restoration")
+
+        late_report = {"marker": "edited during name regeneration",
+                       "filterConfig": {"filters": [{"name": "replacement_filter"}]}}
+        candidates = iter(["mtime_edit", "replacement_filter", "final_filter"])
+
+        def id_after_target_edit():
+            name = next(candidates)
+            if name == "replacement_filter":
+                report.write_text(json.dumps(late_report), encoding="utf-8-sig")
+            return name
+
+        report.write_text("{}", encoding="utf-8-sig")
+        with patch.object(filters, "_id", side_effect=id_after_target_edit):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "final_filter", "A-filters-3 regenerates a collision added during replacement")
+        late_report["filterConfig"]["filters"].append(dict(expected_filter, name="final_filter"))
+        check(json.loads(report.read_text(encoding="utf-8-sig")) == late_report,
+              "A-filters-3 preserves intervening target content and writes distinct names")
 
         created = definition / "pages/p3/page.json"
         created_text = '{"filterConfig":{"filters":[{"name":"created_name"}]}}'

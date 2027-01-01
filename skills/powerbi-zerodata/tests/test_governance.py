@@ -112,6 +112,24 @@ def check_translation_import_parse_count(check):
                 check(fr.read_bytes() == (measure + f"\t\t\t\t\tcaption: {expected}\n").encode("utf-8"),
                       f"A-gov-2 exact bytes for duplicate rows {duplicates!r} over {caption!r}")
 
+            measure = header + "\t\t\t\tmeasure M0"
+            caption = row(0, "Caption")
+            description = row(0, "Description", prop="description")
+            # Sequential insertion puts each new property immediately after the declaration.
+            for newline, ending in (("\n", "\n"), ("\n", ""), ("\r\n", "\r\n")):
+                declaration = measure.replace("\n", newline)
+                for rows, properties in (
+                    ([caption, description], ("description: Description", "caption: Caption")),
+                    ([description, caption], ("caption: Caption", "description: Description")),
+                ):
+                    fr.write_bytes((declaration + ending).encode("utf-8"))
+                    run(rows)
+                    expected = declaration + newline + "".join(
+                        f"\t\t\t\t\t{prop}{newline}" for prop in properties)
+                    check(fr.read_bytes() == expected.encode("utf-8"),
+                          f"A-gov-2 two inserted properties with {newline=!r}, {ending=!r}, "
+                          f"first property {rows[0]['property']}")
+
             de.write_text("model Model\n", encoding="utf-8", newline="")
             broken_fr = header + body + "\t\t\t\tannotation Broken = ```\n"
             fr.write_text(broken_fr, encoding="utf-8", newline="")
