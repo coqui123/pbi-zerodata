@@ -337,6 +337,19 @@ class QualifyFixtureProbeTests(unittest.TestCase):
             ParityTemplate.reset()
         self.assertEqual(counts, {"build": 1, "pull": 1})
 
+    def test_template_reset_verifies_before_deletion(self):
+        from mirror_helpers import ParityTemplate
+        ParityTemplate.reset()
+        template = ParityTemplate.ensure()
+        marker = os.path.join(template, "mutation-marker.txt")
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("mutated")
+        with self.assertRaises(AssertionError):
+            ParityTemplate.reset()
+        self.assertFalse(os.path.exists(template),
+                         "reset must delete the template even when verification fails")
+
+
 
 if __name__ == "__main__":
     unittest.main()

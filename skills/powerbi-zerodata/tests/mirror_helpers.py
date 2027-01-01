@@ -94,10 +94,15 @@ class ParityTemplate:
 
     @classmethod
     def reset(cls):
-        if cls._tmp is not None:
-            cls._tmp.cleanup()
-        cls._tmp = None
-        cls._hash = None
+        # Verify integrity at the deletion boundary itself, so every cleanup
+        # path checks the template; deletion still happens on failure.
+        try:
+            cls.verify()
+        finally:
+            if cls._tmp is not None:
+                cls._tmp.cleanup()
+            cls._tmp = None
+            cls._hash = None
 
     @classmethod
     def set_up_class(cls, owner):
