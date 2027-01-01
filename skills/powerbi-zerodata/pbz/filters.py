@@ -202,7 +202,7 @@ def _doc_signature(path):
         info = os.lstat(path)
     except OSError:
         return None
-    return info.st_mtime_ns, info.st_size, getattr(info, "st_ino", None)
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_dev, getattr(info, "st_ino", None)
 
 
 def _doc_paths(project):
@@ -330,9 +330,7 @@ def add(ws, project, field: str, page: str | None = None, visual: str | None = N
     flt = build(model, field, values_in, values_out, where, top, by, bottom)
     if "Measure" in flt["field"] and not visual:
         raise PbzError("BAD_REQUEST", "measure filters work at visual level only: name the visual")
-    text, bom = read_text_checked(path, root=ws.mirror)
-    doc = json.loads(text)
-    taken = _filter_names(doc)
+    taken = set()
     for sibling in _doc_paths(project):
         if sibling == path:
             continue
@@ -343,6 +341,9 @@ def add(ws, project, field: str, page: str | None = None, visual: str | None = N
             except (FileNotFoundError, ValueError):
                 continue
         taken |= _filter_names(cached)
+    text, bom = read_text_checked(path, root=ws.mirror)
+    doc = json.loads(text)
+    taken |= _filter_names(doc)
     while flt["name"] in taken:
         flt["name"] = _id()
     filters = doc.setdefault("filterConfig", {}).setdefault("filters", [])

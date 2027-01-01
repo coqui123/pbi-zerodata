@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -233,6 +234,50 @@ def check_filter_document_reads(check):
         check(json.loads(report.read_text(encoding="utf-8-sig")) ==
               {"filterConfig": {"filters": [dict(expected_filter, name="replacement_filter")]}},
               "A-filters-3 writes only the replacement name to avoid a duplicate")
+
+        read_text = filters.read_text_checked
+        late_report = {"marker": "edited during sibling reread",
+                       "filterConfig": {"filters": [{"name": "target_name"}]}}
+
+        def read_after_target_edit(path, *args, **kwargs):
+            result = read_text(path, *args, **kwargs)
+            if Path(path) == sibling and result[0] == sibling_edit:
+                report.write_text(json.dumps(late_report), encoding="utf-8-sig")
+            return result
+
+        report.write_text("{}", encoding="utf-8-sig")
+        sibling.write_text("{}", encoding="utf-8")
+        with patch.object(filters, "build", side_effect=build_after_sibling_edit), \
+                patch.object(filters, "read_text_checked", side_effect=read_after_target_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "target_name", "replacement_filter"]):
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        check(result["name"] == "replacement_filter", "A-filters-3 avoids a name added during sibling reread")
+        late_report["filterConfig"]["filters"].append(dict(expected_filter, name="replacement_filter"))
+        check(json.loads(report.read_text(encoding="utf-8-sig")) == late_report,
+              "A-filters-3 preserves target content added during sibling reread and appends the filter")
+
+        # This witness needs metadata change time, which supported Windows Python versions lack in st_ctime_ns.
+        if os.name != "nt":
+            def build_after_restored_mtime_edit(*args, **kwargs):
+                before = sibling.stat()
+                sibling.write_text(sibling_edit.replace("new_filter", "mtime_edit"), encoding="utf-8")
+                os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = sibling.stat()
+                if after.st_ctime_ns == before.st_ctime_ns:
+                    time.sleep(1.01)  # Allow coarse filesystem timestamps to advance.
+                    os.utime(sibling, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    after = sibling.stat()
+                check((after.st_mtime_ns, after.st_size, after.st_ino) ==
+                      (before.st_mtime_ns, before.st_size, before.st_ino),
+                      "A-filters-3 sibling edit retains mtime, size and inode")
+                check(after.st_ctime_ns != before.st_ctime_ns, "A-filters-3 sibling edit changes ctime")
+                return build_filter(*args, **kwargs)
+
+            report.write_text("{}", encoding="utf-8-sig")
+            with patch.object(filters, "build", side_effect=build_after_restored_mtime_edit), \
+                    patch.object(filters, "_id", side_effect=["mtime_edit", "replacement_filter"]):
+                result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+            check(result["name"] == "replacement_filter", "A-filters-3 regenerates a collision after mtime restoration")
 
         created = definition / "pages/p3/page.json"
         created_text = '{"filterConfig":{"filters":[{"name":"created_name"}]}}'
