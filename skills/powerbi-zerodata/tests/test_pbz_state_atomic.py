@@ -680,7 +680,7 @@ class StateAtomicTests(unittest.TestCase):
             for name in files:
                 path = os.path.join(cur, name)
                 if os.path.isfile(path) and not os.path.islink(path):
-                    out[path] = open(path, "rb").read()
+                    out[path] = Path(path).read_bytes()
         return out
 
     def test_junctioned_pbz_refuses_before_mutation(self):
@@ -728,10 +728,10 @@ class StateAtomicTests(unittest.TestCase):
         with self.assertRaises(PbzError) as caught:
             mirror.push(self.ws, self.project)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
-        self.assertEqual(open(os.path.join(outside, "memory.json"), "rb").read(), CANARY)
-        self.assertEqual(open(os.path.join(outside, "handoff.json"), "rb").read(), CANARY)
-        self.assertEqual(open(os.path.join(outside, "push-log.jsonl"), "rb").read(), CANARY)
-        self.assertEqual(open(os.path.join(outside, "audit", "waivers.json"), "rb").read(), CANARY)
+        self.assertEqual(Path(os.path.join(outside, "memory.json")).read_bytes(), CANARY)
+        self.assertEqual(Path(os.path.join(outside, "handoff.json")).read_bytes(), CANARY)
+        self.assertEqual(Path(os.path.join(outside, "push-log.jsonl")).read_bytes(), CANARY)
+        self.assertEqual(Path(os.path.join(outside, "audit", "waivers.json")).read_bytes(), CANARY)
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(outside).rglob("*.tmp")), [])
         self.assertEqual(self._project_map(), before)
@@ -754,7 +754,7 @@ class StateAtomicTests(unittest.TestCase):
                 memory.run(self.ws, self.project)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(spends["n"], 0)
-        self.assertEqual(open(secret, "rb").read(), CANARY)
+        self.assertEqual(Path(secret).read_bytes(), CANARY)
 
     def test_hardlinked_state_is_not_read(self):
         outside = self._outside()
@@ -788,7 +788,7 @@ class StateAtomicTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(reads["n"], 0)
         self.assertNotIn(b"CANARY", str(caught.exception).encode())
-        self.assertEqual(open(secret, "rb").read(), CANARY)
+        self.assertEqual(Path(secret).read_bytes(), CANARY)
 
     def test_substituted_handle_is_not_read(self):
         os.makedirs(self.ws.pbz_dir)
@@ -828,7 +828,7 @@ class StateAtomicTests(unittest.TestCase):
                 read_checked(path, root=self.ws.root)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual(reads["n"], 0)
-        self.assertEqual(open(other, "rb").read(), CANARY)
+        self.assertEqual(Path(other).read_bytes(), CANARY)
 
     def test_append_checked_refuses_same_inode_path_swap(self):
         import pbz.common as common_mod
@@ -898,8 +898,8 @@ class StateAtomicTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "UNSAFE_PATH")
                 self.assertEqual(writes["n"], 0)
                 self.assertGreaterEqual(closed["n"], 1)
-                self.assertEqual(open(path, "rb").read(), before)
-                self.assertEqual(open(canary, "rb").read(), external)
+                self.assertEqual(Path(path).read_bytes(), before)
+                self.assertEqual(Path(canary).read_bytes(), external)
         self.assertEqual(list(Path(outside).rglob("*.pbz-tmp")), [])
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
 
@@ -1023,7 +1023,7 @@ class StateAtomicTests(unittest.TestCase):
 
     def test_failed_waiver_replace_keeps_old_bytes(self):
         audit._save_json(self.ws, ("audit", "waivers.json"), {"keep": {"reason": "old"}})
-        before = open(os.path.join(self.ws.pbz_dir, "audit", "waivers.json"), "rb").read()
+        before = Path(os.path.join(self.ws.pbz_dir, "audit", "waivers.json")).read_bytes()
         real = os.replace
 
         def boom(src, dst):
@@ -1034,7 +1034,7 @@ class StateAtomicTests(unittest.TestCase):
         with patch("os.replace", boom):
             with self.assertRaises(OSError):
                 audit._save_json(self.ws, ("audit", "waivers.json"), {"keep": {"reason": "new"}})
-        self.assertEqual(open(os.path.join(self.ws.pbz_dir, "audit", "waivers.json"), "rb").read(), before)
+        self.assertEqual(Path(os.path.join(self.ws.pbz_dir, "audit", "waivers.json")).read_bytes(), before)
         self.assertEqual(list(Path(self.ws.pbz_dir).rglob("*.pbz-tmp")), [])
 
     def test_invalid_fail_on_writes_nothing(self):
@@ -1111,13 +1111,13 @@ class StateAtomicTests(unittest.TestCase):
             with self.subTest(state="baseline", case=case):
                 with open(base, "w", encoding="utf-8") as handle:
                     json.dump(sample, handle)
-                before_base = open(base, "rb").read()
+                before_base = Path(base).read_bytes()
                 with self.assertRaises(PbzError) as caught:
                     audit.run(self.ws, self.project, since="b1", save_baseline="should-not")
                 self.assertEqual(caught.exception.code, "REFUSED")
                 self.assertEqual(caught.exception.detail, "audit state is malformed")
                 self.assertNotIn("CANARY", str(caught.exception))
-                self.assertEqual(open(base, "rb").read(), before_base)
+                self.assertEqual(Path(base).read_bytes(), before_base)
                 self.assertFalse(os.path.exists(os.path.join(base_dir, "should-not.json")))
         with open(base, "w", encoding="utf-8") as handle:
             json.dump({"findings": []}, handle)
@@ -1136,25 +1136,25 @@ class StateAtomicTests(unittest.TestCase):
         os.makedirs(os.path.dirname(waiver), exist_ok=True)
         with open(waiver, "wb") as handle:
             handle.write(body)
-        waiver_before = open(waiver, "rb").read()
+        waiver_before = Path(waiver).read_bytes()
         with self.assertRaises(PbzError) as caught:
             audit.run(self.ws, self.project)
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, "audit state is malformed")
         self.assertNotIn(waiver, str(caught.exception))
-        self.assertEqual(open(waiver, "rb").read(), waiver_before)
+        self.assertEqual(Path(waiver).read_bytes(), waiver_before)
         os.remove(waiver)
         base_dir = os.path.join(self.ws.pbz_dir, "audit", "baselines")
         os.makedirs(base_dir, exist_ok=True)
         base = os.path.join(base_dir, "deep.json")
         with open(base, "wb") as handle:
             handle.write(body)
-        base_before = open(base, "rb").read()
+        base_before = Path(base).read_bytes()
         with self.assertRaises(PbzError) as caught:
             audit.run(self.ws, self.project, since="deep", save_baseline="should-not")
         self.assertEqual(caught.exception.code, "REFUSED")
         self.assertEqual(caught.exception.detail, "audit state is malformed")
-        self.assertEqual(open(base, "rb").read(), base_before)
+        self.assertEqual(Path(base).read_bytes(), base_before)
         self.assertFalse(os.path.exists(os.path.join(base_dir, "should-not.json")))
         self.assertEqual(self._project_map(), before)
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
@@ -1167,7 +1167,7 @@ class StateAtomicTests(unittest.TestCase):
         ws = Workspace(link)
         open(os.path.join(link, "Canary.pbip"), "w", encoding="utf-8").close()
         audit._save_json(ws, ("audit", "waivers.json"), {})
-        body = json.loads(open(os.path.join(real, ".pbz", "audit", "waivers.json"), encoding="utf-8").read())
+        body = json.loads(Path(os.path.join(real, ".pbz", "audit", "waivers.json")).read_bytes().decode("utf-8"))
         self.assertEqual(body, {})
 
     def test_late_push_log_failure_is_a_warning(self):
@@ -1190,10 +1190,12 @@ class StateAtomicTests(unittest.TestCase):
         pulled = mirror.pull(self.ws, self.project)
         self.assertEqual(pulled["result"], "PULLED")
         measure = os.path.join(self.ws.mirror, "Canary.SemanticModel", "definition", "tables", "T.tmdl")
-        text = open(measure, encoding="utf-8").read().replace("measure M = 1", "measure M = 2")
+        text = Path(measure).read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        text = text.replace("measure M = 1", "measure M = 2")
         with open(measure, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
-        before_real = open(os.path.join(model, "tables", "T.tmdl"), encoding="utf-8").read()
+        real_measure = Path(model, "tables", "T.tmdl")
+        before_real = real_measure.read_bytes()
 
         with patch("pbz.mirror.validate.run_stage", return_value=[]), \
                 patch("pbz.mirror.desktop.find_instance", return_value=None), \
@@ -1203,8 +1205,9 @@ class StateAtomicTests(unittest.TestCase):
         self.assertEqual(result.get("result"), "PUSHED")
         self.assertIn({"code": "POST_COMMIT_HISTORY", "message": "commit succeeded; follow-up work is incomplete"},
                       result.get("warnings") or [])
-        self.assertIn("measure M = 2", open(os.path.join(model, "tables", "T.tmdl"), encoding="utf-8").read())
-        self.assertNotEqual(before_real, open(os.path.join(model, "tables", "T.tmdl"), encoding="utf-8").read())
+        after_real = real_measure.read_bytes()
+        self.assertIn(b"measure M = 2", after_real)
+        self.assertNotEqual(before_real, after_real)
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
 
     def test_audit_swallows_unsafe_memory_but_direct_load_refuses(self):
@@ -1285,7 +1288,7 @@ class StateAtomicTests(unittest.TestCase):
         desktop = {"n": 0}
         budget = {"n": 0}
         engine = {"n": 0}
-        before = open(secret, "rb").read()
+        before = Path(secret).read_bytes()
         before_map = sorted(p.relative_to(outside).as_posix() for p in Path(outside).rglob("*") if p.is_file())
 
         def require_port(*_a, **_k):
@@ -1307,7 +1310,7 @@ class StateAtomicTests(unittest.TestCase):
                 memory.run(self.ws, self.project)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
         self.assertEqual((desktop["n"], budget["n"], engine["n"]), (0, 0, 0))
-        self.assertEqual(open(secret, "rb").read(), before)
+        self.assertEqual(Path(secret).read_bytes(), before)
         after_map = sorted(p.relative_to(outside).as_posix() for p in Path(outside).rglob("*") if p.is_file())
         self.assertEqual(after_map, before_map)
         self.assertEqual(list(Path(self.ws.root).rglob("*.pbz-tmp")), [])
