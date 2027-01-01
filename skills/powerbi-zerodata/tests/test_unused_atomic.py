@@ -2049,5 +2049,32 @@ class T310T079WitnessTests(unittest.TestCase):
         self.assertGreaterEqual(skips, 7)
 
 
+
+class T074WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_unused_atomic.py": {
+                "test_existing_restore_history_survives_failure_and_dry_run": (
+                    'unused.remove',
+                    'unused.restore',
+                    'dry_run=True',
+                    '_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
+
 if __name__ == "__main__":
     unittest.main()
