@@ -101,6 +101,17 @@ def check_translation_import_parse_count(check):
             check(parse_missing.call_count == 4,
                   f"A-gov-2 two cultures and two missing ancestors: {parse_missing.call_count} parses (want 4)")
 
+            for caption, duplicates, expected in (
+                ("", ("v ", "v"), "v "),
+                ("\t\t\t\t\tcaption: v  \n", ("w", "v"), "v"),
+                ("\t\t\t\t\tcaption\n", ("v ", "v"), "v "),
+            ):
+                measure = header + "\t\t\t\tmeasure M0\n"
+                fr.write_bytes((measure + caption).encode("utf-8"))
+                run([row(0, value) for value in duplicates])
+                check(fr.read_bytes() == (measure + f"\t\t\t\t\tcaption: {expected}\n").encode("utf-8"),
+                      f"A-gov-2 exact bytes for duplicate rows {duplicates!r} over {caption!r}")
+
             de.write_text("model Model\n", encoding="utf-8")
             broken_fr = header + body + "\t\t\t\tannotation Broken = ```\n"
             fr.write_text(broken_fr, encoding="utf-8")
