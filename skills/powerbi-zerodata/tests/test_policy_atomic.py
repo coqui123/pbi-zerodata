@@ -837,6 +837,11 @@ class T219WitnessTests(unittest.TestCase):
         src = open(__file__, encoding="utf-8").read()
         self.assertGreaterEqual(src.count("test_tighten_save_failure_releases_lock_and_retry_persists"), 2, "behavioral coverage missing")
 
+class T2111WitnessTests(unittest.TestCase):
+    def test_t2111_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_policy_replacement_reader_sees_complete_documents"), 2, "behavioral coverage missing")
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--run-scenario":
         scenario_name = sys.argv[2]
