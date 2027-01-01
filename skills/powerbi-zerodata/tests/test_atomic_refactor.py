@@ -294,6 +294,59 @@ class AtomicRefactorTests(unittest.TestCase):
         leftovers = list(Path(ws.mirror).rglob("*.pbz-tmp"))
         self.assertEqual(leftovers, [])
 
+    # PKG-T4-01 GREEN T17-5
+    def test_table_rename_mid_commit_restores_original_path(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        tables = Path(project.mirror_model, "definition", "tables")
+        original, destination = tables / "Sales.tmdl", tables / "Revenue.tmdl"
+        real = common.write_text
+        fired = []
+
+        def fail_visual(path, *args, **kwargs):
+            if Path(path).name == "visual.json":
+                self.assertFalse(original.exists())
+                self.assertIn("table Revenue", destination.read_text(encoding="utf-8"))
+                fired.append(path)
+                raise OSError("visual write")
+            return real(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_visual):
+            with self.assertRaises(PbzError) as caught:
+                rename.rename(ws, project, "table", "Sales", "Revenue")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertTrue(original.exists())
+        self.assertFalse(destination.exists())
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_move_late_failure_restores_culture_and_perspective(self):
+        ws, project = self._project(culture=True, perspective=True)
+        before = _bytes(ws.mirror)
+        definition = Path(project.mirror_model, "definition")
+        culture = definition / "cultures" / "en-US.tmdl"
+        perspective = definition / "perspectives" / "P.tmdl"
+        real = common.write_text
+        fired = []
+
+        def fail_visual(path, *args, **kwargs):
+            if Path(path).name == "visual.json":
+                doc = tmdl.parse(culture.name, culture.read_text(encoding="utf-8"))
+                self.assertEqual([n.parent.name for n in doc.nodes
+                                  if n.kind == "measure" and n.name == "Amount"],
+                                 ["Metrics", "Metrics"])
+                self.assertIn("perspectiveTable Metrics", perspective.read_text(encoding="utf-8"))
+                fired.append(path)
+                raise OSError("visual write")
+            return real(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_visual):
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(ws, project, "Amount", "Metrics")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(_bytes(ws.mirror), before)
+
 
 class MoveBindingTests(unittest.TestCase):
     def _project(self, tables, visual_entity, visual_measure):
@@ -747,6 +800,42 @@ class MoveBindingT317WitnessTests(unittest.TestCase):
         self.assertEqual(result.errors + result.failures + result.skipped, [])
         self.assertEqual(loads, 2)
 
+
+
+# PKG-T4-01 RED WITNESS T17-5
+class T175WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_atomic_refactor.py", "test_table_rename_mid_commit_restores_original_path",
+             ('rename.rename(', 'assertRaises(', 'exists(', 'assertFalse(')),
+            ("test_atomic_refactor.py", "test_move_late_failure_restores_culture_and_perspective",
+             ('move.move_measure(', 'assertRaises(', 'culture', 'perspective')),
+            ("test_writers_atomic.py", "test_format_apply_replace_failure_rolls_back",
+             ('daxfmt.run(', 'os.replace', 'assertRaises(')),
+            ("test_writers_atomic.py", "test_refresh_policy_replace_failure_rolls_back",
+             ('refreshpolicy.set_policy(', 'os.replace', 'assertRaises(')),
+            ("test_writers_atomic.py", "test_refresh_policy_rollback_removes_new_expressions",
+             ('refreshpolicy.set_policy(', 'assertRaises(', 'expressions', 'assertFalse(')),
+            ("test_scaffold_atomic.py", "test_scaffold_replace_failure_rolls_back",
+             ('scaffold.date_table(', 'os.replace', 'assertRaises(')),
+            ("test_scaffold_atomic.py", "test_scaffold_late_failure_preserves_existing_relationships",
+             ('scaffold.date_table(', 'assertRaises(', 'relationships.tmdl', 'assertEqual(')),
+        )
+        missing = []
+        for filename, method, markers in scenarios:
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
 
 
 if __name__ == "__main__":

@@ -134,6 +134,81 @@ class SynthtestAtomicTests(unittest.TestCase):
         self.assertEqual(saved["name"], "keep")
         self.assertEqual(saved["queries"][0]["id"], "q")
 
+    # PKG-T4-01 GREEN T24-8
+    def _seed_saved_synthtests(self):
+        built = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._mark(built)
+        with patch.object(synthtest, "QUERY", self._query):
+            for name in ("selected", "neighbor"):
+                synthtest.save(self.ws, self.project, name, SPEC)
+        return synthtest._path(self.ws, "selected")
+
+    def test_remove_only_selected_saved_synthtest(self):
+        target = self._seed_saved_synthtests()
+        directory = os.path.dirname(target)
+        before = file_map(directory)
+        self.assertIn(os.path.basename(synthtest._path(self.ws, "neighbor")), before)
+        del before[os.path.basename(target)]
+
+        with patch.object(synthtest, "QUERY", side_effect=AssertionError("remove queried")):
+            out = synthtest.remove(self.ws, "selected")
+
+        self.assertEqual(out["action"], "remove")
+        self.assertEqual(out["name"], "selected")
+        self.assertEqual(out["result"], "REMOVED")
+        self.assertEqual(file_map(directory), before)
+
+    def test_remove_delete_failure_preserves_both_saved_synthtests_and_retries(self):
+        target = self._seed_saved_synthtests()
+        directory = os.path.dirname(target)
+        before = file_map(directory)
+        self.assertIn(os.path.basename(synthtest._path(self.ws, "neighbor")), before)
+        real_remove = os.remove
+
+        def fail_target_remove(path, *args, **kwargs):
+            if path == target:
+                raise OSError("injected target deletion failure")
+            return real_remove(path, *args, **kwargs)
+
+        with patch.object(synthtest, "QUERY", side_effect=AssertionError("remove queried")):
+            with patch.object(os, "remove", side_effect=fail_target_remove) as remove:
+                with self.assertRaises(common.PbzError) as caught:
+                    synthtest.remove(self.ws, "selected")
+            remove.assert_any_call(target)
+            self.assertEqual(caught.exception.code, "FAILED")
+            self.assertEqual(file_map(directory), before)
+            self.assertFalse(any(name.endswith(".pbz-tmp")
+                                 for _, _, names in os.walk(self.ws.root) for name in names))
+
+            retry = synthtest.remove(self.ws, "selected")
+
+        self.assertEqual(retry["result"], "REMOVED")
+        del before[os.path.basename(target)]
+        self.assertEqual(file_map(directory), before)
+
+    # PKG-T4-01 GREEN T24-9
+    def test_save_commits_expected_query_and_result_once(self):
+        built = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._mark(built)
+        with patch.object(synthtest, "QUERY", self._query), patch.object(
+            synthtest, "commit_bytes", wraps=synthtest.commit_bytes
+        ) as commit:
+            synthtest.save(self.ws, self.project, "baseline", SPEC)
+
+        commit.assert_called_once()
+        self.assertEqual(self.calls["query"], 1)
+        with open(synthtest._path(self.ws, "baseline"), encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["name"], "baseline")
+        self.assertEqual(saved["queries"], [{
+            "id": SPEC["queries"][0]["id"],
+            "dax": SPEC["queries"][0]["dax"],
+            "columns": ["v"],
+            "rows": [[1]],
+        }])
+        self.assertFalse(any(name.endswith(".pbz-tmp")
+                             for _, _, names in os.walk(self.tmp.name) for name in names))
+
     def test_unreadable_is_refused_and_run_short_circuits(self):
         path = synthtest._path(self.ws, "gone")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -192,6 +267,59 @@ class SynthEnvRestoreWitnessTests(unittest.TestCase):
             os.environ.pop("PBZ_SYNTH_ROOT", None)
             self._exercise()
             self.assertNotIn("PBZ_SYNTH_ROOT", os.environ)
+
+
+# PKG-T4-01 RED WITNESS T24-8
+class T248WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        # remove commits a delete through synthtest.commit_bytes, which calls os.remove.
+        scenarios = (
+            ("test_remove_only_selected_saved_synthtest",
+             ('synthtest.remove(', 'REMOVED', 'file_map(', 'assertEqual(')),
+            ("test_remove_delete_failure_preserves_both_saved_synthtests_and_retries",
+             ('synthtest.remove(', 'os.remove', 'assertRaises(', 'file_map(', 'REMOVED', '.pbz-tmp')),
+        )
+        missing = []
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for method, markers in scenarios:
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
+
+# PKG-T4-01 RED WITNESS T24-9
+class T249WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        scenarios = (
+            ("test_save_commits_expected_query_and_result_once",
+             ("synthtest.save(", "SPEC", "_query", "synthtest.commit_bytes",
+              "assert_called_once", "json.load(", "dax", "rows", ".pbz-tmp")),
+        )
+        missing = []
+        with open(__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        for method, markers in scenarios:
+            body = next((ast.get_source_segment(source, node)
+                         for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef) and node.name == method), None)
+            if body is None:
+                missing.append(f"{method} is missing")
+            else:
+                missing.extend(
+                    f"{method} lacks {marker}" for marker in markers if marker not in body
+                )
+        self.assertFalse(missing, "\n".join(missing))
 
 
 if __name__ == "__main__":

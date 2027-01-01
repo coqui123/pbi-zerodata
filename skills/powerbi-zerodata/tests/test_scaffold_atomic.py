@@ -180,6 +180,58 @@ class ScaffoldAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    # PKG-T4-01 GREEN T17-5
+    def test_scaffold_replace_failure_rolls_back(self):
+        ws, project = self._project(tables=("Sales",))
+        before = _bytes(ws.mirror)
+        calendar = Path(project.mirror_model, "definition", "tables", "Calendar.tmdl")
+        real_replace = os.replace
+        fired = []
+
+        def fail_model(src, dst):
+            if str(src).endswith(".pbz-tmp") and Path(dst).name == "model.tmdl" and not fired:
+                self.assertIn("table Calendar", calendar.read_text(encoding="utf-8"))
+                fired.append(dst)
+                raise OSError("model replace")
+            return real_replace(src, dst)
+
+        with patch.object(os, "replace", fail_model):
+            with self.assertRaises(PbzError) as caught:
+                scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertFalse(calendar.exists())
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_scaffold_late_failure_preserves_existing_relationships(self):
+        ws, project = self._project()
+        definition = Path(project.mirror_model, "definition")
+        relationships = definition / "relationships.tmdl"
+        _write(relationships, "relationship Sentinel\n\tfromColumn: Sales.Ship\n\ttoColumn: Orders.When\n")
+        sentinel = relationships.read_bytes()
+        before = _bytes(ws.mirror)
+        real = common.write_text
+        fired = []
+
+        def fail_relationships(path, content, *args, **kwargs):
+            if Path(path) == relationships:
+                self.assertIn("relationship Sentinel", content)
+                self.assertIn("fromColumn: Sales.When", content)
+                self.assertIn("toColumn: Calendar.Date", content)
+                self.assertIn("ref table Calendar", (definition / "model.tmdl").read_text(encoding="utf-8"))
+                self.assertTrue((definition / "tables" / "Calendar.tmdl").is_file())
+                fired.append(path)
+                raise OSError("relationships write")
+            return real(path, content, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_relationships):
+            with self.assertRaises(PbzError) as caught:
+                scaffold.date_table(ws, project, "Calendar", 2020, 2020, ["'Sales'[When]"])
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(relationships.read_bytes(), sentinel)
+        self.assertEqual(_bytes(ws.mirror), before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -276,6 +276,60 @@ class ConsolidateAtomicTests(unittest.TestCase):
         self.assertEqual(_bytes(ws.mirror), before)
         self.assertFalse(os.path.exists(out["verify"]["spec"]))
 
+    # PKG-T4-01 GREEN T19-5
+    def test_merge_rewrites_visual_measure_and_query_ref(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        visual = Path(project.mirror_report, "definition", "pages", "p1", "visuals", "v_ok", "visual.json")
+        sales = Path(project.mirror_model, "definition", "tables", "Sales.tmdl")
+        expected = json.loads(visual.read_bytes())
+        projection = expected["visual"]["query"]["queryState"]["Y"]["projections"][0]
+        self.assertEqual(projection["queryRef"], "Sales.Copy")
+        projection["queryRef"] = "Sales.Keep"
+        projection["field"]["Measure"]["Property"] = "Keep"
+        consolidate.merge(ws, project, "Copy", "Keep", keep_alias=False)
+        self.assertEqual(json.loads(visual.read_bytes()), expected)
+        model = consolidate.tmdl.parse(sales.name, sales.read_text(encoding="utf-8"))
+        self.assertEqual([n.name for n in model.nodes if n.kind == "measure"], ["Keep"])
+        after = _bytes(ws.mirror)
+        for path in (visual, sales):
+            key = os.path.relpath(path, ws.mirror)
+            del before[key], after[key]
+        self.assertEqual(after, before)
+
+    def test_calc_group_commits_model_and_verification_spec(self):
+        ws, project = self._project(family=True)
+        before = _bytes(ws.mirror)
+        definition = Path(project.mirror_model, "definition")
+        result = consolidate.calc_group(ws, project, measures=["[A YTD]", "[B YTD]", "[C YTD]"],
+                                        name="Time Variants")
+        self.assertEqual(result["result"], "CREATED")
+        table = definition / "tables" / "Time Variants.tmdl"
+        group = consolidate.tmdl.parse(table.name, table.read_text(encoding="utf-8"))
+        self.assertEqual([n.name for n in group.nodes if n.kind == "table"], ["Time Variants"])
+        self.assertEqual([n.name for n in group.nodes if n.kind == "calculationItem"], ["YTD"])
+        self.assertIn("CALCULATE(SELECTEDMEASURE(), 1)", group.text)
+        model_path, database = definition / "model.tmdl", definition / "database.tmdl"
+        self.assertIn("ref table 'Time Variants'", model_path.read_text(encoding="utf-8").splitlines())
+        model = consolidate.tmdl.load_model(str(definition))
+        self.assertTrue(model.model_node.flag("discourageImplicitMeasures"))
+        self.assertEqual(re.search(r"(?m)^\s*compatibilityLevel:\s*(\d+)$",
+                                   database.read_text(encoding="utf-8"))[1], "1500")
+        spec = Path(result["verify"]["spec"])
+        self.assertTrue(result["verify"]["written"])
+        checks = json.loads(spec.read_bytes())["checks"]
+        self.assertCountEqual([(c["kind"], c["left"], c["right"]) for c in checks],
+                              [("equal", f"CALCULATE([{base}], 1)", f"[{base} YTD]") for base in "ABC"])
+        for base in "ABC":
+            self.assertEqual(model.measure(f"{base} YTD").expression.strip(),
+                             f'CALCULATE([{base}], \'Time Variants\'[{result["column"]}] = "YTD")')
+        after = _bytes(ws.mirror)
+        for path in (table, model_path, database, definition / "tables" / "Sales.tmdl", spec):
+            key = os.path.relpath(path, ws.mirror)
+            before.pop(key, None)
+            del after[key]
+        self.assertEqual(after, before)
+
 
 if __name__ == "__main__":
     unittest.main()
