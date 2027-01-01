@@ -7,10 +7,12 @@ Run: python tests/test_similar_scope.py
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -396,16 +398,18 @@ class SimilarScopeTests(unittest.TestCase):
         with self.subTest(method="measures"):
             self.assertLessEqual(measures_calls.call_count, result["measures"])
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        cls.addClassCleanup(tmp.cleanup)
         root = tmp.name
-        self.ws = common.Workspace(root)
-        self.ws.private = os.path.join(root, "private")
-        os.makedirs(self.ws.private)
+        cls._fixture_root = Path(root)
+        cls.ws = common.Workspace(root)
+        cls.ws.private = os.path.join(root, "private")
+        os.makedirs(cls.ws.private)
         _write(os.path.join(root, "Mini.pbip"), "{}")
-        self.project = common.Project(self.ws, "Mini")
-        mdef = os.path.join(self.project.mirror_model, "definition")
+        cls.project = common.Project(cls.ws, "Mini")
+        mdef = os.path.join(cls.project.mirror_model, "definition")
         _write(os.path.join(mdef, "tables", "Sales.tmdl"), SALES)
         _write(os.path.join(mdef, "tables", "Other.tmdl"), OTHER)
         _write(os.path.join(mdef, "tables", "Dates.tmdl"), DATES)
@@ -413,9 +417,25 @@ class SimilarScopeTests(unittest.TestCase):
         _write(os.path.join(mdef, "tables", "ShadowOnly.tmdl"), SHADOWONLY)
         _write(os.path.join(mdef, "model.tmdl"), MODEL)
         _write(os.path.join(mdef, "database.tmdl"), DATABASE)
-        os.makedirs(self.project.model_dir, exist_ok=True)
-        self.model = tmdl.load_model(mdef)
-        self.resolver = deps.Resolver(self.model)
+        os.makedirs(cls.project.model_dir, exist_ok=True)
+        cls.model = tmdl.load_model(mdef)
+        cls.resolver = deps.Resolver(cls.model)
+        cls._fixture_hashes = cls._fixture_tree_hashes()
+
+    @classmethod
+    def _fixture_tree_hashes(cls):
+        return {
+            path.relative_to(cls._fixture_root): (
+                hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
+            )
+            for path in cls._fixture_root.rglob("*")
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        unittest.TestCase().assertEqual(cls._fixture_tree_hashes(), cls._fixture_hashes)
+
+    def setUp(self):
         self.assertEqual(set(self.model.tables), {"Sales", "Other", "Dates", "Wide", "ShadowOnly"})
         for table in ("Sales", "Other"):
             self.assertIsNotNone(self.model.column(table, "Price"))
@@ -505,10 +525,14 @@ class SimilarScopeTests(unittest.TestCase):
     def _key(self, name):
         return self._canon(name).words("hash")
 
+    def _canon_pair(self, first, second):
+        return self._canon(first), self._canon(second)
+
     def _assert_uncertain_pair(self, dup, into):
-        self.assertEqual(self._key(dup), self._key(into))
-        self.assertTrue(self._canon(into).uncertain, into)
-        self.assertTrue(self._canon(dup).uncertain, dup)
+        dup_canon, into_canon = self._canon_pair(dup, into)
+        self.assertEqual(dup_canon.words("hash"), into_canon.words("hash"))
+        self.assertTrue(into_canon.uncertain, into)
+        self.assertTrue(dup_canon.uncertain, dup)
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
@@ -518,16 +542,18 @@ class SimilarScopeTests(unittest.TestCase):
         # dup side is legitimately certain (qualified reference), so the
         # actual dup-side assertion is certainty, recorded here rather than
         # weakening _assert_uncertain_pair.
-        self.assertEqual(self._key(dup), self._key(into))
-        self.assertTrue(self._canon(into).uncertain, into)
-        self.assertFalse(self._canon(dup).uncertain, dup)
+        dup_canon, into_canon = self._canon_pair(dup, into)
+        self.assertEqual(dup_canon.words("hash"), into_canon.words("hash"))
+        self.assertTrue(into_canon.uncertain, into)
+        self.assertFalse(dup_canon.uncertain, dup)
         with self.assertRaises(PbzError) as caught:
             consolidate.merge(self.ws, self.project, dup, into, dry_run=True)
         self.assertEqual(caught.exception.code, "NOT_EQUIVALENT")
 
     def _assert_certain_pair(self, name, dup):
-        self.assertFalse(self._canon(name).uncertain, name)
-        self.assertFalse(self._canon(dup).uncertain, dup)
+        name_canon, dup_canon = self._canon_pair(name, dup)
+        self.assertFalse(name_canon.uncertain, name)
+        self.assertFalse(dup_canon.uncertain, dup)
         result = consolidate.merge(self.ws, self.project, dup, name, dry_run=True)
         self.assertEqual(result["equivalence"], "identical")
         self.assertEqual(result["result"], "DRY_RUN")
@@ -910,6 +936,22 @@ class SimilarScopeTests(unittest.TestCase):
                             for group in groups))
         for group in groups:
             self.assertFalse({"[IterA]", "[IterB]"} <= set(group["measures"]))
+
+
+class T310T068WitnessTests(unittest.TestCase):
+    def test_similar_scope_shares_setup_and_canonical_bindings(self):
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "SimilarScopeTests")
+        methods = {node.name for node in suite.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("setUpClass", methods)
+        self.assertTrue(any(
+            isinstance(node, ast.FunctionDef) and node.name == "_canon_pair"
+            for node in ast.walk(tree)
+        ), "Missing _canon_pair helper for shared canonical bindings")
 
 
 if __name__ == "__main__":

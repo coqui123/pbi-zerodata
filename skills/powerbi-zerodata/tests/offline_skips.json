@@ -198,10 +198,6 @@
     "reason": "POSIX native cleanup faults"
    },
    {
-    "test": "__main__.SnapshotPairPublicationTests.test_case_30_unconfirmed_timeout_retains_prepared_journal",
-    "reason": "POSIX child cleanup"
-   },
-   {
     "test": "__main__.SnapshotPairPublicationTests.test_case_30_unmoved_supersede_runtime_error_leaves_flag",
     "reason": "POSIX native communicate fault"
    },

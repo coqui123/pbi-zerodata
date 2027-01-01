@@ -36,6 +36,15 @@ def _checks_then_statuses(checks_stdout: str, statuses_stdout: str = "[]"):
 
 
 class DoctorCiTests(unittest.TestCase):
+    _repo_seed: dict[tuple[str, bytes], Path] = {}
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls._repo_seed_root = Path(tmp.name)
+        cls._repo_seed = {}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -2448,15 +2457,20 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         )
 
     def _repo_with_file(self, name: str, filename: str, text: bytes) -> Path:
-        repo = self.test_root / name
-        repo.mkdir()
-        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
-        for key, value in (("user.email", "t@example.com"), ("user.name", "t")):
-            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True, capture_output=True)
-        (repo / filename).write_bytes(text)
-        subprocess.run(["git", "-C", str(repo), "add", "--", filename], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
-        return repo
+        key = (filename, text)
+        if key not in self._repo_seed:
+            repo = self._repo_seed_root / str(len(self._repo_seed))
+            repo.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            for config_key, value in (("user.email", "t@example.com"), ("user.name", "t")):
+                subprocess.run(["git", "-C", str(repo), "config", config_key, value], check=True, capture_output=True)
+            (repo / filename).write_bytes(text)
+            subprocess.run(["git", "-C", str(repo), "add", "--", filename], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            self._repo_seed[key] = repo
+        dest = self.test_root / name
+        shutil.copytree(self._repo_seed[key], dest)
+        return dest
 
     def test_assume_unchanged_edit_is_dirty(self):
         """An assume-unchanged edit is dirty and the index bytes stay put."""
@@ -4158,16 +4172,22 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
         self.assertEqual(posix_sk["reason"], "LANE_MISMATCH")
 
     def _public_repo(self) -> tuple[Path, str]:
-        repo = self.test_root / "public-repo"
-        repo.mkdir()
-        self._git(repo, "init", "-b", "main")
-        self._git(repo, "config", "user.email", "t@example.com")
-        self._git(repo, "config", "user.name", "t")
-        (repo / "README.md").write_text("fixture\n", encoding="utf-8")
-        self._git(repo, "add", "README.md")
-        self._git(repo, "commit", "-m", "A")
-        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        return repo, sha
+        key = ("README.md", b"fixture\n")
+        if key not in self._repo_seed:
+            repo = self._repo_seed_root / str(len(self._repo_seed))
+            repo.mkdir()
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.email", "t@example.com")
+            self._git(repo, "config", "user.name", "t")
+            (repo / key[0]).write_bytes(key[1])
+            self._git(repo, "add", "README.md")
+            self._git(repo, "commit", "-m", "A")
+            sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            self._repo_seed[key] = repo
+            type(self)._public_repo_sha = sha
+        dest = self.test_root / "public-repo"
+        shutil.copytree(self._repo_seed[key], dest)
+        return dest, self._public_repo_sha
 
     def _windows_serial_body(self, sha: str, skip_map: dict) -> dict:
         suites = json.loads((SKILL / "tests" / "offline_suites.json").read_text(encoding="utf-8"))
@@ -4983,6 +5003,45 @@ class BoundedStderrTests(unittest.TestCase):
         short = ShortReadStream(payload)
         self.assertEqual(doctor._read_bounded_stderr(short), payload[:65536])
         self.assertEqual(short.tell(), len(payload))
+
+
+class T310T018WitnessTests(unittest.TestCase):
+    def test_repo_fixtures_copy_cached_seeds(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "DoctorCiTests")
+        cache_names = {
+            target.id
+            for statement in suite.body
+            for target in (
+                statement.targets if isinstance(statement, ast.Assign)
+                else [statement.target] if isinstance(statement, ast.AnnAssign)
+                else []
+            )
+            if isinstance(target, ast.Name)
+            and ("repo_seed" in target.id or (
+                "seed" in target.id and (
+                    isinstance(statement.value, ast.Dict)
+                    or isinstance(statement.value, ast.Call)
+                    and isinstance(statement.value.func, ast.Name)
+                    and statement.value.func.id == "dict"
+                )
+            ))
+        }
+        self.assertTrue(cache_names, "DoctorCiTests needs a class-level repo seed cache")
+
+        methods = {node.name: node for node in suite.body if isinstance(node, ast.FunctionDef)}
+        for name in ("_repo_with_file", "_public_repo"):
+            with self.subTest(method=name):
+                self.assertIn(name, methods)
+                self.assertTrue(any(
+                    isinstance(node, ast.Call)
+                    and ast.unparse(node.func) == "shutil.copytree"
+                    and "seed" in ast.unparse(node)
+                    for node in ast.walk(methods[name])
+                ), f"{name} must copy a repo seed with shutil.copytree")
 
 
 if __name__ == "__main__":
