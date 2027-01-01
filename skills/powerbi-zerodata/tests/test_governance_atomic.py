@@ -2684,6 +2684,28 @@ class TokenHmacReuseTests(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in failure.call_args_list if call.args[1] == "fail"],
                                  ["fail", "fail"])
             self.assertIsNotNone(token_map.get(late))
+            # Retry succeeds: failed record indexes at its position, scan resumes to late.
+            self.assertEqual(token_map.find_by_hmac(key, failing_label, real_hmac(key, "late")), late)
+            # Label recheck clears failed state without indexing the record.
+            recheck_label = "Synthetic[Recheck]"
+            token_map.lit(recheck_label, "fail", "string", "test", "'fail'")
+            after = token_map.lit(recheck_label, "after", "string", "test", "'after'")
+            with patch.object(dpapi, "hmac_hex", side_effect=hmac_for_test):
+                with self.assertRaisesRegex(ValueError, "synthetic HMAC failure"):
+                    token_map.find_by_hmac(key, recheck_label, "missing")
+            for rec in token_map.data["tokens"].values():
+                if rec.get("label") == recheck_label and rec.get("value") == "fail":
+                    rec["label"] = "Synthetic[Other]"
+            self.assertEqual(token_map.find_by_hmac(key, recheck_label, real_hmac(key, "after")), after)
+            # Malformed record raises every call.
+            token_map.data["tokens"]["bad"] = "not-a-dict"
+            token_map._hmac_indexes.clear()
+            for _ in range(2):
+                with self.assertRaises(AttributeError):
+                    token_map.find_by_hmac(key, failing_label, "missing")
+            del token_map.data["tokens"]["bad"]
+            token_map._hmac_indexes.clear()
+            self.assertEqual(token_map.find_by_hmac(key, failing_label, real_hmac(key, "late")), late)
             with patch.object(dpapi, "protect", side_effect=lambda raw: raw) as protect:
                 token_map.save()
             self.assertEqual(set(json.loads(protect.call_args.args[0])), {"version", "next", "tokens", "keys"})

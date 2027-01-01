@@ -9519,6 +9519,12 @@ class ChecksInitializationPins(unittest.TestCase):
         self.assertNotIn("J.", prescan)
         self.assertRegex(prescan, r"catch \(Exception\)\s*\{\s*//[^\n]*\n\s*return true;")
         self.assertEqual(source.count("GroupFactory(index, by, cols, reveal, allow, vault)"), 1)
+        run_one = source.split("static JsonObject RunOne(", 1)[1].split("case \"additive\"", 1)[0]
+        self.assertIn('string? kind = J.Str(chk, "kind");', run_one)
+        self.assertIn('if (kind == null || !Kinds.Contains(kind))', run_one)
+        self.assertIn('switch (kind)', run_one)
+        self.assertEqual(run_one.count('case "equal":'), 1)
+        self.assertIn('Equal(chk, where, res, conn, vault, reveal, allow, index, ctx);', run_one)
         equal = source.split("static void Equal(", 1)[1].split("\n    }", 1)[0]
         self.assertIn('var by = J.StrList(chk, "by") ?? new List<string>();', equal)
         self.assertRegex(equal, r"(?s)if \(by.Count == 0\).*?return;.*?if \(!ctx.Strict\)\s*\{[^}]*GroupFactory\(")
