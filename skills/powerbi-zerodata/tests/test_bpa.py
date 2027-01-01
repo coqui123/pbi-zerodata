@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -1243,10 +1244,95 @@ def test_secret_scan_names_each_project_and_options():
     assert not failures, "\n".join(failures)
 
 
+class BpaCoverageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        root = os.path.join(tmp, "ws")
+        build(root)
+        self.ws = common.Workspace(root)
+        self.ws.private = os.path.join(tmp, "private")
+        self.project = self.ws.project("Bpa")
+
+    # PKG-T4-03 T16-6
+    def test_dax_call_rules_ignore_literals_and_non_calls(self):
+        treatas = "USE_THE_TREATAS_FUNCTION_INSTEAD_OF_INTERSECT"
+        logging = "EVALUATEANDLOG_SHOULD_NOT_BE_USED_IN_PRODUCTION_MODELS"
+        variants = (
+            ("Actual Intersect", "CALCULATE([Total Amount], INTERSECT(VALUES(Sales[CustomerKey]), VALUES(Customer[CustomerKey])))"),
+            ("Use Treatas", "CALCULATE([Total Amount], TREATAS(VALUES(Customer[CustomerKey]), Sales[CustomerKey]))"),
+            ("Plain Amount", "[Total Amount]"),
+            ("Literal Intersect", '"INTERSECT(VALUES(Sales[CustomerKey]), VALUES(Customer[CustomerKey]))"'),
+            ("Literal Log", '"EVALUATEANDLOG([Total Amount])"'),
+        )
+        sales = os.path.join(self.project.model_dir, "definition", "tables", "Sales.tmdl")
+        added = "".join(meas(f"'{name}'", expr) for name, expr in variants)
+        write(sales, SALES.replace("\tpartition Sales", added + "\tpartition Sales", 1))
+        mirror.pull(self.ws, self.project)
+        out = bpa.run(self.ws, self.project, scope="model")
+        self.assertTrue(has(out, treatas, "[Actual Intersect]"))
+        self.assertTrue(has(out, logging, "[Log Amount]"))
+        for name in ("Use Treatas", "Literal Intersect"):
+            self.assertFalse(has(out, treatas, f"[{name}]"), name)
+        for name in ("Plain Amount", "Literal Log"):
+            self.assertFalse(has(out, logging, f"[{name}]"), name)
+
+    # PKG-T4-03 T16-6
+    def test_report_level_measure_rule_ignores_model_measure_bindings(self):
+        rule = "AVOID_REPORT_LEVEL_MEASURES"
+        os.remove(os.path.join(self.project.report_dir, "definition", "reportExtensions.json"))
+        os.unlink(os.path.join(self.project.report_dir, "definition", "pages", "p_over",
+                               "visuals", "v_rmeasure", "visual.json"))
+        mirror.pull(self.ws, self.project)
+        report = bpa.run(self.ws, self.project, scope="report")
+        self.assertEqual(hits(report, rule), [])
+
+    # PKG-T4-03 T16-6
+    def test_report_count_rules_at_below_and_above_limit(self):
+        definition = os.path.join(self.project.report_dir, "definition")
+        busy = os.path.join(definition, "pages", "p_busy", "visuals")
+        bookmarks = os.path.join(definition, "bookmarks")
+        # Observable counts on untouched fixture targets. Vary their limits
+        # with an overlay, including Advanced's default of 3 lowered to 2.
+        overlay_targets = {
+            "REDUCE_PAGES": (7, None),
+            "REDUCE_OBJECTS_WITHIN_VISUALS": (7, "v_col"),
+            "REDUCE_TOPN_FILTERS": (3, "p_over"),
+            "REDUCE_ADVANCED_FILTERS": (3, "p_over"),
+            "REDUCE_MEASURE_FILTERS": (3, "p_over"),
+        }
+        # Drive these two through their default limits using actual objects.
+        shutil.rmtree(busy)
+        for delta in (-1, 0, 1):
+            with self.subTest(delta=delta):
+                for index in range(20 + delta):
+                    vid = f"boundary{index:02d}"
+                    wjson(os.path.join(busy, vid, "visual.json"), visual(vid, "textbox"))
+                names = list(BOOKMARKS)
+                for index in range(25 + delta - len(BOOKMARKS)):
+                    bid = f"bm_boundary{index:02d}"
+                    names.append(bid)
+                    wjson(os.path.join(bookmarks, f"{bid}.bookmark.json"),
+                          {"$schema": SCHEMA_B, "name": bid, "displayName": bid,
+                           "explorationState": {"version": "1.3", "activeSection": "p_over"}})
+                wjson(os.path.join(bookmarks, "bookmarks.json"), {"items": [{"name": bid} for bid in names]})
+                mirror.pull(self.ws, self.project)
+                overlay = json.dumps({"thresholds": {rule: count - delta
+                                                      for rule, (count, _target) in overlay_targets.items()}})
+                out = bpa.run(self.ws, self.project, scope="report", rules_path=overlay)
+                targets = {rule: target for rule, (_count, target) in overlay_targets.items()}
+                targets.update(REDUCE_VISUALS_ON_PAGE="p_busy", REDUCE_BOOKMARKS=None)
+                for rule, target in targets.items():
+                    with self.subTest(rule=rule):
+                        findings = [hit for hit in hits(out, rule) if target is None or hit.get("id") == target]
+                        self.assertEqual([hit["excess"] for hit in findings], [1] if delta == 1 else [])
+
+
 if __name__ == "__main__":
     status = main()
     if status == 0:
         test_main_isolates_analysis_failure()
         test_table_lineage_tag_is_stable_across_hash_seeds()
         test_secret_scan_names_each_project_and_options()
+        coverage = unittest.defaultTestLoader.loadTestsFromTestCase(BpaCoverageTests)
+        status = int(not unittest.TextTestRunner().run(coverage).wasSuccessful())
     sys.exit(status)
