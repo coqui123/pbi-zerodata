@@ -2878,6 +2878,12 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
         self.assertNotIn("INERT_ERROR_PAYLOAD", str(caught.exception))
         self.assertNotIn("INERT_ERROR_PAYLOAD", caught.exception.detail)
 
+
+
+
+class DirectoryModelLoadTests(unittest.TestCase):
+    """T26-14: source-parsing check, no workspace fixture."""
+
     def test_directory_model_loads_are_rooted_or_explicitly_allowed(self):
         # Real-side reads intentionally operate outside the sanitized mirror. Counts are pinned per function, so a
         # second unrooted load in an allowed function, or one anywhere else, fails the check.
@@ -2907,6 +2913,27 @@ class CurrentMirrorCollectionTests(unittest.TestCase):
             found_counts.update((name, fn) for fn in _unrooted_load_calls(text))
         mismatches = _recorded_count_mismatches(found_counts, allowed_counts)
         self.assertEqual(mismatches, {}, mismatches)
+
+
+class DirectoryModelLoadFixtureProbeTests(unittest.TestCase):
+    """T26-14 probe: the source-parsing directory-load test pays no workspace fixture."""
+
+    def test_directory_load_test_is_fixture_free(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        for cls in tree.body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            names = [m.name for m in cls.body if isinstance(m, ast.FunctionDef)]
+            if "test_directory_model_loads_are_rooted_or_explicitly_allowed" not in names:
+                continue
+            setup = next((m for m in cls.body
+                          if isinstance(m, ast.FunctionDef) and m.name == "setUp"), None)
+            src = ast.dump(setup) if setup else ""
+            self.assertNotIn("build", src, "directory-load test class builds a workspace")
+            self.assertNotIn("pull", src, "directory-load test class pulls a mirror")
+            return
+        self.fail("directory-load test not found")
 
 
 class MirrorFixtureCleanupTests(unittest.TestCase):

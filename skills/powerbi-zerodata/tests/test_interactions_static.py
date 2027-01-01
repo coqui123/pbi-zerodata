@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
@@ -54,11 +55,6 @@ class InteractionsStatic(unittest.TestCase):
                 "visualLink": [{"properties": {"type": {"expr": {"Literal": {"Value": "'Back'"}}}}}]
             }}}, handle)
 
-    def test_frozen_results(self):
-        self.assertEqual(interactiontest.RESULTS, frozenset({
-            "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY",
-            "LEGACY", "UNKNOWN_TYPE", "UNSUPPORTED", "REFUSED",
-        }))
 
     def test_back_is_match_without_canary(self):
         out = interactiontest.run(self.ws, self.project, {
@@ -219,9 +215,10 @@ class InteractionsStatic(unittest.TestCase):
         other = interactiontest.run(self.ws, self.project, {
             "version": 1, "cases": [{"id": "c", "action": "back", "page": "p1", "visual": "v1"}]})
         self.assertNotEqual(out["spec_digest"], other["spec_digest"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["static_contract"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["runtime_from_static"])
-        self.assertFalse(evidence.review(self.ws, self.project)["coverage"]["human_from_static"])
+        review = evidence.review(self.ws, self.project)
+        self.assertFalse(review["coverage"]["static_contract"])
+        self.assertFalse(review["coverage"]["runtime_from_static"])
+        self.assertFalse(review["coverage"]["human_from_static"])
         bound = evidence.review(self.ws, self.project, current_spec_digest=out["spec_digest"])
         self.assertTrue(bound["coverage"]["static_contract"])
         self.assertFalse(bound["coverage"]["runtime_from_static"])
@@ -385,6 +382,18 @@ class InteractionsStatic(unittest.TestCase):
         self.assertEqual(after["result"], "INCOMPLETE")
         self.assertEqual(after["results"], before["results"])
 
+
+
+
+class InteractionsStaticContractTests(unittest.TestCase):
+    """T52-10: constant/source checks, no workspace fixture."""
+
+    def test_frozen_results(self):
+        self.assertEqual(interactiontest.RESULTS, frozenset({
+            "MATCH", "MISMATCH", "DEFAULT_UNRESOLVED", "MISSING_ID", "RUNTIME_ONLY",
+            "LEGACY", "UNKNOWN_TYPE", "UNSUPPORTED", "REFUSED",
+        }))
+
     def test_requirements_verify_ignores_static_contract(self):
         import inspect
         from pbz import requirements
@@ -392,6 +401,43 @@ class InteractionsStatic(unittest.TestCase):
         self.assertNotIn("STATIC_CONTRACT", src)
         self.assertNotIn("static_proof", src)
         self.assertNotIn("evidence", src)
+
+
+class InteractionsFixtureProbeTests(unittest.TestCase):
+    """T52-10 probe: pure tests fixture-free; identical review calls consolidated."""
+
+    def _classes(self):
+        with open(os.path.abspath(__file__), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        return {cls.name: cls for cls in tree.body if isinstance(cls, ast.ClassDef)}
+
+    def test_pure_tests_are_fixture_free(self):
+        for target in ("test_frozen_results",
+                       "test_requirements_verify_ignores_static_contract"):
+            for cls in self._classes().values():
+                names = [m.name for m in cls.body if isinstance(m, ast.FunctionDef)]
+                if target not in names:
+                    continue
+                setup = next((m for m in cls.body
+                              if isinstance(m, ast.FunctionDef) and m.name == "setUp"), None)
+                src = ast.dump(setup) if setup else ""
+                self.assertNotIn("build", src, target)
+                self.assertNotIn("pull", src, target)
+                break
+            else:
+                self.fail(target + " not found")
+
+    def test_identical_review_calls_consolidated(self):
+        cls = self._classes()["InteractionsStatic"]
+        method = next(m for m in cls.body if isinstance(m, ast.FunctionDef)
+                      and m.name == "test_review_binds_current_spec_digest")
+        identical = 0
+        for node in ast.walk(method):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "review" and not node.keywords
+                    and len(node.args) == 2):
+                identical += 1
+        self.assertEqual(identical, 1, "identical evidence.review calls")
 
 
 def _lit(value):
