@@ -25,9 +25,17 @@ def _bracket(name: str) -> str:
     return "[" + name.replace("]", "]]") + "]"
 
 
-def _decl_edit(text: str, node, kind: str, new: str):
+def _decl_layout(text: str):
     lines = text.splitlines(keepends=True)
-    off = sum(len(l) for l in lines[:node.line])
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    return lines, offsets
+
+
+def _decl_edit(text: str, node, kind: str, new: str, layout=None):
+    lines, offsets = _decl_layout(text) if layout is None else layout
+    off = offsets[node.line]
     line = lines[node.line]
     m = re.match(rf"^(\t*{kind}\s+)('(?:[^']|'')*'|[^\s=]+)", line)
     if not m:
@@ -110,16 +118,21 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
     for rel, doc in model.docs.items():
         text = doc.text
         edits = []
+        layout = None
         pkind = {"measure": "perspectiveMeasure", "column": "perspectiveColumn"}[kind]
         for node in doc.nodes:
             if node.kind == kind and _fold(node.name) == _fold(old) and node.parent and node.parent.name == home:
-                e = _decl_edit(text, node, kind, new)
+                if layout is None:
+                    layout = _decl_layout(text)
+                e = _decl_edit(text, node, kind, new, layout)
                 if e:
                     edits.append(e)
             elif node.kind in ((pkind, "columnPermission") if kind == "column" else (pkind,)) and _fold(node.name) == _fold(old) and node.parent is not None \
                     and _fold(node.parent.name) == _fold(home) and node.parent.kind in ("perspectiveTable", "tablePermission"):
                 # Perspective membership and object-level security follow the rename.
-                e = _decl_edit(text, node, node.kind, new)
+                if layout is None:
+                    layout = _decl_layout(text)
+                e = _decl_edit(text, node, node.kind, new, layout)
                 if e:
                     edits.append(e)
         for reg in doc.regions:
@@ -176,6 +189,7 @@ def _inventory(model):
     """
     out = {}
     res = deps.Resolver(model)
+    mres = None
     for rel, doc in model.docs.items():
         for i, node in enumerate(doc.nodes):
             parent = node.parent
@@ -186,8 +200,9 @@ def _inventory(model):
                 out[rel, "node", i] = ("table", "", node.name)
         for i, reg in enumerate(doc.regions):
             if reg.kind == "m":
-                mres = deps.Resolver(model)
-                mres.expressions.update({name: name for name in model.tables})
+                if mres is None:
+                    mres = deps.Resolver(model)
+                    mres.expressions.update({name: name for name in model.tables})
                 for j, binding in enumerate(deps.m_bindings(doc.text[reg.start:reg.end], mres)):
                     out[rel, "m", i, j] = ("table", "", binding.ref.name)
             if reg.kind == "text" and reg.node.kind == "annotation" and reg.node.name == "PBI_QueryOrder":
@@ -2049,18 +2064,25 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
     for rel, doc in model.docs.items():
         text = doc.text
         edits = []
+        layout = None
         for node in doc.nodes:
             if node.kind == "table" and node.parent is None and _fold(node.name) == low:
-                e = _decl_edit(text, node, "table", new)
+                if layout is None:
+                    layout = _decl_layout(text)
+                e = _decl_edit(text, node, "table", new, layout)
                 if e:
                     edits.append(e)
             elif node.kind == "partition" and node.parent is not None and _fold(node.parent.name) == low \
                     and _fold(node.name) == low:
-                e = _decl_edit(text, node, "partition", new)
+                if layout is None:
+                    layout = _decl_layout(text)
+                e = _decl_edit(text, node, "partition", new, layout)
                 if e:
                     edits.append(e)
             elif node.kind in ("perspectiveTable", "tablePermission") and _fold(node.name) == low:
-                e = _decl_edit(text, node, node.kind, new)
+                if layout is None:
+                    layout = _decl_layout(text)
+                e = _decl_edit(text, node, node.kind, new, layout)
                 if e:
                     edits.append(e)
         for reg in doc.regions:

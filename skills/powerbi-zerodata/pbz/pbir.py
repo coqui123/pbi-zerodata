@@ -96,6 +96,7 @@ def parse_json(text: str, max_depth: int = 128):
         c = text[i]
         if c == "{":
             pairs, j = [], ws(i + 1)
+            seen = set()
             if j < n and text[j] == "}":
                 return JObj(pairs, i, j + 1), j + 1
             while True:
@@ -105,8 +106,9 @@ def parse_json(text: str, max_depth: int = 128):
                 if j >= n or text[j] != ":":
                     raise JsonError("expected colon")
                 v, j = value(j + 1, depth + 1)
-                if any(prev.value == k.value for prev, _node in pairs):
+                if k.value in seen:
                     raise JsonError("duplicate key")
+                seen.add(k.value)
                 pairs.append((k, v))
                 j = ws(j)
                 if j < n and text[j] == ",":

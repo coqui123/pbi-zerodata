@@ -1965,6 +1965,59 @@ def require_live() -> None:
         raise RuntimeError("live tests require Windows, a built broker, and Power BI Desktop; refusing to skip")
 
 
+def generation_reuse_witness(check):
+    import datetime as dt
+    import random
+    from types import SimpleNamespace
+
+    class Pool(list):
+        visits = 0
+
+        def __iter__(self):
+            self.visits += 1
+            return super().__iter__()
+
+    def table(name, names, dtype, *, key=False):
+        node = SimpleNamespace(flag=lambda _name: True) if key else None
+        return SimpleNamespace(name=name, columns={
+            c: SimpleNamespace(name=c, data_type=dtype, calculated=False, node=node, sort_by=None)
+            for c in names})
+
+    lo = dt.date(2024, 1, 1)
+    pools = SimpleNamespace(lo=lo, hi=lo, values={})
+    model = SimpleNamespace(relationships=[])
+    labels = table("Labels", ["Label"], "string")
+    empty = pools.values["Labels", "Label"] = Pool()
+    seed = 314
+    result = synth._generate(model, pools, 1000, seed, [labels])
+    rng = random.Random(seed)
+    alternatives = [f"Label {i}" for i in range(1, 6)]
+    assert result == {"Labels": ([("Label", "string")], [[rng.choice(alternatives)] for _ in range(1000)])}
+    check(empty.visits == 1, f"A-synth-4 choices built {empty.visits} times, expected 1")
+    full = pools.values["Labels", "Label"] = Pool(["filled"] * 1000)
+    assert synth._generate(model, pools, 1000, seed, [labels])["Labels"][1] == [["filled"]] * 1000
+    check(full.visits == 0, f"A-synth-4 full pool built choices {full.visits} times, expected 0")
+
+    keys = [f"K{i}" for i in range(10)]
+    fks = [f"F{i}" for i in range(5)]
+    dim, fact = table("Dim", keys, "int64", key=True), table("Fact", fks, "int64")
+    model.relationships = [
+        SimpleNamespace(from_table="fact", from_column=f, to_table="dIM", to_column=k.lower(), node=None)
+        for f, k in zip(fks, keys)
+    ]
+    with patch.object(synth, "_pk", wraps=synth._pk) as pk:
+        result = synth._generate(model, pools, 8, seed, [fact, dim])
+    rng = random.Random(seed)
+    fk_suffix = [[rng.choice(range(1, 6)) for _ in range(3)] for _ in fks]
+    expected = {
+        "Dim": ([(k, "int64") for k in keys], [[i] * 10 for i in range(1, 6)]),
+        "Fact": ([(f, "int64") for f in fks], [[i] * 5 for i in range(1, 6)] +
+                 [list(row) for row in zip(*fk_suffix)]),
+    }
+    check(json.dumps(result) == json.dumps(expected), "A-synth-4 seeded foreign key output changed")
+    check(pk.call_count == 0, f"A-synth-4 _pk called {pk.call_count} times, expected 0")
+
+
 def main() -> int:
     for arg in sys.argv[1:]:
         if arg.startswith("--t11-3-fault="):
@@ -1974,6 +2027,7 @@ def main() -> int:
     if "--live" in sys.argv:
         require_live()
     fails: list[str] = []
+    generation_reuse_witness(lambda ok, msg: fails.append(msg) if not ok else None)
     offline(fails)
     if "--live" in sys.argv:
         live(fails)

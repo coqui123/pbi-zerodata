@@ -79,11 +79,48 @@ def _removal(g, k, model) -> tuple[str, str]:
     return "auto", ""
 
 
+class _ColumnImpact:
+    """Lookup the first matching record, keeping the unvisited suffix in iterator order."""
+
+    def __init__(self, columns):
+        self.records = enumerate(columns)
+        self.index = {}
+        self.unhashable = []
+        self.error = None
+
+    def find(self, name):
+        hit = self.index.get(name)
+        for pos, value, record in self.unhashable:
+            if hit is not None and pos >= hit[0]:
+                break
+            if value == name:
+                return record
+        # Errors stop the scan, so all cached hits precede any stored error.
+        if hit is not None:
+            return hit[1]
+        if self.error is not None:
+            raise self.error
+        for pos, record in self.records:
+            try:
+                value = record.get("column")
+            except AttributeError as exc:
+                self.error = exc
+                raise
+            try:
+                self.index.setdefault(value, (pos, record))
+            except TypeError:
+                self.unhashable.append((pos, value, record))
+            if value == name:
+                return record
+        return {}
+
+
 def report(ws, project, extra_reports=(), include_all: bool = False, impact: bool = False,
            kinds: list[str] | None = None) -> dict:
     g = usage.build(ws, project, extra_reports)
     g.translated = translated(project)
     summ = _index_summary(ws, project) if impact else {}
+    impact_indexes = {}
     summary: dict = {}
     objects = []
     auto_date = 0
@@ -124,7 +161,9 @@ def report(ws, project, extra_reports=(), include_all: bool = False, impact: boo
             rec["used_in"] = len(g.usages.get(k, []))
         if impact and o.kind == "column":
             t = summ.get(o.table, {})
-            col = next((c for c in t.get("columns", []) if c.get("column") == o.name), {})
+            if o.table not in impact_indexes:
+                impact_indexes[o.table] = _ColumnImpact(t.get("columns", []))
+            col = impact_indexes[o.table].find(o.name)
             if col.get("card_bucket") or t.get("rows_bucket"):
                 rec["impact"] = {"distinct": col.get("card_bucket", "unknown"), "rows": t.get("rows_bucket", "unknown")}
         objects.append(rec)

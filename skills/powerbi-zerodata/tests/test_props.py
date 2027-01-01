@@ -801,7 +801,41 @@ def _run_checks(check) -> None:
 _ACTIVE_PATCHES = []
 
 
+def pbir_duplicate_key_witness():
+    from pathlib import Path
+    from time import perf_counter
+    from unittest import TestCase
+    from pbz import pbir
+
+    case = TestCase()
+    text = json.dumps({f"k{i}": i for i in range(5000)})
+    started = perf_counter()
+    root = pbir.parse_json(text)
+    elapsed = perf_counter() - started
+    case.assertEqual(len(root.pairs), 5000)
+    case.assertLess(elapsed, 0.25)
+
+    text = '{"a":{"x":0},"x":1}'
+    root = pbir.parse_json(text)
+    case.assertEqual(pbir.to_py(root), {"a": {"x": 0}, "x": 1})
+    case.assertEqual((root.start, root.end), (0, len(text)))
+    case.assertEqual([text[key.start:key.end] for key, _ in root.pairs], ['"a"', '"x"'])
+    for text in ('{"a":1,"a":2}', r'{"a":1,"\u0061":2}'):
+        with case.assertRaisesRegex(pbir.JsonError, "duplicate key"):
+            pbir.parse_json(text)
+    with case.assertRaisesRegex(pbir.JsonError, "unexpected end"):
+        pbir.parse_json('{"a":1,"a":')
+
+    source = Path(pbir.__file__).read_text(encoding="utf-8")
+    object_parser = source.split('if c == "{":', 1)[1].split('if c == "[":', 1)[0]
+    positions = [object_parser.index(line) for line in (
+        "seen = set()", "v, j = value(", "if k.value in seen:", "seen.add(k.value)", "pairs.append((k, v))",
+    )]
+    case.assertEqual(positions, sorted(positions))
+    case.assertNotIn("prev.value", object_parser)
+
 def main() -> int:
+    pbir_duplicate_key_witness()
     try:
         return _main_scenario()
     finally:

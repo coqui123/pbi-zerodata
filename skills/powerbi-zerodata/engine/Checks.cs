@@ -24,8 +24,10 @@ public static class Checks
         int port = req.Port();
         var checks = req.Arr("checks") ?? throw new BadRequestException("checks is required");
         var reveal = new HashSet<string>(req.StrList("reveal") ?? new List<string>(), StringComparer.Ordinal);
-        var allow = PolicyFile.RevealColumns(ctx.RequirePrivateDir());
-        var vault = Vault.Open(ctx.RequirePrivateDir());
+        bool needsGroups = !ctx.Strict && NeedsGroupKeys(checks);
+        var allow = needsGroups ? PolicyFile.RevealColumns(ctx.RequirePrivateDir()) : new HashSet<string>();
+        // Equal only uses the vault for grouped non-strict checks.
+        var vault = needsGroups ? Vault.Open(ctx.RequirePrivateDir()) : null!;
         string privateDir = ctx.RequirePrivateDir();
         using var conn = Conn.Open(ctx, port);
         var index = new RequestSnapshot(() => IndexFile.TryLoad(privateDir, conn));
@@ -37,6 +39,25 @@ public static class Checks
             results.Add(RunOne(id, chk, conn, vault, reveal, allow, index, ctx));
         }
         return Ctx.Ok("check", new JsonObject { ["checks"] = results });
+    }
+
+    static bool NeedsGroupKeys(JsonArray checks)
+    {
+        try
+        {
+            foreach (var node in checks)
+                if (node is JsonObject check
+                    && check["kind"] is JsonValue kind
+                    && kind.TryGetValue<string>(out var name) && name == "equal"
+                    && check["by"] is JsonNode by && by is not JsonArray { Count: 0 })
+                    return true;
+            return false;
+        }
+        catch (Exception)
+        {
+            // If inspection fails, preserve the original initialization order.
+            return true;
+        }
     }
 
     static JsonObject RunOne(string id, JsonObject chk, Conn conn, Vault vault, HashSet<string> reveal,

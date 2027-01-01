@@ -194,6 +194,7 @@ class TokenMap:
                 self._validate()
             except (ValueError, RecursionError):
                 raise PbzError("REFUSED", "token map could not be read") from None
+        self._hmac_indexes = {}
         self.dirty = False
         self.marker_path = os.path.join(private_dir, "tokens.durable")
         self._unconfirmed = False
@@ -276,6 +277,9 @@ class TokenMap:
         tok = f"«{safe}#{n}»"
         rec["label"] = label
         self.data["tokens"][tok] = rec
+        indexes = self.__dict__.get("_hmac_indexes")
+        if indexes is not None:
+            indexes.clear()
         self.data["keys"][key] = tok
         self.dirty = True
         return tok
@@ -317,8 +321,37 @@ class TokenMap:
         return set(self.data["tokens"])
 
     def find_by_hmac(self, key: bytes, label: str, digest: str) -> str | None:
-        for tok, rec in self.data["tokens"].items():
-            if rec.get("label") == label and rec.get("kind") == "lit" and dpapi.hmac_hex(key, rec.get("value")) == digest:
+        """Find the first matching literal. Existing lookup fields are immutable after indexing."""
+        cache_key = (label, sha(key))
+        indexes = self.__dict__.setdefault("_hmac_indexes", {})
+        state = indexes.get(cache_key)
+        if state is None:
+            state = ({}, enumerate(self.data["tokens"].items()), None)
+            indexes[cache_key] = state
+        matches, records, failed = state
+        # The scan pauses on failure, so all indexed hits precede that record.
+        if digest in matches:
+            return matches[digest][1]
+        if failed is not None:
+            pos, tok, rec = failed
+            if rec.get("label") == label and rec.get("kind") == "lit":
+                actual = dpapi.hmac_hex(key, rec.get("value"))
+                indexes[cache_key] = (matches, records, None)
+                matches.setdefault(actual, (pos, tok))
+                if actual == digest:
+                    return tok
+            else:
+                indexes[cache_key] = (matches, records, None)
+        for pos, (tok, rec) in records:
+            try:
+                if rec.get("label") != label or rec.get("kind") != "lit":
+                    continue
+                actual = dpapi.hmac_hex(key, rec.get("value"))
+            except BaseException:
+                indexes[cache_key] = (matches, records, (pos, tok, rec))
+                raise
+            matches.setdefault(actual, (pos, tok))
+            if actual == digest:
                 return tok
         return None
 

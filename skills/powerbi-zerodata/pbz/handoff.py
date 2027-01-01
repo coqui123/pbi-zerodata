@@ -240,6 +240,7 @@ def build(ws, project, include_all: bool = False) -> dict:
         return out
     model = tmdl.load_model(os.path.join(project.mirror_model, "definition"), root=os.path.dirname(project.mirror_model))
     usage = field_usage(project, model)
+    by_field = None
     pages: dict[str, set] = {}
     model_items = []
     for e in entries:
@@ -248,11 +249,14 @@ def build(ws, project, include_all: bool = False) -> dict:
             if m:
                 kind, name = m.groups()
                 model_items.append(obj)
-                for (k, _t, n), where in usage.items():
-                    if k == kind and n == name:
-                        for w in where:
-                            page, _, rest = w.partition(" | ")
-                            pages.setdefault(page, set()).add(f"{rest or 'page'}: uses {kind} {name}")
+                if by_field is None:
+                    by_field = {}
+                    for (k, _table, n), where in usage.items():
+                        by_field.setdefault((k, n), []).append(where)
+                for where in by_field.get((kind, name), ()):
+                    for w in where:
+                        page, _, rest = w.partition(" | ")
+                        pages.setdefault(page, set()).add(f"{rest or 'page'}: uses {kind} {name}")
                 continue
             m = re.search(r"/pages/([^/]+)/(?:visuals/([^/]+)/)?", obj)
             if m:
