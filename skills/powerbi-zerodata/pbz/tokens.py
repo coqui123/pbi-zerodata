@@ -334,17 +334,20 @@ class TokenMap:
             return matches[digest][1]
         if failed is not None:
             pos, tok, rec = failed
-            actual = dpapi.hmac_hex(key, rec.get("value"))
-            indexes[cache_key] = (matches, records, None)
-            matches.setdefault(actual, (pos, tok))
-            if actual == digest:
-                return tok
-        for pos, (tok, rec) in records:
-            if rec.get("label") != label or rec.get("kind") != "lit":
-                continue
-            try:
+            if rec.get("label") == label and rec.get("kind") == "lit":
                 actual = dpapi.hmac_hex(key, rec.get("value"))
-            except Exception:
+                indexes[cache_key] = (matches, records, None)
+                matches.setdefault(actual, (pos, tok))
+                if actual == digest:
+                    return tok
+            else:
+                indexes[cache_key] = (matches, records, None)
+        for pos, (tok, rec) in records:
+            try:
+                if rec.get("label") != label or rec.get("kind") != "lit":
+                    continue
+                actual = dpapi.hmac_hex(key, rec.get("value"))
+            except BaseException:
                 indexes[cache_key] = (matches, records, (pos, tok, rec))
                 raise
             matches.setdefault(actual, (pos, tok))
