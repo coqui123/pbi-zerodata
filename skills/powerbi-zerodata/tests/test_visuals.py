@@ -279,6 +279,47 @@ class VisualTests(unittest.TestCase):
     
         self.tmp, self.root, self.ws, self.project, self.page, self.rj = tmp, root, ws, project, page, rj
 
+    def test_t51_14_privacy_scan_short_circuits_after_a_canary(self):
+        seen = []
+
+        def texts():
+            for text in ("clean", CANARY_JS):
+                seen.append(text)
+                yield text
+            raise OSError("synthetic unreadable tail")
+
+        finding = ["custom visual code reached the mirror or an output"]
+        self.assertEqual(privacy_problems(iter(["clean", "also clean"])), [])
+        self.assertEqual(privacy_problems(iter(["clean", CANARY_JS])), finding)
+        try:
+            problems = privacy_problems(texts())
+        except OSError as exc:
+            self.fail(str(exc))
+        self.assertEqual(problems, finding)
+        self.assertEqual(seen, ["clean", CANARY_JS])
+
+    def test_t51_14_privacy_scan_bounds_peak_file_text(self):
+        import gc
+        import tracemalloc
+
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+        self.ws = common.Workspace(self.root)
+        self.ws.private = os.path.join(self.root, "fixture-private")
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        for number in range(20):
+            (root / f"fixture{number}.txt").write_bytes(b"x" * (200 * 1024))
+        texts = getattr(self, "_privacy_texts", None) or self._privacy_blobs
+        gc.collect()
+        tracemalloc.start()
+        try:
+            problems = privacy_problems(texts())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(problems, [])
+        self.assertLessEqual(peak, 600 * 1024)
+
     def test_registration_conflict(self):
         check_registration_conflict(self.check)
 

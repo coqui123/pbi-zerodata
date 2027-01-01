@@ -12599,6 +12599,7 @@ class CiRegistrationTests(unittest.TestCase):
         self.entries = load()
 
     def test_checked_in_workflow_registers_offline_suites(self):
+        """T31-12: registration preserves the original evidence method identities."""
         self.assertCountEqual([{k: e[k] for k in ('id', 'argv')} for e in self.entries],
                          inventory())
         self.assertEqual({e['id'] for e in json.loads((BASELINE.parent / 'offline_additions.json').read_text())['suites']},
@@ -12606,6 +12607,50 @@ class CiRegistrationTests(unittest.TestCase):
         self.assertFalse({'checks', 'rename_bindings', 'usage', 'evidence'} &
                          {e['id'] for e in json.loads(BASELINE.read_text())['suites']})
         self.assertEqual(sum(e['argv'] == ['tests/test_engine.py', '--offline'] for e in self.entries), 1)
+
+        from importlib import import_module
+
+        modules = ('test_evidence', 'test_evidence_rotation', 'test_evidence_honesty', 'test_followup_graph')
+
+        def identities(suite):
+            for case in suite:
+                if isinstance(case, unittest.TestSuite):
+                    yield from identities(case)
+                elif not case.id().rsplit('.', 1)[-1].startswith('test_a_evidence_6_'):
+                    # The package adds A-evidence-6 cases outside the original inventory.
+                    yield case.id()
+
+        evidence_ids, *other_ids = [
+            list(identities(unittest.TestLoader().loadTestsFromModule(import_module(module))))
+            for module in modules
+        ]
+        all_ids = evidence_ids + [case for group in other_ids for case in group]
+        recovery = [case for case in evidence_ids if case.startswith('test_evidence.RecoveryTests.')]
+        self.assertEqual(len(recovery), 16)
+        inherited_tip = {
+            'test_evidence.RecoveryTests.' + case.rsplit('.', 1)[-1]
+            for case in all_ids if case.startswith('test_followup_graph.EvidenceTipTests.')
+        }
+        self.assertEqual(len(inherited_tip), 6)
+        self.assertTrue(inherited_tip.issubset(recovery))
+        self.assertEqual(len(set(all_ids)), 238)
+        self.assertEqual(hashlib.sha256('\n'.join(sorted(set(all_ids))).encode()).hexdigest(),
+                         '8b6e3a8d32e18a9518bd0909f982320e1fe06c71c1956e6097342f163f52594f')
+        counts = Counter(all_ids)
+        imported = {case for case in all_ids if case.startswith((
+            'test_evidence_honesty.EvidenceHonestyTests.',
+            'test_evidence_rotation.EvidenceRotationTests.',
+            'test_followup_graph.EvidenceTipTests.',
+        ))}
+        self.assertEqual(len(imported), 78)
+        baseline = Counter(set(all_ids)) + Counter(imported)
+        for label, actual, expected in (
+            ('evidence executions', len(evidence_ids), 16),
+            ('total executions', len(all_ids), 238),
+            ('removed imported identities', baseline - counts, Counter(imported)),
+        ):
+            with self.subTest(inventory=label):
+                self.assertEqual(actual, expected)
 
     def test_unregistered_offline_suite_fails_the_guard(self):
         with self.assertRaisesRegex(ValueError, 'omission'):
@@ -27982,6 +28027,37 @@ class OfflineShadowStepStructureTests(unittest.TestCase):
 
     def _executor(self, steps):
         return self._one(steps, lambda s: 'run_offline.py' in s.get('run', ''), 'run_offline.py step')
+
+    def test_w02_9_cache_configuration_respects_cold_mode(self):
+        jobs = self._shadow_jobs()
+        for job in ('reference', 'shard'):
+            with self.subTest(job=job, tool='pip'):
+                python = self._one(jobs[job], lambda s: s.get('uses', '').startswith('actions/setup-python@'),
+                                   'setup-python')
+                self.assertCountEqual([line for line in python.get('with', '').splitlines()
+                                       if line.startswith('cache')],
+                                      ["cache: ${{ !inputs.cold_cache && 'pip' || '' }}",
+                                       "cache-dependency-path: .github/workflows/offline-shadow.yml"])
+
+        for job in ('reference', 'build-engine', 'shard', 'aggregate'):
+            with self.subTest(job=job, tool='NuGet'):
+                cache = [s for s in jobs[job] if s.get('uses', '').startswith('actions/cache@')]
+                if job in ('shard', 'aggregate'):
+                    self.assertEqual(cache, [])
+                    continue
+                self.assertEqual(len(cache), 1)
+                step, = cache
+                self.assertEqual(step['uses'], 'actions/cache@v4')
+                self.assertEqual(step.get('if'), '${{ !inputs.cold_cache }}' if job == 'reference' else None)
+                settings = step['with'].splitlines()
+                self.assertIn('path: ~/.nuget/packages', settings)
+                key, = [line for line in settings if line.startswith('key: ')]
+                self.assertRegex(key, r"^key: .+\$\{\{ hashFiles\('skills/powerbi-zerodata/engine/PbzEngine\.csproj'\) \}\}$")
+                restore = next(i for i, line in enumerate(settings) if line.startswith('restore-keys:'))
+                prefix = settings[restore].partition(':')[2].strip()
+                if prefix == '|':
+                    prefix = settings[restore + 1]
+                self.assertTrue(prefix and key.removeprefix('key: ').startswith(prefix))
 
     def test_shadow_step_parser_reads_both_executor_forms(self):
         text = dedent('''\

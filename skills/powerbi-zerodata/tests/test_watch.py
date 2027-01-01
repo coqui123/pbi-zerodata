@@ -703,12 +703,22 @@ class TestWatch(unittest.TestCase):
                 self.test_zero_data_error_tokens_never_leak_paths_or_raw_errors()
 
     def test_zero_data_contract_digest_and_contents_not_leaked_or_persisted(self):
+        """T09-8: two root walks cover the workspace and nested private state."""
+        nested = os.path.join(self.ws.private, "nested")
+        os.makedirs(nested)
+        for folder in (self.ws.private, nested):
+            with open(os.path.join(folder, "fixture.bin"), "wb") as handle:
+                handle.write(b"synthetic private fixture")
+
         secret_sentinel = b"CONFIDENTIAL_ROW_DATA_SENTINEL_xyz123"
         secret_file = os.path.join(self.project.mirror_model, "secret.tmdl")
         with open(secret_file, "wb") as f:
             f.write(secret_sentinel)
 
+        walks = []
+
         def _dir_snapshot(d: str) -> dict[str, tuple[int, str]]:
+            walks.append(d)
             snapshot: dict[str, tuple[int, str]] = {}
             for r, dirs, files in os.walk(d):
                 for f in files:
@@ -722,6 +732,8 @@ class TestWatch(unittest.TestCase):
                     snapshot[rel_dir + os.sep] = (0, "DIR")
             return snapshot
 
+        oracle = _dir_snapshot(self.ws.private)
+        walks.clear()
         ws_before = _dir_snapshot(self.root)
         priv_before = _dir_snapshot(self.ws.private)
 
@@ -739,6 +751,10 @@ class TestWatch(unittest.TestCase):
         self.assertEqual(ws_before, ws_after)
         self.assertEqual(priv_before, priv_after)
 
+        prefix = os.path.relpath(self.ws.private, self.root) + os.sep
+        self.assertEqual({p[len(prefix):]: data for p, data in ws_before.items()
+                          if p.startswith(prefix) and p != prefix}, oracle)
+
         # 2. File contents never leaked into returned data, stdout, or stderr
         out_str = json.dumps(out) + buf_out.getvalue() + buf_err.getvalue()
         self.assertNotIn("CONFIDENTIAL_ROW_DATA", out_str)
@@ -747,6 +763,7 @@ class TestWatch(unittest.TestCase):
         # 3. Workspace tree digest never leaked into returned data, stdout, or stderr
         computed_digest = watch.tree_digest(self.ws, self.project)
         self.assertNotIn(computed_digest, out_str)
+        self.assertEqual(walks, [self.root, self.root])
 
     def test_mocked_dangling_policy_symlink_is_rejected(self):
         norm_policy = os.path.normcase(os.path.abspath(self.ws.policy_path))

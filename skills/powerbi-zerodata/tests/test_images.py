@@ -178,6 +178,69 @@ class ImageTests(unittest.TestCase):
                 blob += text_of(os.path.join(cur, f))
         return marks_problems(blob, self.outputs)
 
+    def test_t51_14_marks_scan_single_pass_and_stops_after_all_marks(self):
+        texts = [f"prefix {mark} suffix" for mark in MARKS.values()]
+        with self.subTest(mechanism="iterator"):
+            self.assertEqual(marks_problems(iter(texts), []), list(MARKS))
+        seen = []
+
+        def unreadable_tail():
+            seen.append("read")
+            yield " ".join(texts)
+            raise OSError("synthetic unreadable tail")
+
+        with self.subTest(mechanism="unreadable tail"):
+            try:
+                problems = marks_problems(unreadable_tail(), [])
+            except OSError as exc:
+                self.fail(str(exc))
+            self.assertEqual(seen, ["read"])
+            self.assertEqual(problems, list(MARKS))
+        with self.subTest(mechanism="output serialization"):
+            self.assertEqual(marks_problems(iter(()), [{"value": texts[-1]}]), ["dax"])
+
+    def test_t51_14_collect_bounds_peak_file_text(self):
+        import gc
+        import tracemalloc
+
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        for number in range(20):
+            (root / f"fixture{number}.txt").write_bytes(b"x" * (200 * 1024))
+        gc.collect()
+        tracemalloc.start()
+        try:
+            problems = self.collect(None)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(problems, [])
+        self.assertLessEqual(peak, 600 * 1024)
+
+    def test_t51_14_collect_checks_complete_marks_per_file(self):
+        root = Path(self.ws.mirror)
+        root.mkdir()
+        a, b = root / "a.txt", root / "b.txt"
+        mark = MARKS["theme"]
+        a.write_text(mark[:5], encoding="utf-8")
+        b.write_text(mark[5:], encoding="utf-8")
+        with self.subTest(case="split canary"):
+            with patch.object(os, "walk", return_value=[(str(root), [], [a.name, b.name])]):
+                self.assertEqual(self.collect(None), [])
+        b.write_text(mark, encoding="utf-8")
+        self.assertEqual(self.collect({"value": MARKS["dax"]}), ["theme", "dax"])
+
+    def test_t51_14_clean_integrity_calls_pbircheck_once(self):
+        class EndOfCleanCheck(Exception):
+            pass
+
+        with patch.object(self, "_visuals", return_value=(None,) * 8), \
+                patch.object(pbircheck, "run", return_value=[]) as run, \
+                patch(__name__ + ".text_of", side_effect=EndOfCleanCheck), \
+                self.assertRaises(EndOfCleanCheck):
+            self._integrity()
+        self.assertEqual(run.call_count, 1)
+
     def _scan_live_pull(self):
         result = mirror.pull(self.ws, self.project)
         return result, self.collect(result)
