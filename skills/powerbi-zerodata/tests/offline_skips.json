@@ -46,10 +46,6 @@
    {
     "test": "__main__.InstallerTransactionTests.test_absent_noop_lock_waiter_retries_replaced_inode",
     "reason": "POSIX flock and unlink of open file"
-   },
-   {
-    "test": "__main__.StagedCompileCountTests.test_r08_9_unresolvable_home_disables_cache",
-    "reason": "Windows resolves the default cache through LOCALAPPDATA"
    }
   ],
   "mirror_recovery_honesty": [

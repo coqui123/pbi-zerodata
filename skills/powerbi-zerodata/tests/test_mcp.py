@@ -649,18 +649,23 @@ class StagedCompileCountTests(unittest.TestCase):
             self.assertEqual(len(captured), 1)
             self.assertFalse(any(path.is_file() for path in cache.rglob("*")))
 
-    @unittest.skipIf(os.name == "nt", "Windows resolves the default cache through LOCALAPPDATA")
     def test_r08_9_unresolvable_home_disables_cache(self):
+        cache_env = {"PBZ_CHECK_STAGED_CACHE": ""}
+        if os.name == "nt":
+            cache_env["LOCALAPPDATA"] = ""
+            home_patch = contextlib.nullcontext()
+        else:
+            cache_env["XDG_CACHE_HOME"] = ""
+            home_patch = patch.object(Path, "home", side_effect=RuntimeError("no home"))
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp)
             source = staged / "synthetic_home.py"
             source.write_text("value = 1\n", encoding="utf-8")
-            with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": "", "XDG_CACHE_HOME": ""}), \
-                    warnings.catch_warnings(), \
-                    patch.object(Path, "home", side_effect=RuntimeError("no home")) as home:
+            with patch.dict(os.environ, cache_env), warnings.catch_warnings(), home_patch as home:
                 warnings.resetwarnings()
                 self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
-                home.assert_called_once_with()
+                if home is not None:
+                    home.assert_called_once_with()
                 source.write_text("value = (\n", encoding="utf-8")
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
