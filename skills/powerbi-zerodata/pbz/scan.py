@@ -27,6 +27,7 @@ def scan(ws, apply: bool = True) -> dict:
         walk_errors.append(_rel(root, err.filename) if getattr(err, "filename", None)
                            else type(err).__name__)
 
+    policy = None
     for cur, dirs, files in os.walk(root, onerror=onerror):
         rcur = _rel(root, cur)
         low = rcur.lower()
@@ -62,7 +63,9 @@ def scan(ws, apply: bool = True) -> dict:
                 truncated_files.append(rel)
                 text = text[:2_000_000]
             if is_script:
-                if guard.script_bad(text, policy_mod.load(ws)):
+                if policy is None:
+                    policy = policy_mod.load(ws)
+                if guard.script_bad(text, policy):
                     scripts.append(f)
                     reasons.append((f, "script reads data files, real definitions or a Power BI engine"))
                 continue
