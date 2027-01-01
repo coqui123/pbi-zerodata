@@ -290,8 +290,9 @@ class GuardMirrorWalkTests(unittest.TestCase):
         self.assertFalse(guard.dir_has_denied(self.root, name_filter=re.compile(r"\.txt$")))
 
     def _check_budget(self, cap, *, extra_main_file=False, mirror_files=0, exceeded=False):
-        # The policy and project files count toward the main budget.
-        # The mirror itself counts toward the mirror budget alongside its files.
+        # The policy and project files and the .pbz directory count toward
+        # the main budget (A-guard-10). The mirror itself counts toward the
+        # mirror budget alongside its files.
         os.rmdir(self.report)
         if extra_main_file:
             self._write(self.root, "notes.txt")
@@ -317,19 +318,19 @@ class GuardMirrorWalkTests(unittest.TestCase):
                         )
 
     def test_main_budget_exceeded(self):
-        self._check_budget(2, extra_main_file=True, exceeded=True)
+        self._check_budget(3, extra_main_file=True, exceeded=True)
 
     def test_mirror_budget_exceeded(self):
-        self._check_budget(2, mirror_files=2, exceeded=True)
+        self._check_budget(3, mirror_files=3, exceeded=True)
 
     def test_main_budget_exact_boundary(self):
-        self._check_budget(3, extra_main_file=True)
+        self._check_budget(4, extra_main_file=True)
 
     def test_mirror_budget_exact_boundary(self):
         self._check_budget(3, mirror_files=2)
 
     def test_mirror_entries_do_not_consume_main_budget(self):
-        self._check_budget(2, mirror_files=1)
+        self._check_budget(3, mirror_files=1)
 
     def test_nested_mirror_directories_count_toward_mirror_budget(self):
         os.rmdir(self.report)

@@ -1705,6 +1705,29 @@ def main(argv=None, *, parser_only: bool = False, _unsafe_cap=None) -> int:
                           mark_unsafe=unsafe, source=unsafe_source)
 
 
+def _admin_log_lines(path, value) -> list[str]:
+    import base64
+    from collections import deque
+
+    try:
+        if value is not None and type(value) not in (str, int):
+            raise ValueError()
+        n = 20 if value is None else int(value)
+        if n <= 0:
+            raise ValueError()
+    except ValueError:
+        raise PbzError("BAD_REQUEST", "log line count must be a positive integer") from None
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in deque(f, maxlen=min(n, sys.maxsize)):
+                lid, _, blob = line.rstrip("\n").partition("\t")
+                lines.append(f"{lid}\t{dpapi.unprotect(base64.b64decode(blob)).decode('utf-8', 'replace')}")
+    except OSError:
+        pass
+    return lines
+
+
 def admin(ws, a) -> dict:
     if not _is_human():
         raise PbzError("HUMAN_ONLY", "run `pbz admin` yourself in a terminal")
@@ -1730,20 +1753,11 @@ def admin(ws, a) -> dict:
     elif a.action == "synthetic" and a.value in ("on", "off"):
         pol["synthetic"] = a.value == "on"
     elif a.action == "log":
-        n = int(a.value or 20)
         path = os.path.join(ws.private, "logs", "engine.log")
         from .common import _reparse_link
         if _reparse_link(os.path.dirname(path)) or _reparse_link(path):
             raise PbzError("UNSAFE_PATH", "refusing to write through a link")
-        lines = []
-        try:
-            with open(path, encoding="utf-8") as f:
-                for line in f.readlines()[-n:]:
-                    lid, _, blob = line.rstrip("\n").partition("\t")
-                    import base64
-                    lines.append(f"{lid}\t{dpapi.unprotect(base64.b64decode(blob)).decode('utf-8', 'replace')}")
-        except OSError:
-            pass
+        lines = _admin_log_lines(path, a.value)
         print("\n".join(lines) or "(empty)")
         return {"verb": "admin", "log": len(lines)}
     else:
