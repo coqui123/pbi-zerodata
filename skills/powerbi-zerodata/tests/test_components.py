@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +29,12 @@ from pbz import author, common, components, filters, mirror, pbircheck, usage, v
 from pbz.common import PbzError  # noqa: E402
 
 
+_load_count = 0
+
+
 def load(path):
+    global _load_count
+    _load_count += 1
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
@@ -77,12 +83,74 @@ def live_validator_lane(check, tmp, required):
         print("note: live vendor validation unavailable (required lane fails closed)")
 
 
+def check_filter_document_reads(check):
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = common.Workspace(tmp)
+        project = common.Project(ws, "Synthetic")
+        model = Path(project.mirror_model) / "definition"
+        (model / "tables").mkdir(parents=True)
+        (model / "tables/Sales.tmdl").write_text(
+            "table Sales\n\tcolumn Region\n\t\tdataType: string\n", encoding="utf-8")
+        definition = Path(project.mirror_report) / "definition"
+        paths = ["report.json", "pages/p1/page.json", "pages/p2/page.json",
+                 "pages/p1/visuals/v1/visual.json", "pages/p2/visuals/v2/visual.json"]
+        for relative in paths:
+            path = definition / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8-sig" if relative == "report.json" else "utf-8")
+        sibling = definition / paths[-1]
+        sibling.write_text('{"filterConfig":{"filters":[{"name":"occupied"}]}}', encoding="utf-8")
+        docs = sum(path.name in {"report.json", "page.json", "visual.json"}
+                   for path in definition.rglob("*.json"))
+        with patch.object(filters, "_id", side_effect=["occupied", "new_filter"]), \
+                patch.object(filters, "read_text_checked", wraps=filters.read_text_checked) as read:
+            result = filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        report = definition / "report.json"
+        expected_result = {
+            "verb": "filter", "action": "add", "scope": "report", "name": "new_filter",
+            "field": "'Sales'[Region]", "type": "Categorical", "condition": "in ('North')",
+            "next": "pbz validate, then pbz push --reload (report-only change)",
+            "files": [report.relative_to(ws.mirror).as_posix()],
+        }
+        expected_filter = {
+            "name": "new_filter",
+            "field": {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Region"}},
+            "type": "Categorical",
+            "filter": {"Version": 2, "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+                       "Where": [{"Condition": {"In": {
+                           "Expressions": [{"Column": {"Expression": {"SourceRef": {"Source": "s"}},
+                                                       "Property": "Region"}}],
+                           "Values": [[{"Literal": {"Value": "'North'"}}]],
+                       }}}]},
+            "howCreated": "User",
+        }
+        expected_doc = {"filterConfig": {"filters": [expected_filter]}}
+        golden = (json.dumps(expected_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8-sig")
+        check(result == expected_result, f"A-filters-3 exact result and sibling-name collision: {result}")
+        check(report.read_bytes() == golden, "A-filters-3 exact report bytes and BOM")
+        check(read.call_count == docs, f"A-filters-3 definition reads: {read.call_count} (want {docs})")
+        if read.call_count == docs:
+            actual_paths = sorted(Path(call.args[0]).relative_to(definition).as_posix()
+                                  for call in read.call_args_list)
+            check(actual_paths == sorted(paths), f"A-filters-3 document read paths: {actual_paths}")
+        sibling.write_text("{", encoding="utf-8")
+        try:
+            filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+        except PbzError as exc:
+            expected = sibling.relative_to(ws.mirror).as_posix()
+            check((exc.code, exc.detail) == ("REFUSED", expected), f"A-filters-3 bad sibling: {exc}")
+        else:
+            check(False, "A-filters-3 invalid sibling accepted")
+
+
 def main() -> int:
     fails: list[str] = []
 
     def check(cond, msg):
         if not cond:
             fails.append(msg)
+
+    check_filter_document_reads(check)
 
     def tree_snapshot():
         # Every file (by content hash) and every directory under the mirror and the real project, so an
@@ -164,6 +232,7 @@ def main() -> int:
             if f in ("page.json", "visual.json", "report.json"):
                 names += [x["name"] for x in (load(os.path.join(root_, f)).get("filterConfig") or {}).get("filters", [])]
     check(len(names) == len(set(names)), f"filter names not unique across the report: {names}")
+    copy_load_start = _load_count
     copies = {load(os.path.join(pdir, new, "visuals", v, "visual.json")).get("visual", {}).get("visualType", "group"): v
               for v in dst_v}
     gid = next(v for v in dst_v if "visualGroup" in load(os.path.join(pdir, new, "visuals", v, "visual.json")))
@@ -175,16 +244,26 @@ def main() -> int:
     btn = load(os.path.join(pdir, new, "visuals", copies["actionButton"], "visual.json"))
     nav = btn["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]["expr"]["Literal"]["Value"]
     check(nav == f"'{new}'" and r.get("links_to_copy") == 1, f"self link not retargeted: {nav} {r}")
+    copy_loads_before_source = _load_count - copy_load_start
     orig = load(vpath("p1", "v_btn"))["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]["navigationSection"]
     check(orig["expr"]["Literal"]["Value"] == "'p1'", "the original's link changed")
+    copy_load_resume = _load_count
     sl = load(os.path.join(pdir, new, "visuals", copies["slicer"], "visual.json"))
     check(sl["visual"]["syncGroup"]["groupName"] == "period" and "kept" in r.get("sync_groups", ""), f"sync group kept: {r}")
     tb = load(os.path.join(pdir, new, "visuals", copies["tableEx"], "visual.json"))
     check(tb["filterConfig"]["filters"][0]["name"] not in before_names, "visual filter kept its name")
+    copy_loads = copy_loads_before_source + _load_count - copy_load_resume
+    check(copy_loads == len(dst_v),
+          f"T40-8 copy-page loads: {copy_loads} (want {len(dst_v)}, group at {dst_v.index(gid) + 1})")
     check(any("bookmarks are not copied" in n for n in r["notes"]), f"notes: {r}")
     r2 = components.copy_page(ws, project, "Overview", "Overview Solo", independent_slicers=True, after="Detail")
-    sl2 = next(load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")) for v in os.listdir(os.path.join(pdir, r2["id"], "visuals"))
+    solo_order = os.listdir(os.path.join(pdir, r2["id"], "visuals"))
+    solo_load_start = _load_count
+    sl2 = next(load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")) for v in solo_order
                if load(os.path.join(pdir, r2["id"], "visuals", v, "visual.json")).get("visual", {}).get("visualType") == "slicer")
+    solo_loads = _load_count - solo_load_start
+    solo_expected = solo_order.index(sl2["name"]) + 1
+    check(solo_loads == solo_expected, f"T40-8 slicer loads: {solo_loads} (want {solo_expected})")
     meta = load(os.path.join(pdir, "pages.json"))
     check(sl2["visual"]["syncGroup"]["groupName"] != "period" and meta["pageOrder"][meta["pageOrder"].index(dt["id"]) + 1] == r2["id"],
           f"independent slicers / after: {sl2['visual']['syncGroup']}")
@@ -210,8 +289,13 @@ def main() -> int:
     g = components.copy_visual(ws, project, "Overview", "g_kpis", to_page="Old Page")
     gdir = os.path.join(pdir, "p2", "visuals")
     gdoc = load(os.path.join(gdir, g["id"], "visual.json"))
-    ch = [load(os.path.join(gdir, x, "visual.json")) for x in os.listdir(gdir)
+    group_entries = os.listdir(gdir)
+    group_load_start = _load_count
+    ch = [load(os.path.join(gdir, x, "visual.json")) for x in group_entries
           if load(os.path.join(gdir, x, "visual.json")).get("parentGroupName") == g["id"]]
+    group_loads = _load_count - group_load_start
+    group_expected = len(group_entries)
+    check(group_loads == group_expected, f"T40-8 group loads: {group_loads} (want {group_expected})")
     offs = sorted((c["position"]["x"] - gdoc["position"]["x"], c["position"]["y"] - gdoc["position"]["y"]) for c in ch)
     check(g["copied"] == 3 and len(ch) == 2 and offs == [(10.0, 10.0), (210.0, 10.0)], f"group copy offsets: {g} {offs}")
     p = components.copy_visual(ws, project, "Overview", "v_bar", pos="20,500,300,200")

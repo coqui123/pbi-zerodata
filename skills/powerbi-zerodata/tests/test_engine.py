@@ -7759,6 +7759,50 @@ class ProjectionTests(unittest.TestCase):
         self.assertTrue(limit and connection and limit.start() < connection.start(),
                         "Provenance.Run must call MaxAgeLimit before Conn.Open")
 
+    def test_e01_4_emit_uses_utf8_writer(self):
+        source = (S / "engine" / "Program.cs").read_text(encoding="utf-8")
+        emit = re.search(r"(?ms)^    public static bool Emit\(JsonObject response\).*?^    }", source)
+        self.assertIsNotNone(emit)
+        body = emit.group()
+        sites = re.findall(r"\b(?:ToJsonString|Encoding\.UTF8\.GetBytes)\s*\(", body)
+        self.assertEqual(len(sites), 0, "E01-4 prohibited invocation sites in Emit")
+        self.assertIn("Utf8JsonWriter", body)
+
+    @unittest.skipUnless(EXE.is_file(), "published engine required")
+    def test_e01_4_ping_stdout_bytes(self):
+        ping = subprocess.run([str(EXE), "ping"], input=b"{}", capture_output=True, timeout=30)
+        self.assertEqual((ping.returncode, ping.stderr), (0, b""))
+        self.assertEqual(ping.stdout,
+                         b'{"ok":true,"verb":"ping","version":"1","snapshot_layout":"project-v1"}')
+
+    def test_s01_12_warm_contract_verb_lookup(self):
+        engine = self.engine
+        validate_document = engine._check_document
+        inspections = 0
+
+        class Definition(dict):
+            def get(self, key, *args):
+                nonlocal inspections
+                inspections += key == "properties"
+                return super().get(key, *args)
+
+        def counted_document(schema):
+            return {name: Definition(node) for name, node in validate_document(schema).items()}
+
+        with tempfile.TemporaryDirectory(dir=S) as tmp:
+            schema = Path(tmp) / "engine" / "contract.schema.json"
+            schema.parent.mkdir()
+            shutil.copyfile(S / "engine" / schema.name, schema)
+            probe = {"ok": True, "verb": "probe", "table": "Sample", "columns": []}
+            with patch.object(engine, "__file__", str(Path(tmp) / "pbz" / "engine.py")), \
+                    patch.object(engine, "_contract_cache", None), \
+                    patch.object(engine, "_check_document", counted_document):
+                self.assertEqual(engine._contract_project("probe", probe), probe)
+                inspections = 0
+                with self.assertRaisesRegex(ValueError, "^verb$"):
+                    engine._contract_project("nope", {"ok": True, "verb": "nope"})
+                self.assertEqual(inspections, 0, "S01-12 warm verb inspections")
+
     def test_a_engine_1_contract_schema_cache(self):
         engine = self.engine
         failure = {"ok": False, "verb": "probe", "class": "BAD_REQUEST"}
@@ -8630,6 +8674,28 @@ class ProjectionTests(unittest.TestCase):
 
 
 class CanaryScanTests(unittest.TestCase):
+    def test_r05_12_decodes_once_per_encoding(self):
+        decodes = 0
+
+        class CountingBytes(bytes):
+            def decode(self, *args, **kwargs):
+                nonlocal decodes
+                decodes += 1
+                return super().decode(*args, **kwargs)
+
+        patterns = [re.compile(f"SyntheticMarker{i}") for i in range(8)]
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "fixture.txt").touch()
+
+            def scanned(data):
+                return scan([tmp], excluded=[], patterns=patterns, read=lambda _path: data)
+
+            out = scanned(CountingBytes(b"clean synthetic metadata"))
+            self.assertEqual((out["ok"], out["files"], out["failures"]), (True, 1, []))
+            self.assertFalse(scanned(b"SyntheticMarker7")["ok"])
+            self.assertFalse(scanned("SyntheticMarker0".encode("utf-16-le"))["ok"])
+        self.assertEqual(decodes, 2, "R05-12 decodes for one file and eight patterns")
+
     def test_clean_positive_control(self):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'clean.txt').write_text('safe metadata')

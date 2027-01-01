@@ -30,6 +30,47 @@ def _sig(expr: str):
 
 
 class DaxFmtTests(unittest.TestCase):
+    def test_a_core_8_dax_operator_sorts(self):
+        expr = "+".join(["1"] * 51)
+        expected = [lexers.Tok("num" if i % 2 == 0 else "op", i, i + 1, char)
+                    for i, char in enumerate(expr)]
+        with patch.object(lexers, "sorted", create=True, wraps=sorted) as sort_ops:
+            self.assertEqual(lexers.lex_dax(expr), expected)
+        self.assertEqual(sort_ops.call_count, 0, "A-core-8 DAX operator sorts")
+
+    def test_a_core_8_m_suffix_slice_lengths(self):
+        requested = 0
+
+        class CountingSource(str):
+            def __getitem__(self, key):
+                nonlocal requested
+                if isinstance(key, slice) and key.stop is None:
+                    requested += len(range(*key.indices(len(self))))
+                return super().__getitem__(key)
+
+        x, y = "x" * 1000, "y" * 1000
+        src = CountingSource(f"[A] {x} [B] {y}")
+        self.assertEqual(lexers.lex_m(src, base=30), [
+            lexers.Tok(kind, start + 30, end + 30, raw, value)
+            for kind, start, end, raw, value in [
+                ("bracket", 0, 3, "[A]", "A"), ("ws", 3, 4, " ", ""),
+                ("ident", 4, 1004, x, x), ("ws", 1004, 1005, " ", ""),
+                ("bracket", 1005, 1008, "[B]", "B"), ("ws", 1008, 1009, " ", ""),
+                ("ident", 1009, 2009, y, y),
+            ]
+        ])
+        edges = '[a = 1] [#"Name"]'
+        self.assertEqual(lexers.lex_m(edges, base=30), [
+            lexers.Tok(kind, 30 + start, 30 + start + len(raw), raw, value)
+            for kind, start, raw, value in [
+                ("op", 0, "[", ""), ("ident", 1, "a", "a"), ("ws", 2, " ", ""),
+                ("op", 3, "=", ""), ("ws", 4, " ", ""), ("num", 5, "1", ""),
+                ("op", 6, "]", ""), ("ws", 7, " ", ""), ("op", 8, "[", ""),
+                ("qident", 9, '#"Name"', "Name"), ("op", 16, "]", ""),
+            ]
+        ])
+        self.assertEqual(requested, 0, "A-core-8 requested open-ended slice lengths")
+
     def test_small_measure_is_idempotent(self):
         once = daxfmt.format_dax(SMALL)
         self.assertIsNotNone(once)

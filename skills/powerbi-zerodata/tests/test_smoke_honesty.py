@@ -853,6 +853,70 @@ class SmokeOutcomeDiagnosticsTests(unittest.TestCase):
         self.assertNotIn(sentinel, diagnostics)
 
 
+class SmokePageReadTests(unittest.TestCase):
+    def test_a_smoke_1_selected_page_reads_and_error_order(self):
+        textbox = '{"visual":{"visualType":"textbox"}}'
+        ws, project = build_smoke_fixture(self, visual_text=textbox)
+        definition = Path(project.mirror_report) / "definition"
+        (definition / "report.json").write_text("{}", encoding="utf-8")
+        pages = definition / "pages"
+
+        def visual(pid, vid, src):
+            path = pages / pid / "visuals" / vid / "visual.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(src, encoding="utf-8")
+            return path
+
+        for pid in ("p1", "p2", "p3", "p4"):
+            page = pages / pid / "page.json"
+            page.parent.mkdir(exist_ok=True)
+            page.write_text(json.dumps({"name": pid, "displayName": pid}), encoding="utf-8")
+            for vid in ("v1", "v2", "v3", "vA", "vB"):
+                visual(pid, vid, textbox)
+
+        with patch.object(smoke, "_read_pbir", wraps=smoke._read_pbir) as read:
+            baseline = smoke.run(ws, project, page="p1")
+        self.assertEqual(baseline["summary"], {"executed": {}, "not_executed": {"N/A": 5}})
+        self.assertEqual(baseline["visuals"], [
+            {"page": "p1", "visual": vid, "type": "textbox", "status": "N/A",
+             "coverage": "NONE", "reason": "non_data_visual"}
+            for vid in ("v1", "v2", "v3", "vA", "vB")
+        ])
+        with self.subTest(metric="reads"):
+            self.assertEqual(read.call_count, 10, "A-smoke-1 PBIR reads")
+            expected_paths = ([definition / "report.json"] + list(pages.glob("*/page.json"))
+                              + list((pages / "p1").glob("visuals/*/visual.json")))
+            self.assertCountEqual([Path(call.args[0]) for call in read.call_args_list], expected_paths)
+        bad_unselected = visual("p2", "v1", "{")
+        with self.subTest(parity="unselected visual narrowing"):
+            try:
+                actual = smoke.run(ws, project, page="p1")
+            except common.PbzError as exc:
+                self.fail(f"A-smoke-1 selected run read an unselected invalid visual: {exc}")
+            self.assertEqual(actual, baseline)
+        bad_unselected.write_text(textbox, encoding="utf-8")
+
+        bad_a = visual("p1", "vA", "{")
+        bad_b = visual("p1", "vB", "{")
+        list_names = smoke.list_names
+
+        def ordered(path):
+            if Path(path) == pages / "p1" / "visuals":
+                return ["v1", "vB", "vA", "v2", "v3"]
+            return list_names(path)
+
+        for first_visual, expected in (
+            (textbox, bad_b), ('{"visual":{"visualType":"slicer"}}', bad_a),
+        ):
+            with self.subTest(first_visual=first_visual):
+                visual("p1", "v1", first_visual)
+                with patch.object(smoke, "list_names", ordered):
+                    with self.assertRaises(common.PbzError) as caught:
+                        smoke.run(ws, project, page="p1")
+                self.assertEqual((caught.exception.code, caught.exception.detail),
+                                 ("INVALID", expected.relative_to(definition.parent.parent).as_posix()))
+
+
 class SmokeFixtureBuilderProbeTests(unittest.TestCase):
     """T33-8 red probe: module-level builder, no cross-class borrowing."""
 
