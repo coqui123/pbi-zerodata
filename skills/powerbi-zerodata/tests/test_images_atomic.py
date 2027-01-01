@@ -351,5 +351,49 @@ class ImageAtomicTests(unittest.TestCase):
         self.assertEqual(after, before)
 
 
+
+class T206WitnessTests(unittest.TestCase):
+    def test_required_behavioral_coverage(self):
+        import ast
+
+        required = {
+            "test_images_atomic.py": {
+                "test_remove_failure_restores_registration_and_pending_image": (
+                    'images.remove',
+                    'images.registered',
+                    '_maps',
+                ),
+            },
+            "test_a11y_atomic.py": {
+                "test_phone_layout_creation_and_update_roll_back": (
+                    'a11y.mobile',
+                    'mobile.json',
+                    '_bytes',
+                ),
+            },
+            "test_style_atomic.py": {
+                "test_canvas_all_refuses_later_malformed_page": (
+                    'style.run_canvas',
+                    'all_=True',
+                    'REFUSED',
+                ),
+                "test_canvas_all_later_write_rolls_back": (
+                    'style.run_canvas',
+                    'all_=True',
+                    '_bytes',
+                ),
+            },
+        }
+        for filename, scenarios in required.items():
+            source = Path(__file__).with_name(filename).read_text(encoding="utf-8")
+            functions = {node.name: node for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.FunctionDef)}
+            for name, markers in scenarios.items():
+                with self.subTest(file=filename, scenario=name):
+                    self.assertIn(name, functions.keys() & scenarios.keys())
+                    body = ast.get_source_segment(source, functions[name])
+                    for marker in markers:
+                        self.assertIn(marker, body)
+
 if __name__ == "__main__":
     unittest.main()
