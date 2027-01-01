@@ -7,9 +7,8 @@ public static class Provenance
 {
     public static JsonObject Run(Req req, Ctx ctx)
     {
+        int limit = ProvenanceVerdict.MaxAgeLimit(req.Int("max_age_hours"));
         using var conn = Conn.Open(ctx, req.Port());
-        var limit = req.Int("max_age_hours") ?? 24;
-        if (limit < 1 || limit > 8760) throw new BadRequestException("invalid max age");
         var records = new JsonArray();
         bool stale = false, unknown = false, any = false, anyEmptyTable = false;
         var now = DateTime.UtcNow;
