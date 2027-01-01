@@ -294,6 +294,59 @@ class AtomicRefactorTests(unittest.TestCase):
         leftovers = list(Path(ws.mirror).rglob("*.pbz-tmp"))
         self.assertEqual(leftovers, [])
 
+    # PKG-T4-01 GREEN T17-5
+    def test_table_rename_mid_commit_restores_original_path(self):
+        ws, project = self._project()
+        before = _bytes(ws.mirror)
+        tables = Path(project.mirror_model, "definition", "tables")
+        original, destination = tables / "Sales.tmdl", tables / "Revenue.tmdl"
+        real = common.write_text
+        fired = []
+
+        def fail_visual(path, *args, **kwargs):
+            if Path(path).name == "visual.json":
+                self.assertFalse(original.exists())
+                self.assertIn("table Revenue", destination.read_text(encoding="utf-8"))
+                fired.append(path)
+                raise OSError("visual write")
+            return real(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_visual):
+            with self.assertRaises(PbzError) as caught:
+                rename.rename(ws, project, "table", "Sales", "Revenue")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertTrue(original.exists())
+        self.assertFalse(destination.exists())
+        self.assertEqual(_bytes(ws.mirror), before)
+
+    def test_move_late_failure_restores_culture_and_perspective(self):
+        ws, project = self._project(culture=True, perspective=True)
+        before = _bytes(ws.mirror)
+        definition = Path(project.mirror_model, "definition")
+        culture = definition / "cultures" / "en-US.tmdl"
+        perspective = definition / "perspectives" / "P.tmdl"
+        real = common.write_text
+        fired = []
+
+        def fail_visual(path, *args, **kwargs):
+            if Path(path).name == "visual.json":
+                doc = tmdl.parse(culture.name, culture.read_text(encoding="utf-8"))
+                self.assertEqual([n.parent.name for n in doc.nodes
+                                  if n.kind == "measure" and n.name == "Amount"],
+                                 ["Metrics", "Metrics"])
+                self.assertIn("perspectiveTable Metrics", perspective.read_text(encoding="utf-8"))
+                fired.append(path)
+                raise OSError("visual write")
+            return real(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_visual):
+            with self.assertRaises(PbzError) as caught:
+                move.move_measure(ws, project, "Amount", "Metrics")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(_bytes(ws.mirror), before)
+
 
 class MoveBindingTests(unittest.TestCase):
     def _project(self, tables, visual_entity, visual_measure):

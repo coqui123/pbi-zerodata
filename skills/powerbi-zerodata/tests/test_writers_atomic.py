@@ -157,6 +157,74 @@ class WritersAtomicTests(unittest.TestCase):
         self.assertEqual(changed, {"Sales.tmdl", "expressions.tmdl"})
         self.assertEqual(list(Path(ws.mirror).rglob("*.pbz-tmp")), [])
 
+    # PKG-T4-01 GREEN T17-5
+    def _fail_second_replace(self, mirror, targets, replace):
+        before = _bytes(mirror)
+        published, failed = [], []
+
+        def fault(src, dst):
+            target = Path(dst)
+            if str(src).endswith(".pbz-tmp") and target.name in targets and not failed:
+                if published and target != published[0]:
+                    first = published[0]
+                    self.assertNotEqual(first.read_bytes(), before[os.path.relpath(first, mirror)])
+                    failed.append(target)
+                    raise OSError("replace")
+                replace(src, dst)
+                published.append(target)
+                return
+            return replace(src, dst)
+
+        def check():
+            self.assertEqual(len(failed), 1)
+            self.assertEqual({path.name for path in published + failed}, targets)
+            self.assertEqual(_bytes(mirror), before)
+
+        return fault, check
+
+    def test_format_apply_replace_failure_rolls_back(self):
+        ws, project = self._project()
+        fault, check = self._fail_second_replace(ws.mirror, {"Sales.tmdl", "Other.tmdl"}, os.replace)
+        with patch.object(os, "replace", fault):
+            with self.assertRaises(PbzError) as caught:
+                daxfmt.run(ws, project, apply=True)
+        self.assertEqual(caught.exception.code, "FAILED")
+        check()
+
+    def test_refresh_policy_replace_failure_rolls_back(self):
+        ws, project, _, _ = self._refresh_project()
+        fault, check = self._fail_second_replace(ws.mirror, {"Sales.tmdl", "expressions.tmdl"}, os.replace)
+        with patch.object(os, "replace", fault):
+            with self.assertRaises(PbzError) as caught:
+                refreshpolicy.set_policy(ws, project, "Sales", "When", 1, "year", 1, "month")
+        self.assertEqual(caught.exception.code, "FAILED")
+        check()
+
+    def test_refresh_policy_rollback_removes_new_expressions(self):
+        ws, project, _, expr = self._refresh_project()
+        expressions = Path(expr)
+        expressions.unlink()
+        before = _bytes(ws.mirror)
+        real = common.write_text
+        fired = []
+
+        def fail_table(path, *args, **kwargs):
+            if Path(path).name == "Sales.tmdl":
+                data = expressions.read_text(encoding="utf-8")
+                self.assertIn("expression RangeStart", data)
+                self.assertIn("expression RangeEnd", data)
+                fired.append(path)
+                raise OSError("table write")
+            return real(path, *args, **kwargs)
+
+        with patch.object(common, "write_text", fail_table):
+            with self.assertRaises(PbzError) as caught:
+                refreshpolicy.set_policy(ws, project, "Sales", "When", 1, "year", 1, "month")
+        self.assertEqual(caught.exception.code, "FAILED")
+        self.assertEqual(len(fired), 1)
+        self.assertFalse(expressions.exists())
+        self.assertEqual(_bytes(ws.mirror), before)
+
 
 PROPER_PARAMS = (
     'expression RangeStart = #datetime(2024, 1, 1, 0, 0, 0) '
