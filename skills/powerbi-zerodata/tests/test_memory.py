@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from itertools import islice
 from pathlib import Path
 
 import jsonschema
@@ -79,16 +80,16 @@ def _run_section(name: str, fn) -> bool:
     return True
 
 
-def engine(req: dict | None, label: str, raw: bytes | None = None) -> dict | None:
+def engine(req: dict | None, label: str, raw: bytes | None = None, timeout: int = 900) -> dict | None:
     payload = raw if raw is not None else json.dumps(req, ensure_ascii=False).encode("utf-8")
-    p = subprocess.run([str(EXE), "memory"], input=payload, capture_output=True, timeout=900)
+    p = subprocess.run([str(EXE), "memory"], input=payload, capture_output=True, timeout=timeout)
     OUTPUTS.append((label, p.stdout.decode("utf-8", "replace") + p.stderr.decode("utf-8", "replace")))
     resp = None
     try:
         resp = json.loads(p.stdout.decode("utf-8"))
     except ValueError:
         pass
-    errors = [] if resp is None else [e.message[:120] for e in VALIDATOR.iter_errors(resp)][:3]
+    errors = [] if resp is None else [e.message[:120] for e in islice(VALIDATOR.iter_errors(resp), 3)]
     expect(f"[{label}] envelope: exit 0, no stderr, schema-valid",
            p.returncode == 0 and p.stderr == b"" and resp is not None and not errors,
            {"exit": p.returncode, "stderr_bytes": len(p.stderr), "schema": errors, "resp": resp})
@@ -407,19 +408,19 @@ def test_offline(tmp: Path) -> None:
 
     # engine envelopes without Desktop
     pd = str(tmp / "pd")
-    r = engine({"private_dir": pd, "port": 1}, "closed-port")
+    r = engine({"private_dir": pd, "port": 1}, "closed-port", timeout=180)
     expect("engine: closed port -> ENGINE_UNAVAILABLE, class and log id only",
            r and r.get("ok") is False and r.get("class") == "ENGINE_UNAVAILABLE" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
     # T45-10: the key-set bound's marginal value over schema validation is excluding
     # "reason" on these cases (none is synth-provenance, so no reason may be echoed);
     # equality cannot be asserted because log_id is optional.
-    r = engine({"private_dir": pd}, "no-port")
+    r = engine({"private_dir": pd}, "no-port", timeout=180)
     expect("engine: missing port -> BAD_REQUEST, ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
-    r = engine({"private_dir": pd, "port": 1, "predicates": "yes"}, "bad-predicates")
+    r = engine({"private_dir": pd, "port": 1, "predicates": "yes"}, "bad-predicates", timeout=180)
     expect("engine: non-boolean predicates -> BAD_REQUEST (before connecting), ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
-    r = engine({"private_dir": pd, "port": 1, "disclosure": "loose"}, "bad-disclosure")
+    r = engine({"private_dir": pd, "port": 1, "disclosure": "loose"}, "bad-disclosure", timeout=180)
     expect("engine: unknown disclosure -> BAD_REQUEST, ok false, class and log id only",
            r and r.get("ok") is False and r.get("class") == "BAD_REQUEST" and set(r) <= {"ok", "verb", "class", "log_id"}, r)
 
