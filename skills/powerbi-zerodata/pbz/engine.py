@@ -443,9 +443,10 @@ def _type_matches(value, typ) -> bool:
 
 
 _contract_cache = None
+_MISSING_VERB = object()
 
 
-def _contract_defs():
+def _contract_defs(*, include_index=False):
     global _contract_cache
     path = (Path(__file__).resolve().parent.parent / "engine" / "contract.schema.json").resolve()
     stamp = path.stat()
@@ -456,14 +457,23 @@ def _contract_defs():
     if cached is not None and cached[0] == key and cached[1] is reader:
         # Access can change without changing the cache key.
         with path.open():
-            return cached[2]
+            return cached[2:] if include_index else cached[2]
     defs = _check_document(json.loads(reader(path)))
-    _contract_cache = (key, reader, defs)
-    return defs
+    by_verb = {}
+    for node in defs.values():
+        const = node.get("properties", {}).get("verb", {}).get("const")
+        if not isinstance(const, (dict, list)):
+            by_verb.setdefault(const, node)
+    _contract_cache = (key, reader, defs, by_verb)
+    return (defs, by_verb) if include_index else defs
+
+
+def _contract_entry():
+    return _contract_defs(include_index=True)
 
 
 def _contract_project(verb, response):
-    defs = _contract_defs()
+    defs, by_verb = _contract_entry()
     if not isinstance(response, dict):
         raise ValueError("response")
     if response.get("ok") is False:
@@ -473,10 +483,13 @@ def _contract_project(verb, response):
         if failure is None:
             raise ValueError("definitions")
         return _closed(response, failure, defs)
-    for node in defs.values():
-        if node.get("properties", {}).get("verb", {}).get("const") == verb:
-            return _closed(response, node, defs)
-    raise ValueError("verb")
+    try:
+        node = by_verb.get(verb, _MISSING_VERB)
+    except TypeError:
+        raise ValueError("verb") from None
+    if node is _MISSING_VERB:
+        raise ValueError("verb")
+    return _closed(response, node, defs)
 
 
 _TYPES = {"string", "int64", "double", "dateTime", "decimal", "boolean", "binary", "variant", "unknown"}
