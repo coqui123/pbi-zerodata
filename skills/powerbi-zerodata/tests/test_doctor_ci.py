@@ -3233,23 +3233,8 @@ exec "$root/scripts/git-hooks/pre-push" "$@"
             with self.subTest(duplicate=duplicate):
                 self.assertFalse(hasattr(self, f'test_hosted_artifact_rejects_{duplicate}'))
 
-    def test_hosted_artifact_rejects_stale_attempt(self):
-        data, rc = self._replay_hosted_artifact(run_attempt=2, via_main=True)
-        self.assertNotEqual(rc, 0)
-        self.assertNotEqual(data["outcome"]["status"], "SUCCEEDED")
-
-    def test_hosted_artifact_rejects_expired_artifact(self):
-        data, rc = self._replay_hosted_artifact(expired=True, via_main=True)
-        self.assertNotEqual(rc, 0)
-        self.assertNotEqual(data["outcome"]["status"], "SUCCEEDED")
-
     def test_hosted_artifact_rejects_failed_producing_job(self):
         data, rc = self._replay_hosted_artifact(job_conclusion="failure", via_main=True)
-        self.assertNotEqual(rc, 0)
-        self.assertNotEqual(data["outcome"]["status"], "SUCCEEDED")
-
-    def test_hosted_artifact_rejects_digest_mismatch(self):
-        data, rc = self._replay_hosted_artifact(digest_mismatch=True, via_main=True)
         self.assertNotEqual(rc, 0)
         self.assertNotEqual(data["outcome"]["status"], "SUCCEEDED")
 
