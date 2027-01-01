@@ -525,6 +525,20 @@ var E = Row("Other", "Extra");
             "dax must be a DAX query");
 }
 
+// E10-5: max-age validation table.
+{
+    Check("max-age-default", ProvenanceVerdict.MaxAgeLimit(null) == 24);
+    Check("max-age-min", ProvenanceVerdict.MaxAgeLimit(1) == 1);
+    Check("max-age-max", ProvenanceVerdict.MaxAgeLimit(8760) == 8760);
+    foreach (int bad in new[] { 0, 8761 })
+    {
+        string? msg = null;
+        try { ProvenanceVerdict.MaxAgeLimit(bad); }
+        catch (BadRequestException ex) { msg = ex.Message; }
+        Check($"max-age-reject-{bad}", msg == "invalid max age", msg ?? "accepted");
+    }
+}
+
 Console.WriteLine(failures == 0 ? "ALL PASS" : $"{failures} FAILURE(S)");
 return failures == 0 ? 0 : 1;
 
