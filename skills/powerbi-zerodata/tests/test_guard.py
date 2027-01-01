@@ -1894,6 +1894,87 @@ def test_guard_launches_use_fixture_private_root():
         assert roots == expected, f"Expected explicit fixture PBZ_PRIVATE_ROOT for both launches, got {roots}"
 
 
+class T310T1411WitnessTests(__import__("unittest").TestCase):
+    def test_bounded_waves_and_indexed_sessions(self):
+        import ast
+        from pathlib import Path
+
+        source = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func).split(".")[-1] == "ThreadPoolExecutor"
+            for node in ast.walk(tree)
+        ), "Expected ThreadPoolExecutor construction")
+        self.assertTrue(any(
+            isinstance(node, ast.Assign)
+            and any(ast.unparse(target) == "_GUARD_WAVE" for target in node.targets)
+            and isinstance(node.value, ast.Constant) and node.value.value == 8
+            for node in tree.body
+        ), "Expected _GUARD_WAVE = 8")
+
+        sessions = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                sessions.extend(value for key, value in zip(node.keys, node.values)
+                                if isinstance(key, ast.Constant) and key.value == "session_id")
+            elif isinstance(node, ast.keyword) and node.arg == "session_id":
+                sessions.append(node.value)
+            elif isinstance(node, ast.Assign) and any(
+                ast.unparse(target).endswith(("['session_id']", ".session_id"))
+                for target in node.targets
+            ):
+                sessions.append(node.value)
+        index_names = {"i", "n", "ci", "idx", "index", "case_i", "case_idx",
+                       "case_index", "case_no", "case_num"}
+        self.assertTrue(any(
+            isinstance(value, ast.JoinedStr)
+            and any(isinstance(part, ast.Name) and part.id in index_names
+                    for part in ast.walk(value))
+            for value in sessions
+        ), "Expected a session_id f-string containing the case index")
+
+
+class T310T147WitnessTests(__import__("unittest").TestCase):
+    def test_managed_temp_directories_and_import_paths(self):
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        parents = {child: parent for parent in ast.walk(tree)
+                   for child in ast.iter_child_nodes(parent)}
+        unmanaged = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or ast.unparse(node.func) != "tempfile.mkdtemp":
+                continue
+            ancestor = parents.get(node)
+            while ancestor is not None:
+                if isinstance(ancestor, ast.Try) and any(
+                    isinstance(call, ast.Call) and ast.unparse(call.func).split(".")[-1] == "rmtree"
+                    for statement in ancestor.finalbody for call in ast.walk(statement)
+                ):
+                    break
+                if isinstance(ancestor, ast.Call) and ast.unparse(ancestor.func).split(".")[-1] in {
+                    "enterContext", "enter_context", "TemporaryDirectory",
+                }:
+                    break
+                ancestor = parents.get(ancestor)
+            if ancestor is None:
+                unmanaged.append(node.lineno)
+
+        raw_inserts = sum(
+            isinstance(node, ast.Call) and ast.unparse(node.func) == "sys.path.insert"
+            for node in ast.walk(tree)
+        )
+        has_helper = any(isinstance(node, ast.FunctionDef) and node.name == "_ensure_sys_path"
+                         for node in ast.walk(tree))
+        self.assertTrue(
+            not unmanaged and has_helper and raw_inserts <= 1,
+            f"Unmanaged mkdtemp lines {unmanaged}, _ensure_sys_path present "
+            f"{has_helper}, raw sys.path.insert calls {raw_inserts}",
+        )
+
+
 if __name__ == "__main__":
     test_guard_launches_use_fixture_private_root()
     sys.exit(main())

@@ -1490,5 +1490,20 @@ class ChildCleanupWitnessTests(unittest.TestCase):
                 self.assertNotIn("start", calls)
 
 
+class T310T159WitnessTests(unittest.TestCase):
+    def test_no_bare_open_read_calls(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        bare_reads = [
+            node.lineno for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute) and node.func.attr == "read"
+            and isinstance(node.func.value, ast.Call)
+            and isinstance(node.func.value.func, ast.Name) and node.func.value.func.id == "open"
+        ]
+        self.assertEqual(len(bare_reads), 0, f"Bare open(...).read() lines {bare_reads}")
+
+
 if __name__ == "__main__":
     unittest.main()

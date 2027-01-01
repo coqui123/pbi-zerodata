@@ -270,5 +270,23 @@ class ZRollbackCensus(unittest.TestCase):
         self.assertEqual(sorted(required - covered), [], "missing BPA fix rollback positions")
 
 
+class T310T1810WitnessTests(unittest.TestCase):
+    def test_atomic_tests_copy_a_class_template(self):
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        atomic_tests = [node for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "BpaFixAtomicTests"]
+        self.assertEqual(len(atomic_tests), 1)
+        self.assertIn("setUpClass", {node.name for node in atomic_tests[0].body
+                                   if isinstance(node, ast.FunctionDef)})
+        self.assertTrue(any(
+            isinstance(node, ast.Call) and ast.unparse(node.func).split(".")[-1] == "copytree"
+            and any(ast.unparse(arg).split(".")[-1] == "_template" for arg in node.args)
+            for node in ast.walk(atomic_tests[0])
+        ), "Expected copytree to use _template")
+
+
 if __name__ == "__main__":
     unittest.main()

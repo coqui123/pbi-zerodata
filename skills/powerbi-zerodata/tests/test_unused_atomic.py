@@ -2026,5 +2026,28 @@ class UnusedImpactReuseTests(unittest.TestCase):
         results = self.report([("T", "C"), ("T", "Missing")], summary)
         self.assertEqual(results[1]["impact"], {"distinct": "unknown", "rows": "rows"})
 
+class T310T079WitnessTests(unittest.TestCase):
+    def test_build_graph_can_be_skipped(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        helpers = [node for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef) and node.name == "_build"]
+        self.assertEqual(len(helpers), 2)
+        for helper in helpers:
+            args = helper.args
+            self.assertIn("build_graph", {
+                arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs
+            }, f"_build at line {helper.lineno}")
+        skips = sum(
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func).split(".")[-1] == "_build"
+            and any(kw.arg == "build_graph" and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False for kw in node.keywords)
+            for node in ast.walk(tree)
+        )
+        self.assertGreaterEqual(skips, 7)
+
+
 if __name__ == "__main__":
     unittest.main()
