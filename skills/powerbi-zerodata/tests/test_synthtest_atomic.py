@@ -186,6 +186,29 @@ class SynthtestAtomicTests(unittest.TestCase):
         del before[os.path.basename(target)]
         self.assertEqual(file_map(directory), before)
 
+    # PKG-T4-01 GREEN T24-9
+    def test_save_commits_expected_query_and_result_once(self):
+        built = (datetime.now() + timedelta(hours=1)).isoformat(timespec="seconds")
+        self._mark(built)
+        with patch.object(synthtest, "QUERY", self._query), patch.object(
+            synthtest, "commit_bytes", wraps=synthtest.commit_bytes
+        ) as commit:
+            synthtest.save(self.ws, self.project, "baseline", SPEC)
+
+        commit.assert_called_once()
+        self.assertEqual(self.calls["query"], 1)
+        with open(synthtest._path(self.ws, "baseline"), encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["name"], "baseline")
+        self.assertEqual(saved["queries"], [{
+            "id": SPEC["queries"][0]["id"],
+            "dax": SPEC["queries"][0]["dax"],
+            "columns": ["v"],
+            "rows": [[1]],
+        }])
+        self.assertFalse(any(name.endswith(".pbz-tmp")
+                             for _, _, names in os.walk(self.tmp.name) for name in names))
+
     def test_unreadable_is_refused_and_run_short_circuits(self):
         path = synthtest._path(self.ws, "gone")
         os.makedirs(os.path.dirname(path), exist_ok=True)
