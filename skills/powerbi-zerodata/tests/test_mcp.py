@@ -26,6 +26,7 @@ import io  # noqa: E402
 import signal  # noqa: E402
 import stat  # noqa: E402
 import types  # noqa: E402
+import warnings  # noqa: E402
 
 SKILL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SKILL)
@@ -629,7 +630,231 @@ def _partial_open(real_open, on_partial=None):
     return fake
 
 
+def _run_synthetic_staged_check(staged):
+    """Supply the exported index and capture suite calls without invoking Git."""
+    script = Path(SKILL).parents[1] / "scripts/check_staged.py"
+    spec = importlib.util.spec_from_file_location("pbz_check_staged_counts", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    suites = []
+
+    def run(argv, *, cwd, **kwargs):
+        if argv[:2] == ["git", "checkout-index"]:
+            target = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--prefix=")))
+            shutil.copytree(staged, target, dirs_exist_ok=True)
+        elif argv[0] == sys.executable:
+            suites.append(argv[1:])
+        else:
+            raise AssertionError(f"Unexpected subprocess: {argv}")
+
+    with patch.object(module.subprocess, "check_output", return_value=str(staged) + "\n"), \
+            patch.object(module.subprocess, "run", side_effect=run):
+        outcome = module.main()
+    return outcome, suites
+
+
+class StagedCompileCountTests(unittest.TestCase):
+    def test_r08_9_warning_diagnostics_match_uncached_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged"
+            staged.mkdir()
+            names = ("synthetic_warning_a.py", "synthetic_warning_b.py")
+            for name in names:
+                (staged / name).write_text(r'value = "\q"' + "\n", encoding="utf-8")
+            cache = Path(tmp) / "cache"
+            diagnostics = []
+            for override in ("0", str(cache), str(cache)):
+                with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": override}), \
+                        warnings.catch_warnings(record=True) as captured:
+                    warnings.resetwarnings()
+                    warnings.simplefilter("always")
+                    self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                self.assertCountEqual([warning.filename for warning in captured], names)
+                diagnostics.append(sorted(
+                    (warning.filename, warning.lineno, warning.category.__name__, str(warning.message))
+                    for warning in captured
+                ))
+            self.assertEqual(diagnostics[1:], [diagnostics[0]] * 2)
+            self.assertTrue(cache.is_dir())
+            self.assertFalse(any(path.is_file() for path in cache.rglob("*")))
+            with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": str(cache)}), \
+                    warnings.catch_warnings(record=True) as captured:
+                warnings.resetwarnings()
+                warnings.simplefilter("once")
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(any(path.is_file() for path in cache.rglob("*")))
+
+    def test_r08_9_unresolvable_home_disables_cache(self):
+        cache_env = {"PBZ_CHECK_STAGED_CACHE": ""}
+        if os.name == "nt":
+            cache_env["LOCALAPPDATA"] = ""
+            home_patch = contextlib.nullcontext()
+        else:
+            cache_env["XDG_CACHE_HOME"] = ""
+            home_patch = patch.object(Path, "home", side_effect=RuntimeError("no home"))
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)
+            source = staged / "synthetic_home.py"
+            source.write_text("value = 1\n", encoding="utf-8")
+            with patch.dict(os.environ, cache_env), warnings.catch_warnings(), home_patch as home:
+                warnings.resetwarnings()
+                self.assertEqual(_run_synthetic_staged_check(staged)[0], 0)
+                if home is not None:
+                    home.assert_called_once_with()
+                source.write_text("value = (\n", encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
+                    _run_synthetic_staged_check(staged)
+                self.assertIn(f"compile phase failed: {source.name}", stderr.getvalue())
+
+    def test_r08_9_reuses_successes_and_compiles_changed_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged"
+            staged.mkdir()
+            files = [staged / f"synthetic_{i}.py" for i in range(3)]
+            for i, path in enumerate(files):
+                path.write_text(f"value = {i}\n", encoding="utf-8")
+            filenames = {path.name for path in files}
+            compile_source = builtins.compile
+            compiled = []
+
+            def count_compile(source, filename, mode, *args, **kwargs):
+                name = Path(filename).name
+                if name in filenames:
+                    compiled.append(name)
+                return compile_source(source, filename, mode, *args, **kwargs)
+
+            with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": str(Path(tmp) / "cache")}), \
+                    patch.object(builtins, "compile", count_compile), warnings.catch_warnings():
+                warnings.resetwarnings()
+                warnings.simplefilter("always")
+                cold = _run_synthetic_staged_check(staged)
+                self.assertCountEqual(compiled, [path.name for path in files])
+                self.assertEqual(cold, (0, [["tests/run_offline.py", "--check"],
+                                            ["tests/test_ci_registration.py"], ["tests/test_plan_pure.py"]]))
+                compiled.clear()
+                self.assertEqual(_run_synthetic_staged_check(staged), cold)
+                with self.subTest(run="warm"):
+                    self.assertEqual(len(compiled), 0, "R08-9 warm compiles")
+                files[1].write_text("value = 10\n", encoding="utf-8")
+                compiled.clear()
+                self.assertEqual(_run_synthetic_staged_check(staged), cold)
+                with self.subTest(run="one changed"):
+                    self.assertEqual(compiled, [files[1].name],
+                                     f"R08-9 changed run compiled {len(compiled)} files (want 1)")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    compiled.clear()
+                    self.assertEqual(_run_synthetic_staged_check(staged), cold)
+                    self.assertCountEqual(compiled, filenames, "R08-9 warnings-as-errors bypasses warm markers")
+
+                    files[1].write_text(r'value = "\q"' + "\n", encoding="utf-8")
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
+                        _run_synthetic_staged_check(staged)
+                    self.assertIn(f"compile phase failed: {files[1].name}", stderr.getvalue())
+                files[1].write_text("value = 10\n", encoding="utf-8")
+                unwritable_cache = Path(tmp) / "file-instead-of-cache-dir"
+                unwritable_cache.touch()
+                for cache in ("0", str(unwritable_cache)):
+                    with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": cache}):
+                        compiled.clear()
+                        self.assertEqual(_run_synthetic_staged_check(staged), cold)
+                        self.assertCountEqual(compiled, filenames)
+
+                files[1].write_text("value = (\n", encoding="utf-8")
+                for attempt in range(2):
+                    with self.subTest(syntax_error_attempt=attempt):
+                        stderr = io.StringIO()
+                        with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
+                            _run_synthetic_staged_check(staged)
+                        self.assertIn(f"compile phase failed: {files[1].name}", stderr.getvalue())
+
+    def test_r08_9_permissive_marker_cannot_hide_strict_compile_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged"
+            staged.mkdir()
+            name = "synthetic_integer.py"
+            (staged / name).write_text("value = " + "9" * 700 + "\n", encoding="utf-8")
+            cache = Path(tmp) / "cache"
+            command = [
+                sys.executable, "-c",
+                "from pathlib import Path; import builtins, sys; "
+                "from unittest.mock import patch; "
+                "from test_mcp import _run_synthetic_staged_check; "
+                "counter = patch.object(builtins, 'compile', wraps=builtins.compile).start(); "
+                "status, _ = _run_synthetic_staged_check(Path(sys.argv[1])); "
+                "print(sum(Path(call.args[1]).name == 'synthetic_integer.py' "
+                "for call in counter.call_args_list)); "
+                "raise SystemExit(status)",
+                str(staged),
+            ]
+            env = {**os.environ, "PBZ_CHECK_STAGED_CACHE": str(cache), "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("PYTHONWARNINGS", None)
+            permissive = subprocess.run(command, cwd=Path(__file__).resolve().parent,
+                                        env={**env, "PYTHONINTMAXSTRDIGITS": "4300"},
+                                        capture_output=True, text=True, timeout=30)
+            self.assertEqual(permissive.returncode, 0, permissive.stderr)
+            self.assertEqual(int(permissive.stdout), 1, "R08-9 cold permissive compile control")
+            markers = set(path for path in cache.rglob("*") if path.is_file())
+            with self.subTest(cache="permissive marker"):
+                self.assertEqual(len(markers), 1, "R08-9 permissive marker count")
+            warm = subprocess.run(command, cwd=Path(__file__).resolve().parent,
+                                  env={**env, "PYTHONINTMAXSTRDIGITS": "4300"},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            with self.subTest(cache="warm permissive rerun"):
+                self.assertEqual(int(warm.stdout), 0, "R08-9 permissive rerun compiles")
+            strict = subprocess.run(command, cwd=Path(__file__).resolve().parent,
+                                    env={**env, "PYTHONINTMAXSTRDIGITS": "640"},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertIn(f"compile phase failed: {name}", strict.stderr)
+            self.assertIn("SyntaxError", strict.stderr)
+            self.assertEqual({path for path in cache.rglob("*") if path.is_file()}, markers)
+
+
 class OutputBudgetTests(unittest.TestCase):
+    def test_a_mcp_8_serve_serialization_counts(self):
+        def tool_request(mid):
+            return json.dumps(rpc(mid, "tools/call", {"name": "status", "arguments": {}})).encode()
+
+        def tool_response(mid, text, is_error):
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": text}], "isError": is_error}}
+
+        small = '{"value":"café"}'
+        large = '{"value":"' + "x" * 2048 + '"}'
+        limited = '{"ok": false, "error": "OUTPUT_LIMIT"}'
+        cases = [
+            ("tool", tool_request(1), small, tool_response(1, small, False), 1),
+            ("ping", json.dumps(rpc(1, "ping")).encode(), small,
+             {"jsonrpc": "2.0", "id": 1, "result": {}}, 1),
+            ("over limit", tool_request(1), large, tool_response(1, limited, True), 3),
+            ("huge id", tool_request("i" * 2048), large, tool_response(None, limited, True), 3),
+            ("parse error", b"{", small,
+             {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}, 1),
+        ]
+        for label, request, payload, response, maximum in cases:
+            with self.subTest(path=label):
+                out = io.BytesIO()
+                with patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(request + b"\n"))), \
+                        patch.object(sys, "stdout", types.SimpleNamespace(buffer=out)), \
+                        patch.object(sys, "stderr", io.StringIO()), \
+                        patch.object(mcp, "WIRE_LIMIT", 1024), \
+                        patch.object(mcp, "_bounded_output", return_value=(0, payload.encode(), None)), \
+                        patch.object(mcp, "_encode", wraps=mcp._encode) as encode:
+                    code = mcp.serve()
+                self.assertEqual(code, 0)
+                expected = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+                self.assertEqual(out.getvalue(), expected)
+                if maximum == 1:
+                    self.assertEqual(encode.call_count, 1, "A-mcp-8 wire encodes")
+                else:
+                    self.assertLessEqual(encode.call_count, maximum, "A-mcp-8 wire encodes")
+
     def run_child(self, code, timeout=5, mid=0):
         return mcp._bounded_output([sys.executable, "-c", code], os.getcwd(), os.environ.copy(), timeout, mid)
 
@@ -3362,7 +3587,7 @@ def main() -> int:
             fails.append(msg)
 
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                                for cls in (OutputBudgetTests, NotificationTests, RequestValidationTests, InputBudgetTests,
+                                for cls in (StagedCompileCountTests, OutputBudgetTests, NotificationTests, RequestValidationTests, InputBudgetTests,
                                             GitHookTests, InstallerTransactionTests,
                                             InstallerEntryPointTests, CatalogBuilderTests,
                                             RewriteStrictForwardingTests, LifecycleReportTests,

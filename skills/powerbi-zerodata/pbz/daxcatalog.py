@@ -37,37 +37,50 @@ def calls(expr: str) -> list[tuple[str, int]]:
     Commas inside `{ }` are table-constructor elements, not arguments of the enclosing function.
     """
     sig = lexers.significant(lexers.lex_dax(expr or ""))
-    out = []
-    i = 0
-    while i < len(sig):
-        tok = sig[i]
-        if tok.kind == "ident" and i + 1 < len(sig) and sig[i + 1].text == "(":
-            depth, args, seen = 0, 0, False
-            j = i + 1
-            while j < len(sig):
-                text = sig[j].text
-                if text in ("(", "{"):
-                    if depth >= 1:
-                        seen = True
-                    depth += 1
-                elif text == "}":
-                    depth -= 1
-                elif text == ")":
-                    depth -= 1
-                    if depth == 0:
-                        if seen:
-                            args += 1
-                        out.append((tok.text.upper(), args))
-                        break
-                elif text == "," and depth == 1:
-                    args += 1
-                    seen = False
-                elif depth >= 1 and text != ",":
-                    seen = True
-                j += 1
-            i += 1
-        i += 1
-    return out
+    frames = {}
+    ordered = []
+    comma_counts = {}
+    last_comma = {}
+    # Reverse the depth coordinates so a Fenwick prefix maximum answers a
+    # suffix query in depth. Depth can be negative for mismatched delimiters.
+    offset = len(sig) + 1
+    latest = [-1] * (2 * offset)
+    depth = 0
+    previous_kind = previous_text = None
+    for pos, token in enumerate(sig):
+        text = token.text
+        if text == "(" and previous_kind == "ident":
+            seq = len(ordered)
+            ordered.append(None)
+            frames.setdefault(depth, []).append(
+                (seq, previous_text.upper(), pos, comma_counts.get(depth + 1, 0)))
+        if text == ",":
+            comma_counts[depth] = comma_counts.get(depth, 0) + 1
+            last_comma[depth] = pos
+        elif text in (")", "}"):
+            if text == ")":
+                closing = frames.pop(depth - 1, ())
+                if closing:
+                    index = offset - depth
+                    last_content = -1
+                    while index:
+                        last_content = max(last_content, latest[index])
+                        index -= index & -index
+                    for seq, name, start, initial_commas in closing:
+                        commas = comma_counts.get(depth, 0) - initial_commas
+                        seen = last_content > max(start, last_comma.get(depth, -1))
+                        ordered[seq] = (name, commas + seen)
+            depth -= 1
+        else:
+            # Record content at pre-token depth, including opening delimiters.
+            index = offset - depth
+            while index < len(latest):
+                latest[index] = pos
+                index += index & -index
+            if text in ("(", "{"):
+                depth += 1
+        previous_kind, previous_text = token.kind, text
+    return [call for call in ordered if call is not None]
 
 
 def _udf_arity(model) -> dict[str, int | None]:
