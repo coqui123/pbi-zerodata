@@ -3083,6 +3083,66 @@ class RenameBindingsTests(unittest.TestCase):
                 self.assertFalse(result.wasSuccessful())
                 self.assertEqual(len(result.errors), 1)
 
+    def test_symlink_external_temp_directories_are_cleaned_up(self):
+        names = ("test_extension_inventory_symlink_escape_refused",
+                 "test_extension_inventory_definition_link_refused",
+                 "test_extension_inventory_dangling_report_link_refused")
+
+        # Keep nested skips out of ci_suite's skip telemetry.
+        class LocalResult(unittest.TestResult):
+            def addSkip(self, test, reason):
+                self.skipped.append((test, reason))
+
+        def run_tests():
+            results = []
+            for name in names:
+                result = LocalResult()
+                RenameBindingsTests(name).run(result)
+                results.append(result)
+            return results
+
+        real_mkdtemp = tempfile.mkdtemp
+        for mode in ("normal", "forced-denied", "forced-error"):
+            with self.subTest(mode=mode):
+                recorded = []
+
+                def recording_mkdtemp(*args, **kwargs):
+                    path = real_mkdtemp(*args, **kwargs)
+                    recorded.append(path)
+                    return path
+
+                try:
+                    with patch.object(tempfile, "mkdtemp", recording_mkdtemp):
+                        if mode == "normal":
+                            results = run_tests()
+                        elif mode == "forced-denied":
+                            denied = OSError(errno.EPERM, "privilege not held")
+                            denied.winerror = 1314
+                            with patch.object(Path, "symlink_to", side_effect=denied):
+                                results = run_tests()
+                        else:
+                            with patch.object(Path, "symlink_to",
+                                              side_effect=OSError(errno.ENOSPC, "no space left on device")):
+                                results = run_tests()
+
+                    self.assertGreaterEqual(len(recorded), 3)
+                    for result in results:
+                        if mode == "forced-error":
+                            self.assertEqual(len(result.errors), 1)
+                            self.assertEqual(result.skipped, [])
+                        else:
+                            self.assertEqual(result.failures, [])
+                            self.assertEqual(result.errors, [])
+                            if mode == "forced-denied" or result.skipped:
+                                self.assertEqual(len(result.skipped), 1)
+                                self.assertEqual(result.skipped[0][1], "symlink creation is unavailable")
+
+                    leaked = [p for p in recorded if os.path.exists(p)]
+                    self.assertEqual(leaked, [], f"leaked temp directories in {mode} mode: {leaked}")
+                finally:
+                    for p in recorded:
+                        shutil.rmtree(p, ignore_errors=True)
+
     def test_extension_inventory_report_dir_file_refused(self):
         import shutil
         ws, project, mdef, path = self._report_project({"refs": []})
