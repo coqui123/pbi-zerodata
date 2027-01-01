@@ -46,13 +46,12 @@ def rename(ws, project, kind: str, old: str, new: str, table: str | None = None)
         raise PbzError("NO_MIRROR", "run `pbz pull` first")
     model = tmdl.load_model(mdef, root=os.path.dirname(project.mirror_model))
 
-    entities = None
+    inventory_cache = []
 
     def load_entities():
-        nonlocal entities
-        if entities is None:
-            entities = _extension_entities(project.mirror_report)
-        return entities
+        if not inventory_cache:
+            inventory_cache.append(_extension_entities(project.mirror_report))
+        return inventory_cache[0]
 
     if kind == "measure":
         _validate_new_name(new, kind)
@@ -1999,13 +1998,12 @@ def rename_table(ws, project, model, old: str, new: str) -> dict:
     if t is None:
         raise PbzError("NOT_FOUND", f"table {old}")
 
-    entities = None
+    inventory_cache = []
 
     def load_entities():
-        nonlocal entities
-        if entities is None:
-            entities = _extension_entities(project.mirror_report)
-        return entities
+        if not inventory_cache:
+            inventory_cache.append(_extension_entities(project.mirror_report))
+        return inventory_cache[0]
 
     old = t.name
     if _fold(new) != _fold(old) and (any(_fold(t2.name) == _fold(new) for t2 in model.tables.values())
