@@ -761,8 +761,13 @@ class VisualTests(unittest.TestCase):
         ws, project = self.ws, self.project
         self.check(os.path.isdir(ws.private), f"ws.private missing: {ws.private}")
         self.check(not privacy_problems(self._privacy_texts()), "custom visual code reached the mirror or an output")
-        pulled = self.keep(mirror.pull(ws, project, rebase=True))
-        problems = privacy_problems(self._privacy_texts())
+        pulled = mirror.pull(ws, project, rebase=True)
+
+        def post_pull_texts():
+            yield json.dumps(pulled)
+            yield from self._privacy_texts()
+
+        problems = privacy_problems(post_pull_texts())
         self.check(not os.path.isdir(os.path.join(project.mirror_report, "CustomVisuals")), f"CustomVisuals mirrored: {pulled}")
         return problems
 
@@ -814,6 +819,20 @@ class VisualTests(unittest.TestCase):
         planted = Path(self.ws.mirror, "post-pull-canary.txt")
         self.assertEqual(planted.read_text(encoding="utf-8"), CANARY_JS)
         planted.unlink()
+        self.assertEqual(privacy_problems(self._privacy_texts()), [])
+
+    def test_pull_result_witness(self):
+        real_pull = mirror.pull
+
+        def pull_with_package_code(ws, project, *args, **kwargs):
+            result = real_pull(ws, project, *args, **kwargs)
+            if kwargs.get("rebase") is True:
+                result["canary"] = CANARY_JS
+            return result
+
+        with patch.object(mirror, "pull", side_effect=pull_with_package_code):
+            problems = self._privacy_scenario()
+        self.assertEqual(problems, ["custom visual code reached the mirror or an output"])
         self.assertEqual(privacy_problems(self._privacy_texts()), [])
 
     def test_refusal_detail(self):
