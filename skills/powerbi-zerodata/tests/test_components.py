@@ -187,11 +187,37 @@ def check_filter_document_reads(check):
         golden = (json.dumps(expected_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8-sig")
         check(result == expected_result, f"A-filters-3 exact result and sibling-name collision: {result}")
         check(report.read_bytes() == golden, "A-filters-3 exact report bytes and BOM")
-        check(read.call_count == docs, f"A-filters-3 definition reads: {read.call_count} (want {docs})")
-        if read.call_count == docs:
-            actual_paths = sorted(Path(call.args[0]).relative_to(definition).as_posix()
-                                  for call in read.call_args_list)
-            check(actual_paths == sorted(paths), f"A-filters-3 document read paths: {actual_paths}")
+        check(read.call_count == docs + 1, f"A-filters-3 definition reads: {read.call_count} (want {docs + 1})")
+        actual_paths = [Path(call.args[0]).relative_to(definition).as_posix() for call in read.call_args_list]
+        check(sorted(actual_paths[:-1]) == sorted(paths) and actual_paths[-1:] == ["report.json"],
+              f"A-filters-3 document read paths: {actual_paths}")
+
+        build_filter = filters.build
+        intervening_doc = {"marker": "intervening edit", "filterConfig": {"filters": [{"name": "intervening"}]}}
+        intervening_text = json.dumps(intervening_doc)
+
+        def build_after_edit(*args, **kwargs):
+            report.write_text(intervening_text, encoding="utf-8-sig")
+            return build_filter(*args, **kwargs)
+
+        with patch.object(filters, "build", side_effect=build_after_edit), \
+                patch.object(filters, "_id", side_effect=["new_filter", "invalid_edit_filter"]):
+            report.write_text("{}", encoding="utf-8-sig")
+            filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+            intervening_doc["filterConfig"]["filters"].append(expected_filter)
+            check(json.loads(report.read_text(encoding="utf-8-sig")) == intervening_doc,
+                  "A-filters-3 preserves intervening report content")
+
+            intervening_text = "{"
+            try:
+                filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])
+            except json.JSONDecodeError:
+                pass
+            else:
+                check(False, "A-filters-3 invalid intervening report accepted")
+            check(report.read_text(encoding="utf-8-sig") == intervening_text,
+                  "A-filters-3 invalid intervening report was overwritten")
+        report.write_bytes(golden)
         sibling.write_text("{", encoding="utf-8")
         try:
             filters.add(ws, project, "'Sales'[Region]", report=True, values_in=["North"])

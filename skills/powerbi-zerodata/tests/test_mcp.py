@@ -690,7 +690,9 @@ class StagedCompileCountTests(unittest.TestCase):
                 return compile_source(source, filename, mode, *args, **kwargs)
 
             with patch.dict(os.environ, {"PBZ_CHECK_STAGED_CACHE": str(Path(tmp) / "cache")}), \
-                    patch.object(builtins, "compile", count_compile):
+                    patch.object(builtins, "compile", count_compile), warnings.catch_warnings():
+                warnings.resetwarnings()
+                warnings.simplefilter("always")
                 cold = _run_synthetic_staged_check(staged)
                 self.assertCountEqual(compiled, [path.name for path in files])
                 self.assertEqual(cold, (0, [["tests/run_offline.py", "--check"],
@@ -705,6 +707,18 @@ class StagedCompileCountTests(unittest.TestCase):
                 with self.subTest(run="one changed"):
                     self.assertEqual(compiled, [files[1].name],
                                      f"R08-9 changed run compiled {len(compiled)} files (want 1)")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    compiled.clear()
+                    self.assertEqual(_run_synthetic_staged_check(staged), cold)
+                    self.assertCountEqual(compiled, filenames, "R08-9 warnings-as-errors bypasses warm markers")
+
+                    files[1].write_text(r'value = "\q"' + "\n", encoding="utf-8")
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SyntaxError):
+                        _run_synthetic_staged_check(staged)
+                    self.assertIn(f"compile phase failed: {files[1].name}", stderr.getvalue())
+                files[1].write_text("value = 10\n", encoding="utf-8")
                 unwritable_cache = Path(tmp) / "file-instead-of-cache-dir"
                 unwritable_cache.touch()
                 for cache in ("0", str(unwritable_cache)):
@@ -741,6 +755,7 @@ class StagedCompileCountTests(unittest.TestCase):
                 str(staged),
             ]
             env = {**os.environ, "PBZ_CHECK_STAGED_CACHE": str(cache), "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("PYTHONWARNINGS", None)
             permissive = subprocess.run(command, cwd=Path(__file__).resolve().parent,
                                         env={**env, "PYTHONINTMAXSTRDIGITS": "4300"},
                                         capture_output=True, text=True, timeout=30)

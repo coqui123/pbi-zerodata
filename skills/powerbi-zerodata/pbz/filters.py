@@ -319,11 +319,8 @@ def add(ws, project, field: str, page: str | None = None, visual: str | None = N
              for x in (doc.get("filterConfig") or {}).get("filters") or [] if isinstance(x, dict)}
     while flt["name"] in taken:
         flt["name"] = _id()
-    if path in docs and os.path.abspath(_mirror_root(project)) == os.path.abspath(ws.mirror):
-        _, bom, doc = docs[path]
-    else:
-        text, bom = read_text_checked(path, root=ws.mirror)
-        doc = json.loads(text)
+    text, bom = read_text_checked(path, root=ws.mirror)
+    doc = json.loads(text)
     filters = doc.setdefault("filterConfig", {}).setdefault("filters", [])
     filters.append(flt)
     return _commit_json(path, bom, _dump(doc), dry_run, {
