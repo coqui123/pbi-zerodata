@@ -6144,5 +6144,27 @@ class SnapshotStoreT317WitnessTests(unittest.TestCase):
 
 
 
+class T310T0311WitnessTests(unittest.TestCase):
+    def test_redundant_snapshot_cases_are_removed(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        methods = {
+            method.name
+            for suite in tree.body if isinstance(suite, ast.ClassDef)
+            for method in suite.body if isinstance(method, ast.FunctionDef)
+        }
+        removed = {
+            "test_case_33_windows_step_two_retries_sharing_violation",
+            "test_case_30_unconfirmed_timeout_retains_prepared_journal",
+        }
+        survivors = {
+            "test_case_10_windows_preflight_and_read_only_open_retry_sharing_violation",
+            "test_case_30_timeout_retries_child_kill_before_confirming_exit",
+        }
+        self.assertEqual(removed & methods, set())
+        self.assertEqual(survivors - methods, set())
+
+
 if __name__ == "__main__":
     unittest.main()

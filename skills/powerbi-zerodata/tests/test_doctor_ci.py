@@ -4985,5 +4985,44 @@ class BoundedStderrTests(unittest.TestCase):
         self.assertEqual(short.tell(), len(payload))
 
 
+class T310T018WitnessTests(unittest.TestCase):
+    def test_repo_fixtures_copy_cached_seeds(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "DoctorCiTests")
+        cache_names = {
+            target.id
+            for statement in suite.body
+            for target in (
+                statement.targets if isinstance(statement, ast.Assign)
+                else [statement.target] if isinstance(statement, ast.AnnAssign)
+                else []
+            )
+            if isinstance(target, ast.Name)
+            and ("repo_seed" in target.id or (
+                "seed" in target.id and (
+                    isinstance(statement.value, ast.Dict)
+                    or isinstance(statement.value, ast.Call)
+                    and isinstance(statement.value.func, ast.Name)
+                    and statement.value.func.id == "dict"
+                )
+            ))
+        }
+        self.assertTrue(cache_names, "DoctorCiTests needs a class-level repo seed cache")
+
+        methods = {node.name: node for node in suite.body if isinstance(node, ast.FunctionDef)}
+        for name in ("_repo_with_file", "_public_repo"):
+            with self.subTest(method=name):
+                self.assertIn(name, methods)
+                self.assertTrue(any(
+                    isinstance(node, ast.Call)
+                    and ast.unparse(node.func) == "shutil.copytree"
+                    and "seed" in ast.unparse(node)
+                    for node in ast.walk(methods[name])
+                ), f"{name} must copy a repo seed with shutil.copytree")
+
+
 if __name__ == "__main__":
     unittest.main()

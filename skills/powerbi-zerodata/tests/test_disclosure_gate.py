@@ -4049,6 +4049,39 @@ class T303ATokens5ProductionTests(unittest.TestCase):
         self.assertEqual(text[spans[0][0]:spans[0][1]],
                          unicodedata.normalize("NFD", "Café Alpha Beta"))
 
+class T310T0511WitnessTests(unittest.TestCase):
+    def test_disclosure_fixtures_are_shared(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suites = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        cache_names = {
+            target.id
+            for suite in suites
+            for statement in suite.body
+            for target in (
+                statement.targets if isinstance(statement, ast.Assign)
+                else [statement.target] if isinstance(statement, ast.AnnAssign)
+                else []
+            )
+            if isinstance(target, ast.Name)
+        }
+        self.assertEqual({"_m2_pull_cache", "_m3_events_cache"} - cache_names, set())
+
+        methods = {
+            method.name
+            for suite in suites
+            for method in suite.body if isinstance(method, ast.FunctionDef)
+        }
+        public_pull_tests = {
+            name for name in methods if name.startswith("test_") and "public_pull" in name
+        }
+        self.assertTrue(
+            "_m3_public_pull_workspace" in methods or len(public_pull_tests) == 1,
+            "Expected merged public-pull coverage or a shared workspace helper",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

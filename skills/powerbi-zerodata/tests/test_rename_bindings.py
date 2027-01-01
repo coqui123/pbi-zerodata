@@ -3865,5 +3865,25 @@ return failures.Count == 0 ? 0 : 1;
 """
 
 
+class T310T0212WitnessTests(unittest.TestCase):
+    def test_minimal_report_fixture_replaces_table_cleanup_loops(self):
+        import ast
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        loops = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.For)
+            and isinstance(node.iter, ast.Call)
+            and ast.unparse(node.iter.func) == "os.listdir"
+            and any(isinstance(part, ast.Constant) and part.value == "tables"
+                    for part in ast.walk(node.iter))
+        ]
+        self.assertEqual(len(loops), 0, "Found delete-all-tables fixture loops")
+        self.assertTrue(any(
+            isinstance(node, ast.FunctionDef) and node.name == "_minimal_report_project"
+            for node in ast.walk(tree)
+        ), "Missing _minimal_report_project fixture helper")
+
+
 if __name__ == '__main__':
     unittest.main()

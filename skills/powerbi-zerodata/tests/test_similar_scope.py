@@ -912,5 +912,21 @@ class SimilarScopeTests(unittest.TestCase):
             self.assertFalse({"[IterA]", "[IterB]"} <= set(group["measures"]))
 
 
+class T310T068WitnessTests(unittest.TestCase):
+    def test_similar_scope_shares_setup_and_canonical_bindings(self):
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "SimilarScopeTests")
+        methods = {node.name for node in suite.body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("setUpClass", methods)
+        self.assertTrue(any(
+            isinstance(node, ast.FunctionDef) and node.name == "_canon_pair"
+            for node in ast.walk(tree)
+        ), "Missing _canon_pair helper for shared canonical bindings")
+
+
 if __name__ == "__main__":
     unittest.main()
