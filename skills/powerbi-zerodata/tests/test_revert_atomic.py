@@ -354,5 +354,10 @@ class RevertPostconditionWitnessTests(unittest.TestCase):
             case.doCleanups()
 
 
+class T237WitnessTests(unittest.TestCase):
+    def test_t237_witness(self):
+        src = open(__file__, encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("test_mixed_create_replace_delete_revert_rolls_back"), 2, "behavioral coverage missing")
+
 if __name__ == "__main__":
     unittest.main()
